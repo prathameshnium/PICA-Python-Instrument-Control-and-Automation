@@ -291,6 +291,53 @@ def test_full_protocol_simulation():
     assert "status: COMPLETE" in state, state
     assert "phase: 4/4" in state, state
 
+    # COOL-DUMP-1: non-ramp phases (cooldowns + Fscan stability wait)
+    # dumped to save_dir/cooling/<phase>/ in legacy 19-column format
+    # without altering Measuring=0 semantics in Master_TempLog.csv.
+    cooling_root = os.path.join(tmpdir, "cooling")
+    assert os.path.isdir(cooling_root), "missing cooling/ subfolder"
+    # Exactly the 3 non-ramp segments (TSCAN must create nothing in cooling/)
+    assert set(os.listdir(cooling_root)) == {
+        "P1_Cooldown_Run1_0Oe", "P3_Final_cooldown", "P4_Fscan_WaitStable"
+    }, os.listdir(cooling_root)
+    for seg_tag in ("P1_Cooldown_Run1_0Oe", "P3_Final_cooldown",
+                    "P4_Fscan_WaitStable"):
+        seg_dir = os.path.join(cooling_root, seg_tag)
+        assert os.path.isdir(seg_dir), f"missing cooling segment {seg_dir}"
+        for f in (1000, 10000, 100000):
+            cpath = os.path.join(
+                seg_dir, f"SimSample_{seg_tag}-{f}Hz.txt")
+            assert os.path.exists(cpath), f"missing cooling file {cpath}"
+            with open(cpath, encoding="utf-8") as fh:
+                clines = fh.read().strip().splitlines()
+            assert clines[0].startswith("Temperature\tQ\tD")
+            assert len(clines) >= 2, f"no data rows in {cpath}"
+            assert len(clines[1].split("\t")) == 19
+        seg_tlog = os.path.join(seg_dir, f"SimSample_{seg_tag}_T-log.txt")
+        assert os.path.exists(seg_tlog)
+        with open(seg_tlog, encoding="utf-8") as fh:
+            tlog_lines = fh.read().strip().splitlines()
+        assert tlog_lines[0] == "DateTime\tElapsed_s\tTemperature_K"
+        assert len(tlog_lines) >= 2, f"no T-log rows in {seg_tlog}"
+
+    # Confirm Cooldown 1 actually captured the cooling trajectory (high->low)
+    p1_1k = os.path.join(
+        cooling_root, "P1_Cooldown_Run1_0Oe",
+        "SimSample_P1_Cooldown_Run1_0Oe-1000Hz.txt")
+    with open(p1_1k, encoding="utf-8") as fh:
+        temps_cool = [float(ln.split("\t")[0])
+                      for ln in fh.read().strip().splitlines()[1:]]
+    assert max(temps_cool) > 200.0 and min(temps_cool) < 30.0, (
+        f"unexpected cooling T range: {min(temps_cool)}..{max(temps_cool)}")
+
+    # Master_TempLog.csv Measuring flag must stay 0 for WAIT_BASE/WAIT_STABLE
+    tlog = glob.glob(os.path.join(tmpdir, "*_Master_TempLog.csv"))[0]
+    with open(tlog, encoding="utf-8") as fh:
+        trows = [ln.split(",") for ln in fh.read().strip().splitlines()[1:]]
+    wait_rows = [r for r in trows if r[5] in ("WAIT_BASE", "WAIT_STABLE")]
+    assert wait_rows
+    assert all(r[4] == "0" for r in wait_rows), "Measuring flag changed!"
+
 
 # ------------------------------------------------------------------
 # FALL-1: WAIT_BASE fallback ceiling (v1.2)
@@ -398,12 +445,244 @@ def test_skip_freq_abandons_stability_wait():
     assert gui._skip_step_requested is False   # flag consumed
 
 
+# ------------------------------------------------------------------
+# COOL-DUMP-1: cooling / wait-phase background dump (v1.6)
+# ------------------------------------------------------------------
+def _attach_bg_lcr(gui, lcr=None, freqs=(1000.0, 10000.0)):
+    gui.lcr_backend = lcr if lcr is not None else FakeLCR()
+    gui.lcr_params = {
+        "sample_name": "SimSample",
+        "ac_bias": 1.0, "dc_bias": 0.0, "delay": 0.0,
+        "aper": "SHOR", "alc_enabled": True, "corr_enabled": False,
+        "cable_len": "1", "lcr_visa": "FAKE::E4980A",
+    }
+    gui.cfg["tscan_freqs"] = list(freqs)
+    gui._bg_session = None
+    gui._bg_err_until = 0.0
+    gui._bg_err_count = 0
+    return gui.lcr_backend
+
+
+def test_cooling_dump_lcr_error_never_blocks_wait_base():
+    """An E4980A comm error during WAIT_BASE must back off and NEVER
+    block or break warming detection (unattended protocol safety)."""
+    class BrokenLCR(FakeLCR):
+        def perform_measurement(self, freq, delay):
+            self.n_measurements += 1
+            raise IOError("GPIB timeout")
+
+    tmpdir = tempfile.mkdtemp(prefix="pica_cool_err_")
+    gui, ph = make_wait_base_harness(
+        tmpdir, fallback_x=0.0,
+        segments=[(0.25, 25.0, 20.0), (1.0, 20.0, 60.0)],
+        expected_s=100.0, confirm_s=0.05)
+    lcr = _attach_bg_lcr(gui, BrokenLCR())
+    outcome = gui._phase_wait_base(0, ph)
+    assert outcome == "warming confirmed", outcome
+    # 30 s backoff means it only attempted once during this short test
+    assert lcr.n_measurements == 1, lcr.n_measurements
+    # No empty cooling directory created when zero valid points succeeded
+    assert not os.path.exists(os.path.join(tmpdir, "cooling"))
+    logs = [x.get("text", "") for x in drain(gui) if x["type"] == "log"]
+    assert any("Cooling/wait LCR read error" in t for t in logs), logs
+
+
+def test_cooling_dump_paused_takes_no_lcr_measurements():
+    """While paused in WAIT_BASE, background LCR dumping stays silent."""
+    tmpdir = tempfile.mkdtemp(prefix="pica_cool_pause_")
+    gui, ph = make_wait_base_harness(
+        tmpdir, fallback_x=0.0, segments=[(9999.0, 100.0, 100.0)],
+        expected_s=100.0)
+    lcr = _attach_bg_lcr(gui)
+    gui._paused = True
+    threading.Timer(0.15, lambda: setattr(gui, "is_running", False)).start()
+    outcome = gui._phase_wait_base(0, ph)
+    assert outcome == "stopped", outcome
+    assert lcr.n_measurements == 0, lcr.n_measurements
+    assert not os.path.exists(os.path.join(tmpdir, "cooling"))
+
+
+def test_cooling_dump_agnostic_plateau_wait():
+    """Agnostic Fscan (_wait_for_plateau) also dumps background points
+    into cooling/<phase>/ without disturbing plateau detection or sweeps."""
+    tmpdir = tempfile.mkdtemp(prefix="pica_cool_agn_")
+    gui = make_worker(tmpdir)
+    gui.thermo_backend = FakeThermometer([(9999.0, 40.0, 40.0)])
+    gui.params["agnostic"] = True
+    gui.params["agn_min_dT"] = 2.0
+    gui.params["window_min"] = 0.015       # ~0.9 s window
+    gui.params["delay"] = 0.005
+    gui.start_time = time.time()
+    gui.tlog_path = os.path.join(tmpdir, "TempLog.csv")
+    gui.timing_path = os.path.join(tmpdir, "TimingLog.csv")
+    ph = {"kind": "FSCAN", "label": "Step Fscan", "detail": "test",
+          "expected_s": 10.0, "run": None}
+    gui.protocol_phases = [ph]
+
+    outcome = gui._phase_fscan(0, ph)
+    assert outcome == "complete", outcome
+    seg_dir = os.path.join(tmpdir, "cooling", "P1_Fscan_WaitStable")
+    assert os.path.isdir(seg_dir)
+    for f in (1000, 10000, 100000):
+        cpath = os.path.join(
+            seg_dir, f"SimSample_P1_Fscan_WaitStable-{f}Hz.txt")
+        assert os.path.exists(cpath), f"missing {cpath}"
+    sweeps = glob.glob(
+        os.path.join(tmpdir, "SimSample_Fscan", "*_FreqScan.txt"))
+    assert len(sweeps) == 1
+
+
+def test_cooling_dump_rerun_never_overwrites():
+    """A second run in the same save_dir keeps save_dir/cooling/ and
+    allocates a distinct segment subfolder instead of mixing files."""
+    tmpdir = tempfile.mkdtemp(prefix="pica_cool_rerun_")
+    for _ in range(2):
+        gui, ph = make_wait_base_harness(
+            tmpdir, fallback_x=0.0,
+            segments=[(0.2, 25.0, 20.0), (1.0, 20.0, 60.0)],
+            expected_s=100.0, confirm_s=0.05)
+        _attach_bg_lcr(gui, freqs=(1000.0,))
+        outcome = gui._phase_wait_base(0, ph)
+        assert outcome == "warming confirmed", outcome
+    cooling_root = os.path.join(tmpdir, "cooling")
+    subdirs = sorted(os.listdir(cooling_root))
+    assert len(subdirs) == 2, subdirs
+    assert subdirs[0] == "P1_Cooldown_1"
+    assert subdirs[1].startswith("P1_Cooldown_1_")
+    for sd in subdirs:
+        fpath = os.path.join(
+            cooling_root, sd, "SimSample_P1_Cooldown_1-1000Hz.txt")
+        assert os.path.exists(fpath), fpath
+        with open(fpath, encoding="utf-8") as fh:
+            assert len(fh.read().strip().splitlines()) >= 2
+
+
+def test_cooling_dump_folder_error_throttles_and_recovers_cleanly():
+    """Persistent folder-creation OSError must NOT emit a false
+    'recovered' message, must escalate/throttle warnings cleanly, and
+    must recover once the path becomes writable."""
+    tmpdir = tempfile.mkdtemp(prefix="pica_cool_fs_")
+    gui, ph = make_wait_base_harness(
+        tmpdir, fallback_x=0.0, segments=[(9999.0, 50.0, 50.0)],
+        expected_s=100.0)
+    _attach_bg_lcr(gui, freqs=(1000.0,))
+    gui._bg_open_session("P1_Test")
+
+    # Block creation of save_dir/cooling by placing a regular file there
+    blocker = os.path.join(tmpdir, "cooling")
+    with open(blocker, "w", encoding="utf-8") as fh:
+        fh.write("block")
+
+    for expected_cnt in range(1, 6):
+        gui._bg_err_until = 0.0   # simulate backoff expiry
+        gui._bg_measure_one(50.0)
+        assert gui._bg_err_count == expected_cnt, gui._bg_err_count
+
+    logs = [x.get("text", "") for x in drain(gui) if x["type"] == "log"]
+    assert not any("recovered" in t for t in logs), logs
+    folder_warns = [t for t in logs if "Cooling/wait folder error" in t]
+    assert len(folder_warns) == 3, folder_warns   # capped at <= 3 before % 10
+
+    # Unblock and verify clean recovery
+    os.remove(blocker)
+    gui._bg_err_until = 0.0
+    gui._bg_measure_one(50.0)
+    assert gui._bg_err_count == 0
+    assert gui._bg_err_until == 0.0
+    rec_logs = [x.get("text", "") for x in drain(gui) if x["type"] == "log"]
+    assert any("recovered" in t for t in rec_logs), rec_logs
+    assert os.path.exists(os.path.join(
+        tmpdir, "cooling", "P1_Test", "SimSample_P1_Test-1000Hz.txt"))
+
+
+def test_cooling_dump_lcr_recovery_clear_and_edge_cases():
+    """Verify: (a) LCR error clears instrument & recovers after backoff,
+    (b) empty tscan_freqs falls back to DEFAULT_TSCAN_FREQS,
+    (c) fractional Hz naming + GLITCH NaN skip/fallback + status warn cap,
+    (d) COOL-1/COOL-2 tags and trailing-dot stripping."""
+    class FlakyInst:
+        def __init__(self):
+            self.cleared = 0
+
+        def clear(self):
+            self.cleared += 1
+
+    class FlakyLCR(FakeLCR):
+        def __init__(self):
+            super().__init__()
+            self.instrument = FlakyInst()
+            self.fail_next = True
+            self.status_code = 2
+
+        def perform_measurement(self, freq, delay):
+            self.n_measurements += 1
+            if self.fail_next:
+                self.fail_next = False
+                raise IOError("transient bus glitch")
+            return 100.0, -50.0, self.status_code
+
+    tmpdir = tempfile.mkdtemp(prefix="pica_cool_edge_")
+    gui, _ = make_wait_base_harness(
+        tmpdir, fallback_x=0.0, segments=[(9999.0, 80.0, 80.0)],
+        expected_s=100.0)
+
+    # Empty tscan_freqs -> DEFAULT_TSCAN_FREQS fallback (20 frequencies)
+    lcr = _attach_bg_lcr(gui, FlakyLCR(), freqs=())
+    assert len(gui._bg_get_freqs()) == 20
+
+    # Fractional Hz + NaN glitch handling + LCR error/clear/recovery + warn cap
+    gui.cfg["tscan_freqs"] = [1500.5]
+    gui._bg_open_session("P1_Frac")
+    gui._last_temp = float("nan")
+    gui._bg_measure_one(float("nan"))    # skipped: no valid T yet
+    assert lcr.n_measurements == 0
+
+    gui._last_temp = 77.5
+    gui._bg_measure_one(float("nan"))    # uses fallback 77.5 -> triggers fail
+    assert lcr.n_measurements == 1
+    assert lcr.instrument.cleared == 1
+    assert gui._bg_err_count == 1
+
+    # Simulate backoff expiry; take 5 measurements with status_code=2
+    for _ in range(5):
+        gui._bg_err_until = 0.0
+        gui._bg_measure_one(float("nan"))
+    assert gui._bg_err_count == 0
+    logs = [x.get("text", "") for x in drain(gui) if x["type"] == "log"]
+    assert any("recovered" in t for t in logs), logs
+    status_warns = [t for t in logs if "E4980A status 2" in t]
+    assert len(status_warns) == 3, status_warns   # capped at 3 per session
+    frac_path = os.path.join(
+        tmpdir, "cooling", "P1_Frac", "SimSample_P1_Frac-1500p5Hz.txt")
+    assert os.path.exists(frac_path), frac_path
+    with open(frac_path, encoding="utf-8") as fh:
+        flines = fh.read().strip().splitlines()
+    assert len(flines) == 1 + 5
+    assert abs(float(flines[1].split("\t")[0]) - 77.5) < 1e-3
+
+    # Segment tag branches (COOL-1, COOL-2, trailing dot)
+    assert m.PPMSMasterGUI._bg_segment_tag(
+        2, {"kind": "WAIT_BASE", "label": "Cooldown 3 (standalone)",
+            "run": {"label": "Cooldown3_only.", "kind": "cool"}}
+    ) == "P3_Cooldown3_only"
+    assert m.PPMSMasterGUI._bg_segment_tag(
+        4, {"kind": "WAIT_BASE", "label": "Final cooldown",
+            "run": {"label": "FinalCooldown", "kind": "cool"}}
+    ) == "P5_FinalCooldown"
+
+
 if __name__ == "__main__":
     for _name in ("test_full_protocol_simulation",
                   "test_wait_base_fallback_ceiling_fires",
                   "test_wait_base_fallback_off_never_fires",
                   "test_wait_base_detection_wins_over_fallback",
                   "test_skip_freq_only_arms_inside_fscan_step",
-                  "test_skip_freq_abandons_stability_wait"):
+                  "test_skip_freq_abandons_stability_wait",
+                  "test_cooling_dump_lcr_error_never_blocks_wait_base",
+                  "test_cooling_dump_paused_takes_no_lcr_measurements",
+                  "test_cooling_dump_agnostic_plateau_wait",
+                  "test_cooling_dump_rerun_never_overwrites",
+                  "test_cooling_dump_folder_error_throttles_and_recovers_cleanly",
+                  "test_cooling_dump_lcr_recovery_clear_and_edge_cases"):
         globals()[_name]()
         print(f"PASS  {_name}")

@@ -219,15 +219,20 @@ APPROVED_EDITS = {
 }
 
 
-# L350 originals the user asked to have REWRITTEN (too large for a line
-# list). The diff check is skipped for them, but the module must carry the
-# marker below, so a rewrite cannot happen silently.
+# L350 originals the user asked to have REWRITTEN/EXTENDED (too large for
+# a line list). The diff check is skipped for them, but the module must
+# carry the marker below, so an edit cannot happen silently.
 #   27 Nov 2026: T_Control_L350_RangeControl_GUI.py v8 -> v9 (watts per heater
 #     range, LN2 PID presets, zone table, Output 2, MOUT, heater / sensor /
 #     display setup), made to match T_Control_L340_RangeControl_GUI.py.
+#   05 Dec 2026: PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py v1.5 -> v1.6
+#     (COOL-DUMP-1: background dump of cooling/wait-phase LCR data into
+#     save_dir/cooling/).
 APPROVED_REWRITES = {
     "lakeshore/T_Control_L350_RangeControl_GUI.py":
         "REWRITTEN on 27 Nov 2026 at the user's request",
+    "keysight/PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py":
+        "COOL-DUMP-1",
 }
 
 

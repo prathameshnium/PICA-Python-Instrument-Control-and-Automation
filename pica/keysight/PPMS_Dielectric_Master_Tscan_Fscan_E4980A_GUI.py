@@ -241,6 +241,20 @@ overlap (Fscan phase).
   UI fixes worker_done drains the GUI queue tail; Skip can break
            out of a mid-sweep Pause; non-lockable entries are
            read-only while running.
+
+============================================================
+v1.6 — COOLING / WAIT-PHASE BACKGROUND DUMP (COOL-DUMP-1)
+============================================================
+  COOL-DUMP-1
+           Non-ramp phases (WAIT_BASE cooldowns/soaks and Fscan
+           WAIT_STABLE / plateau-watch intervals) now dump passive
+           multi-frequency E4980A data into save_dir/cooling/<phase>/
+           (exact legacy 19-column format + T-log per segment) using
+           one round-robin frequency point per poll tick. Best-effort
+           only: LCR/folder errors back off (30->60->120->300 s) without
+           blocking temperature monitoring, turnaround/stability detection,
+           or protocol timing; plots, Measuring flag, Pause, Skip, and all
+           generated .seq / Tscan / Fscan outputs are unchanged.
 """
 
 import tkinter as tk
@@ -1103,7 +1117,7 @@ class LCR_Backend:
 # FRONTEND: PPMS Dielectric Master GUI
 # ============================================================
 class PPMSMasterGUI:
-    PROGRAM_VERSION = "1.5"   # desync-recovery backport (Sync v1.8)
+    PROGRAM_VERSION = "1.6"   # cooling/wait-phase background dump (COOL-DUMP-1)
     LEFT_PANEL_WIDTH = 500
 
     # SetThreadExecutionState flags (Windows keep-awake during a run)
@@ -3303,6 +3317,9 @@ class PPMSMasterGUI:
         self.protolog_path = None
         self.runstate_path = None
         self.fscan_dir = None
+        self._bg_session = None
+        self._bg_err_until = 0.0
+        self._bg_err_count = 0
         self._pending_rows.clear()
         self._write_error_logged = False
         runstate_finalized = False   # COMPLETE / CRITICAL already written
@@ -3437,7 +3454,7 @@ class PPMSMasterGUI:
             self._put_gui_msg("worker_done")
 
     # ------------------------------------------------------------
-    # Phase: WAIT_BASE (idle during a PPMS cooldown; T-log only)
+    # Phase: WAIT_BASE (PPMS cooldown/soak; T-log + cooling/ dump)
     # ------------------------------------------------------------
     def _phase_wait_base(self, idx, ph):
         p, cfg = self.params, self.cfg
@@ -3457,6 +3474,7 @@ class PPMSMasterGUI:
         banner = self._phase_banner(idx)
         start = time.time()
         last_warn = 0.0
+        self._bg_open_session(self._bg_segment_tag(idx, ph))
         try:
             while self.is_running:
                 if self._process_cmd_queue():
@@ -3561,8 +3579,9 @@ class PPMSMasterGUI:
                              f"{det.min_T:.2f} K). Still waiting — check "
                              "the PPMS sequence when possible.")
                     self._put_gui_msg("beep")
-                time.sleep(p["delay"])
+                self._bg_sample_and_sleep(temp, p["delay"])
         finally:
+            self._bg_close_session()
             self._worker_phase = None
         return "stopped"
 
@@ -3727,6 +3746,13 @@ class PPMSMasterGUI:
     # from PPMS_Sync_Freq_Scan_E4980A_GUI.py)
     # ------------------------------------------------------------
     def _phase_fscan(self, idx, ph):
+        self._bg_open_session(self._bg_segment_tag(idx, ph))
+        try:
+            return self._phase_fscan_body(idx, ph)
+        finally:
+            self._bg_close_session()
+
+    def _phase_fscan_body(self, idx, ph):
         lp = self.lcr_params
         banner = self._phase_banner(idx)
         self._put_gui_msg("plot_mode", mode="fscan", label="")
@@ -4033,7 +4059,7 @@ class PPMSMasterGUI:
                              f"{p['stab_timeout']:g} min — still watching "
                              "(agnostic mode has no label to get wrong).")
 
-                time.sleep(p["delay"])
+                self._bg_sample_and_sleep(temp, p["delay"])
         finally:
             self._worker_phase = None
         return "stopped", float("nan"), time.time() - phase_start - paused_s
@@ -4174,7 +4200,7 @@ class PPMSMasterGUI:
                         (now - phase_start - paused_s) > p["stab_timeout"] * 60.0:
                     return "timeout", time.time() - phase_start - paused_s
 
-                time.sleep(p["delay"])
+                self._bg_sample_and_sleep(temp, p["delay"])
         finally:
             self._worker_phase = None
         return "stopped", time.time() - phase_start - paused_s
@@ -4560,6 +4586,200 @@ class PPMSMasterGUI:
     runstate_path = None
     _glitch_candidate = None   # GLITCH-1: last rejected "jump" reading
     _glitch_total = 0
+    lcr_backend = None         # COOL-DUMP-1: absent in thermometer-only harnesses
+    lcr_params = None
+    _bg_session = None
+    _bg_err_until = 0.0
+    _bg_err_count = 0
+
+    # ------------------------------------------------------------
+    # COOL-DUMP-1: best-effort background LCR dump during non-ramp
+    # phases (WAIT_BASE cooldowns/soaks and Fscan WAIT_STABLE /
+    # plateau-watch intervals) into save_dir/cooling/<phase>/
+    # ------------------------------------------------------------
+    _BG_BACKOFFS = (30.0, 60.0, 120.0, 300.0)
+
+    @staticmethod
+    def _bg_segment_tag(idx, ph):
+        """Filesystem-safe tag for one non-ramp dump segment inside
+        save_dir/cooling/ (e.g. P1_Cooldown_Run1_0Oe, P5_Final_cooldown,
+        P6_Fscan_WaitStable)."""
+        kind = ph.get("kind", "")
+        run = ph.get("run")
+        if kind == "FSCAN":
+            raw = "Fscan_WaitStable"
+        elif run is not None:
+            if run.get("kind", "run") == "cool":
+                raw = run.get("label") or ph.get("label") or "Cooldown"
+            else:
+                raw = f"Cooldown_{run.get('label', '')}"
+        else:
+            raw = ph.get("label") or "FinalCooldown"
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw)).strip("_.") or "Wait"
+        return f"P{idx + 1}_{safe}"
+
+    def _bg_get_freqs(self):
+        """Frequencies cycled during cooling/wait background dumps:
+        configured Tscan list, falling back to DEFAULT_TSCAN_FREQS when
+        an Fscan-only run cleared the Tscan box."""
+        cfg = getattr(self, "cfg", None) or {}
+        freqs = list(cfg.get("tscan_freqs") or [])
+        if freqs:
+            return freqs
+        return [float(tok.strip())
+                for tok in self.DEFAULT_TSCAN_FREQS.split(",")
+                if tok.strip()]
+
+    def _bg_open_session(self, tag):
+        """Prepare a lazy background-dump session for a cooling or
+        stability-wait phase. Directories and files are created only
+        when the first real LCR point is measured (so immediately skipped
+        phases and thermometer-only test harnesses write nothing)."""
+        if (self.lcr_backend is None or self.lcr_params is None
+                or not getattr(self, "save_dir", None)):
+            self._bg_session = None
+            return
+        freqs = self._bg_get_freqs()
+        if not freqs:
+            self._bg_session = None
+            return
+        self._bg_session = {
+            "tag": tag,
+            "freqs": freqs,
+            "idx": 0,
+            "folder": None,
+            "freq_files": {},
+            "tlog_path": None,
+            "points": 0,
+            "status_warns": 0,
+        }
+
+    def _bg_close_session(self):
+        sess = self._bg_session
+        self._bg_session = None
+        if sess and sess["points"] > 0:
+            self._put_gui_msg("log",
+                text=f"Cooling/wait dump ({sess['tag']}): saved "
+                     f"{sess['points']} pts across "
+                     f"{len(sess['freq_files'])} frequencies in "
+                     f"{sess['folder']}")
+
+    def _bg_measure_one(self, temp):
+        """Take one round-robin E4980A measurement and append it durably
+        to save_dir/cooling/<tag>/. Best-effort only: comm or filesystem
+        errors back off (30->60->120->300 s) so background logging can
+        never block or disturb temperature monitoring, phase detection,
+        or the protocol."""
+        sess = self._bg_session
+        if not sess or not self.is_running:
+            return
+        now = time.time()
+        if self._bg_err_until and now < self._bg_err_until:
+            return
+        row_T = (temp if (temp is not None and math.isfinite(temp))
+                 else self._last_temp)
+        if not math.isfinite(row_T):
+            return
+
+        freqs = sess["freqs"]
+        idx = sess["idx"]
+        f = freqs[idx]
+        try:
+            R, X, status_code = self.lcr_backend.perform_measurement(
+                f, self.lcr_params["delay"])
+        except Exception as e:
+            inst = getattr(self.lcr_backend, "instrument", None)
+            if inst is not None:
+                try:
+                    inst.clear()
+                except Exception:
+                    pass
+            self._bg_err_count += 1
+            wait_s = self._BG_BACKOFFS[
+                min(self._bg_err_count - 1, len(self._BG_BACKOFFS) - 1)]
+            self._bg_err_until = time.time() + wait_s
+            if self._bg_err_count <= 3 or self._bg_err_count % 10 == 0:
+                self._put_gui_msg("log",
+                    text=f"⚠️ Cooling/wait LCR read error "
+                         f"#{self._bg_err_count} @ {f:g} Hz ({e}) — "
+                         f"pausing background dump {int(wait_s)} s; "
+                         "protocol continues normally.")
+            return
+
+        sample = self.lcr_params["sample_name"]
+        tag = sess["tag"]
+        if sess["folder"] is None:
+            try:
+                cooling_root = os.path.join(self.save_dir, "cooling")
+                os.makedirs(cooling_root, exist_ok=True)
+                folder = self._make_unique_dir(
+                    os.path.join(cooling_root, tag))
+            except OSError as e:
+                self._bg_err_count += 1
+                wait_s = self._BG_BACKOFFS[
+                    min(self._bg_err_count - 1, len(self._BG_BACKOFFS) - 1)]
+                self._bg_err_until = time.time() + wait_s
+                if self._bg_err_count <= 3 or self._bg_err_count % 10 == 0:
+                    self._put_gui_msg("log",
+                        text=f"⚠️ Cooling/wait folder error "
+                             f"#{self._bg_err_count} ({e}) — "
+                             f"retrying in {int(wait_s)} s; protocol "
+                             "continues normally.")
+                return
+            sess["folder"] = folder
+            sess["tlog_path"] = os.path.join(
+                folder, f"{sample}_{tag}_T-log.txt")
+            self._write_or_buffer(
+                sess["tlog_path"],
+                "DateTime\tElapsed_s\tTemperature_K\n")
+            self._put_gui_msg("log",
+                text=f"Cooling/wait background dump active ({len(freqs)} "
+                     f"frequencies): {folder}")
+
+        if self._bg_err_count > 0:
+            self._put_gui_msg("log",
+                text="Cooling/wait background dump recovered.")
+            self._bg_err_count = 0
+            self._bg_err_until = 0.0
+
+        if status_code != 0 and sess["status_warns"] < 3:
+            sess["status_warns"] += 1
+            self._put_gui_msg("log",
+                text=f"⚠️ E4980A status {status_code} during cooling/wait "
+                     f"@ {f:.1f} Hz (T {row_T:.3f} K) — row kept")
+
+        path = sess["freq_files"].get(f)
+        if path is None:
+            ftxt = f"{int(f)}" if f == int(f) else f"{f:g}".replace(".", "p")
+            path = os.path.join(
+                sess["folder"], f"{sample}_{tag}-{ftxt}Hz.txt")
+            self._write_or_buffer(path, LCR_Backend.TSCAN_DATA_HEADER + "\n")
+            sess["freq_files"][f] = path
+
+        vals = self.calculate_impedance_parameters(f, R, X)
+        row = [row_T] + vals
+        self._write_or_buffer(
+            path, "\t".join(f"{v:.6E}" for v in row) + "\n")
+        sess["points"] += 1
+
+        next_idx = (idx + 1) % len(freqs)
+        sess["idx"] = next_idx
+        if sess["points"] == 1 or next_idx == 0:
+            elapsed = time.time() - self.start_time
+            self._write_or_buffer(
+                sess["tlog_path"],
+                f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\t"
+                f"{elapsed:.1f}\t{row_T:.4f}\n")
+
+    def _bg_sample_and_sleep(self, temp, delay_s):
+        """Dump one background LCR point (if a session is active) and
+        sleep whatever remains of delay_s so the outer poll and
+        stability-window cadence stays unchanged."""
+        t0 = time.time()
+        self._bg_measure_one(temp)
+        rem = float(delay_s) - (time.time() - t0)
+        if rem > 0.0 and self.is_running:
+            time.sleep(rem)
 
     def _validate_probe_reading(self, raw):
         """GLITCH-1: True if the reading is physically plausible.
