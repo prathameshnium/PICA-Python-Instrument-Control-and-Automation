@@ -106,7 +106,7 @@ class FakeK2400:
         return f
 
     def __setattr__(self, name, value):
-        if name in ("source_current_range", "compliance_voltage", "source_current"):
+        if name in ("wires", "source_current_range", "compliance_voltage", "source_current"):
             self.events.append(("set:" + name, value))
         object.__setattr__(self, name, value)
 
@@ -218,6 +218,9 @@ def sim_k2400(tmp):
     app.file_location_path = tmp
     app.keithley_combobox['values'] = ("GPIB0::24::INSTR",)
     app.keithley_combobox.set("GPIB0::24::INSTR")
+    check(app.sweep_type_var.get() == m.SWEEP_NEG_MAX_TO_MAX, "-Max to Max is the default sweep type")
+    check(app.terminals_var.get() == m.TERMINAL_REAR, "Rear is the default terminal selection")
+    check(app.sense_mode_var.get() == m.SENSE_4WIRE, "4-Wire is the default sensing selection")
 
     def set_entry(key, val):
         app.entries[key].config(state='normal')
@@ -240,7 +243,8 @@ def sim_k2400(tmp):
     check(all(abs(float(r.split("\t")[2]) - 1e6) < 1e-3 for r in body[1:6]), "R column = 1 MOhm")
     check(body[0].split("\t")[2] == "nan", "R is nan at 0 A")
     names = [e[0] for e in inst.events]
-    check(names[:4] == ["reset", "use_front_terminals", "apply_current", "measure_voltage"], "configure order")
+    check(names[:5] == ["reset", "use_rear_terminals", "set:wires", "apply_current", "measure_voltage"], "configure order")
+    check(("set:wires", 4) in inst.events, "4-wire sensing configured by default")
     check(names.index("measure_voltage") < names.index("set:compliance_voltage"), "volts enabled before compliance")
     check(("set:source_current_range", 1e-05) in inst.events or
           any(e[0] == "set:source_current_range" and abs(e[1] - 1e-5) < 1e-15 for e in inst.events), "range = 10 uA")
@@ -251,6 +255,7 @@ def sim_k2400(tmp):
     check("SWEEP COMPLETE" in console_text(app), "console says SWEEP COMPLETE")
     check(app.progress_bar['value'] == 12, "progress bar full")
     check(any("Compliance: 5 V" in h for h in hdr) and any("Loops: 2" in h for h in hdr), "header lines")
+    check(any("rear terminals, 4-Wire" in h for h in hdr), "header records rear terminals and 4-Wire")
     check("compliance reached" in console_text(app), "compliance warning logged (6..10 uA give 6..10 V > 5 V)")
     check([r.split("\t")[3] for r in body][:6] == ["0", "0", "0", "1", "1", "1"], "compliance column flags 6..10 uA")
 
@@ -266,17 +271,23 @@ def sim_k2400(tmp):
     check(2 <= len(body) <= 3, f"only the points before Stop were written ({len(body)})")
     check("STOPPED by user" in console_text(app), "console says STOPPED by user")
 
-    # ---- run 3: Custom list with the on-screen example
+    # ---- run 3: Custom list with the on-screen example (Front + 2-Wire)
+    app.terminals_var.set(m.TERMINAL_FRONT)
+    app.sense_mode_var.set(m.SENSE_2WIRE)
     app.sweep_type_var.set(m.SWEEP_CUSTOM); app._on_sweep_type_change()
     set_entry("Delay", "0.01")
     check(app.custom_list_text.get("1.0", tk.END).strip() == m.CUSTOM_LIST_EXAMPLE.strip(), "example pre-filled")
-    inst = run_case("K2400 run 3: Custom List (example), finished", app, root, app.start_measurement,
+    inst = run_case("K2400 run 3: Custom List (example), Front + 2-Wire, finished", app, root, app.start_measurement,
                     FakeK2400, {'key': 'current', 'banner': 'SWEEP COMPLETE'}, mb=m.messagebox)
     hdr, _, body = rows_of(app.data_filepath)
     n_expected = len(m.parse_custom_list(m.CUSTOM_LIST_EXAMPLE))
     check(len(body) == n_expected, f"{n_expected} rows for the example list ({len(body)})")
     check(any("Sweep type: Custom List" in h for h in hdr) and any("Custom list (uA): 0, 1, 2, 5," in h for h in hdr),
           "custom list recorded in header")
+    check(any("front terminals, 2-Wire" in h for h in hdr), "header records front terminals and 2-Wire")
+    names3 = [e[0] for e in inst.events]
+    check(names3[:3] == ["reset", "use_front_terminals", "set:wires"], "front + 2-wire configure order")
+    check(("set:wires", 2) in inst.events, "2-wire sensing configured")
     cur = [round(float(r.split("\t")[0]) * 1e6, 9) for r in body]
     check(cur[:8] == [0, 1, 2, 5, 10, 20, 50, 100] and cur[-1] == 0, "example order preserved")
 

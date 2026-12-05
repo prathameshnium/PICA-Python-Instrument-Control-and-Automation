@@ -62,7 +62,7 @@ SOURCE = open(MODULE_PATH, encoding="utf-8").read()
 
 class FakeK2400:
     """Records every write-type action in order; answers the reads."""
-    TRACKED = ("source_current_range", "compliance_voltage", "source_current",
+    TRACKED = ("wires", "source_current_range", "compliance_voltage", "source_current",
                "measure_voltage_nplc")
 
     def __init__(self, address, **kwargs):
@@ -84,6 +84,9 @@ class FakeK2400:
 
     def reset(self):
         self._call("reset")
+
+    def use_rear_terminals(self):
+        self._call("use_rear_terminals")
 
     def use_front_terminals(self):
         self._call("use_front_terminals")
@@ -133,8 +136,9 @@ class FakeBackend:
         self.fail_at = fail_at
         self.fail_connect = fail_connect
 
-    def connect_and_configure(self, visa, max_abs, compliance):
-        self.calls.append(("connect", visa, max_abs, compliance))
+    def connect_and_configure(self, visa, max_abs, compliance,
+                              terminals=iv.TERMINAL_REAR, wires=4):
+        self.calls.append(("connect", visa, max_abs, compliance, terminals, wires))
         if self.fail_connect:
             raise ConnectionError("no instrument at " + visa)
         return "FAKE 2400"
@@ -194,9 +198,12 @@ class _Entry:
         return self.text
 
 
-def _make_param_gui(sweep_type, entries, custom="", visa="GPIB0::24::INSTR", save=None):
+def _make_param_gui(sweep_type, entries, custom="", visa="GPIB0::24::INSTR",
+                    save=None, terminals=iv.TERMINAL_REAR, sense_mode=iv.SENSE_4WIRE):
     gui = object.__new__(iv.MeasurementAppGUI)
     gui.sweep_type_var = _Entry(sweep_type)
+    gui.terminals_var = _Entry(terminals)
+    gui.sense_mode_var = _Entry(sense_mode)
     gui.entries = {k: _Entry(v) for k, v in entries.items()}
     gui.keithley_combobox = _Entry(visa)
     gui.custom_list_text = _Entry(custom)
@@ -218,18 +225,52 @@ def test_configure_order_measure_volts_before_compliance_output_on_at_zero():
     be.connect_and_configure("GPIB0::24::INSTR", 10e-6, 10.0)
     ev = be.keithley.events
     names = [e[1] for e in ev]
-    assert names[:4] == ["reset", "use_front_terminals", "apply_current", "measure_voltage"], names
+    assert names[:5] == ["reset", "use_rear_terminals", "wires", "apply_current", "measure_voltage"], names
+    i_wires = names.index("wires")
     i_meas = names.index("measure_voltage")
     i_comp = names.index("compliance_voltage")
     i_rng = names.index("source_current_range")
     i_zero = names.index("source_current")
     i_on = names.index("enable_source")
     assert i_meas < i_comp, "volts must be enabled before the compliance sets the range"
+    assert i_wires < i_on, "sensing mode must be set while output is off"
     assert i_rng < i_comp < i_zero < i_on
+    assert ev[i_wires][2] == 4
     assert ev[i_rng][2] == 10e-6
     assert ev[i_comp][2] == 10.0
     assert ev[i_zero][2] == 0
     assert ev[i_meas][2] == (1, True)  # NPLC 1, auto range
+
+
+def test_configure_front_terminals_and_two_wire_sensing():
+    _install_fake_driver()
+    be = iv.Keithley2400_IV_Backend()
+    be.connect_and_configure("GPIB0::24::INSTR", 10e-6, 10.0,
+                             terminals=iv.TERMINAL_FRONT, wires=2)
+    ev = be.keithley.events
+    names = [e[1] for e in ev]
+    assert names[:5] == ["reset", "use_front_terminals", "wires", "apply_current", "measure_voltage"], names
+    assert ev[names.index("wires")][2] == 2
+    assert names.index("use_front_terminals") < names.index("enable_source")
+    assert names.index("wires") < names.index("enable_source")
+
+    # String sensing labels also work
+    be.connect_and_configure("GPIB0::24::INSTR", 10e-6, 10.0,
+                             terminals="rear", wires=iv.SENSE_2WIRE)
+    assert [e[1] for e in be.keithley.events][:3] == ["reset", "use_rear_terminals", "wires"]
+    assert [e for e in be.keithley.events if e[1] == "wires"][0][2] == 2
+
+
+def test_configure_rejects_unknown_terminals_or_wires():
+    _install_fake_driver()
+    be = iv.Keithley2400_IV_Backend()
+    for kwargs in ({"terminals": "Side"}, {"wires": 3}, {"wires": "3-Wire"}):
+        try:
+            be.connect_and_configure("GPIB0::24::INSTR", 10e-6, 10.0, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid config {kwargs}")
 
 
 def test_configure_range_zero_falls_back_to_a_real_range():
@@ -332,16 +373,18 @@ def _drain(q):
             return items
 
 
-def _params(delay=0.0):
+def _params(delay=0.0, terminals=iv.TERMINAL_REAR, sense_mode=iv.SENSE_4WIRE):
     return {'visa_address': 'GPIB0::24::INSTR', 'max_abs_current_A': 1e-3,
-            'compliance_v': 5.0, 'delay_s': delay, 'sample_name': 'S1'}
+            'compliance_v': 5.0, 'delay_s': delay, 'sample_name': 'S1',
+            'terminals': terminals, 'sense_mode': sense_mode,
+            'wires': 4 if sense_mode == iv.SENSE_4WIRE else 2}
 
 
 def test_worker_finished_path_shuts_down_once_after_last_point():
     with tempfile.TemporaryDirectory() as d:
         gui = _make_gui(d)
         pts = [0.0, 1e-4, 2e-4]
-        gui._measurement_worker(_params(), pts)
+        gui._measurement_worker(_params(terminals=iv.TERMINAL_FRONT, sense_mode=iv.SENSE_2WIRE), pts)
         items = _drain(gui.data_queue)
         kinds = [i[0] for i in items]
         assert kinds[-1] == "DONE" and items[-1][1] == "finished"
@@ -349,7 +392,8 @@ def test_worker_finished_path_shuts_down_once_after_last_point():
         assert [i[3] for i in data] == pts
         assert [i[1] for i in data] == [0, 1, 2] and all(i[2] == 3 for i in data)
         calls = gui.backend.calls
-        assert calls[0][0] == "connect" and calls[0][1:] == ('GPIB0::24::INSTR', 1e-3, 5.0)
+        assert calls[0][0] == "connect" and calls[0][1:] == (
+            'GPIB0::24::INSTR', 1e-3, 5.0, iv.TERMINAL_FRONT, 2)
         assert calls.count(("shutdown",)) == 1
         assert calls[-1] == ("shutdown",)
         assert "ERROR" not in kinds
@@ -444,6 +488,7 @@ def test_queue_pump_writes_rows_updates_plot_and_finishes_without_dialog():
             gui = _make_gui(d)
             gui.params = {'sample_name': 'S1', 'sweep_type': iv.SWEEP_LOOP,
                           'visa_address': 'GPIB0::24::INSTR', 'custom_list_str': '',
+                          'terminals': iv.TERMINAL_REAR, 'sense_mode': iv.SENSE_4WIRE, 'wires': 4,
                           'max_current_uA': 2, 'step_current_uA': 1, 'num_loops': 1,
                           'compliance_v': 5.0, 'delay_s': 0.0}
             gui._write_file_header(gui.params, 3)
@@ -462,6 +507,7 @@ def test_queue_pump_writes_rows_updates_plot_and_finishes_without_dialog():
             header = [ln for ln in lines if ln.startswith("#")]
             # the arrow label must be written ASCII-safe (cp1252 lab PCs)
             assert any("Sweep type: Loop (0 -> Max -> 0 -> -Max -> 0)" in ln for ln in header)
+            assert any("rear terminals, 4-Wire" in ln for ln in header)
             assert all(ord(ch) < 128 for ln in header for ch in ln)
             assert any("Compliance: 5 V" in ln for ln in header)
             rows = [ln for ln in lines if not ln.startswith("#")]
@@ -484,6 +530,7 @@ def test_queue_pump_logs_compliance_warning_and_marks_the_row():
         gui = _make_gui(d)
         gui._write_file_header({'sample_name': 'S1', 'sweep_type': iv.SWEEP_CUSTOM,
                                 'visa_address': 'x', 'custom_list_str': '0 1000',
+                                'terminals': iv.TERMINAL_FRONT, 'sense_mode': iv.SENSE_2WIRE, 'wires': 2,
                                 'max_current_uA': 0, 'step_current_uA': 0, 'num_loops': 1,
                                 'compliance_v': 1.0, 'delay_s': 0}, 2)
         gui._measurement_worker(_params(), [1e-4, 1e-3])   # fake trips above 0.9 mA
@@ -540,6 +587,19 @@ def test_collect_params_zero_to_max_converts_micro_amps():
     assert [round(p * 1e6, 9) for p in pts] == [0, 2.5, 5, 7.5, 10]
     assert math.isclose(params['max_abs_current_A'], 10e-6, rel_tol=1e-12)
     assert params['compliance_v'] == 10.0 and params['delay_s'] == 0.1
+    assert params['terminals'] == iv.TERMINAL_REAR
+    assert params['sense_mode'] == iv.SENSE_4WIRE and params['wires'] == 4
+
+
+def test_collect_params_neg_max_to_max_and_front_two_wire():
+    gui = _make_param_gui(
+        iv.SWEEP_NEG_MAX_TO_MAX, BASE_ENTRIES,
+        terminals=iv.TERMINAL_FRONT, sense_mode=iv.SENSE_2WIRE)
+    params, pts = gui._collect_params()
+    assert [round(p * 1e6, 9) for p in pts] == [-10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10]
+    assert math.isclose(params['max_abs_current_A'], 10e-6, rel_tol=1e-12)
+    assert params['terminals'] == iv.TERMINAL_FRONT
+    assert params['sense_mode'] == iv.SENSE_2WIRE and params['wires'] == 2
 
 
 def test_collect_params_loop_with_loops_and_custom_example():
@@ -567,6 +627,8 @@ def test_collect_params_refusals():
         ("bad custom token", iv.SWEEP_CUSTOM, BASE_ENTRIES, "0, 1, abc", {}),
         ("no sample name", iv.SWEEP_ZERO_TO_MAX, dict(BASE_ENTRIES, **{"Sample Name": "  "}), "", {}),
         ("no visa", iv.SWEEP_ZERO_TO_MAX, BASE_ENTRIES, "", {"visa": ""}),
+        ("bad terminals", iv.SWEEP_ZERO_TO_MAX, BASE_ENTRIES, "", {"terminals": "Side"}),
+        ("bad sense mode", iv.SWEEP_ZERO_TO_MAX, BASE_ENTRIES, "", {"sense_mode": "3-Wire"}),
         ("no save path", iv.SWEEP_ZERO_TO_MAX, BASE_ENTRIES, "", {"save": ""}),
         ("missing folder", iv.SWEEP_ZERO_TO_MAX, BASE_ENTRIES, "",
          {"save": os.path.join(tempfile.gettempdir(), "no_such_dir_pica_iv")}),
@@ -624,7 +686,7 @@ def test_worker_owns_shutdown_in_finally_and_uses_interruptible_wait():
 def test_gui_shows_the_custom_list_example():
     assert "CUSTOM_LIST_EXAMPLE" in _body("_on_sweep_type_change")
     assert "custom_list_hint" in SOURCE
-    assert iv.MeasurementAppGUI.PROGRAM_VERSION == "13.0"
+    assert iv.MeasurementAppGUI.PROGRAM_VERSION == "13.1"
 
 
 if __name__ == "__main__":

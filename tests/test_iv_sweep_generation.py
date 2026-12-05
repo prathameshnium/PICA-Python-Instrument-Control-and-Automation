@@ -352,9 +352,45 @@ def test_k2182_linear_mode_is_the_default_and_uses_step():
     assert _close(m.build_sweep_points(m.SWEEP_LINEAR, start_val=2, stop_val=2, step_val=1), [2])
 
 
-def test_k2400_module_offers_exactly_the_three_requested_types():
+def test_k2400_module_offers_four_types_with_neg_max_to_max_default():
     m = MODULES["k2400"]
-    assert m.SWEEP_TYPES == (m.SWEEP_ZERO_TO_MAX, m.SWEEP_LOOP, m.SWEEP_CUSTOM)
+    assert m.SWEEP_TYPES == (
+        m.SWEEP_NEG_MAX_TO_MAX,
+        m.SWEEP_ZERO_TO_MAX,
+        m.SWEEP_LOOP,
+        m.SWEEP_CUSTOM,
+    )
+
+
+def test_k2400_neg_max_to_max_sweep_generation():
+    m = MODULES["k2400"]
+    # Exact multiple: symmetric -Max -> 0 -> Max, no duplicate zero
+    pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.5)
+    assert _close(pts, [-1.0, -0.5, 0.0, 0.5, 1.0]), pts
+    assert list(np.where(pts == 0.0)[0]) == [2]
+
+    # Non-multiple step hits both endpoints exactly with no duplicates
+    pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.3)
+    assert _close(pts, [-1.0, -0.9, -0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.0]), pts
+    assert pts[0] == -1.0 and pts[-1] == 1.0
+    assert np.all(np.abs(np.diff(pts)) > 0)
+
+    # Negative max sweeps from +|Max| through 0 to -|Max|
+    pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=-1.0, step_val=0.5)
+    assert _close(pts, [1.0, 0.5, 0.0, -0.5, -1.0]), pts
+
+    # Multiple loops tile the whole pattern
+    two = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.5, num_loops=2)
+    assert _close(two, [-1.0, -0.5, 0.0, 0.5, 1.0, -1.0, -0.5, 0.0, 0.5, 1.0]), two
+
+    # Zero max / zero step rejected
+    for kwargs in (dict(max_val=0.0, step_val=0.1), dict(max_val=1.0, step_val=0.0)):
+        try:
+            m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted {kwargs}")
 
 
 def test_all_three_copies_of_the_generator_agree():

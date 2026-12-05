@@ -2,27 +2,37 @@
 Module: IV_K2400_GUI.py
 Purpose: GUI module for IV K2400 GUI v13.
 
+v13.1 (05 Dec 2026) - rear/front terminals, 2/4-wire sensing, -Max to Max sweep
+- Added Terminals selector ("Rear" / "Front", default "Rear") in the GUI,
+    wired to use_rear_terminals() / use_front_terminals() in the backend
+    and recorded in the output file header.
+- Added Sensing selector ("4-Wire" / "2-Wire", default "4-Wire") in the GUI,
+    wired to Keithley2400.wires (:SYST:RSEN ON/OFF) before enabling output
+    and recorded in the output file header.
+- Added "-Max to Max" sweep type (symmetric -Max -> 0 -> Max with exact
+    endpoints and no duplicate zero) and set it as the default sweep type.
+
 v13.0 (05 Oct 2026) - verified and hardened sweep logic
-  * Sweep types: "0 to Max", "Loop (0 -> Max -> 0 -> -Max -> 0)" and
+- Sweep types: "0 to Max", "Loop (0 -> Max -> 0 -> -Max -> 0)" and
     "Custom List". The point generator is a pure, testable function
     (build_sweep_points): every sweep hits Max exactly even when Max is not
     a multiple of Step, never overshoots Max, the loop passes through 0 and
     the turnarounds carry no duplicate points, and "Loops" repeats the
     whole pattern. The custom list accepts commas, semicolons, spaces or
     new lines, and the GUI shows a worked example in the box.
-  * FIX: the 2400 was never told to measure volts. After *RST the sense
+- FIX: the 2400 was never told to measure volts. After *RST the sense
     function is CURRent only, so every :READ? returned +9.91E+37 for the
     voltage element (manual p. 18-11 / 18-59). The backend now calls
     measure_voltage() before the compliance is set.
-  * FIX: compliance is now detected with :SENS:VOLT:PROT:TRIP? (manual
+- FIX: compliance is now detected with :SENS:VOLT:PROT:TRIP? (manual
     p. 18-68) instead of comparing the reading against 9.9e37, which is the
     overflow value and is never returned for a compliance-limited point.
-  * FIX: the sweep is generated and validated BEFORE the instrument is
+- FIX: the sweep is generated and validated BEFORE the instrument is
     touched, so a bad entry can no longer leave the output enabled.
-  * The sweep runs in a worker thread that owns the instrument from
+- The sweep runs in a worker thread that owns the instrument from
     connect to shutdown on every exit path (finished, Stop, error); the GUI
     stays responsive and Stop is honoured mid-delay.
-  * No modal dialog is opened during or after a run: completion and errors
+- No modal dialog is opened during or after a run: completion and errors
     go to the console, the title banner and a beep. Dialogs remain only
     for pre-run validation and the close confirmation.
 """
@@ -132,10 +142,24 @@ def launch_gpib_scanner():
 # The same code is carried by IV_K2400_K2182_GUI.py and IV_K6517B_GUI.py.)
 # ===============================================================================
 
+SWEEP_NEG_MAX_TO_MAX = "-Max to Max"
 SWEEP_ZERO_TO_MAX = "0 to Max"
 SWEEP_LOOP = "Loop (0 → Max → 0 → -Max → 0)"
 SWEEP_CUSTOM = "Custom List"
-SWEEP_TYPES = (SWEEP_ZERO_TO_MAX, SWEEP_LOOP, SWEEP_CUSTOM)
+SWEEP_TYPES = (
+    SWEEP_NEG_MAX_TO_MAX,
+    SWEEP_ZERO_TO_MAX,
+    SWEEP_LOOP,
+    SWEEP_CUSTOM,
+)
+
+TERMINAL_REAR = "Rear"
+TERMINAL_FRONT = "Front"
+TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
+
+SENSE_4WIRE = "4-Wire"
+SENSE_2WIRE = "2-Wire"
+SENSE_OPTIONS = (SENSE_4WIRE, SENSE_2WIRE)
 
 # Keithley 2400: 1.05 A is the full scale of the 1 A source range
 # (manual Table 18-63 / :SOUR:CURR:RANG, -1.05 to 1.05 A).
@@ -215,8 +239,8 @@ def build_sweep_points(sweep_type, max_val=0.0, step_val=0.0, num_loops=1,
     """Return the ordered list of source set-points for one run.
 
     sweep_type   one of SWEEP_TYPES
-    max_val      end value for "0 to Max" / turning value for "Loop"
-    step_val     step magnitude for those two modes
+    max_val      end value for "0 to Max" / "-Max to Max" / turning value for "Loop"
+    step_val     step magnitude for those modes
     num_loops    how many times the whole pattern is repeated (>= 1)
     custom_values  list of floats for "Custom List" (already parsed)
 
@@ -230,7 +254,11 @@ def build_sweep_points(sweep_type, max_val=0.0, step_val=0.0, num_loops=1,
     if loops < 1:
         raise ValueError("Loops must be 1 or more.")
 
-    if sweep_type == SWEEP_ZERO_TO_MAX:
+    if sweep_type == SWEEP_NEG_MAX_TO_MAX:
+        up = _zero_to_max_segment(max_val, step_val)          # 0 -> Max
+        neg = [-v for v in up[1:][::-1]]                      # -Max -> -step
+        base = neg + up                                       # -Max -> 0 -> Max
+    elif sweep_type == SWEEP_ZERO_TO_MAX:
         base = _zero_to_max_segment(max_val, step_val)
     elif sweep_type == SWEEP_LOOP:
         up = _zero_to_max_segment(max_val, step_val)          # 0 -> Max
@@ -291,18 +319,21 @@ class Keithley2400_IV_Backend:
         else:
             self.rm = None
 
-    def connect_and_configure(self, visa_address, max_abs_current, compliance_v):
+    def connect_and_configure(self, visa_address, max_abs_current, compliance_v,
+                              terminals=TERMINAL_REAR, wires=4):
         """Connect, reset and configure: source I, measure V.
 
         Order matters on the 2400 (manual section 18, SENSe1 subsystem):
-          1. *RST leaves the sense function at CURRent only, so
+1. *RST leaves the sense function at CURRent only, so
              measure_voltage() must enable VOLTage and make :READ? return
              the voltage element alone (:FORM:ELEM VOLT).
-          2. The compliance value also selects the voltage measurement
+2. The compliance value also selects the voltage measurement
              range ("the measurement range will be on the same range as the
              compliance setting"), so it is written AFTER measure_voltage()
              and is the last word on the range.
-          3. The output is enabled at 0 A, never at the first set-point.
+3. Terminal routing (front/rear) and remote sensing (2-wire/4-wire)
+             are set while the output is still OFF.
+4. The output is enabled at 0 A, never at the first set-point.
         """
         if not PYMEASURE_AVAILABLE:
             raise ImportError(
@@ -310,7 +341,24 @@ class Keithley2400_IV_Backend:
 
         self.keithley = Keithley2400(visa_address)
         self.keithley.reset()
-        self.keithley.use_front_terminals()
+
+        term_key = str(terminals).strip().lower()
+        if term_key == "rear":
+            self.keithley.use_rear_terminals()
+        elif term_key == "front":
+            self.keithley.use_front_terminals()
+        else:
+            raise ValueError(
+                f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
+
+        if wires in (4, "4", SENSE_4WIRE):
+            self.keithley.wires = 4
+        elif wires in (2, "2", SENSE_2WIRE):
+            self.keithley.wires = 2
+        else:
+            raise ValueError(
+                f"Unknown sensing mode '{wires}'. Use 2 or 4 wires.")
+
         self.keithley.apply_current()
         self.keithley.measure_voltage(nplc=1, auto_range=True)
 
@@ -381,7 +429,7 @@ class Keithley2400_IV_Backend:
 # ===============================================================================
 
 class MeasurementAppGUI:
-    PROGRAM_VERSION = "13.0"
+    PROGRAM_VERSION = "13.1"
     CLR_BG_DARK, CLR_HEADER, CLR_FG_LIGHT = '#B8A392', '#E5DCD3', '#2C2825'
     CLR_ACCENT_GREEN, CLR_ACCENT_RED, CLR_ACCENT_GOLD = '#B68B6E', '#EF233C', '#BA6B5E'
     CLR_CONSOLE_BG = '#E5DCD3'
@@ -663,7 +711,7 @@ class MeasurementAppGUI:
             sticky='ew',
             padx=10,
             pady=8)
-        details_text = ("Program Name: I-V Sweep (4-Probe)\n"
+        details_text = ("Program Name: I-V Sweep (2/4-Probe)\n"
                         "Instrument: Keithley 2400\n"
                         "Measurement Range: 100 µΩ to 200 MΩ")
         ttk.Label(
@@ -795,7 +843,7 @@ class MeasurementAppGUI:
             pady=(
                 0,
                 10))
-        self.sweep_type_cb.set(SWEEP_ZERO_TO_MAX)
+        self.sweep_type_cb.set(SWEEP_NEG_MAX_TO_MAX)
         self.sweep_type_cb.bind(
             "<<ComboboxSelected>>",
             self._on_sweep_type_change)
@@ -842,6 +890,34 @@ class MeasurementAppGUI:
             pady=(
                 0,
                 10))
+
+        hw_row = ttk.Frame(grid)
+        hw_row.grid(row=13, column=0, columnspan=3, sticky='ew', pady=(0, 10))
+        hw_row.grid_columnconfigure((0, 1), weight=1)
+
+        ttk.Label(hw_row, text="Terminals:").grid(row=0, column=0, sticky='w')
+        self.terminals_var = tk.StringVar(master=self.root, value=TERMINAL_REAR)
+        self.terminals_cb = ttk.Combobox(
+            hw_row,
+            textvariable=self.terminals_var,
+            state='readonly',
+            font=self.FONT_BASE,
+            width=10,
+            values=list(TERMINAL_OPTIONS))
+        self.terminals_cb.grid(row=1, column=0, sticky='ew', padx=(0, 5))
+        self.terminals_cb.set(TERMINAL_REAR)
+
+        ttk.Label(hw_row, text="Sensing:").grid(row=0, column=1, sticky='w')
+        self.sense_mode_var = tk.StringVar(master=self.root, value=SENSE_4WIRE)
+        self.sense_mode_cb = ttk.Combobox(
+            hw_row,
+            textvariable=self.sense_mode_var,
+            state='readonly',
+            font=self.FONT_BASE,
+            width=10,
+            values=list(SENSE_OPTIONS))
+        self.sense_mode_cb.grid(row=1, column=1, sticky='ew')
+        self.sense_mode_cb.set(SENSE_4WIRE)
 
         button_grid = ttk.Frame(frame)
         button_grid.pack(padx=10, pady=5, fill='x')
@@ -1023,10 +1099,14 @@ class MeasurementAppGUI:
         """Read and validate every entry. Raises ValueError with a message
         the user can act on. Nothing here touches the instrument."""
         sweep_type = self.sweep_type_var.get()
+        sense_mode = self.sense_mode_var.get()
         params = {
             'sample_name': self.entries["Sample Name"].get().strip(),
             'sweep_type': sweep_type,
             'visa_address': self.keithley_combobox.get(),
+            'terminals': self.terminals_var.get(),
+            'sense_mode': sense_mode,
+            'wires': 4 if sense_mode == SENSE_4WIRE else 2,
             'save_path': self.file_location_path,
             'max_current_uA': 0.0,
             'step_current_uA': 0.0,
@@ -1036,6 +1116,10 @@ class MeasurementAppGUI:
             raise ValueError("Sample Name is required.")
         if not params['visa_address']:
             raise ValueError("Select the Keithley 2400 VISA address (Scan Instruments).")
+        if params['terminals'] not in TERMINAL_OPTIONS:
+            raise ValueError("Select Rear or Front terminals.")
+        if params['sense_mode'] not in SENSE_OPTIONS:
+            raise ValueError("Select 4-Wire or 2-Wire sensing.")
         if not params['save_path']:
             raise ValueError("Choose a Save Location first.")
         if not os.path.isdir(params['save_path']):
@@ -1090,7 +1174,9 @@ class MeasurementAppGUI:
             f.write(f"# Program: Keithley 2400 I-V Sweep v{self.PROGRAM_VERSION}\n")
             f.write(f"# Sample: {params['sample_name']}\n")
             f.write(f"# Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"# Instrument: Keithley 2400 at {params['visa_address']} (source I, measure V, front terminals)\n")
+            f.write(f"# Instrument: Keithley 2400 at {params['visa_address']} "
+                    f"(source I, measure V, {params['terminals'].lower()} terminals, "
+                    f"{params['sense_mode']})\n")
             f.write(f"# Sweep type: {ascii_label(params['sweep_type'])}\n")
             if params['sweep_type'] == SWEEP_CUSTOM:
                 f.write(f"# Custom list (uA): {' '.join(params['custom_list_str'].split())}\n")
@@ -1133,7 +1219,9 @@ class MeasurementAppGUI:
             self.sweep_points = points
             self.log(f"Sweep type '{params['sweep_type']}': {len(points)} points, "
                      f"|I|max = {params['max_abs_current_A'] * 1e6:g} µA, "
-                     f"compliance {params['compliance_v']:g} V.")
+                     f"compliance {params['compliance_v']:g} V, "
+                     f"terminals: {params['terminals']}, "
+                     f"sensing: {params['sense_mode']}.")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             file_name = f"{params['sample_name']}_{ts}_IV.dat"
@@ -1191,8 +1279,12 @@ class MeasurementAppGUI:
             idn = self.backend.connect_and_configure(
                 params['visa_address'],
                 params['max_abs_current_A'],
-                params['compliance_v'])
-            q.put(("LOG", f"Connected: {idn}"))
+                params['compliance_v'],
+                terminals=params['terminals'],
+                wires=params['wires'])
+            q.put(("LOG",
+                   f"Connected: {idn} ({params['terminals']} terminals, "
+                   f"{params['sense_mode']})"))
             q.put(("LOG", "Output ON at 0 A. Sweeping..."))
 
             delay = params['delay_s']

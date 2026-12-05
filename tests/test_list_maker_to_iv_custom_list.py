@@ -199,6 +199,8 @@ def _k2400_gui(custom):
     m = IV["k2400"]
     gui = object.__new__(m.MeasurementAppGUI)
     gui.sweep_type_var = _Entry(m.SWEEP_CUSTOM)
+    gui.terminals_var = _Entry(m.TERMINAL_REAR)
+    gui.sense_mode_var = _Entry(m.SENSE_4WIRE)
     gui.entries = {k: _Entry(v) for k, v in {"Sample Name": "LM", "Num Loops": "1",
                                               "Compliance": "10", "Delay": "0.1",
                                               "Max Current": "", "Step Current": ""}.items()}
