@@ -23,6 +23,8 @@ where it runs the ITMS. The ITMS provides the **Electrical Transport** and
 **Broadband Dielectric Spectrometer** facilities listed on the centre's
 [user facility portal](https://www.csruserportal.com/Intro/csrMumbaiFacilities)
 ([archived 1 Nov 2026](https://web.archive.org/web/20261101142758/https://www.csruserportal.com/Intro/csrMumbaiFacilities)).
+The updated UGC-DAE CSR Mumbai Centre facility poster, displayed at the
+UGC-DAE CSR headquarters in Indore (Dec 2026), also mentions PICA as the ITMS control software.
 
 ---
 
@@ -34,7 +36,7 @@ where it runs the ITMS. The ITMS provides the **Electrical Transport** and
 | Measurement support: PICA used, data not published  | 0     |
 | Papers citing PICA                                  | 0     |
 
-*Last updated: 2026-11-26*
+*Last updated: 2026-12-13*
 
 <!--
 Entry template, newest first:
@@ -70,14 +72,32 @@ Papers that cite PICA (software, preprint or Zenodo DOI).
 
 ---
 
+## Presentations
+
+Talks and posters where PICA was presented or featured.
+
+- Prathamesh K. Deshmukh (2026). Oral presentation featuring the in-house
+  ITMS/CCR measurement platform and the PICA automation suite. *Research
+  Scholars' Workshop (RSW-2026)*, UGC-DAE CSR Annual Science Day, Indore, 10 Dec 2026.
+
+---
+
 ## Software integrations
 
-Third-party projects that reuse PICA code. They are maintained by their own
-authors, not by PICA, and are listed here as software reuse, not research output.
+Third-party projects that reuse or adapt PICA code. They are maintained by their
+own authors, not by PICA, and are listed here solely to record external software
+reuse—not as research output, endorsement, or promotion.
 
 - **OpenMHS / OpenAI4S Device Market** (PKU-YuanGroup) wraps PICA's Cryo-con
   Model 34 backend (with its simulated backend) as an MHS endpoint and MCP
   server for AI lab assistants, pinned at PICA commit `17ce57d` (October 2026).
   [Market listing](https://mhs.openai4s.org/market/labs/prathameshnium__pica-python-instrument-control-and-automation/) ·
   [Registry record](https://mhs.openai4s.org/registry/repo/prathameshnium__pica-python-instrument-control-and-automation.html) ·
-  [Driver package](https://github.com/PKU-YuanGroup/OpenMHS/tree/main/MHS/drivers/labs/prathameshnium__pica-python-instrument-control-and-automation)
+  [Driver package](https://github.com/PKU-YuanGroup/OpenMHS/tree/main/MHS/drivers/labs/prathameshnium__pica-python-instrument-control-and-automation) ·
+  [Playground entry](https://github.com/PKU-YuanGroup/OpenAI4S-Playground/tree/main/playground/labs/prathameshnium__pica-python-instrument-control-and-automation)
+
+- **LabAgent** (Anai-Guo) adapts PICA's Keithley 2400 I–V and Keithley
+  6221/2182A delta-mode measurement procedures as reference instrument
+  procedures under the MIT licence.
+  [Repository](https://github.com/Anai-Guo/LabAgent) ·
+  [Reference procedures](https://github.com/Anai-Guo/LabAgent/blob/main/src/lab_harness/reference/instrument_procedures.py)
