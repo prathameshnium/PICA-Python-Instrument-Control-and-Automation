@@ -621,7 +621,7 @@ Select it holds the temperature snapshot, a pressure tile (reading "no gauge
 configured" until a Pfeiffer TPG 361 address has been set; after that it shows
 the pressure from each scan), the instruments the current choice needs (each
 with its light), and the **Console**, **Reload** and **Instrument Status**
-buttons. The status button reads, for example, *Instrument Status 3/10 on the
+buttons (a long press on **Reload** toggles continuous temperature/pressure logging). The status button reads, for example, *Instrument Status 3/10 on the
 bus*. Advanced Options uses a compact strip with the readings, a three-line
 console and the Instrument Status button, but no chips.
 
@@ -761,7 +761,7 @@ Ultra Low Resistance Measurement R-T measurement in sensing mode, where the syst
 
   * **Scientific Objective:** General transport characterization for semiconductors, oxides, and devices.
   * **Capabilities:**
-      * **I-V Sweep:** Linear sweeps, hysteresis loops, or custom current lists.
+      * **I-V Sweep:** Linear sweeps (including -Max to Max), hysteresis loops, or custom current lists, with selectable Front/Rear terminals and 2-wire/4-wire sensing.
       * **R-T Active Control:** Applies constant DC current while coordinating with a temperature controller (e.g., Lake Shore 350) to ramp temperature.
 
 :::{figure} Images/screenshots/K2400_IV_Sweep.png
@@ -908,6 +908,8 @@ Capacitance-Voltage (C-V) characterization of a device or a sample using a Keysi
 
 **Dielectric Time Scan (continuous)** (`Time_Scan_Dielectric_E4980A_GUI.py`, launcher key "LCR Time Scan (Continuous)"). E4980A only, no thermometer: Start sweeps the frequency list over and over until Stop, and every point is time-stamped (date-time, epoch seconds, elapsed seconds) right after it is read. Temperature comes from the PPMS log and is matched afterwards by time stamp. The default list is 100 Hz to 2 kHz in 100 Hz steps (20 points); a custom or List Maker list is used exactly as typed. Files: one per frequency (`<sample>-<f>Hz.txt`), `<sample>_Master.txt` (every point in measurement order) and `<sample>_RunInfo.txt`, all written to disk after every point. VISA errors never end the run; the meter is reconnected and the same point repeated.
 
+**PPMS Dielectric Master** (`PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py`) combines passive temperature scans and temperature-stepped frequency scans across both warming and cooling branches.
+
 ### 6.8 Broadband Dielectric Spectroscopy
 
 **Target Hardware:** Novocontrol Alpha-AN Impedance Analyzer with a ZG4 sample interface, over GPIB through VISA. *Status: experimental.*
@@ -933,6 +935,7 @@ PICA also includes standalone utilities for monitoring and controlling temperatu
 
   * **Temperature Monitor:** A simple interface for logging temperature from multiple types of sensors.
   * **Temperature Control:** A dedicated module for setting temperature ramps, controlling heater outputs, and managing control loops.
+  * **Range Control (L350 / L340):** Zone-based PID control with CCR PID support and a dual-heater option on the Lakeshore 350.
   * **Step-wise Control (Basic):** A step-sequence controller that ramps to each setpoint, waits for stabilization, and hands off to an external measurement.
   * **Step-wise Control (Advanced)** *(new in v1.0.6)*: A self-contained advanced version of the step-sequence controller. It adds an **adaptive ramp rate** (computed per step and hard-capped by an editable low-temperature rate table, taming overshoot on LN2-dewar probes below 100 K), an optional **approach-from-one-side** mode for hysteresis-sensitive measurements, configurable **stability criteria** (tolerance band, rolling window, drift limit, timeout), and per-setpoint summary logging alongside safety features such as a hard kill-switch temperature and a soft Max-Temp limit with graceful abort.
   * **Lakeshore 340 versions** *(v1.0.6, experimental)*: sensing, direct control, range control and step control (standard and advanced) in `pica/lakeshore/`, as separate `*_L340_*` programs.
@@ -1567,5 +1570,5 @@ PICA (Root Directory)/
             parser.py
     tests/                      <-- Automated test suite (pytest, mocked VISA)
         conftest.py
-        test_*.py               (103 files)
+        test_*.py               (111 files)
 ```

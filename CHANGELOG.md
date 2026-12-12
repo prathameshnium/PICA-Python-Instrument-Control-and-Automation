@@ -6,6 +6,10 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 
 ### Added
 - **Dielectric Time Scan (continuous)**: E4980A-only module that sweeps the frequency list until Stop, time-stamping every point; temperature is matched later from the PPMS log.
+- **Keithley 2400 I-V GUI**: Front/Rear terminal selection, 2-wire/4-wire sensing, and `-Max to Max` sweep mode.
+- **Lakeshore 350 / 340 Range Control**: PID control updates, dual-heater option on the Lakeshore 350, and CCR PID support.
+- **PPMS Dielectric Master (E4980A / L350)**: cooling-branch support alongside warming.
+- **Launcher v2**: continuous temperature/pressure logging toggled by a long press on Reload.
 
 ### Changed
 - **Docs**: User Manual 3.4 is now a full develop-from-source walkthrough (virtual environment per shell, Linux packages, editable install, tests, flake8, building the docs); the README says NI-VISA is not needed for the tests.
