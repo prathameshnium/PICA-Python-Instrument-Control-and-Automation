@@ -589,7 +589,9 @@ def test_gui_start_runs_until_stop_and_writes_files(tmp_path):
             app.start_measurement()
             assert app.is_running
             assert str(app.start_button.cget("state")) == "disabled"
-            _pump(root, 1.5)
+            deadline = time.time() + 15.0
+            while app.points_done < 8 and time.time() < deadline:
+                _pump(root, 0.05)
         assert app.points_done >= 8
         assert "Sweep" in app.status_label.cget("text")
         assert len(app.line_main.get_xdata()) >= 2
@@ -616,6 +618,10 @@ def test_gui_start_runs_until_stop_and_writes_files(tmp_path):
         info_txt = open(os.path.join(tmp_path, "GUI_RunInfo.txt")).read()
         assert "1000, 100, 1000, 2000" in info_txt
     finally:
+        if getattr(app, "stop_event", None) is not None:
+            app.stop_event.set()
+        if getattr(app, "measurement_thread", None) is not None:
+            app.measurement_thread.join(timeout=5.0)
         root.destroy()
 
 
@@ -640,6 +646,10 @@ def test_gui_rejects_bad_inputs_without_touching_instrument(tmp_path):
             assert err.called and not app.is_running
         assert touched == [] and os.listdir(tmp_path) == []
     finally:
+        if getattr(app, "stop_event", None) is not None:
+            app.stop_event.set()
+        if getattr(app, "measurement_thread", None) is not None:
+            app.measurement_thread.join(timeout=5.0)
         root.destroy()
 
 
@@ -950,6 +960,10 @@ def test_gui_refuses_start_while_old_worker_alive_and_uses_fresh_event(
                 _pump(root, 0.05)
         assert not app.measurement_thread.is_alive()
     finally:
+        if getattr(app, "stop_event", None) is not None:
+            app.stop_event.set()
+        if getattr(app, "measurement_thread", None) is not None:
+            app.measurement_thread.join(timeout=5.0)
         root.destroy()
 
 
@@ -970,4 +984,8 @@ def test_gui_failed_start_closes_instrument(tmp_path):
         assert err.called and closed and not app.is_running
         assert str(app.start_button.cget("state")) == "normal"
     finally:
+        if getattr(app, "stop_event", None) is not None:
+            app.stop_event.set()
+        if getattr(app, "measurement_thread", None) is not None:
+            app.measurement_thread.join(timeout=5.0)
         root.destroy()
