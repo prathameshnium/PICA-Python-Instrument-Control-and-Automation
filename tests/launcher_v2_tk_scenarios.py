@@ -1080,14 +1080,26 @@ def test_about_and_cite_are_copyable(app):
     button(about, "Cite PICA")[0].invoke()
     _pump(app.root, 60)
     cite = _new_toplevels(app, before)[0]
+    # Calling show_cite again lifts the existing dialog rather than duplicating it.
+    before_again = set(app.root.winfo_children())
+    app.show_cite()
+    _pump(app.root, 30)
+    assert _new_toplevels(app, before_again) == []
     apa, bibtex = app._cite_texts()
+    methods = app._cite_methods_text()
     copies = button(cite, "Copy")
-    assert len(copies) == 3
+    assert len(copies) == 4
     copies[1].invoke()
     assert app.root.clipboard_get() == bibtex
     copies[0].invoke()
     assert app.root.clipboard_get() == apa
-    cite.destroy()
+    copies[3].invoke()
+    assert app.root.clipboard_get() == methods
+    for label in ("Save .bib…", "Open DOI", "Preprint", "Report Paper", "Close"):
+        assert button(cite, label), f"missing Cite PICA footer button: {label}"
+    button(cite, "Close")[0].invoke()
+    _pump(app.root, 30)
+    assert app._cite_win is None
     about.destroy()
 
 

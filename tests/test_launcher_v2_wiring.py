@@ -143,6 +143,20 @@ def test_the_citation_matches_citation_cff():
         assert f'given-names: "{given}"' in cff
 
 
+def test_cite_bibtex_methods_and_toolbar_button():
+    cls = launcher.PICALauncherV2
+    apa, bibtex = cls._cite_texts(cls)
+    methods = cls._cite_methods_text(cls)
+    assert f"@software{{{cls.CITE_KEY}," in bibtex
+    assert cls.CITE_DOI in bibtex and cls.CITE_DOI in apa
+    assert "note" not in bibtex
+    assert max(len(ln) for ln in bibtex.splitlines()) <= 95
+    assert cls.RELEASE_VERSION in methods and cls.CITE_DOI in methods
+    assert "self._icon('cite')" in V2_SOURCE
+    assert "self._add_tooltip(cite_button, \"Cite PICA\")" in V2_SOURCE
+    assert "self._add_tooltip(adv_cite, \"Cite PICA\")" in V2_SOURCE
+
+
 def test_help_docs_are_not_handed_to_the_os():
     # A .md file often has no program to open it on Windows; the Help menu
     # shows them in the launcher instead.

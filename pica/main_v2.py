@@ -1992,6 +1992,7 @@ class PICALauncherV2:
         'search': ('', '⌕'),    # magnifier
         'folder': ('', '▤'),    # open folder
         'home': ('', '⌂'),    # house
+        'cite': ('\uE82D', '❝'),    # book / quote (Cite PICA)
     }
     FONT_LABEL = ('Segoe UI', FONT_SIZE_BASE - 3, 'bold')
     FONT_WORDMARK = ('Segoe UI', FONT_SIZE_BASE + 10, 'bold')  # v1 FONT_TITLE
@@ -2058,6 +2059,8 @@ class PICALauncherV2:
     CHANGELOG_FILE = resource_path("CHANGELOG.md")
     LICENSE_FILE = resource_path("LICENSE")
     REPO_URL = PICALauncherApp.REPO_URL
+    PREPRINT_URL = ("https://prathameshnium.github.io/"
+                    "PICA-Python-Instrument-Control-and-Automation/publications/")
     # The PICA release the launcher belongs to (pyproject / CITATION.cff).
     RELEASE_VERSION = PICALauncherApp.PROGRAM_VERSION
     # Citation, kept in step with CITATION.cff (a test checks the two agree).
@@ -2066,6 +2069,7 @@ class PICALauncherV2:
                   "Automation with Python")
     CITE_DOI = "10.5281/zenodo.18377216"
     CITE_YEAR = "2026"
+    CITE_KEY = "Deshmukh_PICA_2026"
 
     def __init__(self, root):
         self.root = root
@@ -2109,6 +2113,7 @@ class PICALauncherV2:
         self._advanced_start = False
         self._status_win = None
         self._utils_win = None
+        self._cite_win = None
         # Instruments the current Quick Select choice needs: the chips on the
         # Quick Select strip, and the ones tinted in the Instrument Status
         # window.
@@ -2911,6 +2916,12 @@ class PICALauncherV2:
                                  command=self._launch_gpib_scanner)
         gpib_button.pack(side='right', padx=(0, 2))
         self._add_tooltip(gpib_button, "VISA/GPIB Scanner")
+
+        cite_button = ttk.Button(toolbar, text=self._icon('cite'), width=3,
+                                 style='Icon.TButton',
+                                 command=self.show_cite)
+        cite_button.pack(side='right', padx=(0, 6))
+        self._add_tooltip(cite_button, "Cite PICA")
 
     # ------------------------------------------------------------ search (Ctrl+F)
     # One fuzzy search over everything the launcher can start, opened with
@@ -4406,6 +4417,10 @@ class PICALauncherV2:
                               style='Icon.TButton', command=self._focus_main)
         adv_home.pack(side='right', padx=(0, 10))
         self._add_tooltip(adv_home, "Home (Quick Select)")
+        adv_cite = ttk.Button(adv_tools, text=self._icon('cite'), width=3,
+                              style='Icon.TButton', command=self.show_cite)
+        adv_cite.pack(side='right', padx=(0, 4))
+        self._add_tooltip(adv_cite, "Cite PICA")
         # The pressure gauge address is a row on the Vacuum Gauge Logging
         # card (its 'settings' entry in CATALOG), not an icon up here. Also
         # found by the search ("pressure", "tpg").
@@ -5971,18 +5986,42 @@ class PICALauncherV2:
                f"https://doi.org/{self.CITE_DOI}")
         bib_authors = " and ".join(f"{fam}, {giv}" for fam, giv in self.CITE_AUTHORS)
         bibtex = "\n".join([
-            f"@software{{{self.CITE_AUTHORS[0][0].lower()}{self.CITE_YEAR}pica,",
+            f"@software{{{self.CITE_KEY},",
             f"  author    = {{{bib_authors}}},",
             f"  title     = {{{{{self.CITE_TITLE}}}}},",
             f"  year      = {{{self.CITE_YEAR}}},",
             f"  version   = {{{self.RELEASE_VERSION}}},",
             "  publisher = {Zenodo},",
             f"  doi       = {{{self.CITE_DOI}}},",
-            f"  url       = {{https://doi.org/{self.CITE_DOI}}},",
-            f"  note      = {{Source code: {self.REPO_URL}}}",
+            f"  url       = {{https://doi.org/{self.CITE_DOI}}}",
             "}",
         ])
         return apa, bibtex
+
+    def _cite_methods_text(self):
+        surnames = [fam for fam, _ in self.CITE_AUTHORS]
+        who = " & ".join(surnames) if len(surnames) == 2 else ", ".join(surnames)
+        return (f"Measurements were automated using the open-source PICA "
+                f"software suite (v{self.RELEASE_VERSION}; {who}, "
+                f"{self.CITE_YEAR}, https://doi.org/{self.CITE_DOI}).")
+
+    def _save_bibtex(self, bibtex, parent=None):
+        chosen = filedialog.asksaveasfilename(
+            parent=parent,
+            title="Save BibTeX citation",
+            initialfile="pica.bib",
+            defaultextension=".bib",
+            filetypes=[("BibTeX file", "*.bib"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            with open(chosen, "w", encoding="utf-8") as fh:
+                fh.write(bibtex + "\n")
+            self.log(f"Saved BibTeX citation to {chosen}")
+        except OSError as e:
+            messagebox.showerror("Save failed", f"Could not save {chosen}:\n\n{e}",
+                                 parent=parent)
 
     def _dialog(self, title, subtitle):
         win = Toplevel(self.root)
@@ -6041,14 +6080,32 @@ class PICALauncherV2:
                    command=win.destroy).pack(side='right')
 
     def show_cite(self):
+        if self._cite_win is not None and self._cite_win.winfo_exists():
+            self._cite_win.deiconify()
+            self._cite_win.lift()
+            self._cite_win.focus_force()
+            return
         win = self._dialog("Cite PICA",
                            "If PICA helped your work, please cite it as below.")
+        self._cite_win = win
+
+        def _close():
+            self._cite_win = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Escape>", lambda _e: _close())
+
         apa, bibtex = self._cite_texts()
+        methods = self._cite_methods_text()
+        issues_url = f"{self.REPO_URL.split('/tree/')[0]}/issues"
         body = tk.Frame(win, bg=self.CLR_APP)
         body.pack(fill='both', expand=True, padx=20, pady=12)
-        for heading, text, height, mono in (("Citation (APA)", apa, 3, False),
-                                            ("BibTeX", bibtex, bibtex.count('\n') + 1, True),
-                                            ("DOI", f"https://doi.org/{self.CITE_DOI}", 1, True)):
+        for heading, text, height, mono in (
+                ("Citation (APA)", apa, 3, False),
+                ("BibTeX", bibtex, bibtex.count('\n') + 1, True),
+                ("DOI", f"https://doi.org/{self.CITE_DOI}", 1, True),
+                ("Methods / In-text", methods, 2, False)):
             row = tk.Frame(body, bg=self.CLR_APP)
             row.pack(fill='x', pady=(8, 4))
             tk.Label(row, text=heading.upper(), bg=self.CLR_APP, fg=self.CLR_HOVER,
@@ -6059,13 +6116,28 @@ class PICALauncherV2:
             btn.pack(side='right')
             self._copy_box(body, text, height, mono=mono).pack(fill='x')
 
+        tk.Label(
+            body,
+            text="Used PICA in a paper? Report it on GitHub to list it in Research Impact.",
+            bg=self.CLR_APP, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
+        ).pack(anchor='w', pady=(10, 0))
+
         foot = tk.Frame(win, bg=self.CLR_APP)
         foot.pack(fill='x', padx=20, pady=(4, 16))
+        ttk.Button(foot, text="Save .bib…", style='Aux.TButton',
+                   command=lambda: self._save_bibtex(bibtex, win)
+                   ).pack(side='left', padx=(0, 6))
         ttk.Button(foot, text="Open DOI", style='Aux.TButton',
                    command=lambda: webbrowser.open(f"https://doi.org/{self.CITE_DOI}")
+                   ).pack(side='left', padx=(0, 6))
+        ttk.Button(foot, text="Preprint", style='Aux.TButton',
+                   command=lambda: webbrowser.open(self.PREPRINT_URL)
+                   ).pack(side='left', padx=(0, 6))
+        ttk.Button(foot, text="Report Paper", style='Aux.TButton',
+                   command=lambda: webbrowser.open(issues_url)
                    ).pack(side='left')
         ttk.Button(foot, text="Close", style='Aux.TButton',
-                   command=win.destroy).pack(side='right')
+                   command=_close).pack(side='right')
 
     # ------------------------------------------------------------- helpers
     def _open_path(self, path):
