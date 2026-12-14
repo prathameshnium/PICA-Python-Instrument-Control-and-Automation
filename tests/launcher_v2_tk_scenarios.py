@@ -1130,6 +1130,13 @@ def _pick_system(app, system_id):
     _pump(app.root, 20)
 
 
+def _pick_controller(app, controller_id):
+    """Pick a temperature controller from the inline controller popup menu."""
+    app._populate_controller_menu()
+    app._select_controller(controller_id)
+    _pump(app.root, 20)
+
+
 def _choose(app, combo, text):
     """Pick one entry in a Quick Select dropdown, as a click on it would."""
     values = list(combo.cget('values'))
@@ -1158,15 +1165,17 @@ def _launch_enabled(app):
     return str(app.launch_btn.cget('state')) == 'normal'
 
 
-def test_the_selector_starts_on_ccr_by_default_and_writes_nothing(app):
-    assert app._system_id == 'ccr'
+def test_the_selector_starts_borderless_on_ccr_and_writes_nothing(app):
+    assert app._system_id == 'ccr' and app._controller == 'ls350_340'
     assert app._system_trigger_var.get() == "CCR — Closed-Cycle Refrigerator"
+    assert app._controller_var.get() == "Lake Shore 350 & 340"
+    # No box around CCR at rest.
+    assert int(app.system_trigger.cget('highlightthickness')) == 0
+    assert app.system_trigger.cget('bg') == app.CLR_PANEL
     assert "SYSTEM UNDER USE" in _labels(app._system_bar)
     assert "What do you want to measure?" not in _labels(app.root)
     assert list(app.cat_combo.cget('values')) == \
         [c['category'] for c in launcher.QUICK_CATALOG]
-    assert app.system_summary.cget('text').startswith(
-        "4–350 K · Lake Shore 350 & 340")
     # Populating the popup menu shows the 4 pure systems in exact order.
     app._populate_system_menu()
     labels = [app._system_menu.entrycget(i, 'label')
@@ -1183,7 +1192,7 @@ def test_the_selector_starts_on_ccr_by_default_and_writes_nothing(app):
     assert _saved(app) is None
 
 
-def test_ccr_default_narrows_lcr_to_l350_and_l340_only(app):
+def test_ccr_default_and_controller_narrowing(app):
     _choose(app, app.cat_combo, IMP)
     _choose(app, app.mod_combo, LCR)
     labels = list(app.proto_combo.cget('values'))
@@ -1192,42 +1201,63 @@ def test_ccr_default_narrows_lcr_to_l350_and_l340_only(app):
     assert not any("CC34" in label or "PPMS" in label for label in labels)
     assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
                                        "Lakeshore 340"}
+    # Narrow CCR to Lake Shore 350 only.
+    _pick_controller(app, 'ls350')
+    assert app._controller_var.get() == "Lake Shore 350"
+    assert _saved(app) == {'system': 'ccr', 'controller': 'ls350'}
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350"}
+    assert not any("L340" in label for label in app.proto_combo.cget('values'))
 
 
-def test_ln2_lcr_module_supports_l350_and_l340_with_no_ppms_or_cc34(app):
+def test_ln2_defaults_to_l340_and_offers_all_three_controllers(app):
     _pick_system(app, 'ln2')
     assert app._system_trigger_var.get() == "LN2 Probe"
-    assert _saved(app) == {'system': 'ln2'}
-    assert app.system_summary.cget('text').startswith(
-        "77–350 K · Lake Shore 350 & 340")
+    assert app._controller == 'ls340'
+    assert app._controller_var.get() == "Lake Shore 340"
+    assert _saved(app) == {'system': 'ln2', 'controller': 'ls340'}
+    app._populate_controller_menu()
+    menu_labels = [app._controller_menu.entrycget(i, 'label').strip()
+                   for i in range(app._controller_menu.index('end') + 1)
+                   if app._controller_menu.type(i) == 'command']
+    assert menu_labels == ["●  Lake Shore 340", "Lake Shore 350",
+                           "Cryo-con 34", "All Controllers"]
     _choose(app, app.cat_combo, IMP)
-    assert "Cryocon 34" not in app._needed_instruments
     _choose(app, app.mod_combo, LCR)
-    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
-                                       "Lakeshore 340"}
-    labels = list(app.proto_combo.cget('values'))
-    assert "Dielectric Temp. Scan (T Control, L340)" in labels
-    assert not any("CC34" in label or "PPMS" in label for label in labels)
-    assert not (_quick_keys(app) & {"LCR Time Scan (Continuous)",
-                                    "PPMS Sync Freq. Scan"})
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 340"}
+    assert "Dielectric Temp. Scan (T Control, L340)" in app.proto_combo.cget('values')
+    assert "Dielectric Temp. Scan (T Control)" not in app.proto_combo.cget('values')
+    # Switch LN2 controller to Cryo-con 34.
+    _pick_controller(app, 'cc34')
+    assert app._needed_instruments == {"Keysight E4980A", "Cryocon 34"}
+    assert "Dielectric Temp. Scan (T Sensing, CC34)" in app.proto_combo.cget('values')
+    assert not (_quick_keys(app) & {"PPMS Sync Freq. Scan (CC34)",
+                                    "LCR Time Scan (Continuous)"})
 
 
-def test_mfp_shows_passive_and_ppms_for_ls350_and_cc34(app):
+def test_mfp_defaults_to_cc34_and_offers_all_three_controllers(app):
     _pick_system(app, 'mfp')
     assert app._system_trigger_var.get() == "Multifunctional Probe (MFP / PPMS)"
-    assert _saved(app) == {'system': 'mfp'}
-    assert "Cryo-con 34" in app.system_summary.cget('text')
+    assert app._controller == 'cc34'
+    assert app._controller_var.get() == "Cryo-con 34"
+    assert _saved(app) == {'system': 'mfp', 'controller': 'cc34'}
     keys = _quick_keys(app)
-    assert {"PPMS Sync Freq. Scan", "PPMS Sync Freq. Scan (CC34)",
-            "PPMS Dielectric Master", "PPMS Dielectric Master (CC34)",
+    assert {"PPMS Sync Freq. Scan (CC34)", "PPMS Dielectric Master (CC34)",
             "LCR Time Scan (Continuous)"} <= keys
-    assert not any("L340" in k for k in keys)
+    assert "PPMS Sync Freq. Scan" not in keys
     _choose(app, app.cat_combo, IMP)
     _choose(app, app.mod_combo, LCR)
-    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
-                                       "Cryocon 34"}
-    assert any("System under use: Multifunctional Probe" in line
-               for line in app._log_lines)
+    assert app._needed_instruments == {"Keysight E4980A", "Cryocon 34"}
+
+    # Switch MFP to Lake Shore 340.
+    _pick_controller(app, 'ls340')
+    assert "PPMS Sync Freq. Scan (L340)" in _quick_keys(app)
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 340"}
+
+    # Switch to All Systems -> empty controller default (unfiltered).
+    _pick_system(app, 'all')
+    assert app._controller == ''
+    assert app._controller_var.get() == "All Controllers"
+    assert _saved(app) == {'system': 'all', 'controller': ''}
 
 
 def test_a_protocol_still_on_offer_stays_chosen_across_systems(app):
@@ -1261,9 +1291,8 @@ def test_a_protocol_the_new_system_cannot_run_is_cleared_alone(app):
     assert app.proto_combo.cget('state') == 'readonly'
     assert "Dielectric Temp. Scan (T Control)" not in app.proto_combo.cget('values')
     assert app._desc_blocks['protocol']['title'].cget('text') == "—"
-    # The module's chips, for what MFP / PPMS offers in it.
-    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
-                                       "Cryocon 34"}
+    # MFP defaults to CC34, so chips reflect E4980A + Cryocon 34.
+    assert app._needed_instruments == {"Keysight E4980A", "Cryocon 34"}
     assert any("not available on this system" in line
                and "protocol selection cleared" in line
                for line in app._log_lines)
@@ -1303,6 +1332,21 @@ def test_a_module_the_new_system_empties_is_cleared_with_its_protocol(
     assert not _launch_enabled(app)
 
 
+def test_the_field_step_chips_follow_the_mfp_controller(app):
+    _pick_system(app, 'mfp')
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    _choose(app, app.proto_combo, "Field Step Freq. Scan (PPMS, manual H)")
+    assert app._needed_instruments == {"Keysight E4980A", "Cryocon 34"}
+    _pick_controller(app, 'ls350')
+    assert app.proto_var.get() == "Field Step Freq. Scan (PPMS, manual H)"
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350"}
+    _pick_controller(app, '')
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
+                                       "Cryocon 34"}
+    assert _launch_enabled(app)
+
+
 def test_launch_runs_the_protocol_picked_from_the_filtered_list(app):
     _pick_system(app, 'mfp')
     _choose(app, app.cat_combo, IMP)
@@ -1312,10 +1356,11 @@ def test_launch_runs_the_protocol_picked_from_the_filtered_list(app):
     assert app.launched == ["PPMS Sync Freq. Scan (CC34)"]
 
 
-def test_a_saved_system_is_restored_at_startup(app):
+def test_a_saved_system_and_controller_are_restored_at_startup(app):
     """The choice written by one launcher is what the next one opens on."""
     import tkinter as tk
-    _pick_system(app, 'mfp')
+    _pick_system(app, 'ln2')
+    _pick_controller(app, 'ls350')
     window = tk.Toplevel(app.root)
     second = V2.__new__(V2)
     second.start_scan = lambda: None
@@ -1324,26 +1369,14 @@ def test_a_saved_system_is_restored_at_startup(app):
     try:
         V2.__init__(second, window)
         _pump(window, 30)
-        assert second._system_id == 'mfp'
-        assert second._system_trigger_var.get() == \
-            "Multifunctional Probe (MFP / PPMS)"
+        assert second._system_id == 'ln2'
+        assert second._controller == 'ls350'
+        assert second._system_trigger_var.get() == "LN2 Probe"
+        assert second._controller_var.get() == "Lake Shore 350"
         keys = {p['key'] for c in second._quick_view for m in c['modules']
                 for p in m['protocols']}
-        assert "PPMS Sync Freq. Scan" in keys
-        assert "PPMS Sync Freq. Scan (CC34)" in keys
-        assert not any("L340" in k for k in keys)
+        assert "LCR Temp. Scan (T_Control)" in keys
+        assert not any("L340" in k or "CC34" in k for k in keys)
     finally:
         _cancel_every_timer(app.root)
         window.destroy()
-
-
-def test_the_hero_subtitle_rewraps_on_narrow_windows(app):
-    _pick_system(app, 'mfp')
-
-    class Ev:
-        def __init__(self, width):
-            self.width = width
-    app._layout_system_bar(Ev(900))
-    assert int(app.system_summary.cget('wraplength')) == 876
-    app._layout_system_bar(Ev(200))
-    assert int(app.system_summary.cget('wraplength')) == 240

@@ -1,9 +1,11 @@
-"""Tests for the launcher v2 "System Under Use" selector (issue #53, G).
+"""Tests for the launcher v2 "System Under Use" + controller selector (#53, G).
 
-The pure-Python half: SYSTEM_PROFILES (CCR default, MFP / PPMS, LN2 Probe,
-All Systems), the protocol tags, filter_quick_catalog, the needed-instrument
-chips and the saved choice. No Tk window is created here; the live dropdown
-scenarios are in tests/launcher_v2_tk_scenarios.py.
+Pure-Python coverage: SYSTEM_PROFILES (CCR default, MFP / PPMS, LN2 Probe,
+All Systems), per-system controller defaults and choices (CCR: LS350 & 340,
+MFP: CC34 default with all 3 options, LN2: LS340 default with all 3 options,
+All Systems: empty default), filter_quick_catalog, needed-instrument chips,
+and saved selection. Live Tk scenarios live in
+tests/launcher_v2_tk_scenarios.py.
 
 Runnable as plain Python as well as under pytest.
 """
@@ -33,8 +35,10 @@ launcher = _load("pica_main_v2_system_selector", V2_PATH)
 SCRIPT_PATHS = launcher.PICALauncherV2.SCRIPT_PATHS
 
 PPMS_KEYS = {
-    "PPMS Sync Freq. Scan", "PPMS Sync Freq. Scan (CC34)",
-    "PPMS Dielectric Master", "PPMS Dielectric Master (CC34)",
+    "PPMS Sync Freq. Scan", "PPMS Sync Freq. Scan (L340)",
+    "PPMS Sync Freq. Scan (CC34)",
+    "PPMS Dielectric Master", "PPMS Dielectric Master (L340)",
+    "PPMS Dielectric Master (CC34)",
     "LCR Field Step Freq. Scan (PPMS, manual H)",
     "LCR Time Scan (Continuous)",
 }
@@ -46,8 +50,8 @@ def _keys(view):
     return {p["key"] for c in view for m in c["modules"] for p in m["protocols"]}
 
 
-def _view(system):
-    return launcher.filter_quick_catalog(None, system)
+def _view(system, controller=None):
+    return launcher.filter_quick_catalog(None, system, controller)
 
 
 def _all_protocols(catalog=None):
@@ -78,7 +82,7 @@ def _tmp_path(name="launcher_system.json"):
     return os.path.join(tempfile.mkdtemp(prefix="pica_sys_"), name)
 
 
-# ------------------------------------------------- profiles and menu
+# ------------------------------------------------- profiles and defaults
 
 def test_system_profiles_are_ccr_mfp_ln2_all_in_order():
     ids = [p["id"] for p in launcher.SYSTEM_PROFILES]
@@ -90,12 +94,25 @@ def test_system_profiles_are_ccr_mfp_ln2_all_in_order():
         "LN2 Probe",
         "All Systems",
     ]
-    for profile in launcher.SYSTEM_PROFILES:
-        assert profile["title"] and profile["detail"]
-    assert "4–350 K" in launcher.SYSTEM_PROFILES[0]["title"]
-    assert "77–350 K" in launcher.SYSTEM_PROFILES[2]["title"]
     assert launcher.SYSTEM_IDS == ("ccr", "mfp", "ln2")
-    assert launcher.DEFAULT_SYSTEM_SELECTION == {"system": "ccr"}
+    assert launcher.DEFAULT_SYSTEM_SELECTION == {
+        "system": "ccr", "controller": "ls350_340"}
+
+
+def test_per_system_controller_defaults_and_options():
+    assert launcher.default_controller_for("ccr") == "ls350_340"
+    assert launcher.default_controller_for("mfp") == "cc34"
+    assert launcher.default_controller_for("ln2") == "ls340"
+    assert launcher.default_controller_for("all") == ""
+
+    assert [c["id"] for c in launcher.controller_choices_for("ccr")] == [
+        "ls350_340", "ls350", "ls340"]
+    assert [c["id"] for c in launcher.controller_choices_for("mfp")] == [
+        "cc34", "ls350", "ls340", ""]
+    assert [c["id"] for c in launcher.controller_choices_for("ln2")] == [
+        "ls340", "ls350", "cc34", ""]
+    assert [c["id"] for c in launcher.controller_choices_for("all")] == [
+        "", "ls350", "ls340", "cc34"]
 
 
 def test_every_controller_id_names_a_temperature_chip():
@@ -112,13 +129,6 @@ def test_the_config_file_sits_next_to_the_launcher_and_is_git_ignored():
 def test_system_menu_choices_are_pure_systems_in_order():
     choices = launcher._system_menu_choices()
     assert [c["system"] for c in choices] == ["ccr", "mfp", "ln2", "all"]
-    assert [c["label"] for c in choices] == [
-        "CCR — Closed-Cycle Refrigerator",
-        "Multifunctional Probe (MFP / PPMS)",
-        "LN2 Probe",
-        "All Systems",
-    ]
-    # No temperature controller sub-options in the system menu.
     for choice in choices:
         for token in ("LS350", "L340", "CC34", "Cryocon", "Lakeshore"):
             assert token not in choice["label"], choice
@@ -158,7 +168,7 @@ def test_every_thermometer_a_protocol_reads_is_in_its_module_instruments():
                 (module["name"], proto["key"])
 
 
-def test_quick_select_now_carries_the_l340_and_cc34_twins():
+def test_quick_select_carries_l340_cc34_and_ppms_l340_variants():
     keys = _keys(launcher.QUICK_CATALOG)
     for prefix in ("Delta Mode", "K2400", "K2400_2182", "K6517B",
                    "SR830 AC", "K197A AC"):
@@ -171,17 +181,10 @@ def test_quick_select_now_carries_the_l340_and_cc34_twins():
                 "LCR Temp. Scan (T_Control, L340)",
                 "LCR Temp. Scan (T_Sensing, L340)",
                 "LCR Temp. Step Freq. Scan (T_Control, L340)",
+                "PPMS Sync Freq. Scan (L340)",
+                "PPMS Dielectric Master (L340)",
                 "Pyroelectric Current (L340)"):
         assert key in keys, key
-
-
-def test_every_l340_protocol_is_ccr_and_ln2_and_every_cc34_one_mfp_only():
-    for _cat, _module_, proto in _all_protocols():
-        ctrls = launcher.protocol_controllers(proto)
-        if ctrls == ("ls340",):
-            assert set(launcher.protocol_systems(proto)) == {"ccr", "ln2"}, proto["key"]
-        if ctrls == ("cc34",):
-            assert launcher.protocol_systems(proto) == ("mfp",), proto["key"]
 
 
 def test_the_planned_hf_module_and_memristor_exclusion_are_untouched():
@@ -215,24 +218,10 @@ def test_protocol_controllers_come_from_the_key_or_the_tag():
                "controllers": ("ls350", "cc34")}) == ("ls350", "cc34")
 
 
-def test_protocol_matches_system_all_matches_everything():
+def test_all_systems_empty_default_matches_everything():
     for _cat, _module_, proto in _all_protocols():
         assert launcher.protocol_matches_system(proto, "all")
-
-
-def test_protocol_matches_system_examples():
-    m = launcher.protocol_matches_system
-    fixed = {"key": "LCR Frequency Scan", "family": None}
-    l350_ctrl = {"key": "K2400 R-T", "family": "control"}
-    l340_ctrl = {"key": "K2400 R-T (L340)", "family": "control",
-                 "systems": ("ccr", "ln2")}
-    cc34_sens = {"key": "K2400 R-T (T_Sensing, CC34)", "family": "sensing",
-                 "systems": ("mfp",)}
-    for system in ("ccr", "mfp", "ln2", "all"):
-        assert m(fixed, system)
-    assert m(l350_ctrl, "ccr") and m(l350_ctrl, "ln2") and not m(l350_ctrl, "mfp")
-    assert m(l340_ctrl, "ccr") and m(l340_ctrl, "ln2") and not m(l340_ctrl, "mfp")
-    assert m(cc34_sens, "mfp") and not m(cc34_sens, "ccr") and not m(cc34_sens, "ln2")
+        assert launcher.protocol_matches_system(proto, "all", "")
 
 
 # ------------------------------------------------------ filtering, per rig
@@ -250,88 +239,119 @@ def test_all_systems_is_the_full_quick_catalog():
 
 def test_filtering_never_changes_the_catalogue_itself():
     before = json.dumps(launcher.QUICK_CATALOG, sort_keys=True, default=str)
-    for system in ("ccr", "mfp", "ln2", "all"):
-        _view(system)
+    for profile in launcher.SYSTEM_PROFILES:
+        for cid in profile["controller_choices"]:
+            _view(profile["id"], cid)
     assert json.dumps(launcher.QUICK_CATALOG, sort_keys=True, default=str) == before
 
 
-def test_fixed_t_frequency_scans_are_on_every_rig():
-    for system in ("ccr", "mfp", "ln2", "all"):
-        keys = _keys(_view(system))
-        for key in ("LCR Frequency Scan", "Alpha-AN Freq. Scan",
-                    "LCR C-V Measurement", "K2400 I-V", "K2400 Direct Control",
-                    "Alpha-AN Calibration", "SR830 AC Freq. Scan",
-                    "K197A AC I-V", "K6517B Polling (Bias)",
-                    "Delta Mode I-V Sweep"):
-            assert key in keys, (system, key)
+def test_fixed_t_frequency_scans_are_on_every_rig_and_controller():
+    for profile in launcher.SYSTEM_PROFILES:
+        for cid in profile["controller_choices"]:
+            keys = _keys(_view(profile["id"], cid))
+            for key in ("LCR Frequency Scan", "Alpha-AN Freq. Scan",
+                        "LCR C-V Measurement", "K2400 I-V",
+                        "K2400 Direct Control", "Alpha-AN Calibration",
+                        "SR830 AC Freq. Scan", "K197A AC I-V",
+                        "K6517B Polling (Bias)", "Delta Mode I-V Sweep"):
+                assert key in keys, (profile["id"], cid, key)
 
 
-def test_ccr_has_l350_and_l340_but_no_ppms_or_cc34():
+def test_ccr_defaults_to_ls350_and_ls340_both_and_excludes_ppms_and_cc34():
     view = _view("ccr")
     keys = _keys(view)
     for key in ("K2400 R-T", "K2400 R-T (T_Sensing)", "K2400 R-T (L340)",
                 "K2400 R-T (T_Sensing, L340)", "LCR Temp. Scan (T_Control)",
                 "LCR Temp. Scan (T_Control, L340)",
                 "Alpha-AN Temp. Scan (T_Sensing, L340)",
-                "SR830 AC R-T (L340)", "K197A AC R-T (T_Sensing, L340)",
                 "Pyroelectric Current", "Pyroelectric Current (L340)"):
         assert key in keys, key
     assert not (keys & PPMS_KEYS)
     assert not any("CC34" in k for k in keys)
-    assert {"control", "sensing", None} <= _families(view)
-    assert "master" not in _families(view)
+    # Narrowing CCR to LS350 or LS340 keeps only that controller.
+    assert not any("L340" in k for k in _keys(_view("ccr", "ls350")))
+    assert "K2400 R-T (L340)" in _keys(_view("ccr", "ls340"))
+    assert "K2400 R-T" not in _keys(_view("ccr", "ls340"))
 
 
-def test_ln2_is_l350_and_l340_compatible_with_no_ppms_or_cc34():
-    view = _view("ln2")
-    keys = _keys(view)
-    for key in ("K2400 R-T", "K2400 R-T (T_Sensing)",
-                "K2400 R-T (L340)", "K2400 R-T (T_Sensing, L340)",
-                "LCR Temp. Scan (T_Control)", "LCR Temp. Scan (T_Sensing)",
-                "LCR Temp. Scan (T_Control, L340)",
-                "LCR Temp. Scan (T_Sensing, L340)",
-                "LCR Temp. Step Freq. Scan (T_Control)",
-                "LCR Temp. Step Freq. Scan (T_Control, L340)",
-                "Alpha-AN Temp. Scan (T_Control)",
-                "Alpha-AN Temp. Scan (T_Control, L340)",
-                "Pyroelectric Current", "Pyroelectric Current (L340)"):
-        assert key in keys, key
-    assert not (keys & PPMS_KEYS)
-    assert not any("CC34" in k for k in keys)
-    for _c, _m, proto in _all_protocols(view):
-        assert launcher.protocol_controllers(proto) in (
-            (), ("ls350",), ("ls340",)), proto["key"]
+def test_mfp_defaults_to_cc34_and_supports_all_three_controllers():
+    # Default: Cryo-con 34
+    cc34 = _keys(_view("mfp"))
+    assert "PPMS Sync Freq. Scan (CC34)" in cc34
+    assert "PPMS Dielectric Master (CC34)" in cc34
+    assert "LCR Temp. Scan (T_Sensing, CC34)" in cc34
+    assert "LCR Field Step Freq. Scan (PPMS, manual H)" in cc34
+    assert "LCR Time Scan (Continuous)" in cc34
+    assert "PPMS Sync Freq. Scan" not in cc34
+    assert "PPMS Sync Freq. Scan (L340)" not in cc34
+    assert "control" not in _families(_view("mfp"))
+
+    # LS350 on MFP
+    ls350 = _keys(_view("mfp", "ls350"))
+    assert "PPMS Sync Freq. Scan" in ls350
+    assert "PPMS Dielectric Master" in ls350
+    assert "K2400 R-T (T_Sensing)" in ls350
+    assert not any("CC34" in k or "L340" in k for k in ls350)
+
+    # LS340 on MFP
+    ls340 = _keys(_view("mfp", "ls340"))
+    assert "PPMS Sync Freq. Scan (L340)" in ls340
+    assert "PPMS Dielectric Master (L340)" in ls340
+    assert "K2400 R-T (T_Sensing, L340)" in ls340
+    assert "LCR Time Scan (Continuous)" in ls340
+    assert not any("CC34" in k for k in ls340)
+    assert "control" not in _families(_view("mfp", "ls340"))
+
+    # All Controllers on MFP
+    all_mfp = _keys(_view("mfp", ""))
+    assert {"PPMS Sync Freq. Scan", "PPMS Sync Freq. Scan (L340)",
+            "PPMS Sync Freq. Scan (CC34)"} <= all_mfp
+    assert "control" not in _families(_view("mfp", ""))
 
 
-def test_mfp_has_passive_sensing_and_ppms_for_ls350_and_cc34():
-    view = _view("mfp")
-    keys = _keys(view)
-    assert "control" not in _families(view)
-    assert not any("L340" in k for k in keys)
-    for key in ("PPMS Sync Freq. Scan", "PPMS Sync Freq. Scan (CC34)",
-                "PPMS Dielectric Master", "PPMS Dielectric Master (CC34)",
-                "LCR Field Step Freq. Scan (PPMS, manual H)",
-                "LCR Time Scan (Continuous)",
-                "LCR Temp. Scan (T_Sensing)",
-                "LCR Temp. Scan (T_Sensing, CC34)",
-                "Alpha-AN Temp. Scan (T_Sensing, CC34)",
-                "Delta Mode R-T (T_Sensing, CC34)",
-                "K2400_2182 R-T (T_Sensing, CC34)",
-                "K2400 R-T (T_Sensing)"):
-        assert key in keys, key
-    assert "Pyroelectric Current" not in keys
+def test_ln2_defaults_to_l340_and_supports_all_three_controllers():
+    # Default: Lake Shore 340
+    ls340 = _keys(_view("ln2"))
+    assert "K2400 R-T (L340)" in ls340
+    assert "K2400 R-T (T_Sensing, L340)" in ls340
+    assert "LCR Temp. Scan (T_Control, L340)" in ls340
+    assert "Pyroelectric Current (L340)" in ls340
+    assert "K2400 R-T" not in ls340
+    assert not (ls340 & PPMS_KEYS)
+    assert not any("CC34" in k for k in ls340)
+
+    # LS350 on LN2
+    ls350 = _keys(_view("ln2", "ls350"))
+    assert "K2400 R-T" in ls350
+    assert "LCR Temp. Scan (T_Control)" in ls350
+    assert not any("L340" in k or "CC34" in k for k in ls350)
+    assert not (ls350 & PPMS_KEYS)
+
+    # CC34 on LN2 (passive T-sensing + fixed-T, no PPMS, no T-Control)
+    cc34 = _keys(_view("ln2", "cc34"))
+    assert "LCR Temp. Scan (T_Sensing, CC34)" in cc34
+    assert "K2400 R-T (T_Sensing, CC34)" in cc34
+    assert not (cc34 & PPMS_KEYS)
+    assert "control" not in _families(_view("ln2", "cc34"))
+
+    # All Controllers on LN2
+    all_ln2 = _keys(_view("ln2", ""))
+    assert {"K2400 R-T", "K2400 R-T (L340)",
+            "K2400 R-T (T_Sensing, CC34)"} <= all_ln2
+    assert not (all_ln2 & PPMS_KEYS)
 
 
 def test_every_rig_keeps_all_four_categories():
     names = [c["category"] for c in launcher.QUICK_CATALOG]
-    for system in ("ccr", "mfp", "ln2", "all"):
-        view = _view(system)
-        assert [c["category"] for c in view] == names, system
+    for profile in launcher.SYSTEM_PROFILES:
+        for cid in profile["controller_choices"]:
+            view = _view(profile["id"], cid)
+            assert [c["category"] for c in view] == names, (profile["id"], cid)
 
 
 def test_the_planned_hf_module_survives_every_filter():
-    for system in ("ccr", "mfp", "ln2", "all"):
-        imp = _category(_view(system), IMP)
+    for profile in launcher.SYSTEM_PROFILES:
+        imp = _category(_view(profile["id"]), IMP)
         names = [m["name"] for m in imp["modules"]]
         assert names == [BDS, "High-Frequency Impedance (1 MHz – 3 GHz)", LCR]
 
@@ -356,7 +376,6 @@ def test_a_future_ccr_only_protocol_needs_only_its_systems_tag():
         assert launcher.protocol_matches_system(future, system) is shown
         view = launcher.filter_quick_catalog(catalog, system)
         names = [m["name"] for m in view[0]["modules"]]
-        # A module emptied by the filter is dropped, not left empty.
         assert ("CCR only" in names) is shown
         assert "Everywhere" in names
 
@@ -372,28 +391,32 @@ def test_a_category_emptied_by_the_filter_is_dropped():
 
 # ------------------------------------------------- needed-instrument chips
 
-def test_ccr_and_ln2_lcr_module_need_both_lakeshores_and_no_cryocon():
-    for system in ("ccr", "ln2"):
-        view = _view(system)
+def test_default_lcr_chips_match_each_rigs_default_controller():
+    for system, ctrl, expected in (
+        ("ccr", "ls350_340",
+         {"Keysight E4980A", "Lakeshore 350", "Lakeshore 340"}),
+        ("mfp", "cc34", {"Keysight E4980A", "Cryocon 34"}),
+        ("ln2", "ls340", {"Keysight E4980A", "Lakeshore 340"}),
+        ("all", "",
+         {"Keysight E4980A", "Lakeshore 350", "Lakeshore 340", "Cryocon 34"}),
+    ):
+        view = _view(system, ctrl)
         module = _module(view, IMP, LCR)
-        chips = launcher._quick_instruments(_category(view, IMP), module)
-        assert chips == {"Keysight E4980A", "Lakeshore 350", "Lakeshore 340"}, system
+        chips = launcher._quick_instruments(
+            _category(view, IMP), module, None, ctrl)
+        assert chips == expected, (system, ctrl)
 
 
-def test_mfp_lcr_module_needs_e4980a_lakeshore_350_and_cryocon_34():
-    view = _view("mfp")
-    module = _module(view, IMP, LCR)
-    chips = launcher._quick_instruments(_category(view, IMP), module)
-    assert chips == {"Keysight E4980A", "Lakeshore 350", "Cryocon 34"}
-
-
-def test_field_step_scan_lists_both_supported_thermometers():
-    view = _view("mfp")
+def test_field_step_scan_chips_follow_active_controller():
+    view = _view("mfp", "")
     module = _module(view, IMP, LCR)
     proto = next(p for p in module["protocols"]
                  if p["key"] == "LCR Field Step Freq. Scan (PPMS, manual H)")
-    assert set(launcher._protocol_instruments(module, proto)) == {
+    pi = launcher._protocol_instruments
+    assert set(pi(module, proto, "")) == {
         "Keysight E4980A", "Lakeshore 350", "Cryocon 34"}
+    assert set(pi(module, proto, "ls350")) == {"Keysight E4980A", "Lakeshore 350"}
+    assert set(pi(module, proto, "cc34")) == {"Keysight E4980A", "Cryocon 34"}
 
 
 def test_protocol_chips_name_exact_thermometers():
@@ -410,65 +433,84 @@ def test_a_planned_module_keeps_its_own_instruments():
     assert launcher._quick_instruments(_category(view, IMP), hf) == {"Keysight E4991B"}
 
 
-def test_hero_trigger_label_subtitle_and_summary():
-    tl = launcher._system_trigger_label
-    sub = launcher._system_subtitle
-    sm = launcher._system_summary
-    assert tl("ccr") == "CCR — Closed-Cycle Refrigerator"
-    assert tl("mfp") == "Multifunctional Probe (MFP / PPMS)"
-    assert tl("ln2") == "LN2 Probe"
-    assert tl("all") == "All Systems"
-    assert "4–350 K" in sub("ccr", 56) and "Lake Shore 350 & 340" in sub("ccr", 56)
-    assert "77–350 K" in sub("ln2", 56) and "Lake Shore 350 & 340" in sub("ln2", 56)
-    assert "Cryo-con 34" in sub("mfp", 40)
-    assert sub("ln2", 1).endswith("1 protocol available")
-    assert sm("ccr", 56).startswith("CCR (Closed-Cycle Refrigerator, 4–350 K)")
+def test_trigger_labels_and_summary():
+    assert launcher._system_trigger_label("ccr") == "CCR — Closed-Cycle Refrigerator"
+    assert launcher._system_trigger_label("mfp") == "Multifunctional Probe (MFP / PPMS)"
+    assert launcher._system_trigger_label("ln2") == "LN2 Probe"
+    assert launcher._system_trigger_label("all") == "All Systems"
+    assert launcher._controller_trigger_label("") == "All Controllers"
+    assert launcher._controller_trigger_label("ls350_340") == "Lake Shore 350 & 340"
+    assert launcher._controller_trigger_label("cc34") == "Cryo-con 34"
+    assert launcher._controller_trigger_label("ls340") == "Lake Shore 340"
+    assert launcher._system_summary("ccr", 56).startswith(
+        "CCR (Closed-Cycle Refrigerator, 4–350 K)")
 
 
 # ------------------------------------------------------- saved selection
 
-def test_load_defaults_to_ccr_when_the_file_is_missing():
+def test_load_defaults_to_ccr_ls350_340_when_missing():
     path = _tmp_path()
-    assert launcher.load_system_selection(path) == {"system": "ccr"}
+    assert launcher.load_system_selection(path) == {
+        "system": "ccr", "controller": "ls350_340"}
 
 
 def test_save_and_load_round_trip():
     path = _tmp_path()
-    for system in ("ccr", "mfp", "ln2", "all"):
-        assert launcher.save_system_selection(system, path) is True
-        assert launcher.load_system_selection(path) == {"system": system}
+    for profile in launcher.SYSTEM_PROFILES:
+        sid = profile["id"]
+        for cid in profile["controller_choices"]:
+            assert launcher.save_system_selection(sid, cid, path) is True
+            assert launcher.load_system_selection(path) == {
+                "system": sid, "controller": cid}
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
     assert "_comment" in data and data["system"] == "all"
 
 
-def test_load_survives_corrupt_json_and_extra_fields():
+def test_save_uses_system_default_when_controller_omitted():
+    path = _tmp_path()
+    for sid, expected in (("ccr", "ls350_340"), ("mfp", "cc34"),
+                          ("ln2", "ls340"), ("all", "")):
+        assert launcher.save_system_selection(sid, path=path) is True
+        assert launcher.load_system_selection(path) == {
+            "system": sid, "controller": expected}
+
+
+def test_load_falls_back_cleanly_on_corrupt_or_disallowed_values():
     path = _tmp_path()
     for raw in ("{not json", "[1, 2, 3]"):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(raw)
         assert launcher.load_system_selection(path) == launcher.DEFAULT_SYSTEM_SELECTION
-    # Legacy files carrying an extra mfp_controller key still load cleanly.
+    # Saved controller not allowed on CCR (cc34) -> CCR's default (ls350_340).
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"system": "mfp", "mfp_controller": "cc34"}, fh)
-    assert launcher.load_system_selection(path) == {"system": "mfp"}
-    # Unknown system falls back to CCR default.
+        json.dump({"system": "ccr", "controller": "cc34"}, fh)
+    assert launcher.load_system_selection(path) == {
+        "system": "ccr", "controller": "ls350_340"}
+    # Saved system without controller -> that system's default controller.
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"system": "cryostat"}, fh)
-    assert launcher.load_system_selection(path) == {"system": "ccr"}
+        json.dump({"system": "mfp"}, fh)
+    assert launcher.load_system_selection(path) == {
+        "system": "mfp", "controller": "cc34"}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"system": "all"}, fh)
+    assert launcher.load_system_selection(path) == {
+        "system": "all", "controller": ""}
 
 
-def test_save_refuses_unknown_ids_without_writing():
+def test_save_refuses_unknown_or_disallowed_ids_without_writing():
     path = _tmp_path()
-    assert launcher.save_system_selection("cryostat", path) is False
+    assert launcher.save_system_selection("cryostat", "ls350", path) is False
+    assert launcher.save_system_selection("ccr", "cc34", path) is False
+    assert launcher.save_system_selection("mfp", "ls350_340", path) is False
     assert not os.path.exists(path)
 
 
 def test_save_to_an_unwritable_path_returns_false():
     folder = tempfile.mkdtemp(prefix="pica_sys_")
-    assert launcher.save_system_selection("ln2", folder) is False
+    assert launcher.save_system_selection("ln2", "ls340", folder) is False
     missing = os.path.join(folder, "no", "such", "dir", "launcher_system.json")
-    assert launcher.save_system_selection("ln2", missing) is False
+    assert launcher.save_system_selection("ln2", "ls340", missing) is False
 
 
 def test_load_and_save_use_the_module_path_at_call_time():
@@ -476,15 +518,16 @@ def test_load_and_save_use_the_module_path_at_call_time():
     saved = launcher.SYSTEM_CONFIG_FILE
     launcher.SYSTEM_CONFIG_FILE = path
     try:
-        assert launcher.save_system_selection("ln2")
+        assert launcher.save_system_selection("ln2", "ls350")
         assert os.path.exists(path)
-        assert launcher.load_system_selection() == {"system": "ln2"}
+        assert launcher.load_system_selection() == {
+            "system": "ln2", "controller": "ls350"}
     finally:
         launcher.SYSTEM_CONFIG_FILE = saved
 
 
 def test_init_reads_the_choice_but_never_writes_it():
-    """The file is written from _select_system only."""
+    """The file is written from _select_system / _select_controller only."""
     import inspect
     init = inspect.getsource(launcher.PICALauncherV2.__init__)
     assert "load_system_selection()" in init
