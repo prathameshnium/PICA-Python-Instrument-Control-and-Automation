@@ -112,3 +112,183 @@ def run_script_process(script_path, argv=None):
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
         print(e)
         print("-------------------------")
+
+
+# ------------------------------------------------------------ warm spare
+# Most of a module's start-up is not the module at all: a fresh spawned
+# Python spends 3-4 s importing matplotlib, numpy, Pillow, pyvisa and
+# pymeasure before the script draws a single widget. The launcher keeps one
+# spare process that has already paid for those imports and sits idle on a
+# pipe. A click hands it the script path, so the module starts with every
+# library loaded, and a fresh spare is started behind it. The scripts are
+# run unchanged, exactly as run_script_process runs them.
+
+# What the modules import (tallied over pica/): Tk dialogs on every window,
+# matplotlib's TkAgg canvas in ~105 scripts, pyvisa in ~125, pymeasure's
+# Keithley drivers in ~28. Each is optional; a missing one is just skipped.
+# pyplot is left out on purpose: it is rare in the modules and importing it
+# would settle matplotlib's backend before the script chooses its own.
+PREWARM_MODULES = (
+    "tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox",
+    "tkinter.scrolledtext", "tkinter.font",
+    "numpy",
+    "matplotlib", "matplotlib.figure", "matplotlib.gridspec",
+    "matplotlib.ticker", "matplotlib.backends.backend_tkagg",
+    "PIL.Image", "PIL.ImageTk",
+    "pyvisa", "pyvisa.errors",
+    "pymeasure.instruments.keithley",
+)
+
+# Opt out (e.g. on a low-memory PC): set PICA_NO_WARM_SPARE=1.
+WARM_SPARE_ENV = "PICA_NO_WARM_SPARE"
+
+
+def warm_spare_enabled():
+    return os.environ.get(WARM_SPARE_ENV, "").strip().lower() not in (
+        "1", "true", "yes", "on")
+
+
+def _prewarm():
+    """Import what the modules use, then warm matplotlib's font caches.
+
+    Warnings are silenced only here (gpib_ctypes complains when no GPIB
+    library is installed); a module that imports the same package later
+    simply finds it loaded. Nothing global is changed: no backend is
+    selected, no rcParams are touched and no Tk window is made.
+    """
+    import importlib
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name in PREWARM_MODULES:
+            try:
+                importlib.import_module(name)
+            except Exception:
+                pass
+        # The first figure a process lays out loads the font files and
+        # builds the text-metric caches (over a second of tight_layout in a
+        # module's first draw). An off-screen Agg figure does that once
+        # here; the caches are per process and hold no figure state.
+        try:
+            from matplotlib.figure import Figure
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            fig = Figure(figsize=(4, 3), dpi=72)
+            FigureCanvasAgg(fig)
+            ax = fig.add_subplot(111)
+            ax.plot([0, 1], [0, 1])
+            ax.set_title("T (K)", fontweight="bold")
+            ax.set_xlabel("Temperature (K)")
+            ax.set_ylabel(r"Resistance ($\Omega$)")
+            fig.tight_layout()
+            fig.canvas.draw()
+        except Exception:
+            pass
+
+
+def warm_spare_main(conn):
+    """Process target of the spare: preload, then wait for one script.
+
+    The launcher sends (script_path, argv); closing the pipe instead (the
+    launcher quit or replaced the spare) ends the process quietly.
+    """
+    _prewarm()
+    try:
+        job = conn.recv()
+    except (EOFError, OSError):
+        return
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    if not job:
+        return
+    script_path, argv = job
+    run_script_process(script_path, argv)
+
+
+class WarmSpare:
+    """One pre-started module process, kept in reserve by the launcher.
+
+    Tk-free and self-contained so it can be tested on its own. Every method
+    swallows its own failures: if a spare cannot be made or reached, take()
+    returns None and the caller starts a normal process, so launching never
+    depends on this working.
+    """
+
+    def __init__(self, target=warm_spare_main):
+        self._target = target
+        self._proc = None
+        self._conn = None
+        self._closed = False
+        import atexit
+        # Runs before multiprocessing's own exit hook (atexit is LIFO), which
+        # would otherwise wait on the idle spare forever.
+        atexit.register(self.shutdown)
+
+    @property
+    def ready(self):
+        return self._proc is not None and self._proc.is_alive()
+
+    def start(self):
+        """Start a spare unless one is already waiting."""
+        if self._closed or self.ready:
+            return
+        self._discard()
+        try:
+            import multiprocessing
+            reader, writer = multiprocessing.Pipe(duplex=False)
+            proc = multiprocessing.Process(target=self._target,
+                                           args=(reader,),
+                                           name="PICA-warm-spare")
+            proc.start()
+            reader.close()      # the child holds its own copy
+        except Exception:
+            return
+        self._proc, self._conn = proc, writer
+
+    def take(self, script_path, argv=None):
+        """Hand a script to the spare and return its Process, or None.
+
+        The spare may still be importing; it runs the script as soon as it
+        is done, which is still sooner than a cold process would.
+        """
+        proc, conn = self._proc, self._conn
+        self._proc = self._conn = None
+        if proc is None:
+            return None
+        try:
+            if not proc.is_alive():
+                raise OSError("spare exited")
+            conn.send((script_path, list(argv or [])))
+            conn.close()
+            return proc
+        except Exception:
+            self._kill(proc, conn)
+            return None
+
+    def _discard(self):
+        proc, conn = self._proc, self._conn
+        self._proc = self._conn = None
+        if proc is not None:
+            self._kill(proc, conn)
+
+    @staticmethod
+    def _kill(proc, conn):
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+        try:
+            if proc.is_alive():
+                proc.terminate()    # idle: never handed a script
+            proc.join(1.0)
+        except Exception:
+            pass
+
+    def shutdown(self):
+        """Stop the idle spare (launcher closing). Launched modules, which
+        the spare has already become, are not touched."""
+        self._closed = True
+        self._discard()

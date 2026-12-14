@@ -96,13 +96,69 @@ if _REPO_ROOT not in sys.path:
 # resolved script locations stay identical between v1 and v2.
 from pica.main import (
     resource_path,
-    launch_gpib_scanner,
-    launch_plotter_utility,
+    GPIB_SCANNER_PATH,
+    PLOTTER_PATH,
+    UTILS_AVAILABLE,
     PICALauncherApp,
 )
 # The spawn target comes from a Tk-free module so a launched program does not
 # import tkinter, PIL and pica.main just to unpickle it (pica/spawn_target.py).
-from pica.spawn_target import run_script_process, use_pica_icon
+from pica.spawn_target import (run_script_process, use_pica_icon,
+                                WarmSpare, warm_spare_enabled)
+
+# The pre-imported spare process modules are handed to (see WarmSpare in
+# pica/spawn_target.py). main() makes it; a launcher built any other way (the
+# tests) has none and starts every module in a plain process, as before.
+_warm_spare = None
+_warm_spare_root = None
+# First spare once the launcher has drawn itself; the next one a few seconds
+# after each launch, so it does not compete with the module's own start-up.
+WARM_SPARE_FIRST_MS = 1200
+WARM_SPARE_REFILL_MS = 4000
+
+
+def _spawn_module(script_path, argv=None):
+    """Start a module script in its own process and return the Process.
+
+    Uses the warm spare when one is waiting, else a fresh process, which is
+    exactly how every launch worked before the spare existed.
+    """
+    spare = _warm_spare
+    proc = spare.take(script_path, argv) if spare is not None else None
+    if proc is None:
+        proc = Process(target=run_script_process,
+                       args=(script_path, list(argv or [])))
+        proc.start()
+    if spare is not None and _warm_spare_root is not None:
+        try:
+            _warm_spare_root.after(WARM_SPARE_REFILL_MS, spare.start)
+        except tk.TclError:
+            pass            # launcher already closing: no new spare
+    return proc
+
+
+def launch_gpib_scanner():
+    """The VISA/GPIB scanner utility in its own process (via the spare)."""
+    if not UTILS_AVAILABLE or not os.path.exists(GPIB_SCANNER_PATH):
+        messagebox.showerror("File Not Found",
+                             f"Scanner not found at:\n{GPIB_SCANNER_PATH}")
+        return
+    try:
+        _spawn_module(GPIB_SCANNER_PATH)
+    except Exception as e:
+        messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
+
+
+def launch_plotter_utility():
+    """The Plotter utility in its own process (via the spare)."""
+    if not UTILS_AVAILABLE or not os.path.exists(PLOTTER_PATH):
+        messagebox.showerror("File Not Found",
+                             f"Plotter not found at:\n{PLOTTER_PATH}")
+        return
+    try:
+        _spawn_module(PLOTTER_PATH)
+    except Exception as e:
+        messagebox.showerror("Launch Error", f"Failed to launch Plotter Utility: {e}")
 # What each program measures, which instruments it opens and what it asks
 # for -- the text behind the hover card in Advanced Options and the corpus
 # the Ctrl+F search ranks. Tk-free, so it is tested on its own.
@@ -8120,8 +8176,7 @@ class PICALauncherV2:
             messagebox.showerror("File Not Found", f"Script not found:\n\n{abs_path}")
             return
         try:
-            proc = Process(target=run_script_process, args=(abs_path, argv or []))
-            proc.start()
+            proc = _spawn_module(abs_path, argv)
             self.launched_processes.append(proc)
             self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
             self._remember_launch(script_key)
@@ -9228,7 +9283,16 @@ def main(advanced=False):
     app = PICALauncherV2(root)
     if advanced:
         app.start_in_advanced()
-    root.mainloop()
+    global _warm_spare, _warm_spare_root
+    if warm_spare_enabled():
+        _warm_spare, _warm_spare_root = WarmSpare(), root
+        root.after(WARM_SPARE_FIRST_MS, _warm_spare.start)
+    try:
+        root.mainloop()
+    finally:
+        if _warm_spare is not None:
+            _warm_spare.shutdown()
+        _warm_spare_root = None
 
 
 
