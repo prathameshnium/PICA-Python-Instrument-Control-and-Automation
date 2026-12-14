@@ -179,7 +179,7 @@ To upgrade an existing installation, run `pip install --upgrade pica-suite`.
 
 **What has been checked:**
 
-| Check | Ubuntu 24.04, CI on every push (full suite on Python 3.10, GUI smoke test on 3.13) | Ubuntu 26.04, Python 3.14 (manual) |
+| Check | Ubuntu 24.04, CI on every code push (full suite on Python 3.10, GUI smoke test on 3.13) | Ubuntu 26.04, Python 3.14 (manual) |
 |---|---|---|
 | `pip install` | Yes | Yes |
 | Test suite (mocked instruments) | Yes | Yes |
@@ -947,6 +947,8 @@ Capacitance-Voltage (C-V) characterization of a device or a sample using a Keysi
 
 **Dielectric Time Scan (continuous)** (`Time_Scan_Dielectric_E4980A_GUI.py`, launcher key "LCR Time Scan (Continuous)"). E4980A only, no thermometer: Start sweeps the frequency list over and over until Stop, and every point is time-stamped (date-time, epoch seconds, elapsed seconds) right after it is read. Temperature comes from the PPMS log and is matched afterwards by time stamp. The default list is 100 Hz to 2 kHz in 100 Hz steps (20 points); a custom or List Maker list is used exactly as typed. Files: one per frequency (`<sample>-<f>Hz.txt`), `<sample>_Master.txt` (every point in measurement order) and `<sample>_RunInfo.txt`, all written to disk after every point. VISA errors never end the run; the meter is reconnected and the same point repeated.
 
+**E4980A frequency scan** (`Frequency_Scan_E4980A_GUI.py`): Advanced Options also accepts up to 10 custom bands (From-To, Step); shared points are measured once.
+
 **PPMS Dielectric Master** (`PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py`) combines passive temperature scans and temperature-stepped frequency scans across both warming and cooling branches.
 
 ### 6.8 Broadband Dielectric Spectroscopy
@@ -975,6 +977,7 @@ PICA also includes standalone utilities for monitoring and controlling temperatu
   * **Temperature Monitor:** A simple interface for logging temperature from multiple types of sensors.
   * **Temperature Control:** A dedicated module for setting temperature ramps, controlling heater outputs, and managing control loops.
   * **Range Control (L350 / L340):** Zone-based PID control with CCR PID support and a dual-heater option on the Lakeshore 350.
+  * **CCR (L350 + L340):** Temp Control, Temp Monitor and Delta Mode R-T heating / cooling editions; both LS350 heaters with a 6 K handover, LS340 A and B logged. Zone values are untested starting points.
   * **Step-wise Control (Basic):** A step-sequence controller that ramps to each setpoint, waits for stabilization, and hands off to an external measurement.
   * **Step-wise Control (Advanced)** *(new in v1.0.6)*: A self-contained advanced version of the step-sequence controller. It adds an **adaptive ramp rate** (computed per step and hard-capped by an editable low-temperature rate table, taming overshoot on LN2-dewar probes below 100 K), an optional **approach-from-one-side** mode for hysteresis-sensitive measurements, configurable **stability criteria** (tolerance band, rolling window, drift limit, timeout), and per-setpoint summary logging alongside safety features such as a hard kill-switch temperature and a soft Max-Temp limit with graceful abort.
   * **Lakeshore 340 versions** *(v1.0.6, experimental)*: sensing, direct control, range control and step control (standard and advanced) in `pica/lakeshore/`, as separate `*_L340_*` programs.

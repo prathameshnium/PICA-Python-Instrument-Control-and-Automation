@@ -5,6 +5,9 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
+- **CCR modules (Lakeshore 350 + 340)**: Delta Mode R-T (CCR heating, T control), Delta Mode R-T (T_Sensing, CCR cooling), Lakeshore CCR Temp Control (both LS350 heaters, Output 2 below 6 K, matched-power handover to Output 1) and Lakeshore CCR Temp Monitor (passive cooldown, live K/min). LS340 sensors A and B logged. Zone values are untested starting points.
+- **E4980A frequency scan**: "Custom bands" in Advanced Options (up to 10 From-To, Step bands; shared points measured once).
+- **Launcher v2 Advanced Options**: one row per measurement with a ▶ button per controller; typo-tolerant Filter box; Measure / Rig / Controller / Temperature chips; All at once / By category / Grid views; Recently used rail.
 - **Dielectric Time Scan (continuous)**: E4980A-only module that sweeps the frequency list until Stop, time-stamping every point; temperature is matched later from the PPMS log.
 - **Keithley 2400 I-V GUI**: Front/Rear terminal selection, 2-wire/4-wire sensing, and `-Max to Max` sweep mode.
 - **Lakeshore 350 / 340 Range Control**: PID control updates, dual-heater option on the Lakeshore 350, and CCR PID support.
@@ -13,12 +16,17 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Launcher v2 – System Under Use** (#53, Section G): a borderless centered system-first hero (`CCR — Closed-Cycle Refrigerator`, `Multifunctional Probe (MFP / PPMS)`, `LN2 Probe`, `All Systems`) with a quiet inline Temperature Controller picker in the subtitle (CCR defaults to Lake Shore 350 & 340; MFP / PPMS defaults to Cryo-con 34 with all three controllers available; LN2 Probe defaults to Lake Shore 340 with all three controllers available; All Systems starts with an empty controller filter). Narrows the Quick Select dropdowns and needed-instrument chips, preserves still-valid selections on switch, and persists the choice per PC in `pica/launcher_system.json` (git-ignored). Quick Select now also lists the Lakeshore 340, Cryo-con 34, and PPMS L340 temperature variants; Advanced Options stays unfiltered.
 
 ### Changed
+- **Faster module launch**: a pre-imported spare process; launched modules no longer import Tk or the launcher.
+- **CI**: docs-only changes skip lint, tests and CodeQL; uv caching and job timeouts.
+- **GitHub release zip** excludes screenshots and logos, like the PyPI package.
 - **Docs**: User Manual 3.4 is now a full develop-from-source walkthrough (virtual environment per shell, Linux packages, editable install, tests, flake8, building the docs); the README says NI-VISA is not needed for the tests.
 - **Quick Calc**: the decimal result is now the large answer, with the exact fraction (where there is one) shown smaller beside it; `_` works as a short name for `ans`; Shift+Up copies the line above. a very small result (for example 1e-15) is no longer shown as the fraction 0/1.
 - **Classic launcher script** moved to `tools/legacy_stuff/run_pica_legacy.py`.
 - **Docs**: README, User Manual and docs home page note that PICA has been submitted to conda-forge ([staged-recipes #35555](https://github.com/conda-forge/staged-recipes/pull/35555)); pip stays the install route until it is accepted.
 
 ### Fixed
+- **Frequency scan modules (E4980A, Alpha-AN)**: UI layout and colours.
+- **Launcher v2 dropdowns**: a Quick Select (or any launcher) dropdown that opened under a resting mouse pointer moved the highlight to the row under the pointer, so the arrow keys started from the wrong item. Rows now highlight only when the mouse actually moves.
 - **Source distribution**: Python bytecode caches (`*.pyc`, `__pycache__`) are excluded; 1.0.8's sdist shipped one by accident.
 - **Docs**: broken and outdated links fixed (project web page moved to GitHub Pages; PEP 8, Zenodo and Codecov links updated).
 
