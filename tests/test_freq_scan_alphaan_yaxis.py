@@ -594,13 +594,16 @@ def test_create_graph_frame_builds_the_plot_bar(bits):
         gui.create_graph_frame(parent)
 
     plot_bar = fake_ttk.Frame.return_value
-    fake_ttk.Frame.assert_called_once_with(parent)
+    fake_ttk.Frame.assert_called_once_with(parent, style="PlotBar.TFrame")
     check_args, check_kw = fake_ttk.Checkbutton.call_args
     assert check_args == (plot_bar,)
     assert check_kw["text"] == "Log Y scale (decade autoscale)"
     assert check_kw["variable"] is gui.log_y_var
+    assert check_kw["style"] == "PlotBar.TCheckbutton"
     label_texts = [c.kwargs["text"] for c in fake_ttk.Label.call_args_list]
     assert label_texts == ["Top Y:", "Bottom Y:"]
+    assert all(c.kwargs["style"] == "PlotBar.TLabel"
+               for c in fake_ttk.Label.call_args_list)
 
     labels = [mod.PLOT_COLUMN_LABELS[n] for n in mod.PLOT_COLUMNS]
     assert gui.top_y_combobox is combos[0]

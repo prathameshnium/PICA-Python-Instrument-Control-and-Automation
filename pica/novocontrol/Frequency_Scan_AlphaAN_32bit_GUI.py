@@ -1856,6 +1856,48 @@ class AlphaAN_FreqScan_GUI:
             foreground=self.CLR_FG_LIGHT,
             font=self.FONT_BASE,
         )
+        style.map(
+            "TCheckbutton",
+            background=[
+                ("active", self.CLR_BG_DARK),
+                ("hover", self.CLR_BG_DARK),
+            ],
+        )
+        # Plot-panel toolbar styles: match CLR_GRAPH_BG so controls blend
+        # seamlessly across the full width of the right panel.
+        style.configure("PlotBar.TFrame", background=self.CLR_GRAPH_BG)
+        style.configure(
+            "PlotBar.TLabel",
+            background=self.CLR_GRAPH_BG,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE,
+        )
+        style.configure(
+            "PlotBar.TCheckbutton",
+            background=self.CLR_GRAPH_BG,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE,
+        )
+        style.map(
+            "PlotBar.TCheckbutton",
+            background=[
+                ("active", self.CLR_GRAPH_BG),
+                ("hover", self.CLR_GRAPH_BG),
+            ],
+        )
+        style.configure(
+            "PlotY.TCombobox",
+            fieldbackground="#FFFFFF",
+            background=self.CLR_HEADER,
+            foreground=self.CLR_TEXT_DARK,
+            postoffset=(0, 0, 130, 0),
+        )
+        style.map(
+            "PlotY.TCombobox",
+            fieldbackground=[("readonly", "#FFFFFF")],
+            selectbackground=[("readonly", "#FFFFFF")],
+            selectforeground=[("readonly", self.CLR_TEXT_DARK)],
+        )
         style.configure(
             "TLabelframe",
             background=self.CLR_BG_DARK,
@@ -2423,38 +2465,40 @@ class AlphaAN_FreqScan_GUI:
             ax.set_yticks([])
 
         # Plot bar: row 0 = log-Y toggle, row 1 = Top / Bottom Y pickers.
-        # Two rows so both pickers fit inside the ~630 px plot pane at the
-        # 1300 px minimum window width; postoffset widens only the dropdown.
-        # The pickers stay live during a sweep (not in _set_inputs_enabled):
-        # switching only changes what is drawn, never what is saved.
-        plot_bar = ttk.Frame(parent)
-        plot_bar.pack(anchor="w", padx=5, pady=(5, 0))
+        # Styled with PlotBar.* (matching CLR_GRAPH_BG) and packed fill="x"
+        # so there is no abrupt colour edge on the right. Two rows fit
+        # inside the ~630 px plot pane at 1300 px min width; postoffset
+        # widens only the dropdown. Stay live during a sweep (not in
+        # _set_inputs_enabled): switching never alters what is saved.
+        plot_bar = ttk.Frame(parent, style="PlotBar.TFrame")
+        plot_bar.pack(fill="x", padx=12, pady=(8, 4))
         ttk.Checkbutton(
             plot_bar,
             text="Log Y scale (decade autoscale)",
             variable=self.log_y_var,
             command=self._on_log_y_toggle,
+            style="PlotBar.TCheckbutton",
         ).grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Style().configure("PlotY.TCombobox", postoffset=(0, 0, 130, 0))
         labels = [PLOT_COLUMN_LABELS[name] for name in PLOT_COLUMNS]
-        ttk.Label(plot_bar, text="Top Y:").grid(
-            row=1, column=0, sticky="w", pady=(3, 0))
+        ttk.Label(plot_bar, text="Top Y:", style="PlotBar.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(4, 0))
         self.top_y_combobox = ttk.Combobox(
             plot_bar, textvariable=self.top_y_var, values=labels,
             state="readonly", width=24, height=15, style="PlotY.TCombobox",
         )
         self.top_y_combobox.grid(
-            row=1, column=1, sticky="w", padx=(6, 0), pady=(3, 0))
+            row=1, column=1, sticky="w", padx=(6, 0), pady=(4, 0))
         self.top_y_combobox.bind("<<ComboboxSelected>>",
                                  self._on_y_column_change)
-        ttk.Label(plot_bar, text="Bottom Y:").grid(
-            row=1, column=2, sticky="w", padx=(16, 0), pady=(3, 0))
+        ttk.Label(plot_bar, text="Bottom Y:", style="PlotBar.TLabel").grid(
+            row=1, column=2, sticky="w", padx=(16, 0), pady=(4, 0))
         self.bottom_y_combobox = ttk.Combobox(
             plot_bar, textvariable=self.bottom_y_var, values=labels,
             state="readonly", width=24, height=15, style="PlotY.TCombobox",
         )
         self.bottom_y_combobox.grid(
-            row=1, column=3, sticky="w", padx=(6, 0), pady=(3, 0))
+            row=1, column=3, sticky="w", padx=(6, 0), pady=(4, 0))
         self.bottom_y_combobox.bind("<<ComboboxSelected>>",
                                     self._on_y_column_change)
 

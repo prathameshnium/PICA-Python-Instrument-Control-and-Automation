@@ -32,7 +32,7 @@ EXPECTED_HEADER = (
 )
 
 LEGACY = np.concatenate([
-    np.arange(40, 1000, 10),
+    np.arange(20, 1000, 10),
     np.arange(1000, 10000, 100),
     np.arange(10000, 100000, 1000),
     np.arange(100000, 1000000, 10000),
@@ -73,14 +73,14 @@ class _Button:
 # a. default array is the legacy one
 # ---------------------------------------------------------------------------
 
-def test_default_sweep_is_the_legacy_377_points():
+def test_default_sweep_is_the_standard_379_points():
     d = m.default_sweep_frequencies()
-    assert d.ndim == 1 and len(d) == 377
-    assert d[0] == 40 and d[-1] == 2_000_000
+    assert d.ndim == 1 and len(d) == 379
+    assert d[0] == 20 and d[-1] == 2_000_000
     assert np.array_equal(d, LEGACY)
     assert d.dtype == LEGACY.dtype  # integer Hz: :FREQ text unchanged
     assert np.all(np.diff(d) > 0)
-    for lo, hi, step in ((40, 990, 10), (1000, 9900, 100),
+    for lo, hi, step in ((20, 990, 10), (1000, 9900, 100),
                          (10000, 99000, 1000), (100000, 990000, 10000),
                          (1000000, 2000000, 100000)):
         seg = d[(d >= lo) & (d <= hi)]
@@ -88,7 +88,7 @@ def test_default_sweep_is_the_legacy_377_points():
         assert np.all(np.diff(seg) == step), (lo, hi)
     # a fresh array each call: mutating one never leaks into the next
     d[0] = 1
-    assert m.default_sweep_frequencies()[0] == 40
+    assert m.default_sweep_frequencies()[0] == 20
 
 
 def test_hardware_constants():
@@ -113,15 +113,15 @@ def test_gui_init_uses_default_sweep(monkeypatch):
     assert gui.freq_config == m.DEFAULT_FREQ_CONFIG
     assert gui.freq_config is not m.DEFAULT_FREQ_CONFIG  # own copy
     assert gui._freq_summary_text() == \
-        "Sweep: Default (377 pts, 40 Hz - 2 MHz)"
+        "Sweep: Default (379 pts, 20 Hz - 2 MHz)"
 
 
 def test_default_freq_scpi_text_unchanged():
     # The worker iterates a tuple snapshot; each element must format
-    # exactly like the legacy array element did (":FREQ 40", not 40.0).
+    # as integer Hz (":FREQ 20", not 20.0).
     snap = tuple(m.default_sweep_frequencies())
     assert [f":FREQ {f}" for f in snap] == [f":FREQ {f}" for f in LEGACY]
-    assert f":FREQ {snap[0]}" == ":FREQ 40"
+    assert f":FREQ {snap[0]}" == ":FREQ 20"
     assert f":FREQ {snap[-1]}" == ":FREQ 2000000"
 
 
@@ -134,7 +134,7 @@ def test_default_mode_ignores_other_args():
     assert np.array_equal(a, LEGACY)
     assert np.array_equal(m.build_frequency_array(), LEGACY)
     # even out-of-range custom values are irrelevant in default mode
-    assert len(m.build_frequency_array("default", 1, 1e9, 0, 0)) == 377
+    assert len(m.build_frequency_array("default", 1, 1e9, 0, 0)) == 379
 
 
 def _check_common(a, start, stop):
@@ -250,7 +250,7 @@ def test_points_per_decade_at_cap_is_allowed():
 def test_summary_examples():
     cases = [
         ({"mode": "default"}, m.default_sweep_frequencies(),
-         "Default (377 pts, 40 Hz - 2 MHz)"),
+         "Default (379 pts, 20 Hz - 2 MHz)"),
         ({"mode": "points_per_decade", "points_per_decade": 20},
          m.build_frequency_array("points_per_decade", 20, 2e6, 20),
          "Custom log 20 pts/dec (101 pts, 20 Hz - 2 MHz)"),
@@ -285,7 +285,7 @@ def test_summary_is_ascii_for_every_mode(mode):
 def test_mode_labels_and_hz_formatting():
     for text in m.FREQ_MODES.values():
         assert text.isascii()
-    assert m.FREQ_MODES["default"] == "Default (377 pts, 40 Hz - 2 MHz)"
+    assert m.FREQ_MODES["default"] == "Default (379 pts, 20 Hz - 2 MHz)"
     assert m.format_hz(20) == "20 Hz"
     assert m.format_hz(999.5) == "999.5 Hz"
     assert m.format_hz(1000) == "1 kHz"
@@ -400,7 +400,7 @@ def test_apply_freq_config_updates_everything(tmp_path):
     gui.apply_freq_config({"mode": "default"})
     assert np.array_equal(gui.sweep_frequencies, LEGACY)
     assert gui.lbl_freq_summary.text == \
-        "Sweep: Default (377 pts, 40 Hz - 2 MHz)"
+        "Sweep: Default (379 pts, 20 Hz - 2 MHz)"
 
 
 def test_apply_freq_config_invalid_or_running_changes_nothing(tmp_path):
@@ -483,7 +483,7 @@ def test_default_sweep_header_line(tmp_path, monkeypatch):
     _run_sweep(gui, monkeypatch)
     with open(gui.data_filepath, encoding="utf-8") as fh:
         lines = fh.read().splitlines()
-    assert lines[2] == "# Sweep: Default (377 pts, 40 Hz - 2 MHz)"
+    assert lines[2] == "# Sweep: Default (379 pts, 20 Hz - 2 MHz)"
     assert lines[3] == EXPECTED_HEADER
     assert gui._active_sweep_frequencies == tuple(LEGACY)
 
@@ -557,7 +557,7 @@ def test_real_tk_window_and_dialog(monkeypatch):
         assert str(gui.advanced_button.cget("text")) == "Advanced Options..."
         assert str(gui.advanced_button.cget("state")) == "normal"
         assert gui.lbl_freq_summary.cget("text") == \
-            "Sweep: Default (377 pts, 40 Hz - 2 MHz)"
+            "Sweep: Default (379 pts, 20 Hz - 2 MHz)"
         # The new row must not widen the left panel (no clipping at the
         # 1300 px minimum width): same requested width without it.
         panel = gui.left_scrollable_frame
@@ -580,7 +580,7 @@ def test_real_tk_window_and_dialog(monkeypatch):
         assert tops == [win]
         e = gui._adv_entries
         assert all(str(x.cget("state")) == "disabled" for x in e.values())
-        assert gui._adv_preview.cget("text").startswith("Points: 377")
+        assert gui._adv_preview.cget("text").startswith("Points: 379")
 
         v = gui._adv_vars
         v["mode"].set("points_per_decade")
@@ -624,7 +624,7 @@ def test_real_tk_window_and_dialog(monkeypatch):
         gui._reset_advanced_options()
         root.update()
         assert gui._adv_vars["mode"].get() == "default"
-        assert gui._adv_preview.cget("text").startswith("Points: 377")
+        assert gui._adv_preview.cget("text").startswith("Points: 379")
         assert gui._apply_advanced_options()
         assert np.array_equal(gui.sweep_frequencies, LEGACY)
         root.update()

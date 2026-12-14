@@ -363,7 +363,7 @@ def _finite_values(values):
 
 # ===============================================================================
 # FREQUENCY SWEEP DENSITY (Advanced Options). Pure helpers, no Tk.
-# The default 377-point array is the legacy one and is used unless the
+# The default 379-point array spans 20 Hz to 2 MHz and is used unless the
 # user explicitly picks another density in Advanced Options.
 # ===============================================================================
 
@@ -372,7 +372,7 @@ FREQ_HW_MAX = 2_000_000.0    # Hz, Keysight E4980A highest test frequency
 MAX_SWEEP_POINTS = 10000     # a typo must never queue millions of points
 
 FREQ_MODES = {
-    "default": "Default (377 pts, 40 Hz - 2 MHz)",
+    "default": "Default (379 pts, 20 Hz - 2 MHz)",
     "points_per_decade": "Log-spaced: Points per decade",
     "total_log": "Log-spaced: Total points in range",
     "total_linear": "Linear-spaced: Total points in range",
@@ -388,11 +388,11 @@ DEFAULT_FREQ_CONFIG = {
 
 
 def default_sweep_frequencies():
-    """The legacy 377-point sweep, 40 Hz to 2 MHz (integer Hz, so the
-    :FREQ command text and the saved rows are exactly as before)."""
+    """The standard 379-point sweep, 20 Hz to 2 MHz (integer Hz, so the
+    :FREQ command text and the saved rows stay exact integers)."""
     return np.concatenate(
         [
-            np.arange(40, 1000, 10),             # 40-990 Hz, 10 Hz steps
+            np.arange(20, 1000, 10),             # 20-990 Hz, 10 Hz steps
             np.arange(1000, 10000, 100),         # 1-9.9 kHz, 100 Hz steps
             np.arange(10000, 100000, 1000),      # 10-99 kHz, 1 kHz steps
             np.arange(100000, 1000000, 10000),   # 100-990 kHz, 10 kHz steps
@@ -668,8 +668,8 @@ class LCR_Freq_GUI:
         self.bottom_y_var = tk.StringVar(value=DEFAULT_BOTTOM_Y)
         self._plotted_columns = {}  # axis key -> column last drawn there
 
-        # Frequency array — UNCHANGED by default (40 Hz to 2 MHz, 377
-        # points). Only Advanced Options... can replace it.
+        # Frequency array — 20 Hz to 2 MHz, 379 points by default.
+        # Only Advanced Options... can replace it.
         self.freq_config = dict(DEFAULT_FREQ_CONFIG)
         self.sweep_frequencies = default_sweep_frequencies()
         self._advanced_win = None  # the Advanced Options dialog, if open
@@ -681,6 +681,10 @@ class LCR_Freq_GUI:
     def setup_styles(self):
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        # Plain tk Labels default to the system grey; match the panel.
+        # (A Label that passes its own bg keeps it.)
+        self.root.option_add("*Label.background", self.CLR_BG_DARK)
+        self.root.option_add("*Label.foreground", self.CLR_FG_LIGHT)
         style.configure("TFrame", background=self.CLR_BG_DARK)
         style.configure("TPanedWindow", background=self.CLR_BG_DARK)
         style.configure(
@@ -694,6 +698,61 @@ class LCR_Freq_GUI:
             background=self.CLR_BG_DARK,
             foreground=self.CLR_FG_LIGHT,
             font=self.FONT_BASE,
+        )
+        style.map(
+            "TCheckbutton",
+            background=[
+                ("active", self.CLR_BG_DARK),
+                ("hover", self.CLR_BG_DARK),
+            ],
+        )
+        style.configure(
+            "TRadiobutton",
+            background=self.CLR_BG_DARK,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE,
+        )
+        style.map(
+            "TRadiobutton",
+            background=[
+                ("active", self.CLR_BG_DARK),
+                ("hover", self.CLR_BG_DARK),
+            ],
+        )
+        # Plot-panel toolbar styles: match CLR_GRAPH_BG so controls blend
+        # seamlessly across the full width of the right panel.
+        style.configure("PlotBar.TFrame", background=self.CLR_GRAPH_BG)
+        style.configure(
+            "PlotBar.TLabel",
+            background=self.CLR_GRAPH_BG,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE,
+        )
+        style.configure(
+            "PlotBar.TRadiobutton",
+            background=self.CLR_GRAPH_BG,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE,
+        )
+        style.map(
+            "PlotBar.TRadiobutton",
+            background=[
+                ("active", self.CLR_GRAPH_BG),
+                ("hover", self.CLR_GRAPH_BG),
+            ],
+        )
+        style.configure(
+            "PlotY.TCombobox",
+            fieldbackground="#FFFFFF",
+            background=self.CLR_HEADER,
+            foreground=self.CLR_TEXT_DARK,
+            postoffset=(0, 0, 130, 0),
+        )
+        style.map(
+            "PlotY.TCombobox",
+            fieldbackground=[("readonly", "#FFFFFF")],
+            selectbackground=[("readonly", "#FFFFFF")],
+            selectforeground=[("readonly", self.CLR_TEXT_DARK)],
         )
         style.configure(
             "TLabelframe",
@@ -1154,18 +1213,21 @@ class LCR_Freq_GUI:
         )
 
         # Plot control bar: row 1 = Y scale mode, row 2 = which column
-        # each subplot shows. Two rows because the plot pane is only
-        # ~630 px wide at the 1300 px minimum window width.
-        scale_bar = ttk.Frame(parent)
-        scale_bar.pack(anchor="w", padx=5, pady=(5, 0))
-        mode_row = ttk.Frame(scale_bar)
+        # each subplot shows. Styled with PlotBar.* (matching CLR_GRAPH_BG)
+        # and packed fill="x" so there is no abrupt colour edge on the right.
+        scale_bar = ttk.Frame(parent, style="PlotBar.TFrame")
+        scale_bar.pack(fill="x", padx=12, pady=(8, 4))
+        mode_row = ttk.Frame(scale_bar, style="PlotBar.TFrame")
         mode_row.pack(anchor="w")
-        ttk.Label(mode_row, text="Y scale:").pack(side="left")
+        ttk.Label(
+            mode_row, text="Y scale:", style="PlotBar.TLabel"
+        ).pack(side="left")
         for text, val in (("Auto", "auto"), ("Log", "log"),
                           ("Linear", "linear")):
             ttk.Radiobutton(mode_row, text=text, value=val,
                             variable=self.y_scale_var,
-                            command=self._on_y_scale_change).pack(
+                            command=self._on_y_scale_change,
+                            style="PlotBar.TRadiobutton").pack(
                 side="left", padx=(8, 0))
 
         # Column selectors. They show the plain-language axis label;
@@ -1174,13 +1236,15 @@ class LCR_Freq_GUI:
         # only the drop-down list so the longest labels are not cut.
         ttk.Style().configure("PlotY.TCombobox", postoffset=(0, 0, 130, 0))
         labels = [label for _, _, label in PLOT_COLUMNS]
-        column_row = ttk.Frame(scale_bar)
-        column_row.pack(anchor="w", pady=(3, 0))
+        column_row = ttk.Frame(scale_bar, style="PlotBar.TFrame")
+        column_row.pack(anchor="w", pady=(4, 0))
         self._y_combos = {}
         for text, var, axis_key, pad in (
                 ("Top Y:", self.top_y_var, "cp", (0, 0)),
                 ("Bottom Y:", self.bottom_y_var, "g", (16, 0))):
-            ttk.Label(column_row, text=text).pack(side="left", padx=pad)
+            ttk.Label(
+                column_row, text=text, style="PlotBar.TLabel"
+            ).pack(side="left", padx=pad)
             combo = ttk.Combobox(column_row, values=labels,
                                  state="readonly", width=24,
                                  height=len(labels), style="PlotY.TCombobox")
@@ -1217,6 +1281,10 @@ class LCR_Freq_GUI:
         combos = getattr(self, "_y_combos", {})
         widget = getattr(event, "widget", None)
         if widget in combos:
+            try:
+                widget.selection_clear()  # drop the text highlight
+            except (AttributeError, tk.TclError):
+                pass
             var, axis_key = combos[widget]
             name = PLOT_COLUMN_BY_LABEL.get(widget.get())
             if name is not None:
@@ -1888,7 +1956,7 @@ class LCR_Freq_GUI:
                                  fg=self.CLR_TEXT_DARK)
 
     def _reset_advanced_options(self):
-        """Back to the default 377-point sweep (still needs Apply)."""
+        """Back to the default 379-point sweep (still needs Apply)."""
         v = getattr(self, "_adv_vars", None)
         if not v:
             return
