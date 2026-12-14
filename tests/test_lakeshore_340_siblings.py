@@ -189,6 +189,19 @@ def _in_git_work_tree():
 #     and messagebox, both already imported at the top of the file.
 # Once these edits are committed, HEAD contains them, the diff below is
 # empty again and this table is no longer consulted.
+_WORKER_LOG_FIX_QUEUE = {
+    "removed": [
+        "                    self.log(",
+        '                        f"RUNTIME ERROR in worker thread: {traceback.format_exc()}")',
+    ],
+    "added": [
+        "                    # Format the exception the worker sent. format_exc() here only",
+        '                    # ever printed "NoneType: None" (fixed 15 Dec 2026).',
+        '                    self.log("RUNTIME ERROR in worker thread:\\n" + "".join(',
+        "                        traceback.format_exception(",
+        "                            type(data), data, data.__traceback__)))",
+    ],
+}
 APPROVED_EDITS = {
     "lakeshore/T_Control_L350_Step_GUI.py": {
         "removed": [
@@ -214,6 +227,24 @@ APPROVED_EDITS = {
             "        # Show error in a simple dialog. A duplicate `import tkinter as tk` /",
             "        # `from tkinter import messagebox` was removed from here on 31 Oct 2026",
             "        # as redundant: both are already imported at the top of this file.",
+        ],
+    },
+    # 15 Dec 2026: the worker-error log called traceback.format_exc() outside
+    # any except block, so it only ever printed 'NoneType: None' and hid the
+    # real fault. It now formats the exception the worker put on the queue.
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py":
+        _WORKER_LOG_FIX_QUEUE,
+    "lakeshore/T_Sensing_L350_GUI.py": _WORKER_LOG_FIX_QUEUE,
+    "keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L350_GUI.py": {
+        "removed": [
+            '        self.log(f"RUNTIME ERROR in worker thread: {traceback.format_exc()}")',
+        ],
+        "added": [
+            "        # Format the exception the worker sent. format_exc() here only",
+            '        # ever printed "NoneType: None" (fixed 15 Dec 2026).',
+            '        self.log("RUNTIME ERROR in worker thread:\\n" + "".join(',
+            "            traceback.format_exception(",
+            "                type(exception), exception, exception.__traceback__)))",
         ],
     },
 }

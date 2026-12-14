@@ -822,7 +822,11 @@ class PyroelectricAppGUI:
         pass
 
     def _handle_worker_thread_error(self, exception):
-        self.log(f"RUNTIME ERROR in worker thread: {traceback.format_exc()}")
+        # Format the exception the worker sent. format_exc() here only
+        # ever printed "NoneType: None" (fixed 15 Dec 2026).
+        self.log("RUNTIME ERROR in worker thread:\n" + "".join(
+            traceback.format_exception(
+                type(exception), exception, exception.__traceback__)))
         self.stop_measurement("runtime error")
         messagebox.showerror(
             "Runtime Error", "An error occurred. Check console.")

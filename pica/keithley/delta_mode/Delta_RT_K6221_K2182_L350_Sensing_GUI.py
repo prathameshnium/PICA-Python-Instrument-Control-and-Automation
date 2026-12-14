@@ -864,8 +864,11 @@ class MeasurementAppGUI:
             while not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
                 if isinstance(data, Exception):
-                    self.log(
-                        f"RUNTIME ERROR in worker thread: {traceback.format_exc()}")
+                    # Format the exception the worker sent. format_exc() here only
+                    # ever printed "NoneType: None" (fixed 15 Dec 2026).
+                    self.log("RUNTIME ERROR in worker thread:\n" + "".join(
+                        traceback.format_exception(
+                            type(data), data, data.__traceback__)))
                     self.stop_measurement()
                     messagebox.showerror(
                         "Runtime Error",
