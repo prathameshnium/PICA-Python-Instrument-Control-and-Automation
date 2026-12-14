@@ -1411,8 +1411,24 @@ MODE_TAGS = {
     'sensing': "Reads T only",
     'control': "Controls T",
     'master': "Master",
+    'ccr': "CCR",
 }
-MODE_ORDER = ('sensing', 'control', 'master', None)
+MODE_ORDER = ('sensing', 'control', 'master', 'ccr', None)
+
+# The CCR programs drive the Lakeshore 350 and 340 TOGETHER (two heaters, two
+# sensor pairs), so they are neither a "Reads T only" nor a "Controls T"
+# edition of one controller. Each joins the row of the measurement it is a
+# CCR edition of, under its own CCR tag, with a button that says which way
+# it runs. Listed by script key, not guessed from the label: a new CCR
+# program is added here (a test fails until it is).
+CCR_EDITIONS = {
+    "Delta Mode R-T (CCR)": ("Delta Mode R vs. T", 'heating'),
+    "Delta Mode R-T (T_Sensing, CCR)": ("Delta Mode R vs. T", 'cooling'),
+    "Lakeshore CCR Temp Control": ("Temperature Ramp", 'heating'),
+    "Lakeshore CCR Temp Monitor": ("Temperature Monitor", 'cooling'),
+}
+CCR_BUTTON_TEXT = {'heating': "Heating ↑", 'cooling': "Cooling ↓"}
+_VARIANT_ORDER = (None, 'heating', 'cooling')
 
 # Controller id -> button text. Two controllers at once (the CCR pair) and
 # either-of-two (the curve loader) are editions of their own.
@@ -1491,12 +1507,17 @@ def edition_of(label, key, family, category=""):
     (family 'sensing') carry none.
     """
     controller = edition_controller(key)
+    if key in CCR_EDITIONS:
+        measurement, variant = CCR_EDITIONS[key]
+        return {'label': label, 'key': key, 'family': family,
+                'measurement': measurement, 'mode': 'ccr',
+                'controller': controller, 'variant': variant}
     has_role = bool(controller) or bool(re.search(r"\bT (Control|Sensing)\b", label))
-    mode = family if (has_role and family in MODE_TAGS
+    mode = family if (has_role and family in ('sensing', 'control', 'master')
                       and category != "Diagnostic Tools") else None
     return {'label': label, 'key': key, 'family': family,
             'measurement': measurement_name(label),
-            'mode': mode, 'controller': controller}
+            'mode': mode, 'controller': controller, 'variant': None}
 
 
 def measurement_rows(category):
@@ -1518,11 +1539,13 @@ def measurement_rows(category):
         row['editions'].append(ed)
     for row in rows:
         row['editions'].sort(key=lambda e: (MODE_ORDER.index(e['mode']),
-                                            CONTROLLER_ORDER.index(e['controller'])))
+                                            CONTROLLER_ORDER.index(e['controller']),
+                                            _VARIANT_ORDER.index(e['variant'])))
     for label, key in category.get('settings', []):
         rows.append({'name': label, 'editions': [
             {'label': label, 'key': key, 'family': None, 'measurement': label,
-             'mode': None, 'controller': None, 'setting': True}]})
+             'mode': None, 'controller': None, 'variant': None,
+             'setting': True}]})
     return rows
 
 
@@ -1537,19 +1560,63 @@ def edition_groups(editions):
 
 
 def edition_button_text(edition):
-    """'LS350', 'CC34' ... or 'Open' for a program with no controller."""
+    """'LS350', 'CC34' ... 'Heating ↑' for a CCR edition, or 'Open' for a
+    program with no controller."""
+    if edition.get('variant'):
+        return CCR_BUTTON_TEXT[edition['variant']]
     return CONTROLLER_TEXT.get(edition['controller'], "Open")
 
 
+def edition_column(edition):
+    """The grid column an edition sits in: (mode, controller, variant)."""
+    return (edition['mode'], edition['controller'], edition.get('variant'))
+
+
 def grid_columns(rows):
-    """The (mode, controller) columns a category's grid needs, in order.
+    """The (mode, controller, variant) columns a category's grid needs, in
+    order.
 
     Only combinations some edition has: a category with no Cryo-con edition
     gets no Cryo-con column.
     """
-    present = {(e['mode'], e['controller']) for r in rows for e in r['editions']}
-    order = [(None, None)] + [(m, c) for m in MODE_ORDER for c in CONTROLLER_ORDER]
+    present = {edition_column(e) for r in rows for e in r['editions']}
+    order = [(None, None, None)] + [(m, c, v) for m in MODE_ORDER
+                                    for c in CONTROLLER_ORDER
+                                    for v in _VARIANT_ORDER]
     return [col for col in dict.fromkeys(order) if col in present]
+
+
+# "I want to measure": the browser's plain-language chips. A category name
+# (its start, so the range in brackets does not matter) -> one kind.
+MEASURE_KINDS = (
+    ('resistance', "Resistance"),
+    ('dielectric', "Dielectric"),
+    ('pyro', "Pyroelectric"),
+    ('temperature', "Temperature only"),
+    ('logging', "Logging & sources"),
+    ('diagnostics', "Diagnostics"),
+)
+_KIND_OF_CATEGORY = (
+    ("Low Resistance", 'resistance'), ("Mid Resistance", 'resistance'),
+    ("High Resistance", 'resistance'), ("Lock-in Amplifier", 'resistance'),
+    ("AC Transport", 'resistance'),
+    ("Impedance Spectroscopy", 'dielectric'),
+    ("Broadband Dielectric", 'dielectric'),
+    ("Pyroelectric", 'pyro'),
+    ("Temperature Utilities", 'temperature'),
+    ("Bench Multimeter", 'logging'), ("Vacuum Gauge", 'logging'),
+    ("Signal Generation", 'logging'),
+    ("Diagnostic Tools", 'diagnostics'),
+)
+
+
+def measure_kind(category):
+    """The MEASURE_KINDS id of a CATALOG category, or None if unlisted."""
+    name = category.get('category', "")
+    for prefix, kind in _KIND_OF_CATEGORY:
+        if name.startswith(prefix):
+            return kind
+    return None
 
 
 def edition_text(category, edition):
@@ -1564,20 +1631,29 @@ def edition_text(category, edition):
              ("ls350 l350 lakeshore" if "L350" in ctrl else ""),
              ("ls340 l340 lakeshore" if "L340" in ctrl else ""),
              ("cc34 cryocon cryo-con" if ctrl == "CC34" else ""),
+             ("ccr closed cycle " + (edition.get('variant') or "")
+              if edition['mode'] == 'ccr' else ""),
              ("experimental" if category.get('experimental') else "")]
     return " ".join(words).lower()
 
 
 def edition_passes(category, edition, words=(), controllers=(), modes=(),
-                   no_controller=False, hide_experimental=False, text=None):
+                   no_controller=False, hide_experimental=False, text=None,
+                   kinds=(), rig_keys=None):
     """True when an edition passes the browser's filters.
 
     words: every word must appear in edition_text (AND). controllers: the
     edition must open one of these (a pair edition counts for both of its
     controllers); no_controller adds 'opens none'. modes: MODE_TAGS keys.
-    An empty controller / mode choice means "any".
+    kinds: MEASURE_KINDS ids (the category's kind must be one of them).
+    rig_keys: when given, the set of keys that run on the chosen rig.
+    An empty controller / mode / kind choice means "any".
     """
     if hide_experimental and category.get('experimental'):
+        return False
+    if kinds and measure_kind(category) not in kinds:
+        return False
+    if rig_keys is not None and edition['key'] not in rig_keys:
         return False
     if controllers or no_controller:
         ctrl = edition['controller']

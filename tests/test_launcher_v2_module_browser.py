@@ -62,10 +62,32 @@ def test_the_controller_comes_from_the_instruments_not_the_label():
     assert ed['controller'] == 'L350'
 
 
-def test_the_ccr_pair_is_its_own_edition_not_a_lakeshore_340():
-    row = _row(_cat("Low Resistance"), "Delta Mode R vs. T (CCR Heating)")
-    (ed,) = row['editions']
-    assert mi.edition_button_text(ed) == "LS350+340"
+def test_ccr_programs_join_their_measurement_under_a_ccr_tag():
+    row = _row(_cat("Low Resistance"), "Delta Mode R vs. T")
+    groups = [(mode, [mi.edition_button_text(e) for e in eds])
+              for mode, eds in mi.edition_groups(row['editions'])]
+    assert groups[-1] == ('ccr', ["Heating ↑", "Cooling ↓"])
+    assert mi.MODE_TAGS['ccr'] == "CCR"
+    temp = _cat("Temperature Utilities")
+    assert "Lakeshore CCR Temp Control" in [
+        e['key'] for e in _row(temp, "Temperature Ramp")['editions']]
+    assert "Lakeshore CCR Temp Monitor" in [
+        e['key'] for e in _row(temp, "Temperature Monitor")['editions']]
+    names = [r['name'] for c in CATALOG for r in mi.measurement_rows(c)]
+    assert not any("CCR" in n for n in names)          # no separate CCR rows
+
+
+def test_every_two_controller_ccr_program_is_listed_as_ccr():
+    for cat in CATALOG:
+        for label, key, family in cat['modules']:
+            if mi.edition_controller(key) == 'L350+L340':
+                assert key in mi.CCR_EDITIONS, key
+
+
+def test_ccr_grid_columns_keep_heating_and_cooling_apart():
+    cols = mi.grid_columns(mi.measurement_rows(_cat("Low Resistance")))
+    assert ('ccr', 'L350+L340', 'heating') in cols
+    assert ('ccr', 'L350+L340', 'cooling') in cols
 
 
 def test_programs_without_a_temperature_role_carry_no_tag():
@@ -83,7 +105,8 @@ def test_the_gauge_setting_is_a_row_with_an_open_button():
 
 def test_grid_columns_only_for_editions_that_exist():
     cols = mi.grid_columns(mi.measurement_rows(_cat("Pyroelectric")))
-    assert cols == [(None, None), ('control', 'L350'), ('control', 'L340')]
+    assert cols == [(None, None, None), ('control', 'L350', None),
+                    ('control', 'L340', None)]
 
 
 def test_the_filter_matches_words_controllers_and_roles():
@@ -106,7 +129,8 @@ def test_the_filter_matches_words_controllers_and_roles():
 
 def test_a_pair_edition_passes_for_either_controller():
     cat = _cat("Low Resistance")
-    ed = _row(cat, "Delta Mode R vs. T (CCR Heating)")['editions'][0]
+    ed = next(e for e in _row(cat, "Delta Mode R vs. T")['editions']
+              if e['key'] == "Delta Mode R-T (CCR)")
     assert mi.edition_passes(cat, ed, controllers=("L340",))
     assert mi.edition_passes(cat, ed, controllers=("L350",))
     assert not mi.edition_passes(cat, ed, controllers=("CC34",))
@@ -127,6 +151,80 @@ def test_the_filter_knows_the_lab_spellings():
               if e['key'] == "K2400 R-T (T_Sensing, L340)")
     for word in ("ls340", "l340", "lakeshore", "reads", "k2400"):
         assert mi.edition_passes(cat, ed, words=[word]), word
+
+
+# ---------------------------------------------------------------- F2 filter
+def _launcher():
+    spec = importlib.util.spec_from_file_location(
+        "pica_main_v2_browser_f2", os.path.join(REPO_ROOT, "pica", "main_v2.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+LAUNCHER = _launcher()
+
+
+def test_every_category_has_a_measure_kind():
+    for cat in CATALOG:
+        assert mi.measure_kind(cat) in dict(mi.MEASURE_KINDS), cat['category']
+
+
+def test_the_kind_chip_filters_by_category():
+    cat = _cat("Impedance")
+    ed = mi.measurement_rows(cat)[0]['editions'][0]
+    assert mi.edition_passes(cat, ed, kinds=('dielectric',))
+    assert not mi.edition_passes(cat, ed, kinds=('resistance',))
+
+
+def _runs(key, rig, ctrl=None):
+    ed = next(e for c in CATALOG for r in mi.measurement_rows(c)
+              for e in r['editions'] if e['key'] == key)
+    return LAUNCHER.edition_runs_on(ed, rig, ctrl, LAUNCHER.quick_protocols_by_key())
+
+
+def test_rig_rules_match_quick_select():
+    # Cryo-con editions are not judged runnable with the CCR's 350 & 340.
+    assert not _runs("K2400 R-T (T_Sensing, CC34)", 'ccr')
+    assert _runs("K2400 R-T (T_Sensing, L340)", 'ccr')
+    # The PPMS drives T: no Controls T there; a master sequence is PPMS only.
+    assert not _runs("K2400 R-T", 'mfp', '')
+    assert _runs("PPMS Dielectric Master (CC34)", 'mfp')
+    assert not _runs("PPMS Dielectric Master (CC34)", 'ccr', '')
+    # The CCR programs are for the CCR alone; fixed-T runs on every rig.
+    assert _runs("Delta Mode R-T (CCR)", 'ccr')
+    assert not _runs("Delta Mode R-T (CCR)", 'ln2', '')
+    for rig in LAUNCHER.SYSTEM_IDS:
+        assert _runs("K2400 I-V", rig)
+
+
+def _ranked(query):
+    V2 = LAUNCHER.PICALauncherV2
+    app = V2.__new__(V2)
+    app._search_index = mi.build_search_index(
+        LAUNCHER.CATALOG, LAUNCHER.QUICK_CATALOG, V2.SCRIPT_PATHS,
+        mi.UTILITY_TOOLS, mi.SETTINGS_TOOLS)
+    app._system_id, app._controller = 'all', ''
+    app._adv_state()['query'] = query
+    return app._adv_ranked()
+
+
+def test_the_filter_box_forgives_typos_and_squashed_names():
+    assert "LCR Temp. Scan (T_Control)" in _ranked("dielectic")
+    assert sorted(_ranked("k2400rt")) == sorted(
+        k for _l, k, _f in _cat("Mid Resistance (100")['modules'] if "R-T" in k)
+
+
+def test_the_filter_box_takes_lab_words_literally():
+    assert sorted(_ranked("ccr cooling")) == sorted(
+        ["Delta Mode R-T (T_Sensing, CCR)", "Lakeshore CCR Temp Monitor"])
+    ls340 = _ranked("ls340")
+    assert "K2400 R-T (L340)" in ls340 and "K2400 R-T" not in ls340
+
+
+def test_an_empty_box_ranks_nothing_and_nonsense_matches_nothing():
+    assert _ranked("   ") is None
+    assert _ranked("xyzzy") == []
 
 
 if __name__ == "__main__":

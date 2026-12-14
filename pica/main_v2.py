@@ -111,8 +111,11 @@ from pica.module_info import (
     FILTER_CONTROLLERS,
     MODE_TAGS,
     edition_button_text,
+    edition_column,
     edition_groups,
     edition_passes,
+    MEASURE_KINDS,
+    measure_kind,
     edition_text,
     grid_columns,
     measurement_rows,
@@ -2351,6 +2354,43 @@ def protocol_matches_system(proto, system_id='ccr', controller=None):
     return True
 
 
+_EDITION_CONTROLLERS = {
+    'L350': ('ls350',), 'L340': ('ls340',), 'CC34': ('cc34',),
+    'L350+L340': ('ls350', 'ls340'), 'L350/L340': ('ls350', 'ls340'),
+}
+
+
+def edition_runs_on(edition, system_id, controller=None, quick_protos=None):
+    """True if an Advanced Options edition can run on a rig and controller.
+
+    The same rules as Quick Select (protocol_matches_system). A program that
+    Quick Select lists is judged by its own protocol entry, explicit
+    'systems' tags and all; any other is judged by its role: fixed-T and
+    read-only programs run anywhere, Controls T on the CCR and LN2 probe,
+    Master on the PPMS, the CCR programs on the CCR only.
+    """
+    proto = (quick_protos or {}).get(edition['key'])
+    if proto is None:
+        mode = edition.get('mode')
+        proto = {'key': edition['key'],
+                 'family': mode if mode in ('sensing', 'control', 'master') else None,
+                 'controllers': _EDITION_CONTROLLERS.get(edition.get('controller'), ())}
+        if mode == 'ccr':
+            proto['family'] = 'control'
+            proto['systems'] = ('ccr',)
+    return protocol_matches_system(proto, system_id, controller)
+
+
+def quick_protocols_by_key(catalog=None):
+    """SCRIPT_PATHS key -> its Quick Select protocol entry."""
+    out = {}
+    for cat in (catalog if catalog is not None else QUICK_CATALOG):
+        for module in cat['modules']:
+            for proto in module['protocols']:
+                out.setdefault(proto['key'], proto)
+    return out
+
+
 def filter_quick_catalog(catalog=None, system_id='ccr', controller=None):
     """QUICK_CATALOG narrowed to one rig and controller.
 
@@ -2941,6 +2981,13 @@ class PICALauncherV2:
                   foreground=[('active', self.CLR_TEXT_LIGHT)],
                   lightcolor=[('active', self.CLR_HOVER)],
                   darkcolor=[('active', self.CLR_HOVER)])
+        # The filter's current best match: filled, so the eye lands on it.
+        style.configure('VarBest.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
+                        foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
+                        bordercolor=self.CLR_HOVER, lightcolor=self.CLR_ACCENT,
+                        darkcolor=self.CLR_ACCENT, borderwidth=1, focusthickness=0,
+                        focuscolor=self.CLR_ACCENT, padding=(6, 1))
+        style.map('VarBest.TButton', background=[('active', self.CLR_HOVER)])
         # The same button ruled out by the filter: dimmed, still clickable.
         style.configure('VarDim.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
                         foreground=self.CLR_DIM_TEXT, background=self.CLR_PANEL,
@@ -4540,11 +4587,16 @@ class PICALauncherV2:
     ADV_SIDEBAR_WIDTH = 300     # as wide as the main window's rail
     ADV_VIEWS = (("all", "All at once"), ("list", "By category"), ("grid", "Grid"))
     ADV_FILTER_DELAY_MS = 150   # typing pause before the filter is applied
+    # The filter box ranks with the Ctrl+F fuzzy search (typos, "lcr",
+    # "k2400rt"), keeping hits that score within this fraction of the best:
+    # the search alone is loose enough to match half the catalogue.
+    ADV_MATCH_CUTOFF = 0.75
     # Role tag colours: (background, text) normal, then dimmed.
     MODE_TAG_COLOURS = {
         'sensing': (('#F3DFC6', '#7A4A17'), ('#F4ECE3', '#CDB9A2')),
         'control': (('#B04A38', '#FFFFFF'), ('#DDB3AA', '#F7ECE9')),
         'master': (('#4A3222', '#FFFFFF'), ('#B3A69C', '#EEE8E3')),
+        'ccr': (('#2F5D6B', '#FFFFFF'), ('#AFC3CA', '#EEF3F5')),
         None: (('#D9CFC5', '#5B4F47'), ('#E7E0D9', '#B5A99E')),
     }
     CLR_DIM_TEXT = '#BAAEA3'
@@ -4556,7 +4608,8 @@ class PICALauncherV2:
         legend = tk.Frame(parent, bg=self.CLR_APP)
         for mode, gloss in (('sensing', "heater left alone"),
                             ('control', "drives the heater"),
-                            ('master', "full PPMS run")):
+                            ('master', "full PPMS run"),
+                            ('ccr', "LS350 + LS340 together")):
             self._mode_tag(legend, mode, bg_parent=self.CLR_APP).pack(
                 side='left', padx=(14, 4))
             tk.Label(legend, text=gloss, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
@@ -4575,9 +4628,14 @@ class PICALauncherV2:
         Advanced Options reopens the way it was left."""
         st = self.__dict__.get('_adv')
         if st is None:
+            # The rig starts on the System Under Use chosen in Quick Select,
+            # with its controller, and follows it while the session lasts.
+            system = getattr(self, '_system_id', 'all')
             st = {'view': 'all', 'cat': None, 'query': "",
-                  'controllers': set(), 'modes': set(),
-                  'no_controller': False, 'hide_exp': False}
+                  'controllers': set(), 'modes': set(), 'kinds': set(),
+                  'no_controller': False, 'hide_exp': False,
+                  'rig': system if system in SYSTEM_IDS else None,
+                  'rig_ctrl': getattr(self, '_controller', None)}
             self._adv = st
         return st
 
@@ -4644,8 +4702,11 @@ class PICALauncherV2:
         st = self._adv_state()
         top = tk.Frame(parent, bg=self.CLR_APP)
         top.pack(fill='x', padx=18, pady=(8, 0))
-        # Chips on a line of their own: beside the box they ran off the
-        # right edge of a 1366 px screen.
+        # Chips on lines of their own: beside the box they ran off the
+        # right edge of a 1366 px screen. First what to measure, in plain
+        # words; then the rig and the finer controller / role choices.
+        measure = tk.Frame(parent, bg=self.CLR_APP)
+        measure.pack(fill='x', padx=18, pady=(6, 0))
         bar = tk.Frame(parent, bg=self.CLR_APP)
         bar.pack(fill='x', padx=18, pady=(6, 0))
 
@@ -4660,8 +4721,13 @@ class PICALauncherV2:
                          insertbackground=self.CLR_TEXT)
         entry.insert(0, st['query'])
         entry.pack(side='left', ipady=3, padx=(0, 6))
-        entry.bind("<KeyRelease>", lambda _e: self._adv_query_typed())
+        entry.bind("<KeyRelease>", self._adv_key_released)
         entry.bind("<Escape>", lambda _e: self._adv_clear_query())
+        # Enter opens the best match; the arrows step through the matches,
+        # scrolling each one into view.
+        entry.bind("<Return>", lambda _e: self._adv_open_best())
+        entry.bind("<Down>", lambda _e: self._adv_step(1))
+        entry.bind("<Up>", lambda _e: self._adv_step(-1))
         self._adv_entry = entry
 
         def section(caption, first=False):
@@ -4671,7 +4737,23 @@ class PICALauncherV2:
             tk.Label(bar, text=caption, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
                      font=self.FONT_LABEL).pack(side='left', padx=(0, 4))
 
-        section("CONTROLLER", first=True)
+        tk.Label(measure, text="I WANT TO MEASURE", bg=self.CLR_APP,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side='left', padx=(0, 4))
+        for kind, text in MEASURE_KINDS:
+            c = self._chip(measure, text, kind in st['kinds'],
+                           lambda k=kind: self._adv_toggle('kinds', k))
+            c.pack(side='left', padx=2)
+            c._pica_text = text
+            self._adv_chips[('kinds', kind)] = c
+
+        section("RIG", first=True)
+        for rig in SYSTEM_IDS:
+            c = self._chip(bar, "", False, lambda r=rig: self._adv_pick_rig(r))
+            c.pack(side='left', padx=2)
+            self._adv_chips[('rig', rig)] = c
+        self._paint_rig_chips()
+
+        section("CONTROLLER")
         for ctrl in FILTER_CONTROLLERS:
             c = self._chip(bar, CONTROLLER_TEXT[ctrl], ctrl in st['controllers'],
                            lambda k=ctrl: self._adv_toggle('controllers', k))
@@ -4683,18 +4765,18 @@ class PICALauncherV2:
         self._adv_chips[('no_controller', None)] = c
 
         section("TEMPERATURE")
-        for mode in ('sensing', 'control', 'master'):
+        for mode in ('sensing', 'control', 'master', 'ccr'):
             c = self._chip(bar, MODE_TAGS[mode], mode in st['modes'],
                            lambda k=mode: self._adv_toggle('modes', k))
             c.pack(side='left', padx=2)
             self._adv_chips[('modes', mode)] = c
-        tk.Frame(bar, bg=self.CLR_BORDER_STRONG, width=1, height=22).pack(
+        tk.Frame(measure, bg=self.CLR_BORDER_STRONG, width=1, height=22).pack(
             side='left', padx=10)
-        c = self._chip(bar, "Hide experimental", st['hide_exp'],
+        c = self._chip(measure, "Hide experimental", st['hide_exp'],
                        lambda: self._adv_toggle('hide_exp'))
         c.pack(side='left', padx=2)
         self._adv_chips[('hide_exp', None)] = c
-        clear = tk.Label(bar, text="Clear", bg=self.CLR_APP, fg=self.CLR_ACCENT,
+        clear = tk.Label(measure, text="Clear all", bg=self.CLR_APP, fg=self.CLR_ACCENT,
                          font=self.FONT_SMALL, cursor="hand2")
         clear.pack(side='left', padx=(10, 0))
         clear.bind("<Button-1>", lambda _e: self._adv_clear_all())
@@ -4718,6 +4800,153 @@ class PICALauncherV2:
         self._build_family_legend(info).pack(side='right')
 
 
+    # Rig chips: one at a time. The chosen one says which controller it is
+    # judged with (the Quick Select choice for that rig, else its default).
+    RIG_SHORT = {'ccr': "CCR", 'mfp': "MFP / PPMS", 'ln2': "LN2 probe"}
+    RIG_CTRL_SHORT = {'ls350_340': "LS350 & 340", 'ls350': "LS350",
+                      'ls340': "LS340", 'cc34': "CC34", '': "any controller"}
+
+    def _paint_rig_chips(self):
+        st = self._adv_state()
+        for rig in SYSTEM_IDS:
+            chip = self._adv_chips.get(('rig', rig))
+            if not self._alive(chip):
+                continue
+            on = st['rig'] == rig
+            text = self.RIG_SHORT[rig]
+            if on:
+                ctrl = st['rig_ctrl'] if st['rig_ctrl'] is not None else \
+                    default_controller_for(rig)
+                text += f" · {self.RIG_CTRL_SHORT.get(ctrl, ctrl)}  ✕"
+            chip.configure(text=text)
+            self._paint_chip(chip, on)
+
+    def _adv_pick_rig(self, rig):
+        st = self._adv_state()
+        if st['rig'] == rig:
+            st['rig'] = None                    # click the chosen one: off
+        else:
+            st['rig'] = rig
+            st['rig_ctrl'] = (self._controller if rig == getattr(self, '_system_id', None)
+                              else default_controller_for(rig))
+        self._paint_rig_chips()
+        self._apply_adv_filter()
+
+    def _adv_follow_system(self):
+        """Quick Select's System Under Use changed: the rig chip follows."""
+        st = self._adv_state()
+        st['rig'] = self._system_id if self._system_id in SYSTEM_IDS else None
+        st['rig_ctrl'] = self._controller
+        self._paint_rig_chips()
+        self._apply_adv_filter()
+
+    def _adv_rig_keys(self):
+        """Keys that run on the chosen rig, or None when no rig is chosen."""
+        st = self._adv_state()
+        if st['rig'] is None:
+            return None
+        sig = (st['rig'], st['rig_ctrl'])
+        cache = self.__dict__.setdefault('_adv_rig_cache', {})
+        if sig not in cache:
+            quick = quick_protocols_by_key()
+            cache[sig] = {ed['key'] for cat in CATALOG
+                          for row in measurement_rows(cat)
+                          for ed in row['editions']
+                          if edition_runs_on(ed, st['rig'], st['rig_ctrl'], quick)}
+        return cache[sig]
+
+    def _adv_key_released(self, event):
+        if event.keysym in ("Return", "KP_Enter", "Up", "Down", "Escape"):
+            return
+        self._adv_query_typed()
+
+    # ------------------------------------------------- best match / jump to it
+    def _adv_best_key(self):
+        matches = getattr(self, '_adv_matches', [])
+        if not matches:
+            return None
+        self._adv_best = max(0, min(getattr(self, '_adv_best', 0), len(matches) - 1))
+        return matches[self._adv_best]
+
+    def _adv_label(self, key):
+        for item in getattr(self, '_adv_items', []):
+            if item['ed']['key'] == key:
+                ed = item['ed']
+                tag = MODE_TAGS.get(ed['mode'])
+                return " · ".join([ed['measurement']] + ([tag] if tag else [])
+                                  + [edition_button_text(ed)])
+        return key
+
+    def _adv_paint_best(self):
+        """Fill the best match's button; every other one back to its state."""
+        best = self._adv_best_key()
+        for item in getattr(self, '_adv_items', []):
+            w = item['widget']
+            if not self._alive(w):
+                continue
+            want = ('VarBest.TButton' if item['ed']['key'] == best else
+                    'VarDim.TButton' if item['dim'] else 'Var.TButton')
+            if str(w.cget('style')) != want:
+                w.configure(style=want)
+
+    def _adv_go_to_best(self):
+        """Bring the best match into view: switch the By category / Grid
+        page to its category when it is on another, then scroll to it."""
+        key = self._adv_best_key()
+        if key is None:
+            return
+        st = self._adv_state()
+        item = next((i for i in self._adv_items if i['ed']['key'] == key), None)
+        if item is None and st['view'] != 'all':
+            st['cat'] = next((ci for ci, cat in enumerate(CATALOG)
+                              if any(k == key for _l, k, _f in cat['modules'])
+                              or any(k == key for _l, k in cat.get('settings', []))),
+                             None)
+            self._paint_adv_sidebar()
+            self._render_cards()
+            item = next((i for i in self._adv_items if i['ed']['key'] == key), None)
+        if item is None:
+            return
+        self._adv_paint_best()
+        self._adv_scroll_into_view(item['widget'])
+        self._apply_adv_status_only()
+
+    def _apply_adv_status_only(self):
+        # The status line carries "match i of n"; refresh it after a step.
+        self._apply_adv_filter()
+
+    def _adv_scroll_into_view(self, widget):
+        canvas = getattr(self, '_browse_canvas', None)
+        if not (self._alive(canvas) and self._alive(widget)):
+            return
+        try:
+            canvas.update_idletasks()
+            total = max(1, self.browse_frame.winfo_height())
+            y = widget.winfo_rooty() - self.browse_frame.winfo_rooty()
+            # A third of the way down the view, not hard against its top
+            # edge, so the row's card title stays in sight above it.
+            top = max(0, y - canvas.winfo_height() // 3)
+            canvas.yview_moveto(top / total)
+        except tk.TclError:
+            pass
+
+    def _adv_step(self, delta):
+        matches = getattr(self, '_adv_matches', [])
+        if not matches:
+            return "break"
+        self._adv_best = (getattr(self, '_adv_best', 0) + delta) % len(matches)
+        self._adv_go_to_best()
+        return "break"
+
+    def _adv_open_best(self):
+        key = self._adv_best_key()
+        if key is None:
+            return "break"
+        item = next((i for i in self._adv_items if i['ed']['key'] == key), None)
+        if item is not None and self._alive(item['widget']):
+            item['widget'].invoke()
+        return "break"
+
     def _adv_query_typed(self):
         if self._adv_filter_after is not None:
             try:
@@ -4734,6 +4963,8 @@ class PICALauncherV2:
             return
         self._adv_state()['query'] = entry.get()
         self._apply_adv_filter()
+        self._adv_best = 0
+        self._adv_go_to_best()
 
     def _adv_clear_query(self):
         entry = getattr(self, '_adv_entry', None)
@@ -4760,10 +4991,13 @@ class PICALauncherV2:
         st = self._adv_state()
         st['controllers'].clear()
         st['modes'].clear()
+        st['kinds'].clear()
+        st['rig'] = None
         st['no_controller'] = st['hide_exp'] = False
         for (what, key), chip in self._adv_chips.items():
             if what != 'view':
                 self._paint_chip(chip, False)
+        self._paint_rig_chips()
         self._adv_clear_query()
 
     def _adv_set_view(self, view):
@@ -5112,11 +5346,12 @@ class PICALauncherV2:
         tk.Label(table, text="Measurement", bg=self.CLR_ACCENT_SOFT,
                  fg=self.CLR_TEXT, font=self.FONT_LABEL, anchor='w', padx=8
                  ).grid(row=0, column=0, sticky='nsew', padx=(0, 1), pady=(0, 1))
-        for c, (mode, ctrl) in enumerate(cols, start=1):
+        for c, (mode, ctrl, variant) in enumerate(cols, start=1):
             head = tk.Frame(table, bg=self.CLR_ACCENT_SOFT)
             head.grid(row=0, column=c, sticky='nsew', padx=(0, 1), pady=(0, 1))
             self._mode_tag(head, mode).pack(padx=6, pady=(4, 0))
-            tk.Label(head, text=CONTROLLER_TEXT.get(ctrl, "none"),
+            tk.Label(head, text=(variant.capitalize() if variant
+                                 else CONTROLLER_TEXT.get(ctrl, "none")),
                      bg=self.CLR_ACCENT_SOFT, fg=self.CLR_TEXT_DIM,
                      font=self.FONT_STRIP).pack(padx=6, pady=(0, 4))
         for r, row in enumerate(rows, start=1):
@@ -5127,7 +5362,7 @@ class PICALauncherV2:
             first_item = len(self._adv_items)
             for c, col in enumerate(cols, start=1):
                 ed = next((e for e in row['editions']
-                           if (e['mode'], e['controller']) == col), None)
+                           if edition_column(e) == col), None)
                 cell = tk.Frame(table, bg=cell_bg)
                 cell.grid(row=r, column=c, sticky='nsew', padx=(0, 1), pady=(0, 1))
                 if ed is None:
@@ -5153,16 +5388,64 @@ class PICALauncherV2:
     # ---------------------------------------------------------------- filter
     def _adv_filter_args(self):
         st = self._adv_state()
-        return {'words': [w for w in st['query'].lower().split() if w],
+        return {'words': (),
                 'controllers': tuple(st['controllers']),
                 'modes': tuple(st['modes']),
                 'no_controller': st['no_controller'],
-                'hide_experimental': st['hide_exp']}
+                'hide_experimental': st['hide_exp'],
+                'kinds': tuple(st['kinds']),
+                'rig_keys': self._adv_rig_keys()}
+
+    def _adv_all_editions(self):
+        """Every edition of the catalogue with its filter text, built once."""
+        cached = self.__dict__.get('_adv_all')
+        if cached is None:
+            cached = [(cat, ed, edition_text(cat, ed)) for cat in CATALOG
+                      for row in measurement_rows(cat) for ed in row['editions']]
+            self._adv_all = cached
+        return cached
+
+    def _adv_ranked(self):
+        """Keys the filter box matches, best first; None for an empty box.
+
+        Two ways of matching, the stricter one first:
+          * every word typed is three letters or more and some programs
+            hold all of them literally ("ls340", "reads", "ccr cooling"):
+            exactly those, in the fuzzy order where it ranks them;
+          * otherwise the Ctrl+F fuzzy search (typos, "lcr", "k2400rt"),
+            keeping hits within ADV_MATCH_CUTOFF of the best score.
+        Short words ("r vs t") go to the fuzzy search: matched literally,
+        a lone "r" or "t" is in nearly every program's text.
+        """
+        query = self._adv_state()['query'].strip()
+        if not query:
+            return None
+        cache = self.__dict__.get('_adv_rank_cache')
+        if cache and cache[0] == query:
+            return cache[1]
+        hits = search_modules(self._search_index, query, limit=300)
+        order = {h['key']: i for i, h in enumerate(hits)}
+        words = query.lower().split()
+        literal = []
+        if all(len(w) >= 3 for w in words):
+            literal = [ed['key'] for _cat, ed, text in self._adv_all_editions()
+                       if all(w in text for w in words)]
+        if literal:
+            ranked = sorted(literal, key=lambda k: order.get(k, len(order)))
+        elif hits:
+            floor = hits[0]['score'] * self.ADV_MATCH_CUTOFF
+            ranked = [h['key'] for h in hits if h['score'] >= floor]
+        else:
+            ranked = []
+        self._adv_rank_cache = (query, ranked)
+        return ranked
 
     def _adv_filtering(self):
         args = self._adv_filter_args()
-        return bool(args['words'] or args['controllers'] or args['modes']
-                    or args['no_controller'] or args['hide_experimental'])
+        return bool(self._adv_ranked() is not None
+                    or args['controllers'] or args['modes']
+                    or args['no_controller'] or args['hide_experimental']
+                    or args['kinds'] or args['rig_keys'] is not None)
 
     def _apply_adv_filter(self):
         """Dim what the filter box and chips rule out; count what is left.
@@ -5173,17 +5456,37 @@ class PICALauncherV2:
         if not self._browse_alive():
             return
         args = self._adv_filter_args()
+        kinds = args.pop('kinds')
+        ranked = self._adv_ranked()
+        if ranked is not None:
+            match = set(ranked)
+            args['rig_keys'] = (match if args['rig_keys'] is None
+                                else match & args['rig_keys'])
         passing = set()
+        # Each "I want to measure" chip counts what it would show with every
+        # other filter as it is, so the numbers say what a click will give.
+        # Judged over the whole catalogue, not the widgets on screen: the
+        # By category and Grid pages show one category, and the counts, the
+        # sidebar and the best match must still see all of them.
+        kind_counts = {}
+        for cat, ed, text in self._adv_all_editions():
+            ok = edition_passes(cat, ed, text=text, **args)
+            if ok and not ed.get('setting'):
+                kind = measure_kind(cat)
+                kind_counts[kind] = kind_counts.get(kind, 0) + 1
+            if ok and (not kinds or measure_kind(cat) in kinds):
+                passing.add(ed['key'])
         for item in self._adv_items:
-            ok = edition_passes(item['cat'], item['ed'], text=item['text'], **args)
-            if ok:
-                passing.add(item['ed']['key'])
+            ok = item['ed']['key'] in passing
             if item['dim'] == (not ok):
                 continue
             item['dim'] = not ok
             if self._alive(item['widget']):
                 item['widget'].configure(
                     style='VarDim.TButton' if not ok else 'Var.TButton')
+        self._adv_matches = ([k for k in ranked if k in passing]
+                             if ranked is not None else [])
+        self._adv_paint_best()
         for row in self._adv_rows:
             dim = not any(i['ed']['key'] in passing for i in row['items'])
             if dim != row['dim'] and self._alive(row['name']):
@@ -5195,6 +5498,14 @@ class PICALauncherV2:
                     tag._pica_dim = tdim
                     bg, fg = self.MODE_TAG_COLOURS[tag._pica_mode][1 if tdim else 0]
                     tag.configure(bg=bg, fg=fg)
+
+        for (what, key), chip in self._adv_chips.items():
+            if what == 'kinds' and self._alive(chip):
+                text = chip._pica_text + (f"  ({kind_counts.get(key, 0)})")
+                if key in kinds:
+                    text = chip._pica_text + "  ✕"
+                if chip.cget('text') != text:
+                    chip.configure(text=text)
 
         # Counts: per category, on the cards and in the sidebar.
         filtering = self._adv_filtering()
@@ -5225,10 +5536,24 @@ class PICALauncherV2:
         status = getattr(self, '_adv_status', None)
         if self._alive(status):
             if filtering:
-                status.configure(text=f"{hits_all} of {total_all} modules match, "
-                                      f"in {cats_hit} categor"
-                                      f"{'y' if cats_hit == 1 else 'ies'}  "
-                                      f"(the rest are dimmed, not hidden)")
+                st = self._adv_state()
+                where = ""
+                if st['rig']:
+                    ctrl = st['rig_ctrl'] if st['rig_ctrl'] is not None else \
+                        default_controller_for(st['rig'])
+                    where = (f" on the {self.RIG_SHORT[st['rig']]} "
+                             f"({self.RIG_CTRL_SHORT.get(ctrl, ctrl)})")
+                text = (f"{hits_all} of {total_all} modules match{where}, "
+                        f"in {cats_hit} categor{'y' if cats_hit == 1 else 'ies'}")
+                best = self._adv_best_key()
+                if best is not None:
+                    n = len(self._adv_matches)
+                    text += (f"  ·  match {self._adv_best + 1} of {n}: "
+                             f"{self._adv_label(best)}   — Enter opens it, "
+                             f"↓ ↑ for the next")
+                else:
+                    text += "  (the rest are dimmed, not hidden)"
+                status.configure(text=text)
             else:
                 status.configure(text=f"{total_all} modules in "
                                       f"{len(CATALOG)} categories")
@@ -5478,6 +5803,7 @@ class PICALauncherV2:
         self._controller = default_controller_for(system_id)
         save_system_selection(self._system_id, self._controller)
         self._apply_system_filter()
+        self._adv_follow_system()       # Advanced Options' rig chip follows
         return "break"
 
     def _select_controller(self, controller_id):
@@ -5489,6 +5815,7 @@ class PICALauncherV2:
         self._controller = controller_id
         save_system_selection(self._system_id, self._controller)
         self._apply_system_filter()
+        self._adv_follow_system()       # Advanced Options' rig chip follows
         return "break"
 
     def _apply_system_filter(self):

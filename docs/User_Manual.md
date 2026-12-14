@@ -553,13 +553,32 @@ Select does not list. Each measurement is **one row**, however many editions
 it comes in: "R vs. T" carries a **Reads T only** tag (the controller is only
 read; the heater is left alone) with **▶ LS350 / ▶ LS340 / ▶ CC34** buttons,
 and a **Controls T** tag (the program drives the heater) with its own
-buttons; **Master** marks the PPMS master sequences. Every button opens its
+buttons; **Master** marks the PPMS master sequences, and **CCR** the
+closed-cycle programs that drive the Lakeshore 350 and 340 together — they
+sit in the row of their measurement with **▶ Heating ↑** / **▶ Cooling ↓**
+buttons (Delta Mode R vs. T; CCR Heating under Temperature Ramp, the CCR
+cooling monitor under Temperature Monitor). Every button opens its
 program on **one click** — its text names the controller it opens with, or
-says **▶ Open** when there is none to choose. Above the grid, the **Filter**
-box (any word: a name, an instrument, "ls340", "dielectric") and the
-**Controller / Temperature / Hide experimental** chips *dim* what does not
-match rather than hide it, and the **Categories** sidebar counts what is left;
-a click on a category jumps to it. **View** switches between **All at once**
+says **▶ Open** when there is none to choose. Above the grid:
+
+- **Filter** box: type any part of a name, an instrument or a controller.
+  Spelling slips are forgiven ("dielectic"), lab shorthand works ("lcr",
+  "k2400rt", "ls340", "ccr cooling"). The window **jumps to the best match**
+  and fills its button; **Enter** opens it, **↓ / ↑** step to the next match
+  (switching the category page when it lies on another), **Esc** clears.
+- **I want to measure**: Resistance, Dielectric, Pyroelectric, Temperature
+  only, Logging & sources, Diagnostics — each chip shows how many programs a
+  click would leave.
+- **Rig**: CCR, MFP / PPMS or LN2 probe. It starts on the System Under Use
+  chosen in Quick Select (with its controller) and follows it; programs that
+  cannot run on that rig are dimmed, by the same rules Quick Select uses.
+  Click the chosen rig again to see every rig.
+- **Controller / Temperature / Hide experimental** chips narrow further;
+  **Clear all** resets everything.
+
+Filters *dim* what does not match rather than hide it, and the
+**Categories** sidebar counts what is left; a click on a category jumps to
+it. **View** switches between **All at once**
 (the cards, in up to four columns on a wide screen), **By category** (one
 category as wide rows) and **Grid** (measurements down, role and controller
 across, so a missing edition shows as a gap). The bottom strip is the compact
