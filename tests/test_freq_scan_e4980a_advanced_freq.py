@@ -95,11 +95,12 @@ def test_hardware_constants():
     assert m.FREQ_HW_MIN == 20.0
     assert m.FREQ_HW_MAX == 2_000_000.0
     assert m.MAX_SWEEP_POINTS == 10000
-    assert set(m.FREQ_MODES) == {"default", "points_per_decade",
+    assert set(m.FREQ_MODES) == {"default", "bands", "points_per_decade",
                                  "total_log", "total_linear"}
     assert m.DEFAULT_FREQ_CONFIG == {
         "mode": "default", "start_hz": 20.0, "stop_hz": 2_000_000.0,
-        "points_per_decade": 20, "total_points": 100}
+        "points_per_decade": 20, "total_points": 100,
+        "bands": m.DEFAULT_BANDS}
 
 
 def test_gui_init_uses_default_sweep(monkeypatch):
@@ -306,7 +307,7 @@ def test_parse_freq_inputs():
                               "junk-ignored")
     assert cfg == {"mode": "points_per_decade", "start_hz": 20.0,
                    "stop_hz": 2e6, "points_per_decade": 10,
-                   "total_points": 100}
+                   "total_points": 100, "bands": m.DEFAULT_BANDS}
     cfg = m.parse_freq_inputs("total_linear", "1e2", "1E6", "junk", "50")
     assert cfg["total_points"] == 50 and cfg["start_hz"] == 100.0
     # default mode never reads the (disabled) fields and keeps the
@@ -314,7 +315,7 @@ def test_parse_freq_inputs():
     prev = {"mode": "total_log", "start_hz": 500.0, "stop_hz": 5e5,
             "points_per_decade": 7, "total_points": 33}
     cfg = m.parse_freq_inputs("default", "x", "y", "z", "w", fallback=prev)
-    assert cfg == dict(prev, mode="default")
+    assert cfg == dict(prev, mode="default", bands=m.DEFAULT_BANDS)
     for args, msg in (
             (("total_log", "", "2e6", "", "10"), "Start frequency"),
             (("total_log", "20", "2 MHz", "", "10"), "Stop frequency"),
@@ -383,7 +384,7 @@ def test_apply_freq_config_updates_everything(tmp_path):
     freqs = gui.apply_freq_config(cfg)
     assert len(freqs) == 101
     assert np.array_equal(gui.sweep_frequencies, freqs)
-    assert gui.freq_config == cfg
+    assert gui.freq_config == dict(cfg, bands=m.DEFAULT_BANDS)
     assert gui.lbl_freq_summary.text == \
         "Sweep: Custom log 20 pts/dec (101 pts, 20 Hz - 2 MHz)"
     gui.log.assert_called_with("Frequency sweep updated: "
@@ -628,9 +629,117 @@ def test_real_tk_window_and_dialog(monkeypatch):
         assert gui._apply_advanced_options()
         assert np.array_equal(gui.sweep_frequencies, LEGACY)
         root.update()
+
+        # Custom bands: table is prefilled with the default bands and
+        # only editable in bands mode.
+        gui._open_advanced_options()
+        bv, be = gui._adv_band_vars, gui._adv_band_entries
+        assert len(bv) == m.MAX_BANDS
+        assert [x.get() for x in bv[0]] == ["20", "1000", "10"]
+        assert [x.get() for x in bv[5]] == ["", "", ""]
+        assert all(str(x.cget("state")) == "disabled" for x in be)
+        gui._adv_vars["mode"].set("bands")
+        root.update()
+        assert all(str(x.cget("state")) == "normal" for x in be)
+        assert gui._adv_preview.cget("text").startswith("Points: 379")
+        for row in bv:
+            for x in row:
+                x.set("")
+        for x, t in zip(bv[0], ("20", "100", "10")):
+            x.set(t)
+        for x, t in zip(bv[2], ("1e3", "3e3", "1000")):  # gap row ignored
+            x.set(t)
+        root.update()
+        assert gui._adv_preview.cget("text").startswith("Points: 12")
+        assert gui._apply_advanced_options()
+        root.update()
+        assert list(gui.sweep_frequencies) == [
+            20, 30, 40, 50, 60, 70, 80, 90, 100, 1000, 2000, 3000]
+        assert gui.lbl_freq_summary.cget("text") == (
+            "Sweep: Custom bands 20 Hz-100 Hz/10 Hz; "
+            "1 kHz-3 kHz/1 kHz (12 pts, 20 Hz - 3 kHz)")
+        win = gui._open_advanced_options()  # reopens with saved bands
+        assert [x.get() for x in gui._adv_band_vars[1]] == ["1000", "3000",
+                                                           "1000"]
+        gui._reset_advanced_options()
+        assert [x.get() for x in gui._adv_band_vars[4]] == [
+            "1000000", "2000000", "100000"]
+        gui._close_advanced_options()
+        root.update()
         assert errors == []
     finally:
         root.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Custom bands (From - To, Step)
+# ---------------------------------------------------------------------------
+
+def test_default_bands_reproduce_default_sweep_exactly():
+    arr = m.build_frequency_array("bands", bands=m.DEFAULT_BANDS)
+    assert np.array_equal(arr, LEGACY)
+    assert arr.dtype.kind == "i"  # ":FREQ 20", not 20.0
+    assert [f":FREQ {f}" for f in tuple(arr)] == \
+        [f":FREQ {f}" for f in LEGACY]
+    assert np.array_equal(m.build_frequency_array("bands"), LEGACY)
+    assert np.array_equal(m.build_from_config(
+        dict(m.DEFAULT_FREQ_CONFIG, mode="bands")), LEGACY)
+
+
+def test_bands_step_overlap_and_order():
+    # To kept even when the step overshoots it; overlaps measured once;
+    # bands may be entered in any order.
+    arr = m.build_band_frequencies([(1000, 1250, 100), (20, 50, 10),
+                                    (40, 60, 10)])
+    assert list(arr) == [20, 30, 40, 50, 60, 1000, 1100, 1200, 1250]
+    assert list(m.build_band_frequencies([(500, 500, 10)])) == [500]
+    frac = m.build_band_frequencies([(20, 21, 0.1)])
+    assert len(frac) == 11 and frac.dtype.kind == "f"
+    assert frac[-1] == 21.0 and np.all(np.diff(frac) > 0)
+
+
+@pytest.mark.parametrize("bands,msg", [
+    ([], "at least one band"),
+    ([(10, 100, 10)], "outside the E4980A range"),
+    ([(20, 3e6, 10)], "outside the E4980A range"),
+    ([(100, 20, 10)], "From must not be above To"),
+    ([(20, 100, 0)], "Step must be above 0"),
+    ([(20, 100, -5)], "Step must be above 0"),
+    ([(20, 100, "x")], "Step must be a number"),
+    ([(20, 2e6, 1)], "more than 10000 points"),
+    ([(20, 100)], "needs From, To and Step"),
+    ([(20, 30, 10)] * 11, "At most 10 bands"),
+])
+def test_bands_rejections(bands, msg):
+    with pytest.raises(ValueError, match=msg):
+        m.build_band_frequencies(bands)
+
+
+def test_parse_band_rows():
+    cfg = m.parse_freq_inputs(
+        "bands", "", "", "", "",
+        band_texts=[["20", "100", "10"], ["", " ", ""], [" 1e3", "2e3 ",
+                                                          "500"]])
+    assert cfg["mode"] == "bands"
+    assert cfg["bands"] == ((20.0, 100.0, 10.0), (1000.0, 2000.0, 500.0))
+    with pytest.raises(ValueError, match="row 1: fill in"):
+        m.parse_freq_inputs("bands", "", "", "", "",
+                            band_texts=[["20", "", "10"]])
+    with pytest.raises(ValueError, match="at least one band"):
+        m.parse_freq_inputs("bands", "", "", "", "",
+                            band_texts=[["", "", ""]])
+    with pytest.raises(ValueError, match="Band row 1 Step must be a number"):
+        m.parse_freq_inputs("bands", "", "", "", "",
+                            band_texts=[["20", "100", "ten"]])
+
+
+def test_bands_summary_is_ascii():
+    cfg = dict(m.DEFAULT_FREQ_CONFIG, mode="bands",
+               bands=((20, 100, 10), (1000, 2e6, 1e5)))
+    text = m.format_sweep_summary(cfg, m.build_from_config(cfg))
+    assert text == ("Custom bands 20 Hz-100 Hz/10 Hz; 1 kHz-2 MHz/100 kHz "
+                    "(30 pts, 20 Hz - 2 MHz)")
+    text.encode("ascii")
 
 
 if __name__ == "__main__":

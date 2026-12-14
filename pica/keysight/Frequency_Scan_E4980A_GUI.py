@@ -371,8 +371,22 @@ FREQ_HW_MIN = 20.0           # Hz, Keysight E4980A lowest test frequency
 FREQ_HW_MAX = 2_000_000.0    # Hz, Keysight E4980A highest test frequency
 MAX_SWEEP_POINTS = 10000     # a typo must never queue millions of points
 
+MAX_BANDS = 10               # rows in the Advanced Options band table
+
+# The default sweep written as (From Hz, To Hz, Step Hz) bands, To
+# inclusive; a point shared by two bands is measured once. Built from
+# these bands the sweep is identical to default_sweep_frequencies().
+DEFAULT_BANDS = (
+    (20, 1000, 10),
+    (1000, 10000, 100),
+    (10000, 100000, 1000),
+    (100000, 1000000, 10000),
+    (1000000, 2000000, 100000),
+)
+
 FREQ_MODES = {
     "default": "Default (379 pts, 20 Hz - 2 MHz)",
+    "bands": "Custom bands: From - To, Step (LabVIEW style)",
     "points_per_decade": "Log-spaced: Points per decade",
     "total_log": "Log-spaced: Total points in range",
     "total_linear": "Linear-spaced: Total points in range",
@@ -384,6 +398,7 @@ DEFAULT_FREQ_CONFIG = {
     "stop_hz": FREQ_HW_MAX,
     "points_per_decade": 20,
     "total_points": 100,
+    "bands": DEFAULT_BANDS,
 }
 
 
@@ -437,9 +452,69 @@ def _as_count(value, name):
     return n
 
 
+def build_band_frequencies(bands):
+    """Sweep from (From, To, Step) bands: each band runs From, From+Step,
+    ... up to To inclusive (To is added if the steps do not land on
+    it). The union is sorted and shared points are measured once."""
+    bands = list(bands or ())
+    if not bands:
+        raise ValueError("Enter at least one band (From, To, Step).")
+    if len(bands) > MAX_BANDS:
+        raise ValueError(f"At most {MAX_BANDS} bands.")
+    parts = []
+    total = 0
+    for i, band in enumerate(bands, start=1):
+        try:
+            lo, hi, step = band
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Band {i} needs From, To and Step.") from None
+        lo = _as_freq(lo, f"Band {i} From")
+        hi = _as_freq(hi, f"Band {i} To")
+        if lo > hi:
+            raise ValueError(f"Band {i}: From must not be above To.")
+        if isinstance(step, bool):
+            raise ValueError(f"Band {i} Step must be a number in Hz.")
+        try:
+            st = float(step)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Band {i} Step must be a number in Hz.") from None
+        if not math.isfinite(st) or st <= 0:
+            raise ValueError(f"Band {i} Step must be above 0 Hz.")
+        n_steps = math.floor((hi - lo) / st + 1e-9)
+        total += n_steps + 2
+        if total > MAX_SWEEP_POINTS + MAX_BANDS:
+            raise ValueError(
+                f"Band {i}: that Step gives more than "
+                f"{MAX_SWEEP_POINTS} points.")
+        vals = lo + st * np.arange(n_steps + 1)
+        vals = np.round(vals, 6)  # 0.1 + 0.2 noise must not split points
+        vals = vals[vals <= hi]
+        if vals.size == 0 or vals[-1] < hi:
+            vals = np.append(vals, hi)
+        parts.append(vals)
+    arr = np.unique(np.concatenate(parts).astype(float))
+    if arr.size > MAX_SWEEP_POINTS:
+        raise ValueError(
+            f"The bands give {arr.size} points; at most "
+            f"{MAX_SWEEP_POINTS}.")
+    if np.all(arr == np.round(arr)):
+        # Whole-Hz bands send ":FREQ 1000", exactly like the default.
+        return arr.astype(np.int64)
+    return arr
+
+
+def format_bands(bands):
+    """'20 Hz-1 kHz/10 Hz; ...' ASCII text of a band list."""
+    return "; ".join(
+        f"{format_hz(lo)}-{format_hz(hi)}/{format_hz(st)}"
+        for lo, hi, st in bands)
+
+
 def build_frequency_array(mode="default", start_hz=FREQ_HW_MIN,
                           stop_hz=FREQ_HW_MAX, points_per_decade=20,
-                          total_points=100):
+                          total_points=100, bands=None):
     """Sweep frequencies (1-D float array, ascending) for a density mode.
 
     "default" ignores every other argument and returns
@@ -450,6 +525,9 @@ def build_frequency_array(mode="default", start_hz=FREQ_HW_MIN,
         raise ValueError(f"Unknown frequency mode: {mode!r}.")
     if mode == "default":
         return default_sweep_frequencies()
+    if mode == "bands":
+        return build_band_frequencies(
+            DEFAULT_BANDS if bands is None else bands)
 
     start = _as_freq(start_hz, "Start frequency")
     stop = _as_freq(stop_hz, "Stop frequency")
@@ -532,6 +610,13 @@ def format_sweep_summary(config, freqs):
 
     if mode == "default":
         text = f"Default ({with_span(count)})"
+    elif mode == "bands":
+        bands = config.get("bands") or DEFAULT_BANDS
+        try:
+            detail = format_bands(bands)
+        except (TypeError, ValueError):
+            detail = "?"
+        text = f"Custom bands {detail} ({with_span(count)})"
     elif mode == "points_per_decade":
         text = (f"Custom log {config.get('points_per_decade')} pts/dec "
                 f"({with_span(count)})")
@@ -547,7 +632,7 @@ def format_sweep_summary(config, freqs):
 
 
 def parse_freq_inputs(mode, start_text, stop_text, ppd_text, total_text,
-                      fallback=None):
+                      fallback=None, band_texts=None):
     """Advanced Options entry texts -> config dict (no array built).
 
     Default mode keeps the fallback's range/density values, so the
@@ -571,6 +656,23 @@ def parse_freq_inputs(mode, start_text, stop_text, ppd_text, total_text,
         return v
 
     config = dict(fallback, mode=mode)
+    if mode == "bands":
+        bands = []
+        for i, row in enumerate(band_texts or (), start=1):
+            cells = [str(c).strip() for c in row]
+            if not any(cells):
+                continue  # blank row: ignored
+            if not all(cells):
+                raise ValueError(
+                    f"Band row {i}: fill in From, To and Step "
+                    "(or clear the whole row).")
+            bands.append(tuple(
+                number(c, f"Band row {i} {name}")
+                for c, name in zip(cells, ("From", "To", "Step"))))
+        if not bands:
+            raise ValueError("Enter at least one band (From, To, Step).")
+        config["bands"] = tuple(bands)
+        return config
     config["start_hz"] = number(start_text, "Start frequency")
     config["stop_hz"] = number(stop_text, "Stop frequency")
     if mode == "points_per_decade":
@@ -587,7 +689,7 @@ def build_from_config(config):
     cfg = dict(DEFAULT_FREQ_CONFIG, **(config or {}))
     return build_frequency_array(
         cfg["mode"], cfg["start_hz"], cfg["stop_hz"],
-        cfg["points_per_decade"], cfg["total_points"])
+        cfg["points_per_decade"], cfg["total_points"], cfg["bands"])
 
 
 # ===============================================================================
@@ -1870,6 +1972,36 @@ class LCR_Freq_GUI:
                 font=self.FONT_BASE, anchor="w",
             ).pack(fill="x", padx=8, pady=1)
 
+        bands_frame = LabelFrame(
+            win, text="Custom bands (each band: From - To, Step; "
+                      "blank rows ignored)",
+            bg=bg, fg=fg, font=self.FONT_BASE, relief="groove")
+        bands_frame.pack(fill="x", padx=15, pady=5)
+        for col, head in enumerate(("", "From (Hz)", "To (Hz)",
+                                    "Step (Hz)")):
+            Label(bands_frame, text=head, bg=bg, fg=fg,
+                  font=self.FONT_BASE).grid(
+                row=0, column=col, padx=4, pady=(2, 0), sticky="w")
+        cfg_bands = list(cfg.get("bands") or DEFAULT_BANDS)[:MAX_BANDS]
+        self._adv_band_vars = []
+        self._adv_band_entries = []
+        for i in range(MAX_BANDS):
+            band = cfg_bands[i] if i < len(cfg_bands) else None
+            Label(bands_frame, text=f"{i + 1}.", bg=bg, fg=fg,
+                  font=self.FONT_BASE).grid(
+                row=i + 1, column=0, padx=(8, 2), sticky="e")
+            row_vars = []
+            for col in range(3):
+                var = tk.StringVar(
+                    win, value=num_text(band[col]) if band else "")
+                entry = Entry(bands_frame, textvariable=var,
+                              font=self.FONT_BASE, width=12,
+                              disabledbackground=self.CLR_HEADER)
+                entry.grid(row=i + 1, column=col + 1, padx=4, pady=1)
+                row_vars.append(var)
+                self._adv_band_entries.append(entry)
+            self._adv_band_vars.append(row_vars)
+
         range_frame = LabelFrame(win, text="Range and density", bg=bg,
                                  fg=fg, font=self.FONT_BASE, relief="groove")
         range_frame.pack(fill="x", padx=15, pady=5)
@@ -1914,7 +2046,8 @@ class LCR_Freq_GUI:
                    command=self._apply_advanced_options).pack(
             side="right", padx=(0, 8))
 
-        for var in self._adv_vars.values():
+        for var in list(self._adv_vars.values()) + [
+                v for row in self._adv_band_vars for v in row]:
             var.trace_add("write", self._refresh_advanced_preview)
         win.bind("<Return>", lambda e: self._apply_advanced_options())
         win.bind("<Escape>", lambda e: self._close_advanced_options())
@@ -1930,7 +2063,9 @@ class LCR_Freq_GUI:
         return parse_freq_inputs(
             v["mode"].get(), v["start_hz"].get(), v["stop_hz"].get(),
             v["points_per_decade"].get(), v["total_points"].get(),
-            fallback=getattr(self, "freq_config", None))
+            fallback=getattr(self, "freq_config", None),
+            band_texts=[[x.get() for x in row]
+                        for row in getattr(self, "_adv_band_vars", [])])
 
     def _refresh_advanced_preview(self, *_):
         """Enable the fields the mode uses; show the points or the error."""
@@ -1947,6 +2082,8 @@ class LCR_Freq_GUI:
         }.get(mode, ())
         for key, entry in self._adv_entries.items():
             entry.config(state="normal" if key in active else "disabled")
+        for entry in getattr(self, "_adv_band_entries", []):
+            entry.config(state="normal" if mode == "bands" else "disabled")
         try:
             freqs = build_from_config(self._advanced_inputs())
         except ValueError as e:
@@ -1960,8 +2097,12 @@ class LCR_Freq_GUI:
         v = getattr(self, "_adv_vars", None)
         if not v:
             return
+        for i, row in enumerate(getattr(self, "_adv_band_vars", [])):
+            band = DEFAULT_BANDS[i] if i < len(DEFAULT_BANDS) else None
+            for col, var in enumerate(row):
+                var.set(str(band[col]) if band else "")
         for key, value in DEFAULT_FREQ_CONFIG.items():
-            if key == "mode":
+            if key in ("mode", "bands"):
                 continue
             text = (str(int(value)) if float(value).is_integer()
                     else str(value))
