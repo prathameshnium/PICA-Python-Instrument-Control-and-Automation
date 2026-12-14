@@ -1,26 +1,25 @@
 """
 Module: Delta_RT_K6221_K2182_CCR_Sensing_GUI.py
-Purpose: Low-Resistance Delta Mode R vs. T (CCR Cooling / Passive Sensing)
-         combining:
-           * Keithley 6221 + 2182A nanovoltmeter in Delta Mode (10 nOhm - 100 MOhm)
-           * Lake Shore Model 350 passive Sample Temperature sensing
-           * Lake Shore Model 340 simultaneous passive Sensor A & B logging
-         GitHub Issue #53, Section F.
+Purpose: Low-Resistance Delta Mode R-T (CCR Cooling / Passive Sensing):
+         * Keithley 6221 + 2182A (Delta Mode, 10 nOhm - 100 MOhm)
+         * Lake Shore Model 350 (passive sample T read-only; optional
+           Heater-Off Guard enforces RANGE 1,0 / RANGE 2,0 at start)
+         * Lake Shore Model 340 (optional read-only Sensor A & B logged to
+           a separate flagged <data>_LS340.csv file)
+         GitHub Issue #53 Section F.
 
-Safety rules:
-  * 100 % passive cooling/sensing: NEVER turns any heater ON, NEVER sends
-    *RST, OUTMODE, PID, SETP, RAMP, or MOUT to either Lake Shore controller.
-  * Three-mode Heater-Off Guard ("Enforce", "Warn", "Off"), default Enforce
-    (verified RANGE 1,0 + RANGE 2,0 on LS350 and RANGE 0 on LS340 at Start).
-  * Dedicated I/O worker thread owns all three VISA sessions so blocking
-    SENS:DATA:FRESh? calls never freeze the Tk GUI.
-  * Brackets each delta reading with LS350 T_before & T_after (logs mean T
-    and dT_Read_K), then reads LS340 A & B via LS340Reader.read_ab().
-  * Worker finally always clears Keithley 6221 (SOUR:SWE:ABOR, SOUR:CLE:IMM)
-    and closes all sessions cleanly.
+Built as a 100% standalone PICA module with zero shared-backend imports.
+
+Safety guarantees:
+  * 100% passive thermometry: NEVER turns any heater ON, NEVER sends SETP,
+    RAMP, PID, or any non-zero RANGE, and NEVER sends *RST to Lake Shore.
+  * Verifies *IDN? on all three instruments BEFORE sending any setup command
+    (protects Lake Shore from swapped Keithley VISA addresses).
+  * LS340 faults are flagged in <data>_LS340.csv and never disturb the run.
 """
 
 import csv
+import ctypes
 import math
 import os
 import queue
@@ -34,9 +33,8 @@ from tkinter import Canvas, filedialog, messagebox, scrolledtext, ttk
 
 import matplotlib as mpl
 import matplotlib.gridspec as gridspec
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
-
 
 try:
     from PIL import Image, ImageTk
@@ -51,10 +49,10 @@ except ImportError:
 
 
 # =============================================================================
-# CCR COMMON BLOCK  (dual LS350 + LS340 backend, Issue #53 E & F; copied
-# verbatim into the four _CCR modules because PICA scripts are
-# self-contained. tests/test_ccr_modules.py asserts the four copies are
-# byte-identical: edit all four together.)
+# CCR COMMON BLOCK  (dual LS350 + LS340 backend, Issue #53 E & F; inlined
+# verbatim into each of the four standalone _CCR modules so every PICA script
+# stays 100% independent with zero shared-backend imports.
+# tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
@@ -73,6 +71,29 @@ def _get_pyvisa():
         except ImportError:
             _pyvisa = False
     return None if _pyvisa is False else _pyvisa
+
+
+# Windows sleep prevention during unattended overnight CCR runs (no-op elsewhere)
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def set_keep_awake(active: bool) -> None:
+    """Prevent Windows from sleeping while a CCR run is active (no-op on POSIX)."""
+    try:
+        if os.name == "nt":
+            flags = (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED) if active else _ES_CONTINUOUS
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds as HH:MM:SS."""
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 # -----------------------------------------------------------------------------
@@ -108,6 +129,9 @@ HANDOVER_HYSTERESIS_K = 0.5         # setpoint-led up & return hysteresis
 OUT1_TO_OUT2_POWER_FRAC = 0.6       # return to Out2 only if W1 <= 0.6 * Pfs2
 MOUT_SEED_MAX_PCT = 60.0            # leave PID at least 40 % headroom
 
+# Only probe real instrument buses during *IDN? discovery (never touch ASRL COM ports)
+PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
+
 # Lab GPIB address hints (hints only; *IDN? always decides)
 LAKESHORE350_ADDRESS_HINT = "::12::"
 LAKESHORE340_ADDRESS_HINT = "::19::"
@@ -116,6 +140,28 @@ KEITHLEY6221_ADDRESS_HINT = "::13::"
 # Default LS340 channel role labels (editable in UI, written to CSV headers)
 DEFAULT_LS340_LABEL_A = "Cold Head"
 DEFAULT_LS340_LABEL_B = "Sample Stage"
+
+# Curve metadata (read-only CRVHDR? formatting, matches v9.1)
+CURVE_FORMATS = {1: "mV/K", 2: "V/K", 3: "Ohm/K", 4: "log Ohm/K"}
+CURVE_KEEP = "(keep present curve)"
+CURVE_NONE = "00 - None (raw sensor units)"
+
+
+def curve_label(number: int, header: Dict[str, Any]) -> str:
+    fmt = CURVE_FORMATS.get(header.get("format", 0), "?")
+    return f"{int(number):02d} - {header.get('name', '').strip()} ({fmt})"
+
+
+def curve_matches(sensor_type: int, header: Dict[str, Any]) -> bool:
+    """True when a CRVHDR? format fits the selected LS350 sensor type."""
+    fmt = header.get("format", 0)
+    if sensor_type == 1:
+        return fmt in (1, 2)
+    if sensor_type in (2, 3):
+        return fmt in (3, 4)
+    if sensor_type == 4:
+        return fmt == 1
+    return True
 
 
 def heater_max_power(current_a: float, resistance_ohm: float, compliance_v: float) -> float:
@@ -300,11 +346,8 @@ FIXED_HEATER_LABELS = {
 
 # Zone row tuple: (upper_bound_K, heater_code 1|2|3, out1_tuple, out2_tuple)
 # where each output tuple is (P, I, D, MOUT_or_'auto', range_code).
-# In v9.1 compatibility tables MOUT is numeric 0.0; CCR dual-heater tables may
-# use numeric MOUT or MOUT_AUTO ('auto') to seed/carry MOUT across handovers.
 MOUT_AUTO = "auto"
 
-# Exact v9.1 tables (tested for equality against T_Control_L350_RangeControl_GUI)
 ZONES_CCR1 = (
     (CCR1_BOUND_K, 1, PID_CCR1_LOW + (0.0, 4), PID_CCR1_LOW + (0.0, 4)),
     (350.0, 1, PID_CCR1_HIGH + (0.0, 5), PID_CCR1_HIGH + (0.0, 5)),
@@ -316,9 +359,6 @@ ZONES_LN2 = (
 )
 
 # New CCR Dual-Heater presets (Issue #53 E - untested starting points).
-# Crossover 6 K and R4 -> R5 at 18 K follow the 14 Dec 2026 cooldown
-# analysis; fix the crossover with the Out 2 R5 open-loop reach test
-# (equilibrium T_eq, bound = T_eq - 2 K) once a low-T sensor is fitted.
 CCR_CROSSOVER_K = 6.0
 CCR_R4_R5_BOUND_K = 18.0
 ZONES_CCR_DUAL = (
@@ -406,6 +446,28 @@ def validate_mout(value: Any) -> Any:
     return val
 
 
+def validate_keithley_idn(idn: str) -> None:
+    """Refuse to send reset/delta commands unless *IDN? identifies a Keithley 6221."""
+    up = str(idn or "").upper()
+    if "6221" not in up:
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley Model 6221. "
+            "Check that Keithley and Lake Shore VISA addresses are not swapped."
+        )
+
+
+def validate_delta_params(current_a: float, compliance_v: float) -> None:
+    """Validate Keithley 6221 Delta Mode current and compliance limits."""
+    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+        raise ValueError(
+            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+        )
+    if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
+        raise ValueError(
+            f"Compliance voltage must be 0.1-105 V for K6221, got {compliance_v:g} V."
+        )
+
+
 def parse_rate_table(text: str) -> Tuple[Tuple[Tuple[float, float], ...], float]:
     """'20:0.5, 100:1, else:2' -> (((20.0, 0.5), (100.0, 1.0)), 2.0)."""
     caps, default = [], None
@@ -474,6 +536,7 @@ def ascii_label(text: Any) -> str:
         .replace("\u00b1", "+/-")
         .replace("\u0394", "d")
         .replace("\u2013", "-")
+        .replace("\u2014", "-")
         .encode("ascii", "replace")
         .decode("ascii")
     )
@@ -497,7 +560,7 @@ def explain_visa_error(exc: Exception) -> str:
 
 
 # -----------------------------------------------------------------------------
-# --- PURE BUMPLESS HANDOVER STATE MACHINE                                  ---
+# --- PURE BUMPLESS HANDOVER STATE MACHINE & LAG WATCHDOG                   ---
 # -----------------------------------------------------------------------------
 
 @dataclass
@@ -520,6 +583,36 @@ class HandoverState:
             self.active_mout = {1: 0.0, 2: 0.0}
         if self.forced_range_override is None:
             self.forced_range_override = {}
+
+
+class LagWatchdog:
+    """Optional ramp-lag monitor (14 Dec 2026 cooldown finding).
+
+    Pauses the LS350 ramp if |SP - T| exceeds max(min_lag_k, rate_k_min * 10)
+    (corresponding to rate x 600 s) and resumes once |SP - T| falls below half
+    the threshold. Disabled unless the user ticks the opt-in checkbox.
+    """
+
+    def __init__(self, enabled: bool = False, min_lag_k: float = 5.0):
+        self.enabled = bool(enabled)
+        self.min_lag_k = float(min_lag_k)
+        self.paused = False
+
+    def threshold_k(self, rate_k_min: float) -> float:
+        return max(self.min_lag_k, abs(float(rate_k_min)) * 10.0)
+
+    def check(self, temp: float, setpoint: float, rate_k_min: float) -> Optional[str]:
+        if not self.enabled or not (math.isfinite(temp) and math.isfinite(setpoint)):
+            return None
+        lag = abs(setpoint - temp)
+        thresh = self.threshold_k(rate_k_min)
+        if not self.paused and lag > thresh:
+            self.paused = True
+            return "pause"
+        if self.paused and lag <= 0.5 * thresh:
+            self.paused = False
+            return "resume"
+        return None
 
 
 def _find_next_out1_zone(zones: Sequence[tuple], start_idx: int) -> Optional[int]:
@@ -548,8 +641,9 @@ def handover_decision(
     and anti-stall saturation escalation.
 
     Returns None if no change is needed, or an action dict:
-      * {'action': 'handover', 'from_output': 2, 'to_output': 1, 'zone_idx': idx,
-         'reason': str, 'watts': W0, 'pid': (P, I, D), 'mout': m, 'range': r}
+      * {'action': 'handover', 'from_output': 2|1, 'to_output': 1|2,
+         'zone_idx': idx, 'reason': str, 'watts': W0,
+         'pid': (P, I, D), 'mout': m, 'range': r}
       * {'action': 'zone', 'zone_idx': idx, 'reason': str}
       * {'action': 'upshift', 'output': 1, 'from_range': r0, 'to_range': r1,
          'reason': str}
@@ -562,11 +656,40 @@ def handover_decision(
     desired_zone = zones[desired_idx]
     desired_outs = HEATER_OUTPUTS[desired_zone[1]]
 
-    # Initial zone activation
+    # Initial activation or live zone-table reload (active_zone reset to None).
+    # If a single output is already active and the reloaded zone uses the OTHER
+    # single output, emit a safe cross-output 'handover' so the outgoing heater
+    # turns OFF first and the incoming output starts its ramp cleanly.
     if state.active_zone is None:
+        if state.active_output in (1, 2) and len(desired_outs) == 1 and desired_outs[0] != state.active_output:
+            f_out = state.active_output
+            t_out = desired_outs[0]
+            r_from = state.active_range.get(f_out, 5)
+            h_from = float(htr_pct.get(f_out, 0.0))
+            pfs_from = range_power(r_from, out1_full_w if f_out == 1 else out2_full_w)
+            t_cfg = desired_zone[2] if t_out == 1 else desired_zone[3]
+            pfs_to = range_power(int(t_cfg[4]), out1_full_w if t_out == 1 else out2_full_w)
+            w0 = watts_from_output(h_from, pfs_from, display_is_power=(disp1 if f_out == 1 else disp2))
+            seed = (
+                mout_seed(w0, pfs_to, display_to_power=(disp1 if t_out == 1 else disp2))
+                if t_cfg[3] == MOUT_AUTO else float(t_cfg[3])
+            )
+            return {
+                "action": "handover",
+                "from_output": f_out,
+                "to_output": t_out,
+                "zone_idx": desired_idx,
+                "reason": f"zone reload at T={temp:.3f} K",
+                "watts": w0,
+                "pid": (float(t_cfg[0]), float(t_cfg[1]), float(t_cfg[2])),
+                "mout": seed,
+                "range": int(t_cfg[4]),
+            }
         return {"action": "zone", "zone_idx": desired_idx, "reason": "initial"}
 
     cur_idx = state.active_zone
+    if cur_idx >= len(zones):
+        cur_idx = len(zones) - 1
     cur_zone = zones[cur_idx]
     cur_outs = HEATER_OUTPUTS[cur_zone[1]]
 
@@ -659,11 +782,13 @@ def handover_decision(
                 state.out1_sat_since = now
             elif (now - state.out1_sat_since) >= sat_upshift_s:
                 state.out1_sat_since = None
+                next_r = min(5, int(r1) + 1)
+                state.forced_range_override[1] = next_r
                 return {
                     "action": "upshift",
                     "output": 1,
                     "from_range": int(r1),
-                    "to_range": min(5, int(r1) + 1),
+                    "to_range": next_r,
                     "reason": f"Out1 R{r1} saturated >=98 % for {sat_upshift_s:g} s below SP",
                 }
         else:
@@ -811,21 +936,29 @@ class LS350Control:
         self._write("*CLS")
 
     def identify_resources(self, addresses: Iterable[str], timeout_ms: int = 2000) -> Dict[str, str]:
+        """Probe GPIB/USB/TCPIP VISA resources with *IDN? (skips ASRL ports)."""
         out: Dict[str, str] = {}
         if not self.rm:
             return out
         for addr in addresses:
+            if not str(addr).upper().startswith(PROBE_RESOURCE_PREFIXES):
+                continue
+            inst = None
             try:
                 inst = self.rm.open_resource(addr)
-                try:
-                    inst.timeout = timeout_ms
-                    inst.read_termination = '\n'
-                    inst.write_termination = '\n'
-                    out[addr] = inst.query("*IDN?").strip()
-                finally:
-                    inst.close()
+                inst.timeout = timeout_ms
+                inst.read_termination = '\n'
+                inst.write_termination = '\n'
+                out[addr] = inst.query("*IDN?").strip()
             except Exception as e:
                 out[addr] = f"ERROR: {e}"
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+                    self._sleep(0.05)
         return out
 
     # -- Control loop & verified writes --
@@ -861,6 +994,22 @@ class LS350Control:
         if stop_ramp_first:
             self._write(f"RAMP {output},0,0")
         self._write(f"SETP {output},{float(current_temperature):.3f}")
+
+    def pin_setpoints(self, outputs: Sequence[int], current_temperature: float) -> None:
+        """Turn ramps off and pin setpoints to T_meas before changing PID/range."""
+        for n in outputs:
+            self._write(f"RAMP {n},0,0")
+            self._write(f"SETP {n},{float(current_temperature):.3f}")
+        self._sleep(0.08)
+
+    def set_ramp_paused(self, output: int, paused: bool, rate: float = 1.0, target: Optional[float] = None) -> None:
+        """Pause or resume the ramp on an active output (used by opt-in LagWatchdog)."""
+        if paused:
+            self._write(f"RAMP {output},0,0")
+        else:
+            self._write(f"RAMP {output},1,{float(rate):g}")
+            if target is not None:
+                self._write(f"SETP {output},{float(target):.3f}")
 
     def start_ramp_single(self, output: int, target: float, rate: float, start_sp: float) -> None:
         if not (0.001 <= rate <= 100):
@@ -957,6 +1106,7 @@ class LS350Control:
         sp_carry = float(current_temp if carry_sp is None else carry_sp)
         self._write(f"RAMP {to_output},0,0")
         self._write(f"SETP {to_output},{sp_carry:.3f}")
+        self._sleep(0.05)
         self.prepare_output(to_output, control_input)
         self.set_pid(to_output, *pid)
         self.set_mout(to_output, mout_to)
@@ -972,7 +1122,7 @@ class LS350Control:
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
-    # -- Heater setup, sensor, display, TLIMIT --
+    # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
         parts = self._fields(f"HTRSET? {output}", 4)
@@ -1047,6 +1197,44 @@ class LS350Control:
         if not 0 <= int(curve) <= 59:
             raise ValueError("curve must be 0-59")
         cmd = f"INCRV {control_input},{int(curve)}"
+        self._write(cmd)
+        return cmd
+
+    def read_curve_headers(self) -> Dict[int, Dict[str, Any]]:
+        """Read-only CRVHDR? 1..59 query; never writes or deletes curves."""
+        found: Dict[int, Dict[str, Any]] = {}
+        for num in self.CURVE_NUMBERS:
+            try:
+                parts = self._fields(f"CRVHDR? {num}", 5)
+                name = parts[0].strip()
+                fmt = int(float(parts[2]))
+                if name and fmt > 0:
+                    found[num] = {
+                        "name": name,
+                        "serial": parts[1].strip(),
+                        "format": fmt,
+                        "limit": float(parts[3]),
+                        "coeff": int(float(parts[4])),
+                    }
+            except Exception:
+                continue
+        return found
+
+    def get_display(self) -> Tuple[int, int, int]:
+        parts = self._fields("DISPLAY?", 3)
+        return int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+
+    def set_display(self, mode: int, fields: int, out_loop: int) -> str:
+        cmd = f"DISPLAY {int(mode)},{int(fields)},{int(out_loop)}"
+        self._write(cmd)
+        return cmd
+
+    def get_display_field(self, field_num: int) -> Tuple[int, int]:
+        parts = self._fields(f"DISPFLD? {int(field_num)}", 2)
+        return int(float(parts[0])), int(float(parts[1]))
+
+    def set_display_field(self, field_num: int, inp: int, units: int) -> str:
+        cmd = f"DISPFLD {int(field_num)},{int(inp)},{int(units)}"
         self._write(cmd)
         return cmd
 
@@ -1415,6 +1603,7 @@ class RateTracker:
             return 0.0
         return (self._buf[-1][1] - self._buf[0][1]) / dt * 60.0
 
+
 class LS340LogFile:
     """Separate CSV for the Lake Shore 340 sensors A and B.
 
@@ -1423,7 +1612,7 @@ class LS340LogFile:
     the two files line up row for row. Opened whenever an LS340 address was
     given, even if it is not answering: a bad or missing LS340 reading is
     written as NaN with Flag = FLAG and its status, and never stops or slows
-    the sample measurement. A write failure is reported once.
+    the sample measurement. Transient disk hiccups buffer rows in order.
     """
 
     HEADER = ("Timestamp", "Elapsed_s", "T_LS340_A_K", "T_LS340_B_K",
@@ -1440,6 +1629,7 @@ class LS340LogFile:
         self.writer = None
         self.path = None
         self._warned = False
+        self._pending = deque(maxlen=500)
 
     @staticmethod
     def path_for(data_path: str) -> str:
@@ -1456,6 +1646,7 @@ class LS340LogFile:
         self.fh = open(self.path, 'w', newline='', encoding='utf-8')
         self.writer = csv.writer(self.fh)
         self._warned = False
+        self._pending.clear()
         self.writer.writerow([ascii_label(
             f"# LS340: {idn or 'not answering at start'} | A={label_a}, B={label_b}"
         )])
@@ -1468,17 +1659,21 @@ class LS340LogFile:
 
     def write(self, timestamp: str, elapsed: float, ta: float, tb: float,
               sa: str, sb: str) -> Optional[str]:
-        """Append one row. Returns a warning text the first time a write fails."""
+        """Append one row (flushing any buffered rows first). Returns warning on first error."""
         if self.writer is None:
             return None
+        row = [
+            timestamp, f"{elapsed:.2f}",
+            f"{ta:.4f}" if math.isfinite(ta) else "NaN",
+            f"{tb:.4f}" if math.isfinite(tb) else "NaN",
+            ascii_label(sa), ascii_label(sb),
+            self.flag_for(ta, tb, sa, sb),
+        ]
+        self._pending.append(row)
         try:
-            self.writer.writerow([
-                timestamp, f"{elapsed:.2f}",
-                f"{ta:.4f}" if math.isfinite(ta) else "NaN",
-                f"{tb:.4f}" if math.isfinite(tb) else "NaN",
-                ascii_label(sa), ascii_label(sb),
-                self.flag_for(ta, tb, sa, sb),
-            ])
+            while self._pending:
+                self.writer.writerow(self._pending[0])
+                self._pending.popleft()
             self.fh.flush()
             os.fsync(self.fh.fileno())
             self._warned = False
@@ -1487,11 +1682,13 @@ class LS340LogFile:
             if self._warned:
                 return None
             self._warned = True
-            return f"LS340 log write failed: {e}"
+            return f"LS340 log write failed (buffering rows): {e}"
 
     def close(self) -> None:
         if self.fh is not None:
             try:
+                while self._pending and self.writer is not None:
+                    self.writer.writerow(self._pending.popleft())
                 self.fh.flush()
                 self.fh.close()
             except Exception:
@@ -1555,6 +1752,7 @@ GUARD_MODES = (
 
 
 def setup_keithley_delta(keithley, current_a, compliance_v, log_fn=None):
+    """Arm verified Keithley 6221 + 2182A for Delta Mode without addressing 2182A."""
     keithley.write("*rst; status:preset; *cls")
     try:
         nvpr = int(float(keithley.query("SOUR:DELT:NVPR?").strip()))
@@ -1582,46 +1780,113 @@ def read_keithley_delta_voltage(keithley):
     return float(raw.split(",")[0])
 
 
+class _ToolTip:
+    """Lightweight hover tooltip for Tkinter/ttk widgets."""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self._tip = None
+        self._after_id = None
+        widget.bind('<Enter>', self._schedule, add='+')
+        widget.bind('<Leave>', self._hide, add='+')
+        widget.bind('<ButtonPress>', self._hide, add='+')
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self._after_id = self.widget.after(450, self._show)
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        if self._tip or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 18
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tw, text=self.text, justify='left', wraplength=320,
+                background='#2C2825', foreground='#FAF7F3',
+                relief='solid', borderwidth=1, padx=8, pady=5,
+                font=('Segoe UI', 9),
+            )
+            lbl.pack()
+            self._tip = tw
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
 class DeltaCCRSensingGUI:
     """Low-Resistance Delta Mode R-T (CCR Cooling / Passive Sensing)."""
 
-    PROGRAM_VERSION = "1.0"
-    LEFT_PANEL_WIDTH = 540
+    PROGRAM_VERSION = "2.0"
+    LEFT_PANEL_WIDTH = 570
     GUARD_CHECK_EVERY = 5
+    CONSOLE_MAX_LINES = 2000
+    MAX_LS350_MISSES = 3
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
     CLR_FRAME_BG = '#E5DCD3'
+    CLR_CARD_BG = '#F4EFEA'
+    CLR_CARD_BORDER = '#C4B3A3'
     CLR_TEXT_DARK = '#1A1A1A'
-    CLR_MUTED = '#6E625A'
-    CLR_ACCENT_GREEN = '#B68B6E'
-    CLR_ACCENT_RED = '#BA6B5E'
-    CLR_ACCENT_GOLD = '#BA6B5E'
-    CLR_COOL_BLUE = '#5E7FBA'
-    CLR_COOL_BANNER = '#D7E3F3'
+    CLR_MUTED = '#665A52'
+    CLR_ACCENT_GREEN = '#5B8C3E'
+    CLR_ACCENT_RED = '#BA4F45'
+    CLR_ACCENT_GOLD = '#A55346'
+    CLR_COOL_BLUE = '#3F6EA8'
+    CLR_COOL_BANNER = '#CFE0F5'
+    CLR_OK_GREEN = '#2D6A4F'
     CLR_LS340_A = '#2D6A4F'
     CLR_LS340_B = '#7A4996'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_CONSOLE_BG = '#EBE3DB'
     CLR_GRAPH_BG = '#F4EFEA'
+    CLR_AXES_BG = '#FAF7F3'
 
-    FONT_BASE = ('Segoe UI', 10)
-    FONT_SMALL = ('Segoe UI', 9)
+    FONT_BASE = ('Segoe UI', 11)
+    FONT_SMALL = ('Segoe UI', 10)
+    FONT_CAPTION = ('Segoe UI', 9, 'bold')
     FONT_TITLE = ('Segoe UI', 12, 'bold')
-    FONT_CONSOLE = ('Consolas', 9)
+    FONT_CONSOLE = ('Consolas', 10)
 
     def __init__(self, root):
         self.root = root
         self.root.title(
             f"Delta Mode R-T — CCR Cooling / Sensing (K6221/2182 + LS350 + LS340) v{self.PROGRAM_VERSION}"
         )
-        self.root.geometry("1540x920")
-        self.root.minsize(1180, 720)
+        self.root.geometry("1560x930")
+        self.root.minsize(1200, 720)
+        try:
+            self.root.state('zoomed')
+        except tk.TclError:
+            pass
         self.root.configure(bg=self.CLR_BG_DARK)
 
         self.is_running = False
         self.logo_image = None
         self.save_dir = ""
+        self.resource_labels = {}
+        self._visa_busy = False
         self._plot_dirty = False
         self._closing_pending = False
         self._close_deadline = 0.0
@@ -1638,6 +1903,8 @@ class DeltaCCRSensingGUI:
             'voltage': [], 'resistance': [], 'dtdt': [],
         }
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
+        self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
+        self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
         self._ui_ready = False
 
         self.setup_styles()
@@ -1653,52 +1920,92 @@ class DeltaCCRSensingGUI:
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
         style.configure('TFrame', background=self.CLR_BG_DARK)
         style.configure('Card.TFrame', background=self.CLR_FRAME_BG)
+        style.configure('PlotBar.TFrame', background=self.CLR_GRAPH_BG)
         style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure('TLabel', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
         style.configure('Muted.TLabel', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_MUTED, font=self.FONT_SMALL)
-        style.configure('Bold.TLabel', background=self.CLR_FRAME_BG, font=('Segoe UI', 10, 'bold'))
+        style.configure('Bold.TLabel', background=self.CLR_FRAME_BG, font=('Segoe UI', 11, 'bold'))
         style.configure('TCheckbutton', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
+        style.map('TCheckbutton', background=[('active', self.CLR_FRAME_BG)],
+                  foreground=[('disabled', '#9A8E84')])
+        style.configure('Plot.TCheckbutton', background=self.CLR_GRAPH_BG,
+                        foreground=self.CLR_FG_LIGHT, font=self.FONT_SMALL)
+        style.map('Plot.TCheckbutton', background=[('active', self.CLR_GRAPH_BG)])
+        style.configure('Plot.TRadiobutton', background=self.CLR_GRAPH_BG,
+                        foreground=self.CLR_FG_LIGHT, font=self.FONT_SMALL)
+        style.map('Plot.TRadiobutton', background=[('active', self.CLR_GRAPH_BG)])
         style.configure('Header.TLabel', background=self.CLR_HEADER)
-        style.configure('TButton', font=self.FONT_BASE, padding=(7, 5),
-                        foreground=self.CLR_ACCENT_GOLD, background=self.CLR_HEADER,
-                        borderwidth=0, focusthickness=0, focuscolor='none')
+        style.configure('TButton', font=('Segoe UI', 10, 'bold'), padding=(8, 4),
+                        foreground=self.CLR_FG_LIGHT, background=self.CLR_CARD_BG,
+                        borderwidth=1, bordercolor=self.CLR_CARD_BORDER,
+                        focusthickness=0, focuscolor='none')
         style.map('TButton',
-                  background=[('active', self.CLR_ACCENT_GOLD), ('hover', self.CLR_ACCENT_GOLD)],
-                  foreground=[('disabled', '#A89C92'), ('active', self.CLR_TEXT_DARK),
+                  background=[('active', self.CLR_ACCENT_GOLD), ('hover', '#DFCFC1'),
+                              ('disabled', '#DCD3CA')],
+                  foreground=[('disabled', '#9A8E84'), ('active', '#FFFFFF'),
                               ('hover', self.CLR_TEXT_DARK)])
-        style.configure('Start.TButton', background=self.CLR_ACCENT_GREEN,
-                        foreground=self.CLR_TEXT_DARK)
-        style.map('Start.TButton', background=[('active', '#8AB845'), ('hover', '#8AB845')])
-        style.configure('Stop.TButton', background=self.CLR_ACCENT_RED, foreground='#FFFFFF')
-        style.map('Stop.TButton', background=[('active', '#D63C2A'), ('hover', '#D63C2A')])
-        style.configure('TLabelframe', background=self.CLR_FRAME_BG, bordercolor='#BA6B5E')
+        style.configure('Small.TButton', font=self.FONT_SMALL, padding=(6, 2),
+                        foreground=self.CLR_FG_LIGHT, background=self.CLR_CARD_BG,
+                        borderwidth=1, bordercolor=self.CLR_CARD_BORDER)
+        style.configure('Start.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
+                        background=self.CLR_ACCENT_GREEN, foreground='#FFFFFF')
+        style.map('Start.TButton',
+                  background=[('active', '#4C7A32'), ('hover', '#6A9E4A'), ('disabled', '#C7B8AA')],
+                  foreground=[('disabled', '#8F837A')])
+        style.configure('Stop.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
+                        background=self.CLR_ACCENT_RED, foreground='#FFFFFF')
+        style.map('Stop.TButton',
+                  background=[('active', '#9F3C33'), ('hover', '#CA5B50'), ('disabled', '#D0B7B3')],
+                  foreground=[('disabled', '#F4EFEA')])
+        style.configure('TLabelframe', background=self.CLR_FRAME_BG,
+                        bordercolor='#BA6B5E', borderwidth=1)
         style.configure('TLabelframe.Label', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_TITLE)
-        style.configure('TEntry', fieldbackground=self.CLR_GRAPH_BG,
+        style.configure('TEntry', fieldbackground=self.CLR_CARD_BG,
                         foreground=self.CLR_TEXT_DARK, insertcolor=self.CLR_TEXT_DARK)
-        style.configure('TCombobox', fieldbackground=self.CLR_GRAPH_BG,
+        style.map('TEntry',
+                  fieldbackground=[('disabled', '#DDD3CA'), ('readonly', '#E9E1D9')],
+                  foreground=[('disabled', '#8F837A')])
+        style.configure('TCombobox', fieldbackground=self.CLR_CARD_BG,
                         foreground=self.CLR_TEXT_DARK)
-        mpl.rcParams.update({'font.family': 'Segoe UI', 'font.size': 10,
-                             'axes.titlesize': 12, 'axes.labelsize': 10})
+        style.map('TCombobox',
+                  fieldbackground=[('disabled', '#DDD3CA'), ('readonly', self.CLR_CARD_BG)],
+                  foreground=[('disabled', '#8F837A')])
+        mpl.rcParams.update({'font.family': 'Segoe UI', 'font.size': 10.5,
+                             'axes.titlesize': 12, 'axes.labelsize': 10.5})
 
     def create_widgets(self):
-        header = tk.Frame(self.root, bg=self.CLR_HEADER)
+        header = tk.Frame(self.root, bg=self.CLR_HEADER,
+                          highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1)
         header.pack(side='top', fill='x')
         ttk.Label(
             header,
-            text="Low Resistance Delta R-T — CCR Cooling / Sensing (K6221/2182 + LS350 + LS340)",
-            style='Header.TLabel', font=('Segoe UI', 13, 'bold'),
+            text="Low-Resistance Delta R-T — CCR Cooling / Sensing (K6221/2182 + LS350 + LS340)",
+            style='Header.TLabel', font=('Segoe UI', 14, 'bold'),
             foreground=self.CLR_ACCENT_GOLD,
-        ).pack(side='left', padx=16, pady=8)
-        ttk.Button(header, text="Plot", command=launch_plotter_utility,
-                   width=5).pack(side='right', padx=(4, 10), pady=5)
-        ttk.Button(header, text="GPIB", command=launch_gpib_scanner,
-                   width=5).pack(side='right', padx=4, pady=5)
+        ).pack(side='left', padx=14, pady=7)
+        btn_plot = ttk.Button(header, text="📈", command=launch_plotter_utility, width=3)
+        btn_plot.pack(side='right', padx=(4, 10), pady=5)
+        _ToolTip(btn_plot, "Open PICA Plotter Utility to inspect saved R-T CSV files.")
+        btn_gpib = ttk.Button(header, text="📟", command=launch_gpib_scanner, width=3)
+        btn_gpib.pack(side='right', padx=4, pady=5)
+        _ToolTip(btn_gpib, "Open GPIB Instrument Scanner to list connected instruments.")
+        self.lbl_elapsed = tk.Label(
+            header, text="00:00:00", bg=self.CLR_CARD_BG, fg=self.CLR_FG_LIGHT,
+            font=('Consolas', 11, 'bold'), padx=8, pady=3,
+            highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1,
+        )
+        self.lbl_elapsed.pack(side='right', padx=6, pady=6)
+        self.lbl_heater_pill = tk.Label(
+            header, text="PASSIVE / NO HEATERS", bg=self.CLR_OK_GREEN, fg="#FFFFFF",
+            font=('Segoe UI', 10, 'bold'), padx=9, pady=3,
+        )
+        self.lbl_heater_pill.pack(side='right', padx=4, pady=6)
         tk.Label(
             header, text="LOW-R COOLING", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
-            font=('Segoe UI', 9, 'bold'), padx=8, pady=3,
-        ).pack(side='right', padx=6, pady=6)
+            font=('Segoe UI', 10, 'bold'), padx=8, pady=3,
+        ).pack(side='right', padx=4, pady=6)
 
         self.main_pane = ttk.PanedWindow(self.root, orient='horizontal')
         self.main_pane.pack(fill='both', expand=True, padx=10, pady=8)
@@ -1721,7 +2028,7 @@ class DeltaCCRSensingGUI:
                          self.LEFT_PANEL_WIDTH)
             window_w = self.root.winfo_width()
             if window_w > 1:
-                target = min(target, int(window_w * 0.46))
+                target = min(target, int(window_w * 0.44))
             self.main_pane.sashpos(0, target)
             if abs(self.main_pane.sashpos(0) - target) > 5 and attempt < 10:
                 self.root.after(100, lambda: self._set_default_sash_position(attempt + 1))
@@ -1744,8 +2051,14 @@ class DeltaCCRSensingGUI:
         def _on_mousewheel(event):
             canvas.yview_scroll(int(-1 * (event.delta / 120)), 'units')
 
+        def _wheel_scrolls_panel(event):
+            _on_mousewheel(event)
+            return 'break'
+
         canvas.bind('<Enter>', lambda e: canvas.bind_all('<MouseWheel>', _on_mousewheel))
         canvas.bind('<Leave>', lambda e: canvas.unbind_all('<MouseWheel>'))
+        for cls in ('TCombobox', 'TSpinbox'):
+            self.root.bind_class(cls, '<MouseWheel>', _wheel_scrolls_panel)
 
         frame.grid_columnconfigure(0, weight=1)
         self._create_info_panel(frame, 0)
@@ -1779,11 +2092,11 @@ class DeltaCCRSensingGUI:
                   style='Bold.TLabel').grid(row=0, column=1, padx=6, pady=(6, 0), sticky='w')
         ttk.Label(frame, text="Passive Delta R-T (10 nOhm - 100 MOhm) | CCR Cooling",
                   style='Muted.TLabel').grid(row=1, column=1, padx=6, sticky='w')
-        ttk.Label(frame, text="100% passive: never turns heaters ON, never sends *RST.",
+        ttk.Label(frame, text="100% passive: never turns heaters ON, *IDN? verified, LS340 side log.",
                   style='Muted.TLabel').grid(row=2, column=1, padx=6, pady=(0, 5), sticky='w')
 
     def _create_instruments_panel(self, parent, grid_row):
-        frame = ttk.LabelFrame(parent, text='1. Instruments (3 VISA: K6221 + LS350 + LS340)')
+        frame = ttk.LabelFrame(parent, text='1. Instruments (K6221 + LS350 + LS340)')
         frame.grid(row=grid_row, column=0, sticky='new', pady=4, padx=8)
         frame.grid_columnconfigure(0, weight=1)
 
@@ -1800,7 +2113,7 @@ class DeltaCCRSensingGUI:
         self.ls350_cb.pack(side='left', fill='x', expand=True, padx=4)
         ttk.Label(r1, text="In:").pack(side='left')
         self.input_var = tk.StringVar(value='A')
-        self.input_cb = ttk.Combobox(r1, textvariable=self.input_var,
+        self.input_cb = ttk.Combobox(r1, textvariable=self.input_var, font=self.FONT_BASE,
                                      values=['A', 'B', 'C', 'D'], state='readonly', width=3)
         self.input_cb.pack(side='left', padx=2)
 
@@ -1815,13 +2128,34 @@ class DeltaCCRSensingGUI:
 
         r3 = ttk.Frame(frame, style='Card.TFrame')
         r3.grid(row=3, column=0, sticky='w', padx=8, pady=2)
-        ttk.Label(r3, text="A:").pack(side='left')
-        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 11)
+        ttk.Label(r3, text="LS340 A:").pack(side='left')
+        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 12)
         ttk.Label(r3, text="B:").pack(side='left', padx=(4, 0))
-        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 11)
-        ttk.Button(r3, text="Swap", command=self._swap_ls340_labels).pack(side='left', padx=3)
-        self.scan_btn = ttk.Button(r3, text="Scan", command=self.start_visa_scan)
-        self.scan_btn.pack(side='left', padx=3)
+        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 12)
+        self.ls340_label_a.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
+        self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
+        btn_swap = ttk.Button(r3, text="Swap A/B", command=self._swap_ls340_labels)
+        btn_swap.pack(side='left', padx=4)
+        _ToolTip(btn_swap, "Swap LS340 Channel A and B role labels (updates cards, plot legend, and *_LS340.csv header).")
+
+        btns = ttk.Frame(frame, style='Card.TFrame')
+        btns.grid(row=4, column=0, sticky='ew', padx=6, pady=(3, 3))
+        btns.grid_columnconfigure((0, 1, 2), weight=1)
+        self.scan_btn = ttk.Button(btns, text="Scan VISA", command=self.start_visa_scan)
+        self.scan_btn.grid(row=0, column=0, sticky='ew', padx=2)
+        _ToolTip(self.scan_btn, "List available VISA addresses on this PC.")
+        self.identify_btn = ttk.Button(btns, text="Identify (*IDN?)", command=self.start_visa_identify)
+        self.identify_btn.grid(row=0, column=1, sticky='ew', padx=2)
+        _ToolTip(self.identify_btn, "Recommended first step: queries *IDN? and auto-assigns K6221, LS350, and LS340.")
+        self.check_btn = ttk.Button(btns, text="Check T & IDN", command=self.start_preflight_check)
+        self.check_btn.grid(row=0, column=2, sticky='ew', padx=2)
+        _ToolTip(self.check_btn, "Read-only pre-flight test: verifies K6221/LS350/LS340 *IDN? and shows live temperatures & heater state.")
+
+        self.lbl_conn = ttk.Label(
+            frame, text="Step 1: 'Identify (*IDN?)' -> Step 2: 'Check T & IDN' -> Step 3: Start.",
+            style='Muted.TLabel',
+        )
+        self.lbl_conn.grid(row=5, column=0, sticky='w', padx=8, pady=(0, 4))
 
     def _create_params_panel(self, parent, grid_row):
         frame = ttk.LabelFrame(parent, text='2. Experiment & Cooldown Settings')
@@ -1840,7 +2174,8 @@ class DeltaCCRSensingGUI:
             ("Apply Current (A)", "1E-6", 1, 0),
             ("Compliance (V)", "10", 1, 1),
             ("Read Delay (s)", "1.0", 2, 0),
-            ("Stop at T <= K (opt)", "", 2, 1),
+            ("dT/dt Window (s)", "30", 2, 1),
+            ("Stop at T <= K (opt)", "", 3, 0),
         ]
         for label, default, row_i, col_i in specs:
             cell = ttk.Frame(frame, style='Card.TFrame')
@@ -1852,21 +2187,29 @@ class DeltaCCRSensingGUI:
             e.pack(side='right')
             self.entries[label] = e
 
-        r3 = ttk.Frame(frame, style='Card.TFrame')
-        r3.grid(row=3, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
-        ttk.Label(r3, text="Heater-Off Guard:").pack(side='left')
-        self.guard_var = tk.StringVar(value=GUARD_MODES[0])
-        self.guard_cb = ttk.Combobox(r3, textvariable=self.guard_var, values=list(GUARD_MODES),
-                                     state='readonly', width=28)
-        self.guard_cb.pack(side='left', fill='x', expand=True, padx=4)
-
         r4 = ttk.Frame(frame, style='Card.TFrame')
         r4.grid(row=4, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
-        self.browse_btn = ttk.Button(r4, text="Browse Save Folder...", command=self._browse_save_dir)
-        self.browse_btn.pack(side='left', fill='x', expand=True)
+        ttk.Label(r4, text="Heater-Off Guard:").pack(side='left')
+        self.guard_var = tk.StringVar(value=GUARD_MODES[0])
+        self.guard_cb = ttk.Combobox(r4, textvariable=self.guard_var, values=list(GUARD_MODES),
+                                     state='readonly', font=self.FONT_BASE, width=28)
+        self.guard_cb.pack(side='left', fill='x', expand=True, padx=4)
+        _ToolTip(self.guard_cb, "Enforce: turns LS350/LS340 heaters OFF (RANGE 0) at Start. Warn: read-only alert. Off: strict read-only.")
+
+        r5 = ttk.Frame(frame, style='Card.TFrame')
+        r5.grid(row=5, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
+        ttk.Label(r5, text="Save to:", style='Muted.TLabel').pack(side='left')
+        self.lbl_save_dir = ttk.Label(r5, text="(default: ./data) [LS340 -> *_LS340.csv]", style='Muted.TLabel')
+        self.lbl_save_dir.pack(side='left', fill='x', expand=True, padx=6)
+        self.open_dir_btn = ttk.Button(r5, text="Open", style='Small.TButton', command=self._open_save_dir)
+        self.open_dir_btn.pack(side='right', padx=(3, 0))
+        _ToolTip(self.open_dir_btn, "Open the save folder in File Explorer.")
+        self.browse_btn = ttk.Button(r5, text="Browse...", command=self._browse_save_dir)
+        self.browse_btn.pack(side='right')
+        _ToolTip(self.browse_btn, "Choose where passive R-T CSV and companion *_LS340.csv files are saved.")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
-        btns.grid(row=5, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
+        btns.grid(row=6, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
         btns.grid_columnconfigure((0, 1), weight=1)
         self.start_button = ttk.Button(btns, text="Start Cooling Delta R-T",
                                        style='Start.TButton', command=self.start_measurement)
@@ -1875,85 +2218,129 @@ class DeltaCCRSensingGUI:
                                       style='Stop.TButton', command=self.stop_measurement)
         self.stop_button.grid(row=0, column=1, sticky='ew', padx=4)
 
+    def _make_metric_card(self, parent, row, col, title, fg=None, columnspan=1):
+        card = tk.Frame(parent, bg=self.CLR_CARD_BG,
+                        highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1)
+        card.grid(row=row, column=col, columnspan=columnspan, sticky='nsew', padx=2, pady=2)
+        tl = tk.Label(card, text=title.upper(), bg=self.CLR_CARD_BG, fg=self.CLR_MUTED,
+                      font=self.FONT_CAPTION, anchor='w')
+        tl.pack(fill='x', padx=6, pady=(2, 0))
+        vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
+                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+        vl.pack(fill='x', padx=6, pady=(0, 3))
+        return tl, vl
+
     def _populate_right_panel(self, panel):
         panel.grid_rowconfigure(2, weight=1)
         panel.grid_columnconfigure(0, weight=1)
 
-        status_frame = ttk.Frame(panel)
-        status_frame.grid(row=0, column=0, sticky='ew', pady=(0, 5))
+        status_frame = tk.Frame(panel, bg=self.CLR_FRAME_BG,
+                                highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1)
+        status_frame.grid(row=0, column=0, sticky='ew', pady=(0, 4))
         status_frame.grid_columnconfigure(0, weight=1)
         self.lbl_status = tk.Label(
             status_frame, text="READY: PASSIVE DELTA R-T (CCR COOLING)",
-            font=('Segoe UI', 12, 'bold'), bg=self.CLR_FRAME_BG,
-            fg=self.CLR_TEXT_DARK, pady=7, padx=10, anchor='w',
+            font=('Segoe UI', 13, 'bold'), bg=self.CLR_FRAME_BG,
+            fg=self.CLR_TEXT_DARK, pady=6, padx=10, anchor='w',
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 22, 'bold'),
+            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
             bg=self.CLR_FRAME_BG, fg=self.CLR_COOL_BLUE, padx=14,
         )
-        self.lbl_current_temp.grid(row=0, column=1, sticky='e', padx=(8, 0))
+        self.lbl_current_temp.grid(row=0, column=1, sticky='e')
 
-        strip = tk.Frame(panel, bg=self.CLR_FRAME_BG)
-        strip.grid(row=1, column=0, sticky='ew', pady=(0, 5))
+        strip = tk.Frame(panel, bg=self.CLR_BG_DARK)
+        strip.grid(row=1, column=0, sticky='ew', pady=(0, 4))
+        for col in range(4):
+            strip.grid_columnconfigure(col, weight=1, uniform='cards')
         self.present = {}
-        for col, key in enumerate(("Resistance", "Voltage", "LS340 A", "LS340 B", "dT/dt")):
-            strip.grid_columnconfigure(col, weight=1)
-            tk.Label(strip, text=key, bg=self.CLR_FRAME_BG, fg=self.CLR_MUTED,
-                     font=self.FONT_SMALL).grid(row=0, column=col, sticky='w', padx=5, pady=(3, 0))
-            vl = tk.Label(strip, text="--", bg=self.CLR_FRAME_BG, fg=self.CLR_TEXT_DARK,
-                          font=('Segoe UI', 9, 'bold'), anchor='w')
-            vl.grid(row=1, column=col, sticky='w', padx=5, pady=(0, 3))
+        self.present_titles = {}
+        card_defs = (
+            ("Resistance", self.CLR_COOL_BLUE, 0, 0, 1),
+            ("Delta V", self.CLR_TEXT_DARK, 0, 1, 1),
+            ("dT/dt", self.CLR_COOL_BLUE, 0, 2, 1),
+            ("Points", self.CLR_TEXT_DARK, 0, 3, 1),
+            ("Heaters", self.CLR_OK_GREEN, 1, 0, 1),
+            ("LS340 A", self.CLR_LS340_A, 1, 1, 1),
+            ("LS340 B", self.CLR_LS340_B, 1, 2, 2),
+        )
+        for key, color, r, c, cspan in card_defs:
+            tl, vl = self._make_metric_card(strip, r, c, key, fg=color, columnspan=cspan)
+            self.present_titles[key] = tl
             self.present[key] = vl
 
         graph_container = ttk.LabelFrame(panel, text='Live Passive Delta R-T & 3-Sensor Cooldown')
         graph_container.grid(row=2, column=0, sticky='nsew')
-        top_bar = tk.Frame(graph_container, bg=self.CLR_GRAPH_BG)
-        top_bar.pack(side='top', fill='x', padx=5, pady=(2, 0))
+
+        top_bar = ttk.Frame(graph_container, style='PlotBar.TFrame')
+        top_bar.pack(side='top', fill='x', padx=4, pady=(2, 0))
+        ttk.Label(top_bar, text="Bottom-right:", background=self.CLR_GRAPH_BG,
+                  font=self.FONT_SMALL).pack(side='left', padx=(4, 2))
+        ttk.Radiobutton(top_bar, text="T vs t", value='temp', variable=self.sub2_mode_var,
+                        style='Plot.TRadiobutton', command=self._force_plot_refresh).pack(side='left', padx=2)
+        ttk.Radiobutton(top_bar, text="Cooling Rate (dT/dt)", value='dtdt', variable=self.sub2_mode_var,
+                        style='Plot.TRadiobutton', command=self._force_plot_refresh).pack(side='left', padx=2)
         ttk.Checkbutton(
-            top_bar, text="Log Resistance Axis", variable=self.log_scale_var,
-            command=self._update_y_scale,
+            top_bar, text="Log Resistance", variable=self.log_scale_var,
+            style='Plot.TCheckbutton', command=self._update_y_scale,
+        ).pack(side='right', padx=5)
+        ttk.Checkbutton(
+            top_bar, text="Plot LS340 A & B", variable=self.show_ls340_plot_var,
+            style='Plot.TCheckbutton', command=self._force_plot_refresh,
         ).pack(side='right', padx=5)
 
-        self.figure = Figure(figsize=(8, 6.5), dpi=100, facecolor=self.CLR_GRAPH_BG)
+        self.figure = Figure(dpi=100, facecolor=self.CLR_GRAPH_BG, layout='constrained')
         gs = gridspec.GridSpec(2, 2, figure=self.figure)
-        self.ax_main = self.figure.add_subplot(gs[0, :])
-        self.ax_sub1 = self.figure.add_subplot(gs[1, 0])
-        self.ax_sub2 = self.figure.add_subplot(gs[1, 1])
+        self.ax_main = self.figure.add_subplot(gs[0, :], facecolor=self.CLR_AXES_BG)
+        self.ax_sub1 = self.figure.add_subplot(gs[1, 0], facecolor=self.CLR_AXES_BG)
+        self.ax_sub2 = self.figure.add_subplot(gs[1, 1], facecolor=self.CLR_AXES_BG)
+        for ax in (self.ax_main, self.ax_sub1, self.ax_sub2):
+            ax.spines['top'].set_visible(False)
+            ax.spines['right'].set_visible(False)
+            ax.spines['left'].set_color('#9E9185')
+            ax.spines['bottom'].set_color('#9E9185')
+            ax.grid(True, which="both", linestyle='--', color='#D6CBC0', alpha=0.8)
 
         self.line_main, = self.ax_main.plot([], [], color=self.CLR_COOL_BLUE, marker='o',
-                                            markersize=2.5, linestyle='-')
-        self.ax_main.set_title("Resistance vs. Sample Temperature (Cooling)", fontweight='bold')
+                                            markersize=2.5, linewidth=1.4, linestyle='-')
+        self.ax_main.set_title("Resistance vs. Sample Temperature (Passive Cooling)", fontweight='bold')
         self.ax_main.set_ylabel("Resistance (Ohm)")
-        self.ax_main.grid(True, which="both", linestyle='--', alpha=0.6)
         self._update_y_scale()
 
         self.line_sub1, = self.ax_sub1.plot([], [], color=self.CLR_COOL_BLUE, marker='.',
-                                            markersize=2.5, linestyle='-')
+                                            markersize=2.5, linewidth=1.3, linestyle='-')
         self.ax_sub1.set_xlabel("Temperature (K)")
         self.ax_sub1.set_ylabel("Delta Voltage (V)")
-        self.ax_sub1.grid(True, linestyle='--', alpha=0.6)
 
-        self.line_sub2_350, = self.ax_sub2.plot([], [], color=self.CLR_ACCENT_RED, label='LS350')
-        self.line_sub2_340a, = self.ax_sub2.plot([], [], color=self.CLR_LS340_A, label='LS340 A')
-        self.line_sub2_340b, = self.ax_sub2.plot([], [], color=self.CLR_LS340_B, label='LS340 B')
+        self.line_sub2_350, = self.ax_sub2.plot([], [], color=self.CLR_ACCENT_RED, linewidth=1.4, label='LS350')
+        self.line_sub2_340a, = self.ax_sub2.plot([], [], color=self.CLR_LS340_A, linewidth=1.2, label='LS340 A')
+        self.line_sub2_340b, = self.ax_sub2.plot([], [], color=self.CLR_LS340_B, linewidth=1.2, label='LS340 B')
+        self.line_sub2_dtdt, = self.ax_sub2.plot([], [], color=self.CLR_COOL_BLUE, linewidth=1.4, label='dT/dt')
         self.ax_sub2.set_xlabel("Time (s)")
         self.ax_sub2.set_ylabel("Temp (K)")
-        self.ax_sub2.grid(True, linestyle='--', alpha=0.6)
-        self.ax_sub2.legend(loc='best', fontsize=7)
-        self.figure.tight_layout(pad=2.0)
 
+        toolbar_frame = tk.Frame(graph_container, bg=self.CLR_GRAPH_BG)
+        toolbar_frame.pack(side='bottom', fill='x', padx=4, pady=(0, 2))
         self.canvas = FigureCanvasTkAgg(self.figure, graph_container)
-        self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=4, pady=4)
+        self.canvas.get_tk_widget().pack(side='top', fill='both', expand=True, padx=4, pady=(2, 0))
+        self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame)
+        self._style_toolbar(self.toolbar)
+        self.toolbar.update()
 
         cframe = ttk.LabelFrame(panel, text='Console')
-        cframe.grid(row=3, column=0, sticky='nsew', pady=(5, 0))
+        cframe.grid(row=3, column=0, sticky='nsew', pady=(4, 0))
         cframe.grid_columnconfigure(0, weight=1)
         self.console = scrolledtext.ScrolledText(
             cframe, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG_LIGHT,
-            font=self.FONT_CONSOLE, wrap='word', borderwidth=0, height=6,
+            font=self.FONT_CONSOLE, wrap='word', borderwidth=0, height=5,
         )
         self.console.grid(row=0, column=0, sticky='nsew', padx=4, pady=4)
+        self.console.tag_config('err', foreground='#9E2A2B')
+        self.console.tag_config('warn', foreground='#9A5B13')
+        self.console.tag_config('ok', foreground='#2D6A4F')
+        ttk.Button(cframe, text="Clear", style='Small.TButton',
+                   command=self._clear_console).grid(row=0, column=1, sticky='ne', padx=(0, 4), pady=4)
         self.log("Passive Delta R-T CCR Cooling ready (no heaters ever turned ON).")
 
     @staticmethod
@@ -1963,12 +2350,57 @@ class DeltaCCRSensingGUI:
         except Exception:
             pass
 
+    def _style_toolbar(self, tb):
+        try:
+            tb.config(background=self.CLR_GRAPH_BG)
+            for child in tb.winfo_children():
+                try:
+                    child.config(background=self.CLR_GRAPH_BG)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _clear_console(self):
+        self.console.config(state='normal')
+        self.console.delete('1.0', 'end')
+        self.console.config(state='disabled')
+
     def _swap_ls340_labels(self):
         a, b = self.ls340_label_a.get(), self.ls340_label_b.get()
         self.ls340_label_a.delete(0, 'end')
         self.ls340_label_a.insert(0, b)
         self.ls340_label_b.delete(0, 'end')
         self.ls340_label_b.insert(0, a)
+        self._refresh_channel_titles()
+
+    def _refresh_channel_titles(self):
+        if not self._ui_ready:
+            return
+        la = self.ls340_label_a.get().strip() or "Ch A"
+        lb = self.ls340_label_b.get().strip() or "Ch B"
+        self.present_titles["LS340 A"].config(text=f"340A ({la[:12]})".upper())
+        self.present_titles["LS340 B"].config(text=f"340B ({lb[:12]})".upper())
+        self.line_sub2_340a.set_label(f"340A ({la[:14]})")
+        self.line_sub2_340b.set_label(f"340B ({lb[:14]})")
+        self._force_plot_refresh()
+
+    def _force_plot_refresh(self):
+        self._plot_dirty = True
+        if not self.is_running and self._ui_ready:
+            self._redraw_plots()
+
+    def _selected_addr(self, cb):
+        lbl = cb.get()
+        return self.resource_labels.get(lbl, lbl)
+
+    def _update_heater_indicator(self, r1, r2):
+        if r1 == 0 and r2 == 0:
+            self.present["Heaters"].config(text="OFF (R0/R0)", fg=self.CLR_OK_GREEN)
+            self.lbl_heater_pill.config(text="PASSIVE / HEATERS OFF", bg=self.CLR_OK_GREEN)
+        else:
+            self.present["Heaters"].config(text=f"ON! O1=R{r1} O2=R{r2}", fg='#9E2A2B')
+            self.lbl_heater_pill.config(text=f"WARN: HEATER ON (R{r1}/R{r2})", bg='#9E2A2B')
 
     def _refresh_states(self):
         if not self._ui_ready:
@@ -1979,83 +2411,251 @@ class DeltaCCRSensingGUI:
         self._set_state(self.ls340_cb, idle and self.use_ls340_var.get(), readonly_when_on=True)
         self._set_state(self.use_ls340_cb, idle)
         self._set_state(self.input_cb, idle, readonly_when_on=True)
-        self._set_state(self.scan_btn, idle)
+        for b in (self.scan_btn, self.identify_btn, self.check_btn):
+            self._set_state(b, idle and not self._visa_busy)
         for e in self.entries.values():
             self._set_state(e, idle)
         self._set_state(self.guard_cb, idle, readonly_when_on=True)
-        self._set_state(self.start_button, idle)
+        self._set_state(self.browse_btn, idle)
+        self._set_state(self.start_button, idle and not self._visa_busy)
         self._set_state(self.stop_button, self.is_running)
+        self._refresh_channel_titles()
 
     def _update_y_scale(self):
         if not hasattr(self, 'ax_main'):
             return
         self.ax_main.set_yscale('log' if self.log_scale_var.get() else 'linear')
-        self._plot_dirty = True
-        if hasattr(self, 'canvas'):
-            self.canvas.draw_idle()
+        self._force_plot_refresh()
+
+    def _open_save_dir(self):
+        out_dir = self.save_dir or os.path.join(os.getcwd(), "data")
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            if hasattr(os, 'startfile'):
+                os.startfile(out_dir)
+            else:
+                self.log(f"Save folder: {out_dir}")
+        except Exception as e:
+            self.log(f"Could not open folder: {e}")
 
     def _browse_save_dir(self):
         path = filedialog.askdirectory()
         if path:
             self.save_dir = path
+            short = path if len(path) <= 40 else "..." + path[-37:]
+            self.lbl_save_dir.config(text=short)
             self.log(f"Save directory: {path}")
 
+    # ------------------------------------------------------- VISA scan / identify / check
+
     def start_visa_scan(self):
-        self.scan_btn.config(state='disabled')
+        if self._visa_busy:
+            return
+        self._visa_busy = True
+        self._refresh_states()
         self.log("Scanning VISA instruments...")
         threading.Thread(target=self._visa_scan_worker, daemon=True).start()
         self.root.after(100, self._process_visa_queue)
 
     def _visa_scan_worker(self):
         if not pyvisa:
-            self.visa_queue.put(RuntimeError("PyVISA is not installed."))
+            self.visa_queue.put(("err", "PyVISA is not installed."))
             return
         try:
             rm = pyvisa.ResourceManager()
-            self.visa_queue.put(list(rm.list_resources()))
+            self.visa_queue.put(("scan", list(rm.list_resources())))
         except Exception as e:
-            self.visa_queue.put(e)
+            self.visa_queue.put(("err", str(e)))
+
+    def start_visa_identify(self):
+        if self._visa_busy:
+            return
+        addrs = list(self.resource_labels.values())
+        self._visa_busy = True
+        self._refresh_states()
+        self.log("Identifying VISA resources via *IDN? (background)...")
+        threading.Thread(target=self._visa_identify_worker, args=(addrs,), daemon=True).start()
+        self.root.after(100, self._process_visa_queue)
+
+    def _visa_identify_worker(self, addrs):
+        try:
+            probe = LS350Control()
+            if probe.rm is None:
+                self.visa_queue.put(("err", "PyVISA is not available."))
+                return
+            if not addrs:
+                addrs = list(probe.rm.list_resources())
+            replies = probe.identify_resources(addrs)
+            self.visa_queue.put(("idn", replies))
+        except Exception as e:
+            self.visa_queue.put(("err", str(e)))
+
+    def start_preflight_check(self):
+        if self._visa_busy or self.is_running:
+            return
+        k_addr = self._selected_addr(self.keithley_cb)
+        l350_addr = self._selected_addr(self.ls350_cb)
+        l340_addr = self._selected_addr(self.ls340_cb) if self.use_ls340_var.get() else ""
+        inp = self.input_var.get()
+        if not k_addr or not l350_addr:
+            self.log("WARN: Select K6221 and LS350 VISA addresses before Check T & IDN.")
+            return
+        self._visa_busy = True
+        self._refresh_states()
+        self.log("Running read-only instrument check (*IDN? + live temperatures)...")
+        threading.Thread(
+            target=self._preflight_worker,
+            args=(k_addr, l350_addr, l340_addr, inp),
+            daemon=True,
+        ).start()
+        self.root.after(100, self._process_visa_queue)
+
+    def _preflight_worker(self, k_addr, l350_addr, l340_addr, inp):
+        ls350 = LS350Control()
+        ls340 = LS340Reader(resource_manager=ls350.rm)
+        keithley = None
+        info = {}
+        try:
+            if ls350.rm is None:
+                raise ConnectionError("PyVISA is not available.")
+            keithley = ls350.rm.open_resource(k_addr)
+            keithley.timeout = 3000
+            k_idn = keithley.query("*IDN?").strip()
+            validate_keithley_idn(k_idn)
+            info['k_idn'] = k_idn
+
+            idn350 = ls350.connect(l350_addr, timeout_ms=4000)
+            t350 = ls350.get_temperature(inp)
+            itype = ls350.get_input_type(inp)
+            info.update({
+                'idn350': idn350, 'temp': t350,
+                'sensor': LS350Control.SENSOR_TYPES.get(itype['sensor'], str(itype['sensor'])),
+                'units': LS350Control.UNITS.get(itype['units'], str(itype['units'])),
+                'r1': ls350.get_heater_range(1), 'r2': ls350.get_heater_range(2),
+            })
+
+            if l340_addr and l340_addr != l350_addr:
+                err340 = ls340.try_connect(l340_addr, timeout_ms=2000)
+                if err340:
+                    info['ls340_err'] = err340
+                else:
+                    ta, tb, sa, sb = ls340.read_ab()
+                    info.update({'idn340': ls340.idn, 'ta': ta, 'tb': tb, 'sa': sa, 'sb': sb})
+            self.visa_queue.put(("check", info))
+        except Exception as e:
+            self.visa_queue.put(("err", f"Check failed: {e}"))
+        finally:
+            safe_shutdown(ls350=ls350, ls340=ls340, keithley=None,
+                          turn_off_ls350=False, turn_off_ls340=False, close_sessions=True)
+            if keithley is not None:
+                try:
+                    keithley.close()
+                except Exception:
+                    pass
 
     def _process_visa_queue(self):
         try:
-            res = self.visa_queue.get_nowait()
-            if isinstance(res, Exception):
-                self.log(f"VISA scan error: {res}")
-            elif res:
-                self.log(f"Found: {res}")
+            kind, payload = self.visa_queue.get_nowait()
+        except queue.Empty:
+            if self._visa_busy:
+                self.root.after(100, self._process_visa_queue)
+            return
+        self._visa_busy = False
+        if kind == "err":
+            self.log(f"ERROR: {payload}")
+        elif kind == "scan":
+            if payload:
+                self.log(f"Found VISA resources: {payload}")
+                self.resource_labels = {r: r for r in payload}
                 for cb in (self.keithley_cb, self.ls350_cb, self.ls340_cb):
-                    cb['values'] = res
-                for r in res:
-                    if _is_gpib_address(r, "::13::"):
+                    cb['values'] = payload
+                for r in payload:
+                    if _is_gpib_address(r, KEITHLEY6221_ADDRESS_HINT):
                         self.keithley_cb.set(r)
-                    if _is_gpib_address(r, "::12::"):
+                    if _is_gpib_address(r, LAKESHORE350_ADDRESS_HINT):
                         self.ls350_cb.set(r)
-                    if _is_gpib_address(r, "::19::"):
+                    if _is_gpib_address(r, LAKESHORE340_ADDRESS_HINT):
                         self.ls340_cb.set(r)
             else:
                 self.log("No VISA instruments found.")
-            self.scan_btn.config(state='normal')
-        except queue.Empty:
-            self.root.after(100, self._process_visa_queue)
+        elif kind == "idn":
+            labeled = []
+            self.resource_labels = {}
+            pk, p350, p340 = None, None, None
+            for addr, rep in payload.items():
+                if rep.startswith("ERROR:"):
+                    lbl = f"{addr}  [no reply]"
+                    self.log(f"  {addr} -> {rep[:80]}")
+                else:
+                    lbl = f"{addr}  [{rep[:32]}]"
+                    self.log(f"  {addr} -> {rep}")
+                    up = rep.upper().replace(" ", "")
+                    if "6221" in up and pk is None:
+                        pk = lbl
+                    if "MODEL350" in up and p350 is None:
+                        p350 = lbl
+                    if "MODEL340" in up and p340 is None:
+                        p340 = lbl
+                self.resource_labels[lbl] = addr
+                labeled.append(lbl)
+            if labeled:
+                for cb in (self.keithley_cb, self.ls350_cb, self.ls340_cb):
+                    cb['values'] = labeled
+                if pk:
+                    self.keithley_cb.set(pk)
+                if p350:
+                    self.ls350_cb.set(p350)
+                if p340:
+                    self.ls340_cb.set(p340)
+                self.lbl_conn.config(
+                    text=f"Identified: K6221={'OK' if pk else '?'} | LS350={'OK' if p350 else '?'} | LS340={'OK' if p340 else '?'}"
+                )
+        elif kind == "check":
+            self.lbl_current_temp.config(text=f"{payload['temp']:.3f} K")
+            self._update_heater_indicator(payload['r1'], payload['r2'])
+            self.log(
+                f"Check OK — K6221: {payload['k_idn'][:36]} | "
+                f"LS350: {payload['temp']:.3f} K ({payload['sensor']}, {payload['units']}, O1=R{payload['r1']}, O2=R{payload['r2']})"
+            )
+            if 'ta' in payload:
+                self.present["LS340 A"].config(
+                    text=f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa']
+                )
+                self.present["LS340 B"].config(
+                    text=f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb']
+                )
+                self.log(f"  LS340: A={payload['ta']:.2f} K ({payload['sa']}), B={payload['tb']:.2f} K ({payload['sb']})")
+            elif 'ls340_err' in payload:
+                self.log(f"WARN: LS340 not answering ({payload['ls340_err']}); run can still proceed.")
+            self.lbl_conn.config(text=f"Check OK: T={payload['temp']:.2f} K ({payload['sensor']})")
+        self._refresh_states()
+
+    # ------------------------------------------------------- start / stop
 
     def start_measurement(self):
+        if self.is_running:
+            return
         try:
             sample = self.entries["Sample Name"].get().strip() or "CCR_Sample_Cool"
             current = float(self.entries["Apply Current (A)"].get())
             compliance = float(self.entries["Compliance (V)"].get())
             delay = max(0.2, float(self.entries["Read Delay (s)"].get()))
+            win_s = max(5.0, float(self.entries["dT/dt Window (s)"].get()))
             stop_txt = self.entries["Stop at T <= K (opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            k_visa = self.keithley_cb.get()
-            ls350_visa = self.ls350_cb.get()
-            ls340_visa = self.ls340_cb.get() if self.use_ls340_var.get() else ""
+            if stop_temp is not None and stop_temp <= 0:
+                raise ValueError("Stop temperature must be > 0 K.")
+
+            validate_delta_params(current, compliance)
+
+            k_visa = self._selected_addr(self.keithley_cb)
+            ls350_visa = self._selected_addr(self.ls350_cb)
+            ls340_visa = self._selected_addr(self.ls340_cb) if self.use_ls340_var.get() else ""
 
             if not k_visa or not ls350_visa:
                 raise ValueError("Select both Keithley 6221 and Lake Shore 350 VISA addresses.")
-            if ls340_visa and ls340_visa in (k_visa, ls350_visa):
+            if k_visa == ls350_visa or (ls340_visa and ls340_visa in (k_visa, ls350_visa)):
                 raise ValueError("VISA addresses must be distinct.")
-            if current == 0:
-                raise ValueError("Apply Current must be non-zero.")
 
             out_dir = self.save_dir or os.path.join(os.getcwd(), "data")
             os.makedirs(out_dir, exist_ok=True)
@@ -2065,7 +2665,8 @@ class DeltaCCRSensingGUI:
 
             cfg = {
                 'sample': sample, 'current': current, 'compliance': compliance,
-                'delay': delay, 'stop_temp': stop_temp, 'input': self.input_var.get(),
+                'delay': delay, 'window_s': win_s, 'stop_temp': stop_temp,
+                'input': self.input_var.get(),
                 'k_visa': k_visa, 'ls350_visa': ls350_visa, 'ls340_visa': ls340_visa,
                 'label_a': self.ls340_label_a.get().strip() or DEFAULT_LS340_LABEL_A,
                 'label_b': self.ls340_label_b.get().strip() or DEFAULT_LS340_LABEL_B,
@@ -2099,16 +2700,19 @@ class DeltaCCRSensingGUI:
             self.stop_event.set()
 
     def _run_guard(self, ls350, ls340, mode, at_start=False):
+        r1 = ls350.get_heater_range(1)
+        r2 = ls350.get_heater_range(2)
         if mode.startswith("Off"):
+            self.data_queue.put(("heaters", (r1, r2)))
             return ""
         notes = []
         if mode.startswith("Enforce"):
-            for n in (1, 2):
-                rng = ls350.get_heater_range(n)
+            for n, rng in ((1, r1), (2, r2)):
                 if at_start or rng != 0:
                     ls350.set_heater_range(n, 0)
                     if rng != 0:
                         notes.append(f"LS350 Out{n} forced OFF (was R{rng})")
+            r1, r2 = 0, 0
             if ls340.is_connected:
                 try:
                     r340 = ls340.get_heater_range()
@@ -2119,18 +2723,21 @@ class DeltaCCRSensingGUI:
                 except Exception as e:
                     notes.append(f"LS340 guard err: {e}")
         else:
-            for n in (1, 2):
-                if ls350.get_heater_range(n) != 0:
-                    notes.append(f"WARN LS350 Out{n} ON")
+            if r1 != 0:
+                notes.append(f"WARN LS350 Out1 ON (R{r1})")
+            if r2 != 0:
+                notes.append(f"WARN LS350 Out2 ON (R{r2})")
             analog = ls350.check_analog_outputs_active()
             if analog:
                 notes.append(f"WARN LS350 analog out {analog} active")
             if ls340.is_connected:
                 try:
-                    if ls340.get_heater_range() != 0:
-                        notes.append("WARN LS340 heater ON")
+                    r340 = ls340.get_heater_range()
+                    if r340 != 0:
+                        notes.append(f"WARN LS340 heater ON (R{r340})")
                 except Exception:
                     pass
+        self.data_queue.put(("heaters", (r1, r2)))
         if notes:
             msg = "; ".join(notes)
             self.data_queue.put(("log", msg))
@@ -2143,13 +2750,23 @@ class DeltaCCRSensingGUI:
         keithley = None
         fh = None
         log340 = LS340LogFile()
-        tracker = RateTracker(window_s=30.0)
+        pending_rows = deque(maxlen=500)
+        tracker = RateTracker(window_s=cfg['window_s'])
+        set_keep_awake(True)
         try:
             if ls350.rm is None:
                 raise ConnectionError("PyVISA is not available.")
             idn350 = ls350.connect(cfg['ls350_visa'], timeout_ms=5000)
             ls350.clear_status()
             self.data_queue.put(("log", f"LS350 connected (passive): {idn350}"))
+
+            inp = cfg['input']
+            try:
+                itype = ls350.get_input_type(inp)
+                if itype['units'] != 1:
+                    self.data_queue.put(("log", f"WARN: LS350 Input {inp} preferred units are not Kelvin (KRDG? still reads K)."))
+            except Exception:
+                pass
 
             if cfg['ls340_visa']:
                 err340 = ls340.try_connect(cfg['ls340_visa'], timeout_ms=2000)
@@ -2169,25 +2786,27 @@ class DeltaCCRSensingGUI:
             keithley = ls350.rm.open_resource(cfg['k_visa'])
             keithley.timeout = max(25000, int(cfg['delay'] * 3000))
             k_idn = keithley.query("*IDN?").strip()
+            validate_keithley_idn(k_idn)
             self.data_queue.put(("log", f"K6221 connected: {k_idn}"))
             setup_keithley_delta(
                 keithley, cfg['current'], cfg['compliance'],
                 log_fn=lambda m: self.data_queue.put(("log", m)),
             )
+            self.data_queue.put(("log", "K6221/2182A Delta Mode armed."))
 
             fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
             writer = csv.writer(fh)
             writer.writerow([ascii_label(
                 f"# Sample: {cfg['sample']} | Passive CCR Cooling | I={cfg['current']:.4e} A | "
-                f"Guard={cfg['guard']}"
+                f"Vcomp={cfg['compliance']} V | Guard={cfg['guard']}"
             )])
             writer.writerow([ascii_label(
-                f"# LS350: {idn350} | K6221: {k_idn} | LS340 sensors A/B: "
+                f"# LS350: {idn350} (In {inp}) | K6221: {k_idn} | LS340 sensors A/B: "
                 + (f"see {os.path.basename(LS340LogFile.path_for(cfg['filepath']))}"
                    if ls340.is_requested else "not used")
             )])
             writer.writerow([
-                "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K",
+                "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350",
                 "dT_dt_K_min",
                 "Voltage_V", "Resistance_Ohm", "Current_A", "Note",
             ])
@@ -2201,14 +2820,24 @@ class DeltaCCRSensingGUI:
                 except Exception as e:
                     self.data_queue.put(("log", f"WARN: could not open the LS340 log file: {e}"))
 
-            inp = cfg['input']
             t_start = time.time()
             k_misses = 0
+            ls350_misses = 0
+            ls340_last_err = 0
             poll_n = 0
 
             while not self.stop_event.is_set():
                 poll_n += 1
-                t_before = ls350.get_temperature(inp)
+                try:
+                    t_before = ls350.get_temperature(inp)
+                except Exception as le:
+                    ls350_misses += 1
+                    self.data_queue.put(("log", f"WARN LS350 read miss {ls350_misses}/{self.MAX_LS350_MISSES}: {le}"))
+                    if ls350_misses >= self.MAX_LS350_MISSES:
+                        raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                    time.sleep(0.5)
+                    continue
+
                 try:
                     voltage = read_keithley_delta_voltage(keithley)
                     res = voltage / cfg['current']
@@ -2220,10 +2849,30 @@ class DeltaCCRSensingGUI:
                     if k_misses >= 3:
                         raise RuntimeError(f"Keithley 6221 failed 3 consecutive reads: {ke}")
 
-                t_after = ls350.get_temperature(inp)
+                try:
+                    t_after = ls350.get_temperature(inp)
+                    rdgst350 = ls350.get_reading_status(inp)
+                    ls350_misses = 0
+                except Exception as le:
+                    ls350_misses += 1
+                    self.data_queue.put(("log", f"WARN LS350 read miss {ls350_misses}/{self.MAX_LS350_MISSES}: {le}"))
+                    if ls350_misses >= self.MAX_LS350_MISSES:
+                        raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                    time.sleep(0.5)
+                    continue
+
                 t_mean = 0.5 * (t_before + t_after)
                 dt_read = t_after - t_before
+
                 ta, tb, sa, sb = ls340.read_ab()
+                if ls340.is_requested:
+                    if ls340.consecutive_errors > 0:
+                        if ls340.consecutive_errors in (1, 3) or ls340.consecutive_errors % 10 == 0:
+                            self.data_queue.put(("log", f"WARN LS340 ({ls340.consecutive_errors}): {ls340.last_error}"))
+                        ls340_last_err = ls340.consecutive_errors
+                    elif ls340_last_err > 0:
+                        self.data_queue.put(("log", "LS340 communications recovered."))
+                        ls340_last_err = 0
 
                 note = ""
                 if poll_n % self.GUARD_CHECK_EVERY == 0:
@@ -2233,30 +2882,39 @@ class DeltaCCRSensingGUI:
                         pass
 
                 elapsed = time.time() - t_start
-                dtdt = tracker.update(elapsed, t_mean)
+                dtdt = tracker.update(elapsed, t_mean) if not rdgst350 else math.nan
 
                 stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 warn = log340.write(stamp, elapsed, ta, tb, sa, sb)
                 if warn:
                     self.data_queue.put(("log", f"WARN: {warn}"))
-                writer.writerow([
+
+                pending_rows.append([
                     stamp,
                     f"{elapsed:.2f}", f"{t_mean:.4f}", f"{dt_read:.4f}",
-                    f"{dtdt:.4f}",
+                    ascii_label(rdgst350 or "OK"),
+                    f"{dtdt:.4f}" if math.isfinite(dtdt) else "NaN",
                     f"{voltage:.6e}" if math.isfinite(voltage) else "NaN",
                     f"{res:.6e}" if math.isfinite(res) else "NaN",
                     f"{cfg['current']:.4e}", ascii_label(note),
                 ])
-                fh.flush()
-                os.fsync(fh.fileno())
+                try:
+                    while pending_rows:
+                        writer.writerow(pending_rows[0])
+                        pending_rows.popleft()
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                except Exception as we:
+                    self.data_queue.put(("log", f"WARN CSV write failed (buffering): {we}"))
 
                 self.data_queue.put(("point", {
                     'time': elapsed, 'temp': t_mean, 'ta': ta, 'tb': tb,
                     'sa': sa, 'sb': sb, 'dtdt': dtdt, 'voltage': voltage, 'res': res,
                 }))
 
-                if cfg['stop_temp'] is not None and t_after <= cfg['stop_temp']:
-                    self.data_queue.put(("log", f"Reached stop temperature <= {cfg['stop_temp']:g} K."))
+                if cfg['stop_temp'] is not None and not rdgst350 and t_after <= cfg['stop_temp']:
+                    self.data_queue.put(("log", f"Reached stop temperature <= {cfg['stop_temp']:g} K. Complete."))
+                    self.data_queue.put(("status", (f"COMPLETE: REACHED {t_after:.2f} K <= {cfg['stop_temp']:g} K", '#9BC25B')))
                     break
 
                 deadline = time.monotonic() + cfg['delay']
@@ -2266,6 +2924,7 @@ class DeltaCCRSensingGUI:
         except Exception as exc:
             self.data_queue.put(("error", str(exc)))
         finally:
+            set_keep_awake(False)
             enforce = cfg['guard'].startswith("Enforce")
             probs = safe_shutdown(
                 ls350=ls350, ls340=ls340, keithley=keithley,
@@ -2278,6 +2937,8 @@ class DeltaCCRSensingGUI:
             log340.close()
             if fh is not None:
                 try:
+                    while pending_rows:
+                        writer.writerow(pending_rows.popleft())
                     fh.flush()
                     fh.close()
                 except Exception:
@@ -2287,6 +2948,7 @@ class DeltaCCRSensingGUI:
 
     def _process_data_queue(self):
         done = False
+        final_status = None
         try:
             while not self.data_queue.empty():
                 kind, payload = self.data_queue.get_nowait()
@@ -2295,6 +2957,12 @@ class DeltaCCRSensingGUI:
                 elif kind == "error":
                     self.log(f"RUNTIME ERROR: {payload}")
                     self._beep()
+                    final_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                elif kind == "heaters":
+                    self._update_heater_indicator(payload[0], payload[1])
+                elif kind == "status":
+                    self.lbl_status.config(text=payload[0], bg=payload[1])
+                    final_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
                 elif kind == "done":
@@ -2304,8 +2972,9 @@ class DeltaCCRSensingGUI:
 
         if done:
             self.is_running = False
-            self._refresh_plot()
-            self.lbl_status.config(text="COOLING DELTA R-T STOPPED", bg=self.CLR_FRAME_BG)
+            self._redraw_plots()
+            if final_status is None:
+                self.lbl_status.config(text="COOLING DELTA R-T STOPPED", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
                 self.root.destroy()
@@ -2323,31 +2992,54 @@ class DeltaCCRSensingGUI:
         self.data_storage['resistance'].append(d['res'])
         self.data_storage['dtdt'].append(d['dtdt'])
 
+        self.lbl_elapsed.config(text=format_elapsed(d['time']))
         self.lbl_current_temp.config(text=f"{d['temp']:.3f} K")
         self.present["Resistance"].config(text=f"{d['res']:.3e} Ohm" if math.isfinite(d['res']) else "NaN")
-        self.present["Voltage"].config(text=f"{d['voltage']:.3e} V" if math.isfinite(d['voltage']) else "NaN")
+        self.present["Delta V"].config(text=f"{d['voltage']:.3e} V" if math.isfinite(d['voltage']) else "NaN")
+        self.present["dT/dt"].config(text=f"{d['dtdt']:+.2f} K/min" if math.isfinite(d['dtdt']) else "--")
         self.present["LS340 A"].config(text=f"{d['ta']:.2f} K" if math.isfinite(d['ta']) else d['sa'])
         self.present["LS340 B"].config(text=f"{d['tb']:.2f} K" if math.isfinite(d['tb']) else d['sb'])
-        self.present["dT/dt"].config(text=f"{d['dtdt']:+.2f} K/min")
+        self.present["Points"].config(text=str(len(self.data_storage['time'])))
         self._plot_dirty = True
+
+    def _redraw_plots(self):
+        t = self.data_storage['time']
+        temps = self.data_storage['temperature']
+        res = self.data_storage['resistance']
+        volts = self.data_storage['voltage']
+        self.line_main.set_data(temps, res)
+        self.line_sub1.set_data(temps, volts)
+
+        if self.sub2_mode_var.get() == 'temp':
+            self.line_sub2_350.set_data(t, temps)
+            if self.show_ls340_plot_var.get() and self.use_ls340_var.get():
+                self.line_sub2_340a.set_data(t, self.data_storage['ls340_a'])
+                self.line_sub2_340b.set_data(t, self.data_storage['ls340_b'])
+                handles = [self.line_sub2_350, self.line_sub2_340a, self.line_sub2_340b]
+            else:
+                self.line_sub2_340a.set_data([], [])
+                self.line_sub2_340b.set_data([], [])
+                handles = [self.line_sub2_350]
+            self.line_sub2_dtdt.set_data([], [])
+            self.ax_sub2.set_ylabel("Temp (K)")
+        else:
+            for ln in (self.line_sub2_350, self.line_sub2_340a, self.line_sub2_340b):
+                ln.set_data([], [])
+            self.line_sub2_dtdt.set_data(t, self.data_storage['dtdt'])
+            self.ax_sub2.set_ylabel("dT/dt (K/min)")
+            handles = [self.line_sub2_dtdt]
+
+        self.ax_sub2.legend(handles=handles, loc='best', fontsize=8.5, frameon=True, facecolor=self.CLR_GRAPH_BG)
+        self._autoscale(self.ax_main, temps, res, log_y=self.log_scale_var.get())
+        self._autoscale(self.ax_sub1, temps, volts)
+        self.ax_sub2.relim()
+        self.ax_sub2.autoscale_view()
+        self.canvas.draw_idle()
 
     def _refresh_plot(self):
         if self._plot_dirty:
             self._plot_dirty = False
-            t = self.data_storage['time']
-            temps = self.data_storage['temperature']
-            res = self.data_storage['resistance']
-            volts = self.data_storage['voltage']
-            self.line_main.set_data(temps, res)
-            self.line_sub1.set_data(temps, volts)
-            self.line_sub2_350.set_data(t, temps)
-            self.line_sub2_340a.set_data(t, self.data_storage['ls340_a'])
-            self.line_sub2_340b.set_data(t, self.data_storage['ls340_b'])
-            self._autoscale(self.ax_main, temps, res, log_y=self.log_scale_var.get())
-            self._autoscale(self.ax_sub1, temps, volts)
-            self.ax_sub2.relim()
-            self.ax_sub2.autoscale_view()
-            self.canvas.draw_idle()
+            self._redraw_plots()
         if self.is_running:
             self.root.after(250, self._refresh_plot)
 
@@ -2369,8 +3061,22 @@ class DeltaCCRSensingGUI:
 
     def log(self, message):
         ts = datetime.now().strftime("%H:%M:%S")
+        up = str(message).upper()
+        tag = None
+        if any(k in up for k in ("ERROR", "CRITICAL")):
+            tag = 'err'
+        elif "WARN" in up:
+            tag = 'warn'
+        elif any(k in up for k in ("CONNECTED", "COMPLETE", "RECOVERED", "CHECK OK")):
+            tag = 'ok'
         self.console.config(state='normal')
-        self.console.insert('end', f"[{ts}] {message}\n")
+        if tag:
+            self.console.insert('end', f"[{ts}] {message}\n", tag)
+        else:
+            self.console.insert('end', f"[{ts}] {message}\n")
+        lines = int(self.console.index('end-1c').split('.')[0])
+        if lines > self.CONSOLE_MAX_LINES:
+            self.console.delete('1.0', f"{lines - self.CONSOLE_MAX_LINES}.0")
         self.console.see('end')
         self.console.config(state='disabled')
 

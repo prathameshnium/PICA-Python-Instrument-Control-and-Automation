@@ -3,35 +3,43 @@ Module: T_Control_L350_L340_CCR_GUI.py
 Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          (dual-heater control with seamless Output 2 -> Output 1 low-T
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
-         logging of Sensor A and Sensor B).  GitHub Issue #53 Sections E & F.
+         logging of Sensor A and Sensor B to a separate flagged CSV).
+         GitHub Issue #53 Sections E & F.
 
-Built on the proven architecture of T_Control_L350_RangeControl_GUI.py (v9.1)
-and its CCR COMMON BLOCK (shared verbatim with the other _CCR modules), leaving all older modules intact.
+Built as a 100% standalone PICA module on the proven architecture of
+T_Control_L350_RangeControl_GUI.py (v9.1), leaving all older modules intact.
 
 Key features:
   * Dual-controller VISA setup: LS350 (sample T + heater control) and
-    optional LS340 (read-only Sensor A & B logging with editable role labels
-    and quick Swap A <-> B).  *IDN? is verified before any write; *RST is
-    never sent to either controller.
+    optional LS340 (read-only Sensor A & B logged to <data>_LS340.csv with
+    editable role labels and quick Swap A <-> B).  *IDN? is verified before
+    any write; *RST is never sent to either controller.
   * Dual-heater 25 ohm configuration: Output 2 (0.25 W max into 25 ohm)
     below crossover, bumpless handover to Output 1 (7.5 W R4 / 75 W R5)
-    above crossover.  Idle output's setpoint is pinned to T_meas each poll
-    so its integrator cannot wind up; handover turns the outgoing heater
-    off (RANGE 0, MOUT 0) before enabling the incoming RANGE, with power-
+    above crossover.  Start always pins setpoints before applying PID/MOUT/
+    RANGE so stale gains never cause a spike; idle output's setpoint is
+    pinned to T_meas each poll; handover turns the outgoing heater off
+    (RANGE 0, MOUT 0) before enabling the incoming RANGE, with power-
     matched P scaling and MOUT seeding.
   * Anti-stall guarantee: automatic handover from Output 2 to Output 1 if
-    Output 2 saturates (>= 98 % below setpoint) for 30 s, and automatic
-    range upshift on Output 1 if saturated below R5.
-  * Reach test for picking the crossover on a real CCR: run Output 2 R5
-    toward 30 K, record T_sat2 where HTR? 2 hits 100 %, and set Zone 1's
-    upper bound to ~0.7 * T_sat2.  Default presets are untested starting
-    points until calibrated against lab CCR data.
+    Output 2 saturates (>= 98 % below setpoint) for 30 s, automatic range
+    upshift on Output 1 if saturated below R5, and saturation warning at
+    120 s.
+  * Full v9.1 control parity: preset & equal-zone generator, Fixed-mode PID
+    presets, live HTRST? fault monitoring, invalid-RDGST? guard, optional
+    HTRSET 1 setup, optional Sensor Input / Curve / Front Display setup,
+    optional TLIMIT hardware backstop, optional Lag Watchdog, Windows
+    keep-awake during unattended runs, interactive matplotlib toolbar,
+    Watts/% heater axis toggle, and handover event markers on the plot.
 """
 
 import csv
+import ctypes
 import math
 import os
+import queue
 import runpy
+import threading
 import time
 import tkinter as tk
 from datetime import datetime
@@ -39,9 +47,8 @@ from multiprocessing import Process
 from tkinter import Canvas, filedialog, messagebox, scrolledtext, ttk
 
 import matplotlib as mpl
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
-
 
 try:
     from PIL import Image, ImageTk
@@ -56,10 +63,10 @@ except ImportError:
 
 
 # =============================================================================
-# CCR COMMON BLOCK  (dual LS350 + LS340 backend, Issue #53 E & F; copied
-# verbatim into the four _CCR modules because PICA scripts are
-# self-contained. tests/test_ccr_modules.py asserts the four copies are
-# byte-identical: edit all four together.)
+# CCR COMMON BLOCK  (dual LS350 + LS340 backend, Issue #53 E & F; inlined
+# verbatim into each of the four standalone _CCR modules so every PICA script
+# stays 100% independent with zero shared-backend imports.
+# tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
@@ -78,6 +85,29 @@ def _get_pyvisa():
         except ImportError:
             _pyvisa = False
     return None if _pyvisa is False else _pyvisa
+
+
+# Windows sleep prevention during unattended overnight CCR runs (no-op elsewhere)
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def set_keep_awake(active: bool) -> None:
+    """Prevent Windows from sleeping while a CCR run is active (no-op on POSIX)."""
+    try:
+        if os.name == "nt":
+            flags = (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED) if active else _ES_CONTINUOUS
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds as HH:MM:SS."""
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 # -----------------------------------------------------------------------------
@@ -113,6 +143,9 @@ HANDOVER_HYSTERESIS_K = 0.5         # setpoint-led up & return hysteresis
 OUT1_TO_OUT2_POWER_FRAC = 0.6       # return to Out2 only if W1 <= 0.6 * Pfs2
 MOUT_SEED_MAX_PCT = 60.0            # leave PID at least 40 % headroom
 
+# Only probe real instrument buses during *IDN? discovery (never touch ASRL COM ports)
+PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
+
 # Lab GPIB address hints (hints only; *IDN? always decides)
 LAKESHORE350_ADDRESS_HINT = "::12::"
 LAKESHORE340_ADDRESS_HINT = "::19::"
@@ -121,6 +154,28 @@ KEITHLEY6221_ADDRESS_HINT = "::13::"
 # Default LS340 channel role labels (editable in UI, written to CSV headers)
 DEFAULT_LS340_LABEL_A = "Cold Head"
 DEFAULT_LS340_LABEL_B = "Sample Stage"
+
+# Curve metadata (read-only CRVHDR? formatting, matches v9.1)
+CURVE_FORMATS = {1: "mV/K", 2: "V/K", 3: "Ohm/K", 4: "log Ohm/K"}
+CURVE_KEEP = "(keep present curve)"
+CURVE_NONE = "00 - None (raw sensor units)"
+
+
+def curve_label(number: int, header: Dict[str, Any]) -> str:
+    fmt = CURVE_FORMATS.get(header.get("format", 0), "?")
+    return f"{int(number):02d} - {header.get('name', '').strip()} ({fmt})"
+
+
+def curve_matches(sensor_type: int, header: Dict[str, Any]) -> bool:
+    """True when a CRVHDR? format fits the selected LS350 sensor type."""
+    fmt = header.get("format", 0)
+    if sensor_type == 1:
+        return fmt in (1, 2)
+    if sensor_type in (2, 3):
+        return fmt in (3, 4)
+    if sensor_type == 4:
+        return fmt == 1
+    return True
 
 
 def heater_max_power(current_a: float, resistance_ohm: float, compliance_v: float) -> float:
@@ -305,11 +360,8 @@ FIXED_HEATER_LABELS = {
 
 # Zone row tuple: (upper_bound_K, heater_code 1|2|3, out1_tuple, out2_tuple)
 # where each output tuple is (P, I, D, MOUT_or_'auto', range_code).
-# In v9.1 compatibility tables MOUT is numeric 0.0; CCR dual-heater tables may
-# use numeric MOUT or MOUT_AUTO ('auto') to seed/carry MOUT across handovers.
 MOUT_AUTO = "auto"
 
-# Exact v9.1 tables (tested for equality against T_Control_L350_RangeControl_GUI)
 ZONES_CCR1 = (
     (CCR1_BOUND_K, 1, PID_CCR1_LOW + (0.0, 4), PID_CCR1_LOW + (0.0, 4)),
     (350.0, 1, PID_CCR1_HIGH + (0.0, 5), PID_CCR1_HIGH + (0.0, 5)),
@@ -321,9 +373,6 @@ ZONES_LN2 = (
 )
 
 # New CCR Dual-Heater presets (Issue #53 E - untested starting points).
-# Crossover 6 K and R4 -> R5 at 18 K follow the 14 Dec 2026 cooldown
-# analysis; fix the crossover with the Out 2 R5 open-loop reach test
-# (equilibrium T_eq, bound = T_eq - 2 K) once a low-T sensor is fitted.
 CCR_CROSSOVER_K = 6.0
 CCR_R4_R5_BOUND_K = 18.0
 ZONES_CCR_DUAL = (
@@ -411,6 +460,28 @@ def validate_mout(value: Any) -> Any:
     return val
 
 
+def validate_keithley_idn(idn: str) -> None:
+    """Refuse to send reset/delta commands unless *IDN? identifies a Keithley 6221."""
+    up = str(idn or "").upper()
+    if "6221" not in up:
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley Model 6221. "
+            "Check that Keithley and Lake Shore VISA addresses are not swapped."
+        )
+
+
+def validate_delta_params(current_a: float, compliance_v: float) -> None:
+    """Validate Keithley 6221 Delta Mode current and compliance limits."""
+    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+        raise ValueError(
+            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+        )
+    if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
+        raise ValueError(
+            f"Compliance voltage must be 0.1-105 V for K6221, got {compliance_v:g} V."
+        )
+
+
 def parse_rate_table(text: str) -> Tuple[Tuple[Tuple[float, float], ...], float]:
     """'20:0.5, 100:1, else:2' -> (((20.0, 0.5), (100.0, 1.0)), 2.0)."""
     caps, default = [], None
@@ -479,6 +550,7 @@ def ascii_label(text: Any) -> str:
         .replace("\u00b1", "+/-")
         .replace("\u0394", "d")
         .replace("\u2013", "-")
+        .replace("\u2014", "-")
         .encode("ascii", "replace")
         .decode("ascii")
     )
@@ -502,7 +574,7 @@ def explain_visa_error(exc: Exception) -> str:
 
 
 # -----------------------------------------------------------------------------
-# --- PURE BUMPLESS HANDOVER STATE MACHINE                                  ---
+# --- PURE BUMPLESS HANDOVER STATE MACHINE & LAG WATCHDOG                   ---
 # -----------------------------------------------------------------------------
 
 @dataclass
@@ -525,6 +597,36 @@ class HandoverState:
             self.active_mout = {1: 0.0, 2: 0.0}
         if self.forced_range_override is None:
             self.forced_range_override = {}
+
+
+class LagWatchdog:
+    """Optional ramp-lag monitor (14 Dec 2026 cooldown finding).
+
+    Pauses the LS350 ramp if |SP - T| exceeds max(min_lag_k, rate_k_min * 10)
+    (corresponding to rate x 600 s) and resumes once |SP - T| falls below half
+    the threshold. Disabled unless the user ticks the opt-in checkbox.
+    """
+
+    def __init__(self, enabled: bool = False, min_lag_k: float = 5.0):
+        self.enabled = bool(enabled)
+        self.min_lag_k = float(min_lag_k)
+        self.paused = False
+
+    def threshold_k(self, rate_k_min: float) -> float:
+        return max(self.min_lag_k, abs(float(rate_k_min)) * 10.0)
+
+    def check(self, temp: float, setpoint: float, rate_k_min: float) -> Optional[str]:
+        if not self.enabled or not (math.isfinite(temp) and math.isfinite(setpoint)):
+            return None
+        lag = abs(setpoint - temp)
+        thresh = self.threshold_k(rate_k_min)
+        if not self.paused and lag > thresh:
+            self.paused = True
+            return "pause"
+        if self.paused and lag <= 0.5 * thresh:
+            self.paused = False
+            return "resume"
+        return None
 
 
 def _find_next_out1_zone(zones: Sequence[tuple], start_idx: int) -> Optional[int]:
@@ -553,8 +655,9 @@ def handover_decision(
     and anti-stall saturation escalation.
 
     Returns None if no change is needed, or an action dict:
-      * {'action': 'handover', 'from_output': 2, 'to_output': 1, 'zone_idx': idx,
-         'reason': str, 'watts': W0, 'pid': (P, I, D), 'mout': m, 'range': r}
+      * {'action': 'handover', 'from_output': 2|1, 'to_output': 1|2,
+         'zone_idx': idx, 'reason': str, 'watts': W0,
+         'pid': (P, I, D), 'mout': m, 'range': r}
       * {'action': 'zone', 'zone_idx': idx, 'reason': str}
       * {'action': 'upshift', 'output': 1, 'from_range': r0, 'to_range': r1,
          'reason': str}
@@ -567,11 +670,40 @@ def handover_decision(
     desired_zone = zones[desired_idx]
     desired_outs = HEATER_OUTPUTS[desired_zone[1]]
 
-    # Initial zone activation
+    # Initial activation or live zone-table reload (active_zone reset to None).
+    # If a single output is already active and the reloaded zone uses the OTHER
+    # single output, emit a safe cross-output 'handover' so the outgoing heater
+    # turns OFF first and the incoming output starts its ramp cleanly.
     if state.active_zone is None:
+        if state.active_output in (1, 2) and len(desired_outs) == 1 and desired_outs[0] != state.active_output:
+            f_out = state.active_output
+            t_out = desired_outs[0]
+            r_from = state.active_range.get(f_out, 5)
+            h_from = float(htr_pct.get(f_out, 0.0))
+            pfs_from = range_power(r_from, out1_full_w if f_out == 1 else out2_full_w)
+            t_cfg = desired_zone[2] if t_out == 1 else desired_zone[3]
+            pfs_to = range_power(int(t_cfg[4]), out1_full_w if t_out == 1 else out2_full_w)
+            w0 = watts_from_output(h_from, pfs_from, display_is_power=(disp1 if f_out == 1 else disp2))
+            seed = (
+                mout_seed(w0, pfs_to, display_to_power=(disp1 if t_out == 1 else disp2))
+                if t_cfg[3] == MOUT_AUTO else float(t_cfg[3])
+            )
+            return {
+                "action": "handover",
+                "from_output": f_out,
+                "to_output": t_out,
+                "zone_idx": desired_idx,
+                "reason": f"zone reload at T={temp:.3f} K",
+                "watts": w0,
+                "pid": (float(t_cfg[0]), float(t_cfg[1]), float(t_cfg[2])),
+                "mout": seed,
+                "range": int(t_cfg[4]),
+            }
         return {"action": "zone", "zone_idx": desired_idx, "reason": "initial"}
 
     cur_idx = state.active_zone
+    if cur_idx >= len(zones):
+        cur_idx = len(zones) - 1
     cur_zone = zones[cur_idx]
     cur_outs = HEATER_OUTPUTS[cur_zone[1]]
 
@@ -664,11 +796,13 @@ def handover_decision(
                 state.out1_sat_since = now
             elif (now - state.out1_sat_since) >= sat_upshift_s:
                 state.out1_sat_since = None
+                next_r = min(5, int(r1) + 1)
+                state.forced_range_override[1] = next_r
                 return {
                     "action": "upshift",
                     "output": 1,
                     "from_range": int(r1),
-                    "to_range": min(5, int(r1) + 1),
+                    "to_range": next_r,
                     "reason": f"Out1 R{r1} saturated >=98 % for {sat_upshift_s:g} s below SP",
                 }
         else:
@@ -816,21 +950,29 @@ class LS350Control:
         self._write("*CLS")
 
     def identify_resources(self, addresses: Iterable[str], timeout_ms: int = 2000) -> Dict[str, str]:
+        """Probe GPIB/USB/TCPIP VISA resources with *IDN? (skips ASRL ports)."""
         out: Dict[str, str] = {}
         if not self.rm:
             return out
         for addr in addresses:
+            if not str(addr).upper().startswith(PROBE_RESOURCE_PREFIXES):
+                continue
+            inst = None
             try:
                 inst = self.rm.open_resource(addr)
-                try:
-                    inst.timeout = timeout_ms
-                    inst.read_termination = '\n'
-                    inst.write_termination = '\n'
-                    out[addr] = inst.query("*IDN?").strip()
-                finally:
-                    inst.close()
+                inst.timeout = timeout_ms
+                inst.read_termination = '\n'
+                inst.write_termination = '\n'
+                out[addr] = inst.query("*IDN?").strip()
             except Exception as e:
                 out[addr] = f"ERROR: {e}"
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+                    self._sleep(0.05)
         return out
 
     # -- Control loop & verified writes --
@@ -866,6 +1008,22 @@ class LS350Control:
         if stop_ramp_first:
             self._write(f"RAMP {output},0,0")
         self._write(f"SETP {output},{float(current_temperature):.3f}")
+
+    def pin_setpoints(self, outputs: Sequence[int], current_temperature: float) -> None:
+        """Turn ramps off and pin setpoints to T_meas before changing PID/range."""
+        for n in outputs:
+            self._write(f"RAMP {n},0,0")
+            self._write(f"SETP {n},{float(current_temperature):.3f}")
+        self._sleep(0.08)
+
+    def set_ramp_paused(self, output: int, paused: bool, rate: float = 1.0, target: Optional[float] = None) -> None:
+        """Pause or resume the ramp on an active output (used by opt-in LagWatchdog)."""
+        if paused:
+            self._write(f"RAMP {output},0,0")
+        else:
+            self._write(f"RAMP {output},1,{float(rate):g}")
+            if target is not None:
+                self._write(f"SETP {output},{float(target):.3f}")
 
     def start_ramp_single(self, output: int, target: float, rate: float, start_sp: float) -> None:
         if not (0.001 <= rate <= 100):
@@ -962,6 +1120,7 @@ class LS350Control:
         sp_carry = float(current_temp if carry_sp is None else carry_sp)
         self._write(f"RAMP {to_output},0,0")
         self._write(f"SETP {to_output},{sp_carry:.3f}")
+        self._sleep(0.05)
         self.prepare_output(to_output, control_input)
         self.set_pid(to_output, *pid)
         self.set_mout(to_output, mout_to)
@@ -977,7 +1136,7 @@ class LS350Control:
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
-    # -- Heater setup, sensor, display, TLIMIT --
+    # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
         parts = self._fields(f"HTRSET? {output}", 4)
@@ -1052,6 +1211,44 @@ class LS350Control:
         if not 0 <= int(curve) <= 59:
             raise ValueError("curve must be 0-59")
         cmd = f"INCRV {control_input},{int(curve)}"
+        self._write(cmd)
+        return cmd
+
+    def read_curve_headers(self) -> Dict[int, Dict[str, Any]]:
+        """Read-only CRVHDR? 1..59 query; never writes or deletes curves."""
+        found: Dict[int, Dict[str, Any]] = {}
+        for num in self.CURVE_NUMBERS:
+            try:
+                parts = self._fields(f"CRVHDR? {num}", 5)
+                name = parts[0].strip()
+                fmt = int(float(parts[2]))
+                if name and fmt > 0:
+                    found[num] = {
+                        "name": name,
+                        "serial": parts[1].strip(),
+                        "format": fmt,
+                        "limit": float(parts[3]),
+                        "coeff": int(float(parts[4])),
+                    }
+            except Exception:
+                continue
+        return found
+
+    def get_display(self) -> Tuple[int, int, int]:
+        parts = self._fields("DISPLAY?", 3)
+        return int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+
+    def set_display(self, mode: int, fields: int, out_loop: int) -> str:
+        cmd = f"DISPLAY {int(mode)},{int(fields)},{int(out_loop)}"
+        self._write(cmd)
+        return cmd
+
+    def get_display_field(self, field_num: int) -> Tuple[int, int]:
+        parts = self._fields(f"DISPFLD? {int(field_num)}", 2)
+        return int(float(parts[0])), int(float(parts[1]))
+
+    def set_display_field(self, field_num: int, inp: int, units: int) -> str:
+        cmd = f"DISPFLD {int(field_num)},{int(inp)},{int(units)}"
         self._write(cmd)
         return cmd
 
@@ -1420,6 +1617,7 @@ class RateTracker:
             return 0.0
         return (self._buf[-1][1] - self._buf[0][1]) / dt * 60.0
 
+
 class LS340LogFile:
     """Separate CSV for the Lake Shore 340 sensors A and B.
 
@@ -1428,7 +1626,7 @@ class LS340LogFile:
     the two files line up row for row. Opened whenever an LS340 address was
     given, even if it is not answering: a bad or missing LS340 reading is
     written as NaN with Flag = FLAG and its status, and never stops or slows
-    the sample measurement. A write failure is reported once.
+    the sample measurement. Transient disk hiccups buffer rows in order.
     """
 
     HEADER = ("Timestamp", "Elapsed_s", "T_LS340_A_K", "T_LS340_B_K",
@@ -1445,6 +1643,7 @@ class LS340LogFile:
         self.writer = None
         self.path = None
         self._warned = False
+        self._pending = deque(maxlen=500)
 
     @staticmethod
     def path_for(data_path: str) -> str:
@@ -1461,6 +1660,7 @@ class LS340LogFile:
         self.fh = open(self.path, 'w', newline='', encoding='utf-8')
         self.writer = csv.writer(self.fh)
         self._warned = False
+        self._pending.clear()
         self.writer.writerow([ascii_label(
             f"# LS340: {idn or 'not answering at start'} | A={label_a}, B={label_b}"
         )])
@@ -1473,17 +1673,21 @@ class LS340LogFile:
 
     def write(self, timestamp: str, elapsed: float, ta: float, tb: float,
               sa: str, sb: str) -> Optional[str]:
-        """Append one row. Returns a warning text the first time a write fails."""
+        """Append one row (flushing any buffered rows first). Returns warning on first error."""
         if self.writer is None:
             return None
+        row = [
+            timestamp, f"{elapsed:.2f}",
+            f"{ta:.4f}" if math.isfinite(ta) else "NaN",
+            f"{tb:.4f}" if math.isfinite(tb) else "NaN",
+            ascii_label(sa), ascii_label(sb),
+            self.flag_for(ta, tb, sa, sb),
+        ]
+        self._pending.append(row)
         try:
-            self.writer.writerow([
-                timestamp, f"{elapsed:.2f}",
-                f"{ta:.4f}" if math.isfinite(ta) else "NaN",
-                f"{tb:.4f}" if math.isfinite(tb) else "NaN",
-                ascii_label(sa), ascii_label(sb),
-                self.flag_for(ta, tb, sa, sb),
-            ])
+            while self._pending:
+                self.writer.writerow(self._pending[0])
+                self._pending.popleft()
             self.fh.flush()
             os.fsync(self.fh.fileno())
             self._warned = False
@@ -1492,11 +1696,13 @@ class LS340LogFile:
             if self._warned:
                 return None
             self._warned = True
-            return f"LS340 log write failed: {e}"
+            return f"LS340 log write failed (buffering rows): {e}"
 
     def close(self) -> None:
         if self.fh is not None:
             try:
+                while self._pending and self.writer is not None:
+                    self.writer.writerow(self._pending.popleft())
                 self.fh.flush()
                 self.fh.close()
             except Exception:
@@ -1552,44 +1758,108 @@ def launch_gpib_scanner():
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
 
 
+class _ToolTip:
+    """Lightweight hover tooltip for Tkinter/ttk widgets."""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self._tip = None
+        self._after_id = None
+        widget.bind('<Enter>', self._schedule, add='+')
+        widget.bind('<Leave>', self._hide, add='+')
+        widget.bind('<ButtonPress>', self._hide, add='+')
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self._after_id = self.widget.after(450, self._show)
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        if self._tip or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 18
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tw, text=self.text, justify='left', wraplength=320,
+                background='#2C2825', foreground='#FAF7F3',
+                relief='solid', borderwidth=1, padx=8, pady=5,
+                font=('Segoe UI', 9),
+            )
+            lbl.pack()
+            self._tip = tw
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "1.0"
-    LEFT_PANEL_WIDTH = 720
+    PROGRAM_VERSION = "2.0"
+    LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
+    CONSOLE_MAX_LINES = 2000
+    MAX_LS350_MISSES = 3
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
     CLR_FRAME_BG = '#E5DCD3'
-    CLR_INPUT_BG = '#F4EFEA'
+    CLR_CARD_BG = '#F4EFEA'
+    CLR_CARD_BORDER = '#C4B3A3'
     CLR_TEXT_DARK = '#1A1A1A'
-    CLR_MUTED = '#6E625A'
-    CLR_ACCENT_GREEN = '#B68B6E'
-    CLR_ACCENT_RED = '#BA6B5E'
-    CLR_ACCENT_GOLD = '#BA6B5E'
-    CLR_STABLE_WAIT = '#D4A373'
-    CLR_OK_GREEN = '#8AB845'
-    CLR_OUT2_BLUE = '#5E7FBA'
+    CLR_MUTED = '#665A52'
+    CLR_ACCENT_GREEN = '#5B8C3E'
+    CLR_ACCENT_RED = '#BA4F45'
+    CLR_ACCENT_GOLD = '#A55346'
+    CLR_STABLE_WAIT = '#E3C598'
+    CLR_OK_GREEN = '#9BC25B'
+    CLR_OUT2_BLUE = '#3F6EA8'
+    CLR_OUT1_TERRA = '#B85A4A'
     CLR_LS340_A = '#2D6A4F'
     CLR_LS340_B = '#7A4996'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_CONSOLE_BG = '#EBE3DB'
     CLR_GRAPH_BG = '#F4EFEA'
+    CLR_AXES_BG = '#FAF7F3'
 
-    FONT_BASE = ('Segoe UI', 10)
-    FONT_SMALL = ('Segoe UI', 9)
-    FONT_TABLE = ('Segoe UI', 9)
+    FONT_BASE = ('Segoe UI', 11)
+    FONT_SMALL = ('Segoe UI', 10)
+    FONT_CAPTION = ('Segoe UI', 9, 'bold')
+    FONT_TABLE = ('Segoe UI', 10)
     FONT_TITLE = ('Segoe UI', 12, 'bold')
-    FONT_CONSOLE = ('Consolas', 9)
+    FONT_CONSOLE = ('Consolas', 10)
 
     def __init__(self, root):
         self.root = root
         self.root.title(
             f"CCR Temperature Control (LS350 Dual-Heater + LS340 A/B) v{self.PROGRAM_VERSION}"
         )
-        self.root.geometry("1520x920")
-        self.root.minsize(1180, 720)
+        self.root.geometry("1560x940")
+        self.root.minsize(1200, 740)
+        try:
+            self.root.state('zoomed')
+        except tk.TclError:
+            pass
         self.root.configure(bg=self.CLR_BG_DARK)
 
         self.is_running = False
@@ -1597,25 +1867,36 @@ class CCRTempControlGUI:
         self.ls350 = LS350Control()
         self.ls340 = LS340Reader(resource_manager=self.ls350.rm)
         self.handover_state = HandoverState()
+        self.lag_watchdog = LagWatchdog(enabled=False)
 
         self.data_storage = {
             'time': [], 'temperature': [], 'setpoint': [],
             'ls340_a': [], 'ls340_b': [],
             'heater1': [], 'heater2': [],
+            'watts1': [], 'watts2': [],
         }
+        self._event_markers = []
+        self._event_artists = []
         self.resource_labels = {}
+        self._visa_queue = queue.Queue()
+        self._idn_busy = False
         self.params = {}
         self.save_dir = ""
         self.data_file = None
         self.csv_writer = None
         self.data_filepath = None
+        self._pending_csv_rows = deque(maxlen=500)
         self.ls340_log = LS340LogFile()
         self.zones = []
         self.run_outputs = (1, 2)
         self.stable_since = None
         self.reached = False
         self.last_htr_error = {1: 0, 2: 0}
+        self.sat_since = None
+        self.sat_warned = set()
+        self.ls350_misses = 0
         self.ls340_last_logged_err = 0
+        self.ls340_high_warned = False
         self.poll_job = None
         self.start_time = time.time()
         self.heater_cfg = {
@@ -1623,6 +1904,9 @@ class CCRTempControlGUI:
             'display': 1, 'display2': 1, 'known': False,
         }
         self.out2_resistance = OUT2_DEFAULT_RESISTANCE
+        self.curve_headers = {}
+        self.sensor_read_input = None
+        self.display_read_ok = False
         self._ui_ready = False
 
         self.setup_styles()
@@ -1641,74 +1925,113 @@ class CCRTempControlGUI:
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
         style.configure('TFrame', background=self.CLR_BG_DARK)
         style.configure('Card.TFrame', background=self.CLR_FRAME_BG)
+        style.configure('PlotBar.TFrame', background=self.CLR_GRAPH_BG)
         style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure('TLabel', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT)
         style.configure('Muted.TLabel', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_MUTED, font=self.FONT_SMALL)
         style.configure('Bold.TLabel', background=self.CLR_FRAME_BG,
-                        font=('Segoe UI', 10, 'bold'))
+                        font=('Segoe UI', 11, 'bold'))
         style.configure('TCheckbutton', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT)
+        style.map('TCheckbutton',
+                  background=[('active', self.CLR_FRAME_BG)],
+                  foreground=[('disabled', '#9A8E84')])
+        style.configure('Plot.TCheckbutton', background=self.CLR_GRAPH_BG,
+                        foreground=self.CLR_FG_LIGHT, font=self.FONT_SMALL)
+        style.map('Plot.TCheckbutton', background=[('active', self.CLR_GRAPH_BG)])
         style.configure('TRadiobutton', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT)
+        style.map('TRadiobutton',
+                  background=[('active', self.CLR_FRAME_BG)],
+                  foreground=[('disabled', '#9A8E84')])
+        style.configure('Plot.TRadiobutton', background=self.CLR_GRAPH_BG,
+                        foreground=self.CLR_FG_LIGHT, font=self.FONT_SMALL)
+        style.map('Plot.TRadiobutton', background=[('active', self.CLR_GRAPH_BG)])
         style.configure('Header.TLabel', background=self.CLR_HEADER)
-        style.configure('TButton', font=self.FONT_BASE, padding=(7, 5),
-                        foreground=self.CLR_ACCENT_GOLD,
-                        background=self.CLR_HEADER, borderwidth=0,
+        style.configure('TButton', font=('Segoe UI', 10, 'bold'), padding=(8, 4),
+                        foreground=self.CLR_FG_LIGHT,
+                        background=self.CLR_CARD_BG, borderwidth=1,
+                        bordercolor=self.CLR_CARD_BORDER,
                         focusthickness=0, focuscolor='none')
         style.map('TButton',
                   background=[('active', self.CLR_ACCENT_GOLD),
-                              ('hover', self.CLR_ACCENT_GOLD)],
-                  foreground=[('disabled', '#A89C92'),
-                              ('active', self.CLR_TEXT_DARK),
+                              ('hover', '#DFCFC1'),
+                              ('disabled', '#DCD3CA')],
+                  foreground=[('disabled', '#9A8E84'),
+                              ('active', '#FFFFFF'),
                               ('hover', self.CLR_TEXT_DARK)])
-        style.configure('Start.TButton', background=self.CLR_ACCENT_GREEN,
-                        foreground=self.CLR_TEXT_DARK)
+        style.configure('Small.TButton', font=self.FONT_SMALL, padding=(6, 2),
+                        foreground=self.CLR_FG_LIGHT, background=self.CLR_CARD_BG,
+                        borderwidth=1, bordercolor=self.CLR_CARD_BORDER)
+        style.configure('Start.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
+                        background=self.CLR_ACCENT_GREEN, foreground='#FFFFFF')
         style.map('Start.TButton',
-                  background=[('active', '#8AB845'), ('hover', '#8AB845')])
-        style.configure('Stop.TButton', background=self.CLR_ACCENT_RED,
-                        foreground='#FFFFFF')
+                  background=[('active', '#4C7A32'), ('hover', '#6A9E4A'), ('disabled', '#C7B8AA')],
+                  foreground=[('disabled', '#8F837A')])
+        style.configure('Stop.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
+                        background=self.CLR_ACCENT_RED, foreground='#FFFFFF')
         style.map('Stop.TButton',
-                  background=[('active', '#D63C2A'), ('hover', '#D63C2A')])
+                  background=[('active', '#9F3C33'), ('hover', '#CA5B50'), ('disabled', '#D0B7B3')],
+                  foreground=[('disabled', '#F4EFEA')])
         style.configure('TLabelframe', background=self.CLR_FRAME_BG,
-                        bordercolor='#BA6B5E')
+                        bordercolor='#BA6B5E', borderwidth=1)
         style.configure('TLabelframe.Label', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_TITLE)
-        style.configure('TEntry', fieldbackground=self.CLR_GRAPH_BG,
+        style.configure('TEntry', fieldbackground=self.CLR_CARD_BG,
                         foreground=self.CLR_TEXT_DARK,
                         insertcolor=self.CLR_TEXT_DARK)
         style.map('TEntry',
                   fieldbackground=[('disabled', '#DDD3CA'), ('readonly', '#E9E1D9')],
                   foreground=[('disabled', '#8F837A')])
-        style.configure('TCombobox', fieldbackground=self.CLR_GRAPH_BG,
+        style.configure('TCombobox', fieldbackground=self.CLR_CARD_BG,
                         foreground=self.CLR_TEXT_DARK)
         style.map('TCombobox',
-                  fieldbackground=[('disabled', '#DDD3CA'), ('readonly', self.CLR_GRAPH_BG)],
+                  fieldbackground=[('disabled', '#DDD3CA'), ('readonly', self.CLR_CARD_BG)],
                   foreground=[('disabled', '#8F837A')])
-        mpl.rcParams.update({'font.family': 'Segoe UI', 'font.size': 10,
-                             'axes.titlesize': 12, 'axes.labelsize': 10})
+        style.configure('TSpinbox', fieldbackground=self.CLR_CARD_BG,
+                        foreground=self.CLR_TEXT_DARK)
+        style.map('TSpinbox',
+                  fieldbackground=[('disabled', '#DDD3CA')],
+                  foreground=[('disabled', '#8F837A')])
+        mpl.rcParams.update({'font.family': 'Segoe UI', 'font.size': 10.5,
+                             'axes.titlesize': 12, 'axes.labelsize': 10.5})
 
     # ----------------------------------------------------------------- layout
 
     def create_widgets(self):
-        header = tk.Frame(self.root, bg=self.CLR_HEADER)
+        header = tk.Frame(self.root, bg=self.CLR_HEADER, highlightbackground=self.CLR_CARD_BORDER,
+                          highlightthickness=1)
         header.pack(side='top', fill='x')
         ttk.Label(
             header,
-            text="CCR Temperature Ramp Control (LS350 Dual-Heater + LS340 A/B)",
+            text="CCR Temperature Ramp Control — LS350 Dual-Heater + LS340 A/B",
             style='Header.TLabel',
             font=('Segoe UI', 14, 'bold'),
             foreground=self.CLR_ACCENT_GOLD,
-        ).pack(side='left', padx=16, pady=8)
-        ttk.Button(header, text="Plot", command=launch_plotter_utility,
-                   width=5).pack(side='right', padx=(4, 10), pady=5)
-        ttk.Button(header, text="GPIB", command=launch_gpib_scanner,
-                   width=5).pack(side='right', padx=4, pady=5)
+        ).pack(side='left', padx=14, pady=7)
+        btn_plot = ttk.Button(header, text="📈", command=launch_plotter_utility, width=3)
+        btn_plot.pack(side='right', padx=(4, 10), pady=5)
+        _ToolTip(btn_plot, "Open PICA Plotter Utility to inspect saved CSV files.")
+        btn_gpib = ttk.Button(header, text="📟", command=launch_gpib_scanner, width=3)
+        btn_gpib.pack(side='right', padx=4, pady=5)
+        _ToolTip(btn_gpib, "Open GPIB Instrument Scanner to list all connected instruments.")
+        self.lbl_elapsed = tk.Label(
+            header, text="00:00:00", bg=self.CLR_CARD_BG, fg=self.CLR_FG_LIGHT,
+            font=('Consolas', 11, 'bold'), padx=8, pady=3,
+            highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1,
+        )
+        self.lbl_elapsed.pack(side='right', padx=6, pady=6)
+        self.lbl_heater_pill = tk.Label(
+            header, text="IDLE / HEATERS OFF", bg=self.CLR_MUTED, fg="#FFFFFF",
+            font=('Segoe UI', 10, 'bold'), padx=9, pady=3,
+        )
+        self.lbl_heater_pill.pack(side='right', padx=4, pady=6)
         tk.Label(
-            header, text="CCR HEATING", bg=self.CLR_ACCENT_RED, fg="#FFFFFF",
-            font=('Segoe UI', 9, 'bold'), padx=8, pady=3,
-        ).pack(side='right', padx=6, pady=6)
+            header, text="CCR HEATING", bg=self.CLR_OUT1_TERRA, fg="#FFFFFF",
+            font=('Segoe UI', 10, 'bold'), padx=8, pady=3,
+        ).pack(side='right', padx=4, pady=6)
 
         self.main_pane = ttk.PanedWindow(self.root, orient='horizontal')
         self.main_pane.pack(fill='both', expand=True, padx=10, pady=8)
@@ -1727,11 +2050,11 @@ class CCRTempControlGUI:
         try:
             self.root.update_idletasks()
             content_w = self.left_scrollable_frame.winfo_reqwidth()
-            target = max(content_w + 28 if content_w > 1 else self.LEFT_PANEL_WIDTH,
+            target = max(content_w + 26 if content_w > 1 else self.LEFT_PANEL_WIDTH,
                          self.LEFT_PANEL_WIDTH)
             window_w = self.root.winfo_width()
             if window_w > 1:
-                target = min(target, int(window_w * 0.56))
+                target = min(target, int(window_w * 0.48))
             self.main_pane.sashpos(0, target)
             if abs(self.main_pane.sashpos(0) - target) > 5 and attempt < 10:
                 self.root.after(100, lambda: self._set_default_sash_position(attempt + 1))
@@ -1769,6 +2092,7 @@ class CCRTempControlGUI:
         self._create_ramp_panel(frame, 2)
         self._create_pid_panel(frame, 3)
         self._create_heater_setup_panel(frame, 4)
+        self._create_sensor_panel(frame, 5)
 
     def _section(self, parent, grid_row, title):
         frame = ttk.LabelFrame(parent, text=title)
@@ -1799,17 +2123,17 @@ class CCRTempControlGUI:
                 logo_canvas.create_image(logo_size / 2, logo_size / 2, image=self.logo_image)
         except Exception:
             pass
-        ttk.Label(frame, text="UGC-DAE Consortium for Scientific Research — Mumbai Centre",
+        ttk.Label(frame, text="UGC-DAE CSR — Mumbai Centre",
                   style='Bold.TLabel').grid(row=0, column=1, padx=8, pady=(8, 0), sticky='w')
         ttk.Label(
             frame,
-            text="CCR Heating: LS350 Output 2 (0.25 W) <-> Output 1 (75 W, 25 ohm) + LS340 A/B log.",
-            style='Muted.TLabel',
+            text="CCR Heating: LS350 Out 2 (0.25 W) <-> Out 1 (75 W, 25 ohm) + LS340 side log.",
+            style='Muted.TLabel', wraplength=480, justify='left',
         ).grid(row=1, column=1, padx=8, sticky='w')
         ttk.Label(
             frame,
-            text="Default PID/zone presets are untested starting points. Never sends *RST.",
-            style='Muted.TLabel',
+            text="LS340 faults never disturb the run (separate CSV). Presets are starting points.",
+            style='Muted.TLabel', wraplength=480, justify='left',
         ).grid(row=2, column=1, padx=8, pady=(0, 6), sticky='w')
 
     def _create_connect_panel(self, parent, grid_row):
@@ -1822,7 +2146,7 @@ class CCRTempControlGUI:
         self.ls350_cb.pack(side='left', fill='x', expand=True, padx=4)
         ttk.Label(r0, text="In:").pack(side='left')
         self.input_var = tk.StringVar(value='A')
-        self.input_cb = ttk.Combobox(r0, textvariable=self.input_var,
+        self.input_cb = ttk.Combobox(r0, textvariable=self.input_var, font=self.FONT_BASE,
                                      values=['A', 'B', 'C', 'D'], state='readonly', width=3)
         self.input_cb.pack(side='left', padx=(2, 0))
 
@@ -1843,21 +2167,27 @@ class CCRTempControlGUI:
         self.ls340_label_a = self._inline_entry(r2, DEFAULT_LS340_LABEL_A, 14)
         ttk.Label(r2, text="Ch B:").pack(side='left', padx=(6, 0))
         self.ls340_label_b = self._inline_entry(r2, DEFAULT_LS340_LABEL_B, 14)
+        self.ls340_label_a.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
+        self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         self.swap_ab_btn = ttk.Button(r2, text="Swap A/B", command=self._swap_ls340_labels)
         self.swap_ab_btn.pack(side='left', padx=6)
+        _ToolTip(self.swap_ab_btn, "Swap Channel A and B role names (updates cards, plot legend, and *_LS340.csv header).")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
         btns.grid(row=3, column=0, columnspan=4, sticky='ew', padx=6, pady=(2, 4))
         btns.grid_columnconfigure((0, 1, 2), weight=1)
         self.scan_btn = ttk.Button(btns, text="Scan VISA", command=self._scan_for_visa)
         self.scan_btn.grid(row=0, column=0, sticky='ew', padx=3)
-        self.identify_btn = ttk.Button(btns, text="Identify", command=self._identify_visa)
+        _ToolTip(self.scan_btn, "List available VISA addresses on this PC.")
+        self.identify_btn = ttk.Button(btns, text="Identify (*IDN?)", command=self._identify_visa)
         self.identify_btn.grid(row=0, column=1, sticky='ew', padx=3)
+        _ToolTip(self.identify_btn, "Recommended first step: queries *IDN? on GPIB/USB/TCPIP and auto-selects LS350 and LS340.")
         self.connect_btn = ttk.Button(btns, text="Connect", command=self._toggle_connect)
         self.connect_btn.grid(row=0, column=2, sticky='ew', padx=3)
+        _ToolTip(self.connect_btn, "Read-only connect: verifies *IDN? and shows live temperatures without changing instrument settings.")
 
         self.lbl_conn = ttk.Label(
-            frame, text="Not connected. Connect verifies *IDN? and only reads.",
+            frame, text="Step 1: Click 'Identify (*IDN?)' -> Step 2: 'Connect' (read-only) -> Step 3: Start.",
             style='Muted.TLabel',
         )
         self.lbl_conn.grid(row=4, column=0, columnspan=4, sticky='w', padx=8, pady=(0, 5))
@@ -1878,52 +2208,81 @@ class CCRTempControlGUI:
 
         r1 = ttk.Frame(frame, style='Card.TFrame')
         r1.grid(row=1, column=0, columnspan=4, sticky='w', padx=8, pady=3)
-        ttk.Label(r1, text="Done within +/-").pack(side='left')
+        ttk.Label(r1, text="Finish within +/-").pack(side='left')
         self.entries['tol'] = self._inline_entry(r1, "0.5", 5)
         ttk.Label(r1, text="K for").pack(side='left')
         self.entries['dwell'] = self._inline_entry(r1, "60", 5)
         ttk.Label(r1, text="s.  Log every").pack(side='left')
         self.entries['delay'] = self._inline_entry(r1, "1", 4)
         ttk.Label(r1, text="s.").pack(side='left')
+        _ToolTip(self.entries['tol'], "Ramp finishes once sample T stays continuously within Target +/- Tolerance for the full dwell time.")
+        _ToolTip(self.entries['dwell'], "Continuous stability time (s) required inside Target +/- Tolerance before finishing.")
+        _ToolTip(self.entries['delay'], "Polling, CSV write, and zone-check interval in seconds.")
 
         r2 = ttk.Frame(frame, style='Card.TFrame')
-        r2.grid(row=2, column=0, columnspan=4, sticky='w', padx=8, pady=3)
+        r2.grid(row=2, column=0, columnspan=4, sticky='w', padx=8, pady=2)
         ttk.Label(r2, text="When done:").pack(side='left')
         self.hold_var = tk.BooleanVar(value=False)
         ttk.Radiobutton(r2, text="turn heaters off", variable=self.hold_var,
                         value=False).pack(side='left', padx=6)
         ttk.Radiobutton(r2, text="hold at target", variable=self.hold_var,
                         value=True).pack(side='left', padx=6)
+
+        r2b = ttk.Frame(frame, style='Card.TFrame')
+        r2b.grid(row=3, column=0, columnspan=4, sticky='w', padx=8, pady=2)
+        self.ls340_off_start_var = tk.BooleanVar(value=True)
+        self.ls340_off_cb = ttk.Checkbutton(
+            r2b, text="Verify LS340 OFF at Start",
+            variable=self.ls340_off_start_var,
+        )
+        self.ls340_off_cb.pack(side='left')
+        _ToolTip(self.ls340_off_cb, "Checks LS340 heater range at Start and sends RANGE 0 if ON so both controllers never fight.")
         self.tlimit_var = tk.BooleanVar(value=False)
         self.tlimit_cb = ttk.Checkbutton(
-            r2, text="Write LS350 TLIMIT backstop", variable=self.tlimit_var,
+            r2b, text="LS350 TLIMIT", variable=self.tlimit_var,
         )
         self.tlimit_cb.pack(side='left', padx=(10, 0))
+        _ToolTip(self.tlimit_cb, "Also writes Safety Max as an internal hardware temperature cutoff (TLIMIT) in the LS350.")
+        self.lag_guard_var = tk.BooleanVar(value=False)
+        self.lag_guard_cb = ttk.Checkbutton(
+            r2b, text="Pause ramp on lag", variable=self.lag_guard_var,
+        )
+        self.lag_guard_cb.pack(side='left', padx=(10, 0))
+        _ToolTip(self.lag_guard_cb, "Optional lag watchdog: pauses ramp if |SP - T| > max(5 K, rate x 10 min) and resumes when caught up.")
 
         r3 = ttk.Frame(frame, style='Card.TFrame')
-        r3.grid(row=3, column=0, columnspan=4, sticky='w', padx=8, pady=3)
+        r3.grid(row=4, column=0, columnspan=4, sticky='ew', padx=8, pady=2)
         self.rate_cap_var = tk.BooleanVar(value=False)
         self.rate_cap_cb = ttk.Checkbutton(
             r3, variable=self.rate_cap_var, command=self._refresh_states,
-            text="Limit rate (below K: max K/min):",
+            text="Cap rate by T (K: K/min):",
         )
         self.rate_cap_cb.pack(side='left')
+        _ToolTip(self.rate_cap_cb, "Caps ramp rate based on coldest temperature traversed using 'below_K:max_rate, ..., else:rate'.")
         self.rate_table_entry = ttk.Entry(r3, width=26, font=self.FONT_TABLE)
         self.rate_table_entry.insert(0, RATE_TABLE_CCR_SLOW)
-        self.rate_table_entry.pack(side='left', padx=4)
+        self.rate_table_entry.pack(side='left', fill='x', expand=True, padx=4)
+        for key in ('target', 'rate'):
+            self.entries[key].bind('<KeyRelease>', lambda e: self._refresh_rate_hint())
+        self.rate_table_entry.bind('<KeyRelease>', lambda e: self._refresh_rate_hint())
 
-        r4 = ttk.Frame(frame, style='Card.TFrame')
-        r4.grid(row=4, column=0, columnspan=4, sticky='ew', padx=8, pady=3)
-        self.ls340_off_start_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            r4, text="Verify LS340 heater OFF at Start (RANGE 0)",
-            variable=self.ls340_off_start_var,
-        ).pack(side='left')
-        self.browse_btn = ttk.Button(r4, text="Save Folder...", command=self._browse_save_dir)
+        self.lbl_rate_hint = ttk.Label(frame, text="", style='Muted.TLabel')
+        self.lbl_rate_hint.grid(row=5, column=0, columnspan=4, sticky='w', padx=8)
+
+        r5 = ttk.Frame(frame, style='Card.TFrame')
+        r5.grid(row=6, column=0, columnspan=4, sticky='ew', padx=8, pady=2)
+        ttk.Label(r5, text="Save to:", style='Muted.TLabel').pack(side='left')
+        self.lbl_save_dir = ttk.Label(r5, text="(default: ./data)  [LS340 -> *_LS340.csv]", style='Muted.TLabel')
+        self.lbl_save_dir.pack(side='left', fill='x', expand=True, padx=6)
+        self.open_dir_btn = ttk.Button(r5, text="Open", style='Small.TButton', command=self._open_save_dir)
+        self.open_dir_btn.pack(side='right', padx=(3, 0))
+        _ToolTip(self.open_dir_btn, "Open the save folder in File Explorer.")
+        self.browse_btn = ttk.Button(r5, text="Browse...", command=self._browse_save_dir)
         self.browse_btn.pack(side='right')
+        _ToolTip(self.browse_btn, "Choose where sample CSV and companion *_LS340.csv files are saved.")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
-        btns.grid(row=5, column=0, columnspan=4, sticky='ew', padx=6, pady=(4, 6))
+        btns.grid(row=7, column=0, columnspan=4, sticky='ew', padx=6, pady=(4, 6))
         btns.grid_columnconfigure((0, 1), weight=1)
         self.start_button = ttk.Button(btns, text="Start CCR Ramp", style='Start.TButton',
                                        command=self.start_ramp)
@@ -1940,30 +2299,37 @@ class CCRTempControlGUI:
         ttk.Label(pf, text="Preset:").pack(side='left')
         self.preset_var = tk.StringVar(value=DEFAULT_CCR_PRESET)
         self.preset_cb = ttk.Combobox(
-            pf, textvariable=self.preset_var, state='readonly',
-            values=list(CCR_ZONE_PRESETS.keys()), width=50,
+            pf, textvariable=self.preset_var, state='readonly', font=self.FONT_BASE,
+            values=list(CCR_ZONE_PRESETS.keys()), width=42,
         )
         self.preset_cb.pack(side='left', fill='x', expand=True, padx=6)
         self.preset_cb.bind('<<ComboboxSelected>>', lambda e: self._on_preset_selected())
 
+        self.lbl_preset_desc = ttk.Label(
+            frame, text=CCR_ZONE_PRESETS[DEFAULT_CCR_PRESET]["desc"],
+            style='Muted.TLabel', wraplength=540, justify='left',
+        )
+        self.lbl_preset_desc.grid(row=1, column=0, columnspan=4, sticky='w', padx=8, pady=(0, 3))
+
         mf = ttk.Frame(frame, style='Card.TFrame')
-        mf.grid(row=1, column=0, columnspan=4, sticky='w', padx=8, pady=2)
+        mf.grid(row=2, column=0, columnspan=4, sticky='w', padx=8, pady=2)
         self.pid_mode_var = tk.StringVar(value='zones')
         ttk.Radiobutton(mf, text="Zone table (auto handover Out2 -> Out1)", value='zones',
-                        variable=self.pid_mode_var, command=self._refresh_states).pack(side='left', padx=(0, 12))
+                        variable=self.pid_mode_var, command=self._on_mode_changed).pack(side='left', padx=(0, 12))
         ttk.Radiobutton(mf, text="Fixed single setting", value='fixed',
-                        variable=self.pid_mode_var, command=self._refresh_states).pack(side='left')
+                        variable=self.pid_mode_var, command=self._on_mode_changed).pack(side='left')
 
-        # Fixed-mode compact controls
+        # Fixed-mode controls (shown only when 'Fixed single setting' is selected)
         fixed = ttk.LabelFrame(frame, text='Fixed single setting')
-        fixed.grid(row=2, column=0, columnspan=4, sticky='ew', padx=6, pady=4)
+        fixed.grid(row=3, column=0, columnspan=4, sticky='ew', padx=6, pady=4)
+        self.fixed_frame = fixed
         rf = ttk.Frame(fixed, style='Card.TFrame')
         rf.pack(fill='x', padx=6, pady=3)
         ttk.Label(rf, text="Output:").pack(side='left')
         self.fixed_heater_var = tk.StringVar(value=FIXED_HEATER_LABELS[1])
         self.fixed_heater_cb = ttk.Combobox(
-            rf, textvariable=self.fixed_heater_var,
-            values=list(FIXED_HEATER_LABELS.values()), state='readonly', width=44,
+            rf, textvariable=self.fixed_heater_var, font=self.FONT_BASE,
+            values=list(FIXED_HEATER_LABELS.values()), state='readonly', width=40,
         )
         self.fixed_heater_cb.pack(side='left', padx=4)
         self.fixed_heater_cb.bind('<<ComboboxSelected>>', lambda e: self._refresh_states())
@@ -1978,13 +2344,30 @@ class CCRTempControlGUI:
         self.load_pid_btn = ttk.Button(fb, text="Copy present PID from LS350",
                                        command=self._load_present_pid)
         self.load_pid_btn.grid(row=0, column=0, sticky='ew', padx=3)
-        self.apply_fixed_btn = ttk.Button(fb, text="Apply live",
+        self.apply_fixed_btn = ttk.Button(fb, text="Apply live (during run)",
                                           command=self._apply_fixed_live)
         self.apply_fixed_btn.grid(row=0, column=1, sticky='ew', padx=3)
 
-        # Zone table controls
+        # Zone table controls (shown only when 'Zone table' is selected)
         zf = ttk.LabelFrame(frame, text='Zone table (MOUT = numeric % or "auto" for bumpless seed)')
-        zf.grid(row=3, column=0, columnspan=4, sticky='ew', padx=6, pady=4)
+        zf.grid(row=4, column=0, columnspan=4, sticky='ew', padx=6, pady=4)
+        self.zone_frame = zf
+
+        gen = ttk.Frame(zf, style='Card.TFrame')
+        gen.pack(fill='x', padx=6, pady=(3, 2))
+        ttk.Label(gen, text="Make").pack(side='left')
+        self.zone_segments_var = tk.StringVar(value=str(len(ZONES_CCR_DUAL)))
+        self.zone_seg_spin = ttk.Spinbox(gen, from_=1, to=10, width=3, font=self.FONT_BASE,
+                                         textvariable=self.zone_segments_var)
+        self.zone_seg_spin.pack(side='left', padx=3)
+        ttk.Label(gen, text="equal zones from").pack(side='left')
+        self.zone_tmin = self._inline_entry(gen, "4", 5)
+        ttk.Label(gen, text="to").pack(side='left')
+        self.zone_tmax = self._inline_entry(gen, "350", 5)
+        ttk.Label(gen, text="K").pack(side='left')
+        self.zone_gen_btn = ttk.Button(gen, text="Generate", command=self._generate_zone_rows)
+        self.zone_gen_btn.pack(side='left', padx=4)
+
         self.zone_table = ttk.Frame(zf, style='Card.TFrame')
         self.zone_table.pack(fill='x', padx=6, pady=3)
 
@@ -2022,26 +2405,56 @@ class CCRTempControlGUI:
         w = {}
         box = ttk.Frame(parent, style='Card.TFrame')
         box.pack(fill='x', padx=6, pady=2)
-        w['title'] = ttk.Label(box, text=f"Out {n}:", style='Bold.TLabel', width=6)
+        top = ttk.Frame(box, style='Card.TFrame')
+        top.pack(fill='x')
+        w['title'] = ttk.Label(top, text=f"Out {n}:", style='Bold.TLabel', width=6)
         w['title'].pack(side='left')
-        default_p = PID_CCR1_HIGH if n == 1 else PID_CCR_OUT2_STAGE
+        default_preset = (
+            "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5"
+            if n == 1 else "CCR Sample Stage (P=10, I=2, D=0) - Out2 R5"
+        )
+        w['preset_var'] = tk.StringVar(value=default_preset)
+        w['preset'] = ttk.Combobox(
+            top, textvariable=w['preset_var'], state='readonly', font=self.FONT_SMALL,
+            values=list(PID_PRESETS.keys()) + [PID_CUSTOM], width=40,
+        )
+        w['preset'].pack(side='left', fill='x', expand=True, padx=4)
+        w['preset'].bind('<<ComboboxSelected>>', lambda e, k=n: self._on_fixed_pid_preset(k))
+
+        bot = ttk.Frame(box, style='Card.TFrame')
+        bot.pack(fill='x', pady=(2, 1))
+        ttk.Label(bot, text="", width=6).pack(side='left')
+        default_p = PID_PRESETS[default_preset]
         for key, label, val, width in (
             ('p', 'P', default_p[0], 5), ('i', 'I', default_p[1], 5),
             ('d', 'D', default_p[2], 4), ('mout', 'MOUT%', 0.0, 5),
         ):
-            ttk.Label(box, text=label).pack(side='left', padx=(4, 1))
-            e = ttk.Entry(box, width=width, font=self.FONT_TABLE, justify='center')
+            ttk.Label(bot, text=label).pack(side='left', padx=(4, 1))
+            e = ttk.Entry(bot, width=width, font=self.FONT_TABLE, justify='center')
             e.insert(0, f"{val:g}")
             e.pack(side='left')
             w[key] = e
-        ttk.Label(box, text="Rng").pack(side='left', padx=(6, 2))
+        ttk.Label(bot, text="Rng").pack(side='left', padx=(6, 2))
         w['range_var'] = tk.StringVar(value="5")
-        w['range'] = ttk.Combobox(box, textvariable=w['range_var'], state='readonly', width=20)
+        w['range'] = ttk.Combobox(bot, textvariable=w['range_var'], state='readonly',
+                                  font=self.FONT_SMALL, width=19)
         w['range'].pack(side='left')
         return w
 
     def _create_heater_setup_panel(self, parent, grid_row):
-        frame = self._section(parent, grid_row, '4. Heater Setup (25 ohm CCR default, optional)')
+        outer = ttk.Frame(parent)
+        outer.grid(row=grid_row, column=0, sticky='new', pady=(4, 2), padx=8)
+        outer.grid_columnconfigure(0, weight=1)
+        self._htr_expanded = False
+        self.htr_toggle_btn = ttk.Button(
+            outer, text="▸ 4. Heater Setup (25 ohm CCR default, optional — click to expand)",
+            command=self._toggle_heater_panel,
+        )
+        self.htr_toggle_btn.grid(row=0, column=0, sticky='ew')
+        _ToolTip(self.htr_toggle_btn, "Optional advanced settings for LS350 Output 1 HTRSET and Output 2 heater resistance.")
+        frame = ttk.LabelFrame(outer, text='Heater Setup (25 ohm CCR default)')
+        frame.grid_columnconfigure(3, weight=1)
+        self.htr_panel_frame = frame
         r0 = ttk.Frame(frame, style='Card.TFrame')
         r0.grid(row=0, column=0, columnspan=4, sticky='w', padx=8, pady=3)
         self.htr_edit_var = tk.BooleanVar(value=False)
@@ -2056,20 +2469,21 @@ class CCRTempControlGUI:
         ttk.Label(r1, text="Out 1 R:").pack(side='left')
         self.htr_res_var = tk.StringVar(value="25 ohm")
         self.htr_res_cb = ttk.Combobox(r1, textvariable=self.htr_res_var, state='readonly',
-                                       values=["25 ohm", "50 ohm"], width=8)
+                                       font=self.FONT_SMALL, values=["25 ohm", "50 ohm"], width=8)
         self.htr_res_cb.pack(side='left', padx=4)
         ttk.Label(r1, text="Max I:").pack(side='left', padx=(6, 0))
         self.htr_cur_var = tk.StringVar(value="1.732 A")
         self.htr_cur_cb = ttk.Combobox(
-            r1, textvariable=self.htr_cur_var, state='readonly',
+            r1, textvariable=self.htr_cur_var, state='readonly', font=self.FONT_SMALL,
             values=["0.707 A", "1 A", "1.414 A", "1.732 A", "User"], width=8,
         )
         self.htr_cur_cb.pack(side='left', padx=4)
         self.htr_user_entry = self._inline_entry(r1, "1.0", 5)
+        self.htr_user_entry.bind('<KeyRelease>', lambda e: self._refresh_heater_preview())
         ttk.Label(r1, text="Disp:").pack(side='left', padx=(6, 0))
         self.htr_disp_var = tk.StringVar(value="Current")
         self.htr_disp_cb = ttk.Combobox(r1, textvariable=self.htr_disp_var, state='readonly',
-                                        values=["Current", "Power"], width=8)
+                                        font=self.FONT_SMALL, values=["Current", "Power"], width=8)
         self.htr_disp_cb.pack(side='left', padx=4)
         for wdg in (self.htr_res_cb, self.htr_cur_cb, self.htr_disp_cb):
             wdg.bind('<<ComboboxSelected>>', lambda e: self._refresh_states())
@@ -2085,88 +2499,227 @@ class CCRTempControlGUI:
         self.htr_send_btn = ttk.Button(hb, text="Send HTRSET 1", command=self._send_heater_setup)
         self.htr_send_btn.grid(row=0, column=1, sticky='ew', padx=3)
 
+    def _create_sensor_panel(self, parent, grid_row):
+        outer = ttk.Frame(parent)
+        outer.grid(row=grid_row, column=0, sticky='new', pady=(2, 6), padx=8)
+        outer.grid_columnconfigure(0, weight=1)
+        self._sens_expanded = False
+        self.sens_toggle_btn = ttk.Button(
+            outer, text="▸ 5. LS350 Sensor Input & Front Display (optional — click to expand)",
+            command=self._toggle_sensor_panel,
+        )
+        self.sens_toggle_btn.grid(row=0, column=0, sticky='ew')
+        _ToolTip(self.sens_toggle_btn, "Optional setup to read/change LS350 sensor type, calibration curve (INCRV), or front display.")
+        frame = ttk.LabelFrame(outer, text='LS350 Sensor Input & Front Display')
+        frame.grid_columnconfigure(3, weight=1)
+        self.sens_panel_frame = frame
+        B = LS350Control
+        self.sensor_edit_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frame, text="Allow editing LS350 sensor input / curve / display (locked during run)",
+            variable=self.sensor_edit_var, command=self._refresh_states,
+        ).grid(row=0, column=0, columnspan=4, sticky='w', padx=8, pady=(4, 2))
+
+        r1 = ttk.Frame(frame, style='Card.TFrame')
+        r1.grid(row=1, column=0, columnspan=4, sticky='ew', padx=8, pady=2)
+        ttk.Label(r1, text="Input:").pack(side='left')
+        self.sens_input_var = tk.StringVar(value='A')
+        self.sens_input_cb = ttk.Combobox(r1, textvariable=self.sens_input_var, state='readonly',
+                                          font=self.FONT_SMALL, values=['A', 'B', 'C', 'D'], width=4)
+        self.sens_input_cb.pack(side='left', padx=4)
+        self.sens_input_cb.bind('<<ComboboxSelected>>', lambda e: self._refresh_states())
+        ttk.Label(r1, text="Type:").pack(side='left', padx=(6, 0))
+        self.sens_type_var = tk.StringVar(value=B.SENSOR_TYPES[1])
+        self.sens_type_cb = ttk.Combobox(r1, textvariable=self.sens_type_var, state='readonly',
+                                         font=self.FONT_SMALL, values=list(B.SENSOR_TYPES.values()), width=22)
+        self.sens_type_cb.pack(side='left', padx=4)
+        self.sens_type_cb.bind('<<ComboboxSelected>>', lambda e: self._on_sensor_type())
+        ttk.Label(r1, text="Units:").pack(side='left', padx=(6, 0))
+        self.sens_units_var = tk.StringVar(value=B.UNITS[1])
+        self.sens_units_cb = ttk.Combobox(r1, textvariable=self.sens_units_var, state='readonly',
+                                          font=self.FONT_SMALL, values=list(B.UNITS.values()), width=11)
+        self.sens_units_cb.pack(side='left', padx=4)
+
+        r2 = ttk.Frame(frame, style='Card.TFrame')
+        r2.grid(row=2, column=0, columnspan=4, sticky='ew', padx=8, pady=2)
+        ttk.Label(r2, text="Curve:").pack(side='left')
+        self.sens_curve_var = tk.StringVar(value=CURVE_KEEP)
+        self.sens_curve_cb = ttk.Combobox(r2, textvariable=self.sens_curve_var, state='readonly',
+                                          font=self.FONT_SMALL, values=[CURVE_KEEP], width=30)
+        self.sens_curve_cb.pack(side='left', fill='x', expand=True, padx=4)
+        self.curve_list_btn = ttk.Button(r2, text="Read curves", command=self._read_curve_list)
+        self.curve_list_btn.pack(side='left', padx=2)
+        self.curve_all_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r2, text="All", variable=self.curve_all_var,
+                        command=self._refresh_curve_choices).pack(side='left', padx=2)
+
+        r3 = ttk.Frame(frame, style='Card.TFrame')
+        r3.grid(row=3, column=0, columnspan=4, sticky='w', padx=8, pady=2)
+        ttk.Label(r3, text="Auto:").pack(side='left')
+        self.sens_auto_var = tk.StringVar(value="Off")
+        self.sens_auto_cb = ttk.Combobox(r3, textvariable=self.sens_auto_var, state='readonly',
+                                         font=self.FONT_SMALL, values=["Off", "On"], width=4)
+        self.sens_auto_cb.pack(side='left', padx=3)
+        self.sens_auto_cb.bind('<<ComboboxSelected>>', lambda e: self._refresh_states())
+        ttk.Label(r3, text="Range:").pack(side='left', padx=(4, 0))
+        self.sens_range_var = tk.StringVar(value=B.INPUT_RANGES[1][0])
+        self.sens_range_cb = ttk.Combobox(r3, textvariable=self.sens_range_var, state='readonly',
+                                          font=self.FONT_SMALL, values=B.INPUT_RANGES[1], width=18)
+        self.sens_range_cb.pack(side='left', padx=3)
+        ttk.Label(r3, text="Rev:").pack(side='left', padx=(4, 0))
+        self.sens_comp_var = tk.StringVar(value="Off")
+        self.sens_comp_cb = ttk.Combobox(r3, textvariable=self.sens_comp_var, state='readonly',
+                                         font=self.FONT_SMALL, values=["Off", "On"], width=4)
+        self.sens_comp_cb.pack(side='left', padx=3)
+        ttk.Label(r3, text="Exc:").pack(side='left', padx=(4, 0))
+        self.sens_exc_var = tk.StringVar(value=B.EXCITATION[1])
+        self.sens_exc_cb = ttk.Combobox(r3, textvariable=self.sens_exc_var, state='readonly',
+                                        font=self.FONT_SMALL, values=list(B.EXCITATION.values()), width=6)
+        self.sens_exc_cb.pack(side='left', padx=3)
+
+        sb = ttk.Frame(frame, style='Card.TFrame')
+        sb.grid(row=4, column=0, columnspan=4, sticky='ew', padx=6, pady=(2, 4))
+        sb.grid_columnconfigure((0, 1), weight=1)
+        self.sens_read_btn = ttk.Button(sb, text="Read input", command=self._read_sensor)
+        self.sens_read_btn.grid(row=0, column=0, sticky='ew', padx=3)
+        self.sens_send_btn = ttk.Button(sb, text="Send input (INTYPE/INCRV)", command=self._send_sensor)
+        self.sens_send_btn.grid(row=0, column=1, sticky='ew', padx=3)
+
+        r5 = ttk.Frame(frame, style='Card.TFrame')
+        r5.grid(row=5, column=0, columnspan=4, sticky='w', padx=8, pady=(2, 4))
+        ttk.Label(r5, text="Front Display:").pack(side='left')
+        self.disp_mode_var = tk.StringVar(value=B.DISPLAY_MODES[0])
+        self.disp_mode_cb = ttk.Combobox(r5, textvariable=self.disp_mode_var, state='readonly',
+                                         font=self.FONT_SMALL, values=list(B.DISPLAY_MODES.values()), width=12)
+        self.disp_mode_cb.pack(side='left', padx=4)
+        self.disp_read_btn = ttk.Button(r5, text="Read display", command=self._read_display)
+        self.disp_read_btn.pack(side='left', padx=3)
+        self.disp_send_btn = ttk.Button(r5, text="Send display", command=self._send_display)
+        self.disp_send_btn.pack(side='left', padx=3)
+
+    def _make_metric_card(self, parent, row, col, title, fg=None, columnspan=1):
+        card = tk.Frame(parent, bg=self.CLR_CARD_BG,
+                        highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1)
+        card.grid(row=row, column=col, columnspan=columnspan, sticky='nsew', padx=2, pady=2)
+        tl = tk.Label(card, text=title.upper(), bg=self.CLR_CARD_BG, fg=self.CLR_MUTED,
+                      font=self.FONT_CAPTION, anchor='w')
+        tl.pack(fill='x', padx=6, pady=(2, 0))
+        vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
+                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+        vl.pack(fill='x', padx=6, pady=(0, 3))
+        return tl, vl
+
     def _populate_right_panel(self, panel):
         panel.grid_rowconfigure(2, weight=1)
         panel.grid_columnconfigure(0, weight=1)
 
-        status_frame = ttk.Frame(panel)
-        status_frame.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+        status_frame = tk.Frame(panel, bg=self.CLR_FRAME_BG,
+                                highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1)
+        status_frame.grid(row=0, column=0, sticky='ew', pady=(0, 4))
         status_frame.grid_columnconfigure(0, weight=1)
         self.lbl_status = tk.Label(
             status_frame, text="READY: CONNECT OR START CCR RAMP",
             font=('Segoe UI', 13, 'bold'), bg=self.CLR_FRAME_BG,
-            fg=self.CLR_TEXT_DARK, pady=8, padx=10, anchor='w',
+            fg=self.CLR_TEXT_DARK, pady=6, padx=10, anchor='w',
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 24, 'bold'),
-            bg=self.CLR_FRAME_BG, fg=self.CLR_ACCENT_RED, padx=16,
+            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            bg=self.CLR_FRAME_BG, fg=self.CLR_OUT1_TERRA, padx=14,
         )
-        self.lbl_current_temp.grid(row=0, column=1, sticky='e', padx=(8, 0))
+        self.lbl_current_temp.grid(row=0, column=1, sticky='e')
 
-        strip = tk.Frame(panel, bg=self.CLR_FRAME_BG)
-        strip.grid(row=1, column=0, sticky='ew', pady=(0, 6))
+        strip = tk.Frame(panel, bg=self.CLR_BG_DARK)
+        strip.grid(row=1, column=0, sticky='ew', pady=(0, 4))
+        for col in range(4):
+            strip.grid_columnconfigure(col, weight=1, uniform='cards')
         self.present = {}
         self.present_titles = {}
-        keys = ("Setpoint", "LS340 A", "LS340 B", "Output 1", "Output 2", "Zone")
-        for col, key in enumerate(keys):
-            strip.grid_columnconfigure(col, weight=1)
-            tl = tk.Label(strip, text=key, bg=self.CLR_FRAME_BG, fg=self.CLR_MUTED,
-                          font=self.FONT_SMALL)
-            tl.grid(row=0, column=col, sticky='w', padx=6, pady=(4, 0))
-            vl = tk.Label(strip, text="--", bg=self.CLR_FRAME_BG, fg=self.CLR_TEXT_DARK,
-                          font=('Segoe UI', 9, 'bold'), justify='left', anchor='w')
-            vl.grid(row=1, column=col, sticky='w', padx=6, pady=(0, 4))
+        card_defs = (
+            ("Setpoint", self.CLR_TEXT_DARK, 0, 0, 1),
+            ("Output 1", self.CLR_OUT1_TERRA, 0, 1, 1),
+            ("Output 2", self.CLR_OUT2_BLUE, 0, 2, 1),
+            ("Zone", self.CLR_ACCENT_GOLD, 0, 3, 1),
+            ("PID", self.CLR_TEXT_DARK, 1, 0, 1),
+            ("LS340 A", self.CLR_LS340_A, 1, 1, 1),
+            ("LS340 B", self.CLR_LS340_B, 1, 2, 2),
+        )
+        for key, color, r, c, cspan in card_defs:
+            tl, vl = self._make_metric_card(strip, r, c, key, fg=color, columnspan=cspan)
             self.present_titles[key] = tl
             self.present[key] = vl
 
         container = ttk.LabelFrame(panel, text='Live CCR Temperature & Dual-Heater Output')
         container.grid(row=2, column=0, sticky='nsew')
-        top_bar = tk.Frame(container, bg=self.CLR_GRAPH_BG)
-        top_bar.pack(side='top', fill='x', padx=5, pady=(2, 0))
+
+        top_bar = ttk.Frame(container, style='PlotBar.TFrame')
+        top_bar.pack(side='top', fill='x', padx=4, pady=(2, 0))
+        self.heater_unit_var = tk.StringVar(value='pct')
+        ttk.Label(top_bar, text="Heater axis:", background=self.CLR_GRAPH_BG,
+                  font=self.FONT_SMALL).pack(side='left', padx=(4, 2))
+        ttk.Radiobutton(top_bar, text="%", value='pct', variable=self.heater_unit_var,
+                        style='Plot.TRadiobutton', command=self._update_plot).pack(side='left', padx=2)
+        ttk.Radiobutton(top_bar, text="Watts", value='watts', variable=self.heater_unit_var,
+                        style='Plot.TRadiobutton', command=self._update_plot).pack(side='left', padx=2)
         self.show_ls340_plot_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             top_bar, text="Plot LS340 A & B", variable=self.show_ls340_plot_var,
-            command=self._update_plot,
+            style='Plot.TCheckbutton', command=self._update_plot,
         ).pack(side='right', padx=6)
 
-        self.figure = Figure(dpi=100, facecolor=self.CLR_GRAPH_BG)
-        self.ax_temp = self.figure.add_subplot(211)
-        self.ax_heater = self.figure.add_subplot(212, sharex=self.ax_temp)
-        self.line_setp = self.ax_temp.plot([], [], color=self.CLR_OK_GREEN,
-                                           linestyle='--', label='Setpoint')[0]
-        self.line_temp = self.ax_temp.plot([], [], color=self.CLR_ACCENT_RED, marker='o',
-                                           markersize=2.5, linestyle='-', label='LS350 Sample')[0]
+        self.figure = Figure(dpi=100, facecolor=self.CLR_GRAPH_BG, layout='constrained')
+        self.ax_temp = self.figure.add_subplot(211, facecolor=self.CLR_AXES_BG)
+        self.ax_heater = self.figure.add_subplot(212, sharex=self.ax_temp, facecolor=self.CLR_AXES_BG)
+        for ax in (self.ax_temp, self.ax_heater):
+            ax.spines['top'].set_visible(False)
+            ax.spines['right'].set_visible(False)
+            ax.spines['left'].set_color('#9E9185')
+            ax.spines['bottom'].set_color('#9E9185')
+            ax.grid(True, linestyle='--', color='#D6CBC0', alpha=0.8)
+
+        self.line_setp = self.ax_temp.plot([], [], color='#4D8B31',
+                                           linestyle='--', linewidth=1.3, label='Setpoint')[0]
+        self.line_temp = self.ax_temp.plot([], [], color=self.CLR_OUT1_TERRA, marker='o',
+                                           markersize=2.5, linewidth=1.6, label='LS350 Sample')[0]
         self.line_340a = self.ax_temp.plot([], [], color=self.CLR_LS340_A,
                                            linestyle='-', linewidth=1.2, label='LS340 A')[0]
         self.line_340b = self.ax_temp.plot([], [], color=self.CLR_LS340_B,
                                            linestyle='-', linewidth=1.2, label='LS340 B')[0]
         self.ax_temp.set_ylabel("Temperature (K)")
-        self.ax_temp.grid(True, linestyle='--', alpha=0.6)
-        self.ax_temp.legend(loc='best', fontsize=8, frameon=True, facecolor=self.CLR_GRAPH_BG)
         self.ax_temp.tick_params(axis='x', which='both', bottom=False, top=False, labelbottom=False)
 
-        self.line_heater1 = self.ax_heater.plot([], [], color=self.CLR_ACCENT_GOLD,
-                                                linestyle='-', label='Out 1 (Main)')[0]
+        self.line_heater1 = self.ax_heater.plot([], [], color=self.CLR_OUT1_TERRA,
+                                                linewidth=1.5, label='Out 1 (Main)')[0]
         self.line_heater2 = self.ax_heater.plot([], [], color=self.CLR_OUT2_BLUE,
-                                                linestyle='-', label='Out 2 (Sample)')[0]
+                                                linewidth=1.5, label='Out 2 (Sample)')[0]
         self.ax_heater.set_xlabel("Time (s)")
         self.ax_heater.set_ylabel("Heater (%)")
-        self.ax_heater.grid(True, linestyle='--', alpha=0.6)
-        self.ax_heater.legend(loc='best', fontsize=8, frameon=True, facecolor=self.CLR_GRAPH_BG)
-        self.figure.tight_layout()
+        self.ax_heater.legend(loc='best', fontsize=9, frameon=True, facecolor=self.CLR_GRAPH_BG)
+        self._refresh_plot_legend()
 
+        # Pack toolbar BEFORE canvas so it is always visible and styled cleanly
+        toolbar_frame = tk.Frame(container, bg=self.CLR_GRAPH_BG)
+        toolbar_frame.pack(side='bottom', fill='x', padx=4, pady=(0, 2))
         self.canvas = FigureCanvasTkAgg(self.figure, container)
-        self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=4, pady=4)
+        self.canvas.get_tk_widget().pack(side='top', fill='both', expand=True, padx=4, pady=(2, 0))
+        self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame)
+        self._style_toolbar(self.toolbar)
+        self.toolbar.update()
 
         cframe = ttk.LabelFrame(panel, text='Console')
-        cframe.grid(row=3, column=0, sticky='nsew', pady=(6, 0))
+        cframe.grid(row=3, column=0, sticky='nsew', pady=(4, 0))
         cframe.grid_columnconfigure(0, weight=1)
         self.console = scrolledtext.ScrolledText(
             cframe, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG_LIGHT,
-            font=self.FONT_CONSOLE, wrap='word', borderwidth=0, height=7,
+            font=self.FONT_CONSOLE, wrap='word', borderwidth=0, height=5,
         )
         self.console.grid(row=0, column=0, sticky='nsew', padx=5, pady=4)
+        self.console.tag_config('err', foreground='#9E2A2B')
+        self.console.tag_config('warn', foreground='#9A5B13')
+        self.console.tag_config('event', foreground='#1E558C')
+        self.console.tag_config('ok', foreground='#2D6A4F')
+        ttk.Button(cframe, text="Clear", style='Small.TButton',
+                   command=self._clear_console).grid(row=0, column=1, sticky='ne', padx=(0, 5), pady=4)
         self.log("CCR Heating ready. Scan & Identify VISA, confirm LS340 A/B labels, then Start.")
 
     # ------------------------------------------------------- UI state & helpers
@@ -2178,6 +2731,22 @@ class CCRTempControlGUI:
         except Exception:
             pass
 
+    def _style_toolbar(self, tb):
+        try:
+            tb.config(background=self.CLR_GRAPH_BG)
+            for child in tb.winfo_children():
+                try:
+                    child.config(background=self.CLR_GRAPH_BG)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _clear_console(self):
+        self.console.config(state='normal')
+        self.console.delete('1.0', 'end')
+        self.console.config(state='disabled')
+
     def _swap_ls340_labels(self):
         a = self.ls340_label_a.get()
         b = self.ls340_label_b.get()
@@ -2188,10 +2757,26 @@ class CCRTempControlGUI:
         self._refresh_channel_titles()
 
     def _refresh_channel_titles(self):
+        if not self._ui_ready:
+            return
         la = self.ls340_label_a.get().strip() or "Ch A"
         lb = self.ls340_label_b.get().strip() or "Ch B"
-        self.present_titles["LS340 A"].config(text=f"LS340 A ({la[:12]})")
-        self.present_titles["LS340 B"].config(text=f"LS340 B ({lb[:12]})")
+        self.present_titles["LS340 A"].config(text=f"LS340 A ({la[:12]})".upper())
+        self.present_titles["LS340 B"].config(text=f"LS340 B ({lb[:12]})".upper())
+        self.line_340a.set_label(f"LS340 A ({la[:14]})")
+        self.line_340b.set_label(f"LS340 B ({lb[:14]})")
+        self._refresh_plot_legend()
+
+    def _refresh_plot_legend(self):
+        if not hasattr(self, 'ax_temp'):
+            return
+        handles = [self.line_setp, self.line_temp]
+        if self.show_ls340_plot_var.get() and (self.ls340.is_requested or not self.ls350.is_connected):
+            handles.extend([self.line_340a, self.line_340b])
+        self.ax_temp.legend(handles=handles, loc='best', fontsize=9,
+                            frameon=True, facecolor=self.CLR_GRAPH_BG)
+        if hasattr(self, 'canvas'):
+            self.canvas.draw_idle()
 
     def _out_full_power(self, n):
         if n == 1:
@@ -2206,6 +2791,22 @@ class CCRTempControlGUI:
         label = self.fixed_heater_var.get()
         return next((k for k, v in FIXED_HEATER_LABELS.items() if v == label), 1)
 
+    def _update_heater_pill(self, rng):
+        if not self.is_running:
+            self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
+            return
+        r1, r2 = rng.get(1, 0), rng.get(2, 0)
+        if r2 > 0 and r1 == 0:
+            p2 = format_power(range_power(r2, self._out_full_power(2)))
+            self.lbl_heater_pill.config(text=f"ACTIVE: OUT 2 R{r2} ({p2})", bg=self.CLR_OUT2_BLUE)
+        elif r1 > 0 and r2 == 0:
+            p1 = format_power(range_power(r1, self._out_full_power(1)))
+            self.lbl_heater_pill.config(text=f"ACTIVE: OUT 1 R{r1} ({p1})", bg=self.CLR_OUT1_TERRA)
+        elif r1 > 0 and r2 > 0:
+            self.lbl_heater_pill.config(text=f"ACTIVE: BOTH (O1 R{r1} + O2 R{r2})", bg='#7A4996')
+        else:
+            self.lbl_heater_pill.config(text="RUNNING / HEATERS R0", bg=self.CLR_MUTED)
+
     def _refresh_states(self):
         if not self._ui_ready:
             return
@@ -2219,8 +2820,8 @@ class CCRTempControlGUI:
         self._set_state(self.use_ls340_cb, idle and not connected)
         self._set_state(self.input_cb, idle, readonly_when_on=True)
         for b in (self.scan_btn, self.identify_btn):
-            self._set_state(b, idle and not connected)
-        self._set_state(self.connect_btn, idle)
+            self._set_state(b, idle and not connected and not self._idn_busy)
+        self._set_state(self.connect_btn, idle and not self._idn_busy)
         self.connect_btn.config(text="Disconnect" if connected else "Connect")
 
         for e in self.entries.values():
@@ -2228,21 +2829,36 @@ class CCRTempControlGUI:
         self._set_state(self.rate_cap_cb, idle)
         self._set_state(self.rate_table_entry, idle and self.rate_cap_var.get())
         self._set_state(self.tlimit_cb, idle)
-        self._set_state(self.start_button, idle)
+        self._set_state(self.lag_guard_cb, idle)
+        self._set_state(self.ls340_off_cb, idle)
+        self._set_state(self.browse_btn, idle)
+        self._set_state(self.start_button, idle and not self._idn_busy)
         self._set_state(self.stop_button, running)
+
+        # Show only the active PID mode frame to keep the panel clean and scannable
+        if fixed:
+            self.zone_frame.grid_remove()
+            self.fixed_frame.grid()
+        else:
+            self.fixed_frame.grid_remove()
+            self.zone_frame.grid()
 
         self._set_state(self.preset_cb, idle, readonly_when_on=True)
         used = HEATER_OUTPUTS[self._fixed_heater_code()]
         self._set_state(self.fixed_heater_cb, fixed and idle, readonly_when_on=True)
         for n, w in self.out_widgets.items():
-            on = fixed and (n in used)
-            for key in ('p', 'i', 'd', 'mout'):
-                self._set_state(w[key], on)
+            on = fixed and (n in used) and (not running or n in self.run_outputs)
+            custom = w['preset_var'].get() == PID_CUSTOM
+            self._set_state(w['preset'], on, readonly_when_on=True)
+            for key in ('p', 'i', 'd'):
+                self._set_state(w[key], on and custom)
+            self._set_state(w['mout'], on)
             self._set_state(w['range'], on, readonly_when_on=True)
         self._set_state(self.load_pid_btn, fixed and connected)
         self._set_state(self.apply_fixed_btn, fixed and running)
 
-        for b in (self.zone_add_btn, self.zone_del_btn, self.zone_reset_btn):
+        for b in (self.zone_seg_spin, self.zone_tmin, self.zone_tmax, self.zone_gen_btn,
+                  self.zone_add_btn, self.zone_del_btn, self.zone_reset_btn):
             self._set_state(b, not fixed and idle)
         self._set_state(self.zone_apply_btn, not fixed and running)
         for row in self.zone_rows:
@@ -2255,8 +2871,107 @@ class CCRTempControlGUI:
         self._set_state(self.htr_disp_cb, edit_htr, readonly_when_on=True)
         self._set_state(self.htr_read_btn, connected and idle)
         self._set_state(self.htr_send_btn, connected and edit_htr and self.heater_cfg['known'])
+
+        # Section 5: sensor & front display (locked during run)
+        edit_s = self.sensor_edit_var.get() and idle
+        stype = self._sensor_type_code()
+        auto_on = self.sens_auto_var.get() == "On" and stype in (2, 3)
+        self._set_state(self.sens_input_cb, edit_s, readonly_when_on=True)
+        self._set_state(self.sens_type_cb, edit_s, readonly_when_on=True)
+        self._set_state(self.sens_units_cb, edit_s and stype != 0, readonly_when_on=True)
+        self._set_state(self.sens_curve_cb, edit_s and stype != 0, readonly_when_on=True)
+        self._set_state(self.sens_auto_cb, edit_s and stype in (2, 3), readonly_when_on=True)
+        self._set_state(self.sens_range_cb, edit_s and stype not in (0, 4) and not auto_on,
+                        readonly_when_on=True)
+        self._set_state(self.sens_comp_cb, edit_s and stype in (2, 3, 4, 5), readonly_when_on=True)
+        self._set_state(self.sens_exc_cb, edit_s and stype == 3, readonly_when_on=True)
+        self._set_state(self.curve_list_btn, connected and idle)
+        self._set_state(self.sens_read_btn, connected and idle)
+        self._set_state(self.sens_send_btn, connected and edit_s
+                        and self.sensor_read_input == self.sens_input_var.get())
+        self._set_state(self.disp_mode_cb, edit_s, readonly_when_on=True)
+        self._set_state(self.disp_read_btn, connected and idle)
+        self._set_state(self.disp_send_btn, connected and edit_s and self.display_read_ok)
+
         self._refresh_heater_preview()
+        self._refresh_rate_hint()
         self._refresh_channel_titles()
+
+    def _on_mode_changed(self):
+        if self.is_running:
+            if self.pid_mode_var.get() == 'zones':
+                if self._apply_zone_table():
+                    self.params['mode'] = 'zones'
+                    self.log("Zones enabled: PID/range follow measured temperature from next sample.")
+                else:
+                    self.pid_mode_var.set('fixed')
+            else:
+                self.params['mode'] = 'fixed'
+                self.log("Zones paused: PID/range stay as they are until you press Apply live.")
+        self._refresh_states()
+
+    def _toggle_heater_panel(self):
+        self._htr_expanded = not self._htr_expanded
+        if self._htr_expanded:
+            self.htr_panel_frame.grid(row=1, column=0, sticky='ew', pady=(2, 0))
+            self.htr_toggle_btn.config(text="▾ 4. Heater Setup (25 ohm CCR default, optional — click to hide)")
+        else:
+            self.htr_panel_frame.grid_remove()
+            self.htr_toggle_btn.config(text="▸ 4. Heater Setup (25 ohm CCR default, optional — click to expand)")
+
+    def _toggle_sensor_panel(self):
+        self._sens_expanded = not self._sens_expanded
+        if self._sens_expanded:
+            self.sens_panel_frame.grid(row=1, column=0, sticky='ew', pady=(2, 0))
+            self.sens_toggle_btn.config(text="▾ 5. LS350 Sensor Input & Front Display (optional — click to hide)")
+        else:
+            self.sens_panel_frame.grid_remove()
+            self.sens_toggle_btn.config(text="▸ 5. LS350 Sensor Input & Front Display (optional — click to expand)")
+
+    def _open_save_dir(self):
+        out_dir = self.save_dir or os.path.join(os.getcwd(), "data")
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            if hasattr(os, 'startfile'):
+                os.startfile(out_dir)
+            else:
+                self.log(f"Save folder: {out_dir}")
+        except Exception as e:
+            self.log(f"Could not open folder: {e}")
+
+    def _refresh_rate_hint(self):
+        if not self._ui_ready:
+            return
+        try:
+            target = float(self.entries['target'].get())
+            rate = float(self.entries['rate'].get())
+        except (ValueError, tk.TclError):
+            self.lbl_rate_hint.config(text="")
+            return
+        parts = []
+        eff_rate = rate
+        try:
+            caps, default = parse_rate_table(self.rate_table_entry.get())
+            coldest = target
+            cur_t = None
+            try:
+                cur_t = float(self.lbl_current_temp.cget('text').split()[0])
+                coldest = min(target, cur_t)
+            except (ValueError, IndexError):
+                pass
+            cap = rate_cap_for(coldest, caps, default)
+            if rate > cap and self.rate_cap_var.get():
+                eff_rate = cap
+                parts.append(f"Rate capped to {cap:g} K/min (coldest {coldest:.1f} K).")
+            if cur_t is not None and eff_rate > 0:
+                mins = abs(target - cur_t) / eff_rate
+                hrs, rem = divmod(int(round(mins)), 60)
+                dur = f"{hrs}h {rem:02d}m" if hrs else f"{rem} min"
+                parts.append(f"Est. ramp: ~{dur} ({cur_t:.1f} -> {target:g} K @ {eff_rate:g} K/min)")
+        except ValueError as e:
+            if self.rate_cap_var.get():
+                parts.append(f"Rate table error: {e}")
+        self.lbl_rate_hint.config(text="  ".join(parts))
 
     def _refresh_range_labels(self):
         if not self._ui_ready:
@@ -2363,7 +3078,7 @@ class CCRTempControlGUI:
                 cells[key] = e
             rv = tk.StringVar(value=str(int(vals[4])))
             rcb = ttk.Combobox(self.zone_table, textvariable=rv, state='readonly', width=2,
-                               values=['5', '4', '3', '2', '1', '0'])
+                               font=self.FONT_TABLE, values=['5', '4', '3', '2', '1', '0'])
             rcb.grid(row=r, column=col0 + 4, padx=(1, 4), pady=1)
             widgets.append(rcb)
             cells['range_var'] = rv
@@ -2373,6 +3088,22 @@ class CCRTempControlGUI:
         self.zone_rows.append(row)
         if self._ui_ready:
             self._refresh_states()
+
+    def _generate_zone_rows(self):
+        try:
+            n_seg = int(self.zone_segments_var.get())
+            tmin = float(self.zone_tmin.get())
+            tmax = float(self.zone_tmax.get())
+            tpl = CCR_ZONE_PRESETS[self.preset_var.get()]["zones"]
+            generated = generate_equal_zones(n_seg, tmin, tmax, template=tpl)
+        except Exception as e:
+            self.log(f"ERROR generating zones: {e}")
+            return
+        self._clear_zone_rows()
+        for z in generated:
+            self._add_zone_row(*z)
+        self.log(f"Generated {n_seg} equal zones from {tmin:g} to {tmax:g} K.")
+        self._refresh_states()
 
     def _add_default_zone_row(self):
         preset = CCR_ZONE_PRESETS[self.preset_var.get()]
@@ -2395,13 +3126,19 @@ class CCRTempControlGUI:
         self._clear_zone_rows()
         for z in preset["zones"]:
             self._add_zone_row(*z)
+        self.zone_segments_var.set(str(len(preset["zones"])))
+        self.zone_tmin.delete(0, 'end')
+        self.zone_tmin.insert(0, f"{preset['t_min']:g}")
+        self.zone_tmax.delete(0, 'end')
+        self.zone_tmax.insert(0, f"{preset['t_max']:g}")
         self.rate_cap_var.set(bool(preset["rate_cap_on"]))
         self.rate_table_entry.config(state='normal')
         self.rate_table_entry.delete(0, 'end')
         self.rate_table_entry.insert(0, preset["rate_table"])
         self.entries['max_temp'].delete(0, 'end')
         self.entries['max_temp'].insert(0, f"{preset['max_temp']:g}")
-        self.log(f"Preset loaded: {self.preset_var.get()} — {preset['desc']}")
+        self.lbl_preset_desc.config(text=preset["desc"])
+        self.log(f"Preset loaded: {self.preset_var.get()} - {preset['desc']}")
         self._refresh_states()
 
     def _collect_zones(self):
@@ -2445,12 +3182,23 @@ class CCRTempControlGUI:
             return False
         self.zones = zones
         self.handover_state.active_zone = None
+        self.handover_state.forced_range_override.clear()
         self.log("Zone table applied: " + "; ".join(
             f"<={z[0]:g}K: {self._zone_text(z)}" for z in zones
         ))
         return True
 
     # ------------------------------------------------------- fixed PID helpers
+
+    def _on_fixed_pid_preset(self, n):
+        w = self.out_widgets[n]
+        name = w['preset_var'].get()
+        if name in PID_PRESETS:
+            for key, val in zip(('p', 'i', 'd'), PID_PRESETS[name]):
+                w[key].config(state='normal')
+                w[key].delete(0, 'end')
+                w[key].insert(0, f"{val:g}")
+        self._refresh_states()
 
     def _fixed_settings(self):
         out = {}
@@ -2477,6 +3225,7 @@ class CCRTempControlGUI:
                 mout = self.ls350.get_mout(n)
                 rng = self.ls350.get_heater_range(n)
                 w = self.out_widgets[n]
+                w['preset_var'].set(PID_CUSTOM)
                 for key, val in (('p', p), ('i', i), ('d', d), ('mout', mout)):
                     w[key].config(state='normal')
                     w[key].delete(0, 'end')
@@ -2493,17 +3242,28 @@ class CCRTempControlGUI:
             return
         try:
             settings = self._fixed_settings()
-            for n in (1, 2):
+            extra = sorted(set(settings) - set(self.run_outputs))
+            if extra:
+                self.log(
+                    f"WARN: Output(s) {extra} were not configured at Start "
+                    f"(run uses {list(self.run_outputs)}). Stop and Start to use them."
+                )
+                return
+            for n in self.run_outputs:
                 if n not in settings:
                     self.ls350.set_heater_range(n, 0)
                     self.ls350.set_mout(n, 0.0)
             for n, vals in settings.items():
                 self.ls350.send_output_settings(n, *vals)
+                self.handover_state.active_range[n] = int(vals[4])
+                self.handover_state.active_mout[n] = float(vals[3])
                 self.log(f"Applied Out {n}: P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} MOUT={vals[3]:g}% R{vals[4]}")
+                self._csv_note(f"manual out{n} P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} M{vals[3]:g} R{vals[4]}")
+            self._update_pid_tile()
         except Exception as e:
             self.log(f"ERROR applying fixed PID: {e}")
 
-    # ------------------------------------------------------- heater setup
+    # ------------------------------------------------------- heater & sensor setup
 
     def _read_heater_setup(self, quiet=False):
         if not self.ls350.is_connected:
@@ -2525,7 +3285,7 @@ class CCRTempControlGUI:
             self._refresh_range_labels()
             self._refresh_states()
             if not quiet:
-                self.log(f"HTRSET? 1 -> {cfg}")
+                self.log(f"HTRSET? 1 -> {cfg} (R5={format_power(self._out_full_power(1))})")
         except Exception as e:
             self.log(f"ERROR reading HTRSET: {e}")
 
@@ -2541,9 +3301,146 @@ class CCRTempControlGUI:
         try:
             cmd = self.ls350.set_heater_setup(res, cur, user, disp)
             self.log(f"SENT: {cmd}")
+            time.sleep(0.15)
             self._read_heater_setup()
         except Exception as e:
             self.log(f"ERROR sending HTRSET: {e}")
+
+    def _sensor_type_code(self):
+        label = self.sens_type_var.get()
+        return next((k for k, v in LS350Control.SENSOR_TYPES.items() if v == label), 0)
+
+    def _on_sensor_type(self):
+        ranges = LS350Control.INPUT_RANGES[self._sensor_type_code()]
+        self.sens_range_cb['values'] = ranges
+        if self.sens_range_var.get() not in ranges:
+            self.sens_range_var.set(ranges[0])
+        self._refresh_curve_choices()
+        self._refresh_states()
+
+    def _curve_choice_label(self, number):
+        number = int(number)
+        if number == 0:
+            return CURVE_NONE
+        if number in self.curve_headers:
+            return curve_label(number, self.curve_headers[number])
+        return f"{number:02d} - (press Read curves for name)"
+
+    def _refresh_curve_choices(self):
+        stype = self._sensor_type_code()
+        shown = [n for n, h in sorted(self.curve_headers.items())
+                 if self.curve_all_var.get() or curve_matches(stype, h)]
+        values = [CURVE_KEEP, CURVE_NONE] + [self._curve_choice_label(n) for n in shown]
+        current = self.sens_curve_var.get()
+        if current not in (CURVE_KEEP, CURVE_NONE):
+            try:
+                current = self._curve_choice_label(int(current.split()[0]))
+                self.sens_curve_var.set(current)
+            except (ValueError, IndexError):
+                pass
+        if current not in values and current != CURVE_KEEP:
+            values.insert(2, current)
+        self.sens_curve_cb['values'] = values
+
+    def _read_curve_list(self):
+        if not self.ls350.is_connected:
+            return
+        self.log("Reading LS350 stored curves (CRVHDR? 1-59, read-only)...")
+        self.root.update_idletasks()
+        self._cancel_poll()
+        try:
+            self.curve_headers = self.ls350.read_curve_headers()
+            self.log(f"Read {len(self.curve_headers)} stored curves from LS350.")
+        except Exception as e:
+            self.log(f"ERROR reading curve list: {e}")
+        finally:
+            if self.ls350.is_connected:
+                self._schedule_poll(300)
+        self._refresh_curve_choices()
+        self._refresh_states()
+
+    def _read_sensor(self):
+        if not self.ls350.is_connected:
+            return
+        inp = self.sens_input_var.get()
+        B = LS350Control
+        try:
+            t = self.ls350.get_input_type(inp)
+            curve = self.ls350.get_input_curve(inp)
+        except Exception as e:
+            self.log(f"ERROR reading input {inp}: {e}")
+            return
+        self.sens_type_var.set(B.SENSOR_TYPES.get(t['sensor'], B.SENSOR_TYPES[0]))
+        self._on_sensor_type()
+        ranges = B.INPUT_RANGES.get(t['sensor'], ["(none)"])
+        self.sens_range_var.set(ranges[t['range']] if t['range'] < len(ranges) else ranges[0])
+        self.sens_auto_var.set("On" if t['autorange'] else "Off")
+        self.sens_comp_var.set("On" if t['compensation'] else "Off")
+        self.sens_units_var.set(B.UNITS.get(t['units'], B.UNITS[1]))
+        self.sens_exc_var.set(B.EXCITATION.get(t['excitation'], B.EXCITATION[1]))
+        self.sens_curve_var.set(self._curve_choice_label(curve))
+        self._refresh_curve_choices()
+        self.sensor_read_input = inp
+        self.log(
+            f"LS350 Input {inp}: {B.SENSOR_TYPES.get(t['sensor'])}, "
+            f"units={B.UNITS.get(t['units'])}, curve={curve}, range={self.sens_range_var.get()}"
+        )
+        self._refresh_states()
+
+    def _send_sensor(self):
+        B = LS350Control
+        inp = self.sens_input_var.get()
+        stype = self._sensor_type_code()
+        try:
+            rng = B.INPUT_RANGES[stype].index(self.sens_range_var.get())
+        except ValueError:
+            rng = 0
+        units = next(k for k, v in B.UNITS.items() if v == self.sens_units_var.get())
+        exc = next(k for k, v in B.EXCITATION.items() if v == self.sens_exc_var.get())
+        lbl = self.sens_curve_var.get()
+        curve = None if lbl == CURVE_KEEP else int(lbl.split()[0])
+        if not self._ask(
+            "Send LS350 Input Setup",
+            f"Change LS350 Input {inp} to {B.SENSOR_TYPES[stype]} ({B.UNITS[units]})"
+            + (f", curve {curve}" if curve is not None else "")
+            + "?\nChanging an input turns off heaters controlled by that input.",
+        ):
+            return
+        try:
+            cmd = self.ls350.set_input_type(
+                inp, stype, self.sens_auto_var.get() == "On", rng,
+                self.sens_comp_var.get() == "On", units, exc,
+            )
+            self.log(f"SENT: {cmd}")
+            if curve is not None:
+                self.log(f"SENT: {self.ls350.set_input_curve(inp, curve)}")
+            time.sleep(0.25)
+            self._read_sensor()
+        except Exception as e:
+            self.log(f"ERROR sending sensor setup: {e}")
+
+    def _read_display(self):
+        if not self.ls350.is_connected:
+            return
+        B = LS350Control
+        try:
+            mode, fields, out = self.ls350.get_display()
+            self.disp_mode_var.set(B.DISPLAY_MODES.get(mode, B.DISPLAY_MODES[0]))
+            self.display_read_ok = True
+            self.log(f"LS350 DISPLAY? -> {mode},{fields},{out} ({B.DISPLAY_MODES.get(mode)})")
+        except Exception as e:
+            self.log(f"ERROR reading display: {e}")
+        self._refresh_states()
+
+    def _send_display(self):
+        B = LS350Control
+        mode = next(k for k, v in B.DISPLAY_MODES.items() if v == self.disp_mode_var.get())
+        try:
+            _m, fields, out = self.ls350.get_display()
+            cmd = self.ls350.set_display(mode, fields if mode == 4 else 0, out if 1 <= out <= 4 else 1)
+            self.log(f"SENT: {cmd}")
+        except Exception as e:
+            self.log(f"ERROR sending display: {e}")
 
     # ------------------------------------------------------- VISA & connect
 
@@ -2568,46 +3465,78 @@ class CCRTempControlGUI:
         self.ls350_cb['values'] = resources
         self.ls340_cb['values'] = resources
         for r in resources:
-            if _is_gpib_address(r, "::12::"):
+            if _is_gpib_address(r, LAKESHORE350_ADDRESS_HINT):
                 self.ls350_cb.set(r)
-            if _is_gpib_address(r, "::19::"):
+            if _is_gpib_address(r, LAKESHORE340_ADDRESS_HINT):
                 self.ls340_cb.set(r)
 
     def _identify_visa(self):
-        vals = list(self.ls350_cb['values'])
-        if not vals:
-            self._scan_for_visa()
-            vals = list(self.ls350_cb['values'])
-        if not vals:
+        if self._idn_busy:
             return
-        self.log("Identifying VISA addresses (*IDN?)...")
-        self.root.update_idletasks()
-        replies = self.ls350.identify_resources(vals)
-        labeled = []
-        self.resource_labels = {}
-        pick350, pick340 = None, None
-        for addr, rep in replies.items():
-            lbl = f"{addr}  [{rep[:36]}]"
-            self.resource_labels[lbl] = addr
-            labeled.append(lbl)
-            up = rep.upper().replace(" ", "")
-            if "MODEL350" in up and pick350 is None:
-                pick350 = lbl
-            if "MODEL340" in up and pick340 is None:
-                pick340 = lbl
-            self.log(f"  {addr} -> {rep}")
-        self.ls350_cb['values'] = labeled
-        self.ls340_cb['values'] = labeled
-        if pick350:
-            self.ls350_cb.set(pick350)
-        if pick340:
-            self.ls340_cb.set(pick340)
+        addrs = list(self.resource_labels.values())
+        if not addrs:
+            self._scan_for_visa()
+            addrs = list(self.resource_labels.values())
+        if not addrs:
+            return
+        self._idn_busy = True
+        self._refresh_states()
+        self.log(f"Identifying {len(addrs)} VISA resource(s) via *IDN? (background)...")
+        threading.Thread(target=self._identify_worker, args=(addrs,), daemon=True).start()
+        self.root.after(100, self._poll_visa_queue)
+
+    def _identify_worker(self, addrs):
+        try:
+            probe = LS350Control()
+            replies = probe.identify_resources(addrs)
+            self._visa_queue.put(("idn", replies))
+        except Exception as e:
+            self._visa_queue.put(("err", str(e)))
+
+    def _poll_visa_queue(self):
+        try:
+            kind, payload = self._visa_queue.get_nowait()
+        except queue.Empty:
+            if self._idn_busy:
+                self.root.after(100, self._poll_visa_queue)
+            return
+        self._idn_busy = False
+        if kind == "err":
+            self.log(f"ERROR identifying VISA resources: {payload}")
+        else:
+            labeled = []
+            self.resource_labels = {}
+            pick350, pick340 = None, None
+            for addr, rep in payload.items():
+                if rep.startswith("ERROR:"):
+                    lbl = f"{addr}  [no reply]"
+                    self.log(f"  {addr} -> {rep[:80]}")
+                else:
+                    lbl = f"{addr}  [{rep[:36]}]"
+                    self.log(f"  {addr} -> {rep}")
+                    up = rep.upper().replace(" ", "")
+                    if "MODEL350" in up and pick350 is None:
+                        pick350 = lbl
+                    if "MODEL340" in up and pick340 is None:
+                        pick340 = lbl
+                self.resource_labels[lbl] = addr
+                labeled.append(lbl)
+            if labeled:
+                self.ls350_cb['values'] = labeled
+                self.ls340_cb['values'] = labeled
+                if pick350:
+                    self.ls350_cb.set(pick350)
+                if pick340:
+                    self.ls340_cb.set(pick340)
+        self._refresh_states()
 
     def _toggle_connect(self):
         if self.ls350.is_connected:
             self._cancel_poll()
             self.ls350.close()
             self.ls340.close()
+            self.sensor_read_input = None
+            self.display_read_ok = False
             self.lbl_conn.config(text="Disconnected (instrument states unchanged).")
             self.log("Disconnected from LS350 / LS340.")
             self._refresh_states()
@@ -2647,28 +3576,77 @@ class CCRTempControlGUI:
                     except Exception:
                         pass
                     self.log(f"Connected LS340 (read-only A/B): {self.ls340.idn}")
-                    ls340_note = f"LS340 OK ({self.ls340.idn[:28]})"
+                    ls340_note = f"LS340 OK ({self.ls340.idn[:26]})"
             else:
+                self.ls340.close()
                 self.log("WARN: LS340 logging ticked but no address picked; continuing with LS350 only.")
                 ls340_note = "LS340 not selected"
+        else:
+            self.ls340.close()
 
         self.lbl_conn.config(text=f"LS350 OK | {ls340_note}")
-        self._read_heater_setup(quiet=True)
+        self._read_present_state()
         self._refresh_states()
         self._schedule_poll(200)
+
+    def _read_present_state(self):
+        """Read-only snapshot of LS350 heater setup, PID, ranges, and control input."""
+        self._read_heater_setup(quiet=True)
+        inp = self.input_var.get()
+        try:
+            pid_lines = []
+            for n in (1, 2):
+                p, i, d = self.ls350.get_pid(n)
+                mout = self.ls350.get_mout(n)
+                rng = self.ls350.get_heater_range(n)
+                sp = self.ls350.get_setpoint(n)
+                self.log(
+                    f"LS350 Out {n}: SP={sp:.3f} K, PID={p:g}/{i:g}/{d:g}, "
+                    f"MOUT={mout:g}%, R{rng} ({format_power(range_power(rng, self._out_full_power(n)))})"
+                )
+                pid_lines.append(f"O{n}:{p:g}/{i:g}/{d:g}")
+            self.present["PID"].config(text="\n".join(pid_lines))
+            itype = self.ls350.get_input_type(inp)
+            crv = self.ls350.get_input_curve(inp)
+            sname = LS350Control.SENSOR_TYPES.get(itype['sensor'], str(itype['sensor']))
+            uname = LS350Control.UNITS.get(itype['units'], str(itype['units']))
+            self.log(f"LS350 Input {inp}: {sname}, units={uname}, curve={crv}")
+            if itype['units'] != 1:
+                self.log(f"WARN: LS350 Input {inp} is not in Kelvin ({uname}); Start will refuse until set to Kelvin.")
+        except Exception as e:
+            self.log(f"WARN: partial status snapshot: {e}")
+
+    def _update_pid_tile(self):
+        if not self.ls350.is_connected:
+            return
+        try:
+            lines = []
+            for n in (1, 2):
+                p, i, d = self.ls350.get_pid(n)
+                lines.append(f"O{n}:{p:g}/{i:g}/{d:g}")
+            self.present["PID"].config(text="\n".join(lines))
+        except Exception:
+            pass
 
     def _browse_save_dir(self):
         path = filedialog.askdirectory()
         if path:
             self.save_dir = path
+            short = path if len(path) <= 44 else "..." + path[-41:]
+            self.lbl_save_dir.config(text=short)
             self.log(f"Save directory: {path}")
 
     # ------------------------------------------------------- start / stop ramp
 
     def start_ramp(self):
+        if self.is_running:
+            return
+        touched = ()
         try:
             if not self.ls350.is_connected:
                 self._connect()
+            self._cancel_poll()
+
             target = float(self.entries['target'].get())
             rate = float(self.entries['rate'].get())
             tol = float(self.entries['tol'].get())
@@ -2677,15 +3655,20 @@ class CCRTempControlGUI:
             max_temp = float(self.entries['max_temp'].get())
             inp = self.input_var.get()
 
-            if target >= max_temp:
-                raise ValueError(f"Target ({target} K) must be below safety max ({max_temp} K).")
+            if not (0.001 <= rate <= 100):
+                raise ValueError("Ramp rate must be 0.001-100 K/min on a Model 350.")
+            if target <= 0 or target >= max_temp:
+                raise ValueError(f"Target ({target} K) must be > 0 and below safety max ({max_temp} K).")
             if tol <= 0 or dwell < 0:
                 raise ValueError("Tolerance must be > 0 and dwell >= 0.")
 
-            # Verify LS350 control input is in Kelvin and heaters have no fault
+            # Read-only safety checks BEFORE any write
             itype = self.ls350.get_input_type(inp)
             if itype['units'] != 1:
-                raise RuntimeError(f"LS350 Input {inp} is not in Kelvin (units={itype['units']}).")
+                raise RuntimeError(
+                    f"LS350 Input {inp} is in {LS350Control.UNITS.get(itype['units'])}, not Kelvin. "
+                    "Set Preferred Units to Kelvin in Section 5 first."
+                )
             if itype['sensor'] == 2 and target < PT100_MIN_USEFUL_K:
                 self.log(
                     f"WARN: Input {inp} is a platinum RTD (PT-100). Below about "
@@ -2693,19 +3676,39 @@ class CCRTempControlGUI:
                     f"{target:g} K target and any zone below it cannot be controlled "
                     "on this sensor. Fit a Cernox or diode for low-T work."
                 )
-            for n in (1, 2):
+
+            rdgst_now = self.ls350.get_reading_status(inp)
+            if rdgst_now:
+                raise RuntimeError(f"LS350 Input {inp} reading is invalid ({rdgst_now}).")
+            current_t = self.ls350.get_temperature(inp)
+            if current_t >= max_temp:
+                raise RuntimeError(f"Current temperature {current_t:.2f} K is already >= safety max {max_temp:g} K.")
+
+            mode = self.pid_mode_var.get()
+            if mode == 'zones':
+                self.zones = self._collect_zones()
+                fixed_cfg = None
+                self.run_outputs = tuple(sorted({n for z in self.zones for n in HEATER_OUTPUTS[z[1]]}))
+            else:
+                fixed_cfg = self._fixed_settings()
+                self.zones = []
+                self.run_outputs = tuple(sorted(fixed_cfg.keys()))
+
+            for n in self.run_outputs:
                 code, msg = self.ls350.get_heater_status(n)
                 if code != 0:
-                    self.log(f"WARN: LS350 Out {n} heater status: {msg}")
+                    raise RuntimeError(
+                        f"LS350 Out {n} heater fault HTRST? {code}: {msg}. "
+                        "Check heater wiring before pressing Start again."
+                    )
 
-            # Check LS340 heater state so two loops never fight on one cold
-            # head. An LS340 that does not answer is logged, never fatal.
+            # Check LS340 heater state so two loops never fight (non-fatal if LS340 silent)
             rng340 = 0
             if self.ls340.is_connected:
                 try:
                     rng340 = self.ls340.get_heater_range()
                 except Exception as e:
-                    self.log(f"WARN: could not read the LS340 heater range ({e}); continuing.")
+                    self.log(f"WARN: could not read LS340 heater range ({e}); continuing.")
             if rng340 != 0:
                 if self.ls340_off_start_var.get():
                     try:
@@ -2719,31 +3722,15 @@ class CCRTempControlGUI:
                     "Two loops heating one CCR cold head can fight each other.\n"
                     "Continue anyway?",
                 ):
+                    self._schedule_poll(300)
                     return
 
-            # Optional rate-limit enforcement
-            current_t = self.ls350.get_temperature(inp)
             if self.rate_cap_var.get():
                 caps, default_cap = parse_rate_table(self.rate_table_entry.get())
                 cap = rate_cap_for(min(current_t, target), caps, default_cap)
                 if rate > cap:
                     self.log(f"Rate capped from {rate:g} to {cap:g} K/min by rate table.")
                     rate = cap
-
-            # Optional hardware TLIMIT backstop
-            if self.tlimit_var.get():
-                old_tl = self.ls350.set_tlimit(inp, max_temp)
-                self.log(f"LS350 TLIMIT {inp} set to {max_temp:g} K (was {old_tl:g} K).")
-
-            # Collect mode settings
-            mode = self.pid_mode_var.get()
-            if mode == 'zones':
-                self.zones = self._collect_zones()
-                self.run_outputs = tuple(sorted({n for z in self.zones for n in HEATER_OUTPUTS[z[1]]}))
-            else:
-                fixed_cfg = self._fixed_settings()
-                self.zones = []
-                self.run_outputs = tuple(sorted(fixed_cfg.keys()))
 
             self.params = {
                 'target': target, 'rate': rate, 'tol': tol, 'dwell': dwell,
@@ -2753,79 +3740,116 @@ class CCRTempControlGUI:
                 'label_b': self.ls340_label_b.get().strip() or DEFAULT_LS340_LABEL_B,
             }
 
-            # Reset plots, state, and open CSV
+            # Reset plots, state, and open CSV BEFORE writing to LS350
             for lst in self.data_storage.values():
                 lst.clear()
+            self._clear_event_markers()
             self.handover_state = HandoverState()
+            self.lag_watchdog = LagWatchdog(enabled=self.lag_guard_var.get())
             self.stable_since = None
             self.reached = False
+            self.last_htr_error = {1: 0, 2: 0}
+            self.sat_since = None
+            self.sat_warned = set()
+            self.ls350_misses = 0
             self.ls340_high_warned = False
+            self._pending_csv_rows.clear()
             self.start_time = time.time()
             self._open_data_file()
 
-            # Prepare outputs safely (never *RST)
+            # Optional hardware TLIMIT backstop
+            if self.tlimit_var.get():
+                old_tl = self.ls350.set_tlimit(inp, max_temp)
+                self.log(f"LS350 TLIMIT {inp} set to {max_temp:g} K (was {old_tl:g} K).")
+
+            # Safe Start sequence (matches v9.1):
+            # 1) Heaters OFF, 2) OUTMODE, 3) Pin setpoints to T_now,
+            # 4) Apply PID/MOUT/RANGE, 5) Re-pin & start ramp.
+            touched = (1, 2)
+            for n in (1, 2):
+                self.ls350.set_heater_range(n, 0)
+                self.ls350.set_mout(n, 0.0)
             for n in self.run_outputs:
                 self.ls350.prepare_output(n, inp)
+            self.ls350.pin_setpoints(self.run_outputs, current_t)
 
             if mode == 'zones':
                 idx = select_zone(self.zones, current_t)
                 z = self.zones[idx]
                 active_outs = HEATER_OUTPUTS[z[1]]
-                # Pin idle outputs first, turn off unused outputs
                 for n in (1, 2):
                     if n not in active_outs:
-                        self.ls350.set_heater_range(n, 0)
-                        self.ls350.set_mout(n, 0.0)
                         self.ls350.pin_idle(n, current_t, stop_ramp_first=True)
-                # Apply active zone PID/MOUT/range and start ramp on active output(s)
                 for n in active_outs:
                     cfg = z[2] if n == 1 else z[3]
                     mout_val = 0.0 if cfg[3] == MOUT_AUTO else float(cfg[3])
-                    self.ls350.start_ramp_single(n, target, rate, current_t)
                     self.ls350.send_output_settings(n, cfg[0], cfg[1], cfg[2], mout_val, cfg[4])
                     self.handover_state.active_range[n] = int(cfg[4])
                     self.handover_state.active_mout[n] = mout_val
+                t_fresh = self.ls350.get_temperature(inp)
+                self.ls350.start_ramp(list(active_outs), target, rate, t_fresh)
                 self.handover_state.active_zone = idx
                 self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
                 ztxt = self._zone_text(z)
                 self.lbl_zone_status.config(text=f"Active zone {idx + 1}: {ztxt}")
-                self.log(f"START ZONE {idx + 1} at T={current_t:.3f} K: {ztxt}")
+                self.log(f"START ZONE {idx + 1} at T={t_fresh:.3f} K: {ztxt}")
                 self._csv_note(f"start zone {idx + 1}: {ztxt}")
             else:
-                for n in (1, 2):
-                    if n not in fixed_cfg:
-                        self.ls350.set_heater_range(n, 0)
-                        self.ls350.set_mout(n, 0.0)
-                self.ls350.start_ramp(list(fixed_cfg.keys()), target, rate, current_t)
                 for n, vals in fixed_cfg.items():
                     self.ls350.send_output_settings(n, *vals)
                     self.handover_state.active_range[n] = int(vals[4])
                     self.handover_state.active_mout[n] = float(vals[3])
+                t_fresh = self.ls350.get_temperature(inp)
+                self.ls350.start_ramp(list(fixed_cfg.keys()), target, rate, t_fresh)
+                self.lbl_zone_status.config(text="Active zone: -- (fixed setting)")
 
+            self._update_pid_tile()
+            set_keep_awake(True)
             self.is_running = True
             self._set_status(
                 f"RAMPING TO {target:g} K @ {rate:g} K/min", self.CLR_OK_GREEN
             )
+            self._update_heater_pill(self.handover_state.active_range)
             self._refresh_states()
-            self._schedule_poll(int(delay * 1000))
+            self._schedule_poll(200)
         except Exception as e:
             self.log(f"ERROR starting ramp: {e}")
+            set_keep_awake(False)
+            self.is_running = False
+            if touched and self.ls350.is_connected:
+                probs = self.ls350.safe_off(outputs=touched, verify=True)
+                if probs:
+                    self.log(f"CRITICAL: partial-start heater-off issues: {'; '.join(probs)}")
+                else:
+                    self.log("Partial start aborted cleanly: both LS350 heaters OFF.")
+            self._close_data_file()
+            self._refresh_states()
+            if self.ls350.is_connected:
+                self._schedule_poll(500)
             messagebox.showerror("Start Error", str(e))
 
-    def stop_ramp(self, reason="Stopped by user", turn_off=True):
+    def stop_ramp(self, reason="Stopped by user", turn_off=True, banner_color=None):
         was_running = self.is_running
         self.is_running = False
         self._cancel_poll()
+        set_keep_awake(False)
+        ok = True
         if turn_off and self.ls350.is_connected:
             probs = self.ls350.safe_off(outputs=(1, 2), verify=True)
             if probs:
-                self.log(f"WARNING during heater shutdown: {'; '.join(probs)}")
+                ok = False
+                self.log(f"CRITICAL WARNING during heater shutdown: {'; '.join(probs)}")
             else:
                 self.log("Both LS350 heaters OFF (RANGE 0 verified, RAMP 0, MOUT 0).")
         if was_running:
             self._csv_note(reason)
         self._close_data_file()
-        self._set_status(reason.upper(), self.CLR_FRAME_BG)
+        if not ok:
+            self._beep()
+            self._set_status("HEATER OFF NOT CONFIRMED — CHECK LS350 FRONT PANEL", self.CLR_ACCENT_RED)
+        else:
+            self._set_status(reason.upper(), banner_color or self.CLR_FRAME_BG)
+        self._update_heater_pill({1: 0, 2: 0})
         self._refresh_states()
         if self.ls350.is_connected:
             self._schedule_poll(self.IDLE_POLL_MS)
@@ -2872,11 +3896,13 @@ class CCRTempControlGUI:
             return
         ta, tb, sa, sb = self.ls340.read_ab()
         self._update_ls340_tiles(ta, tb, sa, sb)
+        self._refresh_rate_hint()
         self._schedule_poll(self.IDLE_POLL_MS)
 
     def _monitoring_tick(self):
         inp = self.params['input']
         elapsed = time.time() - self.start_time
+        self.lbl_elapsed.config(text=format_elapsed(elapsed))
         note_parts = []
         try:
             temp = self.ls350.get_temperature(inp)
@@ -2885,12 +3911,32 @@ class CCRTempControlGUI:
             sp = self.ls350.get_setpoint(active_out)
             htr = {1: self.ls350.get_heater_output(1), 2: self.ls350.get_heater_output(2)}
             rng = {1: self.ls350.get_heater_range(1), 2: self.ls350.get_heater_range(2)}
+            self.ls350_misses = 0
         except Exception as e:
-            # Unattended safety policy: NO modal dialog; log, beep, heaters off!
-            self.log(f"CRITICAL LS350 READ ERROR: {e} — turning heaters OFF.")
-            self._beep()
-            self.stop_ramp(reason=f"LS350 error: {e}", turn_off=True)
+            self.ls350_misses += 1
+            self.log(f"WARN LS350 read miss {self.ls350_misses}/{self.MAX_LS350_MISSES}: {e}")
+            if self.ls350_misses >= self.MAX_LS350_MISSES:
+                self.log(f"CRITICAL LS350 READ ERROR ({self.MAX_LS350_MISSES} misses): {e} - turning heaters OFF.")
+                self._beep()
+                self.stop_ramp(reason=f"LS350 comm error: {e}", turn_off=True, banner_color=self.CLR_ACCENT_RED)
+                return
+            self._schedule_poll(int(self.params['delay'] * 1000))
             return
+
+        # Poll HTRST? for heater faults (open/short/compliance)
+        for n in self.run_outputs:
+            try:
+                code, msg = self.ls350.get_heater_status(n)
+                if code != self.last_htr_error[n]:
+                    self.last_htr_error[n] = code
+                    if code != 0:
+                        self.log(f"ERROR: LS350 Out {n} HTRST? {code}: {msg}")
+                        self._beep()
+                        note_parts.append(f"out{n} htrst {code}: {msg}")
+                    else:
+                        self.log(f"LS350 Out {n} heater fault cleared.")
+            except Exception:
+                pass
 
         # Auxiliary LS340 read (isolated, never raises)
         ta, tb, sa, sb = self.ls340.read_ab()
@@ -2904,7 +3950,7 @@ class CCRTempControlGUI:
                 self.ls340_last_logged_err = 0
 
         # Pin idle output setpoint to T_meas so its integrator cannot wind up
-        if self.params['mode'] == 'zones' and self.handover_state.active_output in (1, 2):
+        if not rdgst350 and self.params['mode'] == 'zones' and self.handover_state.active_output in (1, 2):
             idle_out = 2 if self.handover_state.active_output == 1 else 1
             if idle_out in self.run_outputs:
                 try:
@@ -2912,15 +3958,14 @@ class CCRTempControlGUI:
                 except Exception:
                     pass
 
-        # Safety cutoff check (LS350 + optional redundant LS340 check)
+        # Safety cutoff check (LS350 valid reading only; LS340 never stops the run)
         max_t = self.params['max_temp']
-        if temp >= max_t:
+        if not rdgst350 and temp >= max_t:
+            self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "safety cutoff")
             self.log(f"SAFETY CUTOFF: LS350 T={temp:.3f} K >= {max_t:g} K!")
             self._beep()
-            self.stop_ramp(reason=f"Safety cutoff at {temp:.2f} K", turn_off=True)
+            self.stop_ramp(reason=f"Safety cutoff at {temp:.2f} K", turn_off=True, banner_color=self.CLR_ACCENT_RED)
             return
-        # The LS340 never stops or changes the run: a high LS340 reading is
-        # only logged (its own file flags bad readings).
         for ch_name, ch_val, ch_st in (("A", ta, sa), ("B", tb, sb)):
             if ch_st == "OK" and math.isfinite(ch_val) and ch_val >= max_t + 15.0:
                 if not self.ls340_high_warned:
@@ -2928,41 +3973,86 @@ class CCRTempControlGUI:
                     self.log(f"WARN: LS340 {ch_name}={ch_val:.2f} K is above {max_t + 15:g} K "
                              "(logged only; the run is controlled from the LS350).")
 
-        # Dual-heater zone / bumpless handover evaluation
-        if self.params['mode'] == 'zones' and self.zones:
-            action = handover_decision(
-                self.handover_state, self.zones, temp, sp, htr,
-                out1_full_w=self._out_full_power(1),
-                out2_full_w=self._out_full_power(2),
-                display_is_power=self._display_flags(),
-                tol=self.params['tol'],
-            )
-            if action is not None:
-                ev = self._execute_handover_action(action, temp, sp, rng)
-                if ev:
-                    note_parts.append(ev)
-
-        # Stability / completion check
-        if abs(temp - self.params['target']) <= self.params['tol']:
-            if self.stable_since is None:
-                self.stable_since = time.time()
-            held_s = time.time() - self.stable_since
-            if not self.reached and held_s >= self.params['dwell']:
-                self.reached = True
-                self._beep()
-                if self.params['hold']:
-                    self.log(f"Target {self.params['target']:g} K reached; holding at target.")
-                    self._set_status(f"HOLDING AT {self.params['target']:g} K", self.CLR_STABLE_WAIT)
-                    note_parts.append("target reached (holding)")
-                else:
-                    self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "target reached")
-                    self.log(f"Target {self.params['target']:g} K reached; turning heaters OFF.")
-                    self.stop_ramp(reason=f"Complete: {self.params['target']:g} K reached", turn_off=True)
-                    return
+        if rdgst350:
+            note_parts.append(f"LS350 RDGST: {rdgst350}")
         else:
-            self.stable_since = None
+            # Optional lag watchdog (opt-in)
+            lag_act = self.lag_watchdog.check(temp, sp, self.params['rate'])
+            if lag_act == "pause" and not self.reached:
+                try:
+                    self.ls350.set_ramp_paused(active_out, True)
+                    msg = f"WARN LagWatchdog paused ramp (|SP-T|={abs(sp - temp):.2f} K)"
+                    self.log(msg)
+                    note_parts.append("lag_pause")
+                except Exception:
+                    pass
+            elif lag_act == "resume" and not self.reached:
+                try:
+                    self.ls350.set_ramp_paused(active_out, False, self.params['rate'], self.params['target'])
+                    self.log(f"LagWatchdog resumed ramp (|SP-T|={abs(sp - temp):.2f} K).")
+                    note_parts.append("lag_resume")
+                except Exception:
+                    pass
 
-        # Update UI tiles, CSV, and plot
+            # Dual-heater zone / bumpless handover evaluation
+            if self.params['mode'] == 'zones' and self.zones:
+                action = handover_decision(
+                    self.handover_state, self.zones, temp, sp, htr,
+                    out1_full_w=self._out_full_power(1),
+                    out2_full_w=self._out_full_power(2),
+                    display_is_power=self._display_flags(),
+                    tol=self.params['tol'],
+                )
+                if action is not None:
+                    ev = self._execute_handover_action(action, temp, sp, rng, elapsed)
+                    if ev:
+                        note_parts.append(ev)
+
+            # Saturation warning (120 s at 100 % below setpoint, logged once per zone)
+            self._check_saturation(temp, sp, htr, rng)
+
+            # Stability / completion check
+            if abs(temp - self.params['target']) <= self.params['tol']:
+                if self.stable_since is None:
+                    self.stable_since = time.time()
+                    if not self.reached:
+                        self.log(f"Entered +/-{self.params['tol']:g} K band; dwell {self.params['dwell']:g} s started.")
+                held_s = time.time() - self.stable_since
+                if not self.reached:
+                    if held_s >= self.params['dwell']:
+                        self.reached = True
+                        self._beep()
+                        if self.params['hold']:
+                            self.log(f"Target {self.params['target']:g} K reached; holding at target.")
+                            self._set_status(f"HOLDING AT {self.params['target']:g} K (HEATER ON)", self.CLR_OK_GREEN)
+                            note_parts.append("target reached (holding)")
+                        else:
+                            self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "target reached")
+                            self.log(f"Target {self.params['target']:g} K reached; turning heaters OFF.")
+                            self.stop_ramp(
+                                reason=f"Complete: {self.params['target']:g} K reached (heaters off)",
+                                turn_off=True, banner_color=self.CLR_OK_GREEN,
+                            )
+                            return
+                    else:
+                        self._set_status(
+                            f"IN BAND AT {self.params['target']:g} K — DWELL {held_s:.0f}/{self.params['dwell']:.0f} s",
+                            self.CLR_STABLE_WAIT,
+                        )
+            else:
+                if self.stable_since is not None and not self.reached:
+                    self.log("Left tolerance band; dwell timer reset.")
+                    self._set_status(
+                        f"RAMPING TO {self.params['target']:g} K @ {self.params['rate']:g} K/min",
+                        self.CLR_OK_GREEN,
+                    )
+                self.stable_since = None
+
+        # Update UI cards, CSV, and plot
+        disp1, disp2 = self._display_flags()
+        w1 = watts_from_output(htr[1], range_power(rng[1], self._out_full_power(1)), display_is_power=disp1)
+        w2 = watts_from_output(htr[2], range_power(rng[2], self._out_full_power(2)), display_is_power=disp2)
+
         self.lbl_current_temp.config(text=f"{temp:.3f} K")
         self.present["Setpoint"].config(text=f"{sp:.3f} K")
         self._update_ls340_tiles(ta, tb, sa, sb)
@@ -2970,6 +4060,7 @@ class CCRTempControlGUI:
             self.present[f"Output {n}"].config(text=self._heater_text(n, htr[n], rng[n]))
         z_idx = self.handover_state.active_zone
         self.present["Zone"].config(text="--" if z_idx is None else f"Zone {z_idx + 1}")
+        self._update_heater_pill(rng)
 
         self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "; ".join(note_parts))
 
@@ -2980,11 +4071,35 @@ class CCRTempControlGUI:
         self.data_storage['ls340_b'].append(tb)
         self.data_storage['heater1'].append(htr[1])
         self.data_storage['heater2'].append(htr[2])
+        self.data_storage['watts1'].append(w1)
+        self.data_storage['watts2'].append(w2)
         self._update_plot()
 
         self._schedule_poll(int(self.params['delay'] * 1000))
 
-    def _execute_handover_action(self, action, temp, sp, current_rng):
+    def _check_saturation(self, temp, sp, htr, rng):
+        used = [n for n in self.run_outputs if rng.get(n, 0) > 0]
+        if not used or temp >= sp - self.params['tol'] or any(htr[n] < 99.5 for n in used):
+            self.sat_since = None
+            return
+        now = time.time()
+        if self.sat_since is None:
+            self.sat_since = now
+            return
+        key = ('fixed' if self.handover_state.active_zone is None
+               else (self.handover_state.active_zone, tuple(rng[n] for n in used)))
+        if now - self.sat_since < SATURATION_WARN_S or key in self.sat_warned:
+            return
+        self.sat_warned.add(key)
+        text = (
+            f"WARN: Heater at 100% for {now - self.sat_since:.0f} s at T={temp:.2f} K "
+            f"(below SP {sp:.2f} K) on R{'/'.join(str(rng[n]) for n in used)}."
+        )
+        self.log(text)
+        self._csv_note(text)
+        self._beep()
+
+    def _execute_handover_action(self, action, temp, sp, current_rng, elapsed):
         kind = action["action"]
         disp1, disp2 = self._display_flags()
         try:
@@ -3001,7 +4116,7 @@ class CCRTempControlGUI:
                     rate_k_min=self.params['rate'],
                     current_temp=temp,
                     carry_sp=sp,
-                    ramping=True,
+                    ramping=(not self.reached),
                 )
                 self.handover_state.active_zone = action["zone_idx"]
                 self.handover_state.active_output = t_out
@@ -3011,6 +4126,8 @@ class CCRTempControlGUI:
                 self.handover_state.active_mout[t_out] = action["mout"]
                 if f_out == 2 and t_out == 1:
                     self.handover_state.out2_latched_off = True
+                self._add_event_marker(elapsed, f"O{f_out}->O{t_out}")
+                self._update_pid_tile()
                 msg = (
                     f"HANDOVER Out{f_out}->Out{t_out} ({action['reason']}): "
                     f"R{action['range']}, P{action['pid'][0]:g}/I{action['pid'][1]:g}/D{action['pid'][2]:g}, "
@@ -3033,6 +4150,8 @@ class CCRTempControlGUI:
                 self.ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
                 self.handover_state.active_range[1] = r_new
                 self.handover_state.active_mout[1] = m_new
+                self._add_event_marker(elapsed, f"O1 R{r_old}->R{r_new}")
+                self._update_pid_tile()
                 msg = f"AUTO-UPSHIFT Out1 R{r_old}->R{r_new} ({action['reason']}): P={p_new:g}, MOUT={m_new:g}%"
                 self.log(msg)
                 return msg
@@ -3050,7 +4169,7 @@ class CCRTempControlGUI:
                 for n in active_outs:
                     cfg = z[2] if n == 1 else z[3]
                     r_old = current_rng.get(n, self.handover_state.active_range.get(n, cfg[4]))
-                    r_new = int(cfg[4])
+                    r_new = max(int(cfg[4]), self.handover_state.forced_range_override.get(n, 0))
                     if cfg[3] == MOUT_AUTO:
                         m_old = self.handover_state.active_mout.get(n, 0.0)
                         full_w = self._out_full_power(n)
@@ -3060,11 +4179,16 @@ class CCRTempControlGUI:
                         )
                     else:
                         m_new = float(cfg[3])
+                    self.ls350.prepare_output(n, self.params['input'])
                     self.ls350.send_output_settings(n, cfg[0], cfg[1], cfg[2], m_new, r_new)
+                    if r_old == 0 and not self.reached:
+                        self.ls350.start_ramp_single(n, self.params['target'], self.params['rate'], sp)
                     self.handover_state.active_range[n] = r_new
                     self.handover_state.active_mout[n] = m_new
                 self.handover_state.active_zone = idx
                 self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
+                self._add_event_marker(elapsed, f"Z{idx + 1}")
+                self._update_pid_tile()
                 ztxt = self._zone_text(z)
                 self.lbl_zone_status.config(text=f"Active zone {idx + 1}: {ztxt}")
                 msg = f"ZONE {idx + 1} at T={temp:.3f} K: {ztxt}"
@@ -3076,6 +4200,21 @@ class CCRTempControlGUI:
         return ""
 
     # ------------------------------------------------------- UI updates & CSV
+
+    def _add_event_marker(self, elapsed, label):
+        self._event_markers.append((elapsed, label))
+        for ax in (self.ax_temp, self.ax_heater):
+            ln = ax.axvline(elapsed, color='#7D6B5D', linestyle=':', linewidth=1.0, alpha=0.75)
+            self._event_artists.append(ln)
+
+    def _clear_event_markers(self):
+        self._event_markers.clear()
+        for art in self._event_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self._event_artists.clear()
 
     def _heater_text(self, n, pct, rng):
         if rng == 0:
@@ -3109,9 +4248,17 @@ class CCRTempControlGUI:
         else:
             self.line_340a.set_data([], [])
             self.line_340b.set_data([], [])
-        self.line_heater1.set_data(t, self.data_storage['heater1'])
-        self.line_heater2.set_data(t, self.data_storage['heater2'])
 
+        if self.heater_unit_var.get() == 'watts':
+            self.line_heater1.set_data(t, self.data_storage['watts1'])
+            self.line_heater2.set_data(t, self.data_storage['watts2'])
+            self.ax_heater.set_ylabel("Heater Power (W)")
+        else:
+            self.line_heater1.set_data(t, self.data_storage['heater1'])
+            self.line_heater2.set_data(t, self.data_storage['heater2'])
+            self.ax_heater.set_ylabel("Heater Output (%)")
+
+        self._refresh_plot_legend()
         for ax in (self.ax_temp, self.ax_heater):
             ax.relim()
             ax.autoscale_view()
@@ -3149,6 +4296,15 @@ class CCRTempControlGUI:
             except Exception as e:
                 self.log(f"WARN: could not open the LS340 log file: {e}")
 
+    def _flush_csv_rows(self):
+        if not self.csv_writer or not self.data_file:
+            return
+        while self._pending_csv_rows:
+            self.csv_writer.writerow(self._pending_csv_rows[0])
+            self._pending_csv_rows.popleft()
+        self.data_file.flush()
+        os.fsync(self.data_file.fileno())
+
     def _csv_row(self, elapsed, sp, temp, ta, tb, st350, sa, sb, htr, rng, note=""):
         if not self.csv_writer:
             return
@@ -3157,29 +4313,28 @@ class CCRTempControlGUI:
         warn = self.ls340_log.write(stamp, elapsed, ta, tb, sa, sb)
         if warn:
             self.log(f"WARN: {warn}")
+        self._pending_csv_rows.append([
+            stamp,
+            f"{elapsed:.2f}", f"{sp:.4f}", f"{temp:.4f}",
+            ascii_label(st350 or "OK"),
+            f"{htr[1]:.2f}", rng[1], f"{htr[2]:.2f}", rng[2],
+            z, ascii_label(note),
+        ])
         try:
-            self.csv_writer.writerow([
-                stamp,
-                f"{elapsed:.2f}", f"{sp:.4f}", f"{temp:.4f}",
-                ascii_label(st350 or "OK"),
-                f"{htr[1]:.2f}", rng[1], f"{htr[2]:.2f}", rng[2],
-                z, ascii_label(note),
-            ])
-            self.data_file.flush()
-            os.fsync(self.data_file.fileno())
+            self._flush_csv_rows()
         except Exception as e:
-            self.log(f"WARN: CSV write failed: {e}")
+            self.log(f"WARN: CSV write failed (buffering row): {e}")
 
     def _csv_note(self, note):
         if self.csv_writer:
+            self._pending_csv_rows.append([
+                datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                f"{time.time() - self.start_time:.2f}",
+                "", "", "", "", "", "", "", "",
+                ascii_label(note),
+            ])
             try:
-                self.csv_writer.writerow([
-                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    f"{time.time() - self.start_time:.2f}",
-                    "", "", "", "", "", "", "", "", "",
-                    ascii_label(note),
-                ])
-                self.data_file.flush()
+                self._flush_csv_rows()
             except Exception:
                 pass
 
@@ -3189,7 +4344,7 @@ class CCRTempControlGUI:
             self.log(f"LS340 log closed: {self.ls340_log.path}")
         if self.data_file:
             try:
-                self.data_file.flush()
+                self._flush_csv_rows()
                 self.data_file.close()
                 self.log(f"Data file closed: {self.data_filepath}")
             except Exception:
@@ -3200,8 +4355,24 @@ class CCRTempControlGUI:
 
     def log(self, message):
         ts = datetime.now().strftime("%H:%M:%S")
+        up = str(message).upper()
+        tag = None
+        if any(k in up for k in ("ERROR", "CRITICAL", "SAFETY", "NOT CONFIRMED")):
+            tag = 'err'
+        elif "WARN" in up:
+            tag = 'warn'
+        elif any(k in up for k in ("HANDOVER", "AUTO-UPSHIFT", "START ZONE", "ZONE ")):
+            tag = 'event'
+        elif any(k in up for k in ("CONNECTED", "COMPLETE", "RECOVERED", "HOLDING")):
+            tag = 'ok'
         self.console.config(state='normal')
-        self.console.insert('end', f"[{ts}] {message}\n")
+        if tag:
+            self.console.insert('end', f"[{ts}] {message}\n", tag)
+        else:
+            self.console.insert('end', f"[{ts}] {message}\n")
+        lines = int(self.console.index('end-1c').split('.')[0])
+        if lines > self.CONSOLE_MAX_LINES:
+            self.console.delete('1.0', f"{lines - self.CONSOLE_MAX_LINES}.0")
         self.console.see('end')
         self.console.config(state='disabled')
 
@@ -3228,6 +4399,7 @@ class CCRTempControlGUI:
                 return
             self.stop_ramp(reason="Window closed by user", turn_off=True)
         self._cancel_poll()
+        set_keep_awake(False)
         safe_shutdown(self.ls350, self.ls340, turn_off_ls350=False, close_sessions=True)
         self.root.destroy()
 

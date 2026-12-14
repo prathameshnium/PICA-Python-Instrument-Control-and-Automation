@@ -373,6 +373,130 @@ def test_ascii_label():
     assert M.ascii_label("R → T, 5 µA, 10 Ω ± 1") == "R -> T, 5 uA, 10 Ohm +/- 1"
 
 
+def test_keithley_idn_and_delta_param_validation():
+    M.validate_keithley_idn("KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234,D04")
+    for bad in ("LSCI,MODEL350,1,1", "LSCI,MODEL340,1,1", ""):
+        try:
+            M.validate_keithley_idn(bad)
+        except RuntimeError as e:
+            assert "6221" in str(e)
+        else:
+            raise AssertionError(f"Accepted non-6221 IDN: {bad}")
+    M.validate_delta_params(1e-6, 10.0)
+    M.validate_delta_params(-0.1, 105.0)
+    for cur, comp in ((0.0, 10.0), (0.2, 10.0), (1e-6, 0.05), (1e-6, 120.0)):
+        try:
+            M.validate_delta_params(cur, comp)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Accepted invalid delta params: {(cur, comp)}")
+
+
+def test_lag_watchdog_pause_and_resume():
+    wd_off = M.LagWatchdog(enabled=False)
+    assert wd_off.check(10.0, 50.0, 1.0) is None
+    wd = M.LagWatchdog(enabled=True, min_lag_k=5.0)
+    assert wd.threshold_k(1.0) == 10.0
+    assert wd.check(15.0, 20.0, 1.0) is None
+    assert wd.check(15.0, 26.0, 1.0) == "pause"
+    assert wd.paused
+    assert wd.check(18.0, 25.0, 1.0) is None
+    assert wd.check(21.0, 25.0, 1.0) == "resume"
+    assert not wd.paused
+
+
+def test_live_zone_reload_switches_outputs_via_handover():
+    st = _state_on_out2()
+    st.active_zone = None  # simulates live "Apply zone table" reload
+    act = M.handover_decision(st, M.ZONES_CCR_DUAL, 10.0, 10.5, {1: 0.0, 2: 50.0},
+                              out1_full_w=75.0, out2_full_w=0.25, now=0.0)
+    assert act["action"] == "handover"
+    assert (act["from_output"], act["to_output"], act["range"]) == (2, 1, 4)
+
+
+def test_identify_resources_skips_serial_ports():
+    opened = []
+
+    class RecordingRM:
+        def open_resource(self, addr):
+            opened.append(addr)
+            return FakeInst(f"LSCI,MODEL350,{addr}")
+
+    ctl = M.LS350Control(resource_manager=RecordingRM(), sleep_fn=lambda s: None)
+    replies = ctl.identify_resources(["ASRL1::INSTR", "GPIB0::12::INSTR", "USB0::1::INSTR"])
+    assert opened == ["GPIB0::12::INSTR", "USB0::1::INSTR"]
+    assert "ASRL1::INSTR" not in replies and len(replies) == 2
+
+
+def test_pin_setpoints_turns_ramp_off_and_pins():
+    ctl, inst = _ls350()
+    ctl.pin_setpoints((1, 2), 42.5)
+    assert inst.writes == ["RAMP 1,0,0", "SETP 1,42.500", "RAMP 2,0,0", "SETP 2,42.500"]
+
+
+def test_ls340_log_buffers_transient_disk_errors(tmp_path=None):
+    import tempfile
+    folder = str(tmp_path) if tmp_path else tempfile.mkdtemp()
+    data = os.path.join(folder, "run_buf_CCR.csv")
+    log = M.LS340LogFile()
+    path = log.open(data, "LSCI,MODEL340,1,1", "Cold Head", "Sample Stage")
+
+    real_writer = log.writer
+    fail_once = [True]
+
+    class FlakyWriter:
+        def writerow(self, row):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise OSError("disk hiccup")
+            real_writer.writerow(row)
+
+    log.writer = FlakyWriter()
+    warn = log.write("2026-12-15 10:00:00", 1.0, 10.0, 11.0, "OK", "OK")
+    assert warn and "buffering" in warn
+    assert log.write("2026-12-15 10:00:02", 3.0, 10.5, 11.5, "OK", "OK") is None
+    log.close()
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    assert len(lines) == 5  # 2 comments + 1 header + 2 buffered/flushed data rows
+    assert lines[3].startswith("2026-12-15 10:00:00,1.00,10.0000")
+    assert lines[4].startswith("2026-12-15 10:00:02,3.00,10.5000")
+
+
+def test_passive_modules_never_enable_heaters():
+    for rel in (CCR_FILES[1], CCR_FILES[3]):
+        gui_part = _read(rel).split(END, 1)[1]
+        for forbidden in ("start_ramp(", "start_ramp_single(", ".handover(", ".set_pid(", ".send_output_settings("):
+            assert forbidden not in gui_part, f"{rel} calls {forbidden}"
+
+
+def test_heating_csv_note_matches_header_width():
+    import tempfile
+    folder = tempfile.mkdtemp()
+    gui_cls = M.CCRTempControlGUI
+    dummy = object.__new__(gui_cls)
+    dummy.save_dir = folder
+    dummy.ls350 = type("S", (), {"idn": "LSCI,MODEL350,1,1"})()
+    dummy.ls340 = type("R", (), {"is_requested": False, "idn": ""})()
+    dummy.ls340_log = M.LS340LogFile()
+    dummy.params = {"target": 300.0, "rate": 1.0, "input": "A", "max_temp": 355.0,
+                    "label_a": "Cold Head", "label_b": "Sample Stage"}
+    dummy.preset_var = type("V", (), {"get": lambda self: M.DEFAULT_CCR_PRESET})()
+    dummy.start_time = 0.0
+    dummy._pending_csv_rows = M.deque(maxlen=50)
+    dummy.log = lambda msg: None
+    dummy.data_file = None
+    dummy.csv_writer = None
+    dummy._open_data_file()
+    dummy._csv_note("test note")
+    dummy._close_data_file()
+    with open(dummy.data_filepath, encoding="utf-8") as f:
+        rows = list(M.csv.reader(f))
+    assert len(rows[3]) == 11
+    assert len(rows[4]) == 11 and rows[4][-1] == "test note"
+
+
 if __name__ == "__main__":
     failures = 0
     for _name, _fn in sorted(globals().items()):
