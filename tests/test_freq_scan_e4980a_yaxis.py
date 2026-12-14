@@ -388,7 +388,9 @@ def test_start_sweep_keeps_choices_and_aliases(tmp_path, monkeypatch):
     for alias, name in m.LEGACY_STORAGE_ALIASES.items():
         assert gui.data_storage[alias] is gui.data_storage[name]
     with open(gui.data_filepath, encoding="utf-8") as f:
-        assert f.read().splitlines()[2] == EXPECTED_HEADER
+        lines = f.read().splitlines()
+    assert lines[2].startswith("# Sweep: ")  # added with Advanced Options
+    assert lines[3] == EXPECTED_HEADER
 
     # New sweep plots straight into the kept selection.
     _feed(gui, _parallel_rc, FREQS[:3])

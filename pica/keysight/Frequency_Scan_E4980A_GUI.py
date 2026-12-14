@@ -362,6 +362,235 @@ def _finite_values(values):
 
 
 # ===============================================================================
+# FREQUENCY SWEEP DENSITY (Advanced Options). Pure helpers, no Tk.
+# The default 377-point array is the legacy one and is used unless the
+# user explicitly picks another density in Advanced Options.
+# ===============================================================================
+
+FREQ_HW_MIN = 20.0           # Hz, Keysight E4980A lowest test frequency
+FREQ_HW_MAX = 2_000_000.0    # Hz, Keysight E4980A highest test frequency
+MAX_SWEEP_POINTS = 10000     # a typo must never queue millions of points
+
+FREQ_MODES = {
+    "default": "Default (377 pts, 40 Hz - 2 MHz)",
+    "points_per_decade": "Log-spaced: Points per decade",
+    "total_log": "Log-spaced: Total points in range",
+    "total_linear": "Linear-spaced: Total points in range",
+}
+
+DEFAULT_FREQ_CONFIG = {
+    "mode": "default",
+    "start_hz": FREQ_HW_MIN,
+    "stop_hz": FREQ_HW_MAX,
+    "points_per_decade": 20,
+    "total_points": 100,
+}
+
+
+def default_sweep_frequencies():
+    """The legacy 377-point sweep, 40 Hz to 2 MHz (integer Hz, so the
+    :FREQ command text and the saved rows are exactly as before)."""
+    return np.concatenate(
+        [
+            np.arange(40, 1000, 10),             # 40-990 Hz, 10 Hz steps
+            np.arange(1000, 10000, 100),         # 1-9.9 kHz, 100 Hz steps
+            np.arange(10000, 100000, 1000),      # 10-99 kHz, 1 kHz steps
+            np.arange(100000, 1000000, 10000),   # 100-990 kHz, 10 kHz steps
+            np.arange(1000000, 2000001, 100000),  # 1-2 MHz, 100 kHz steps
+        ]
+    )
+
+
+def _as_freq(value, name):
+    """value as a finite float in [FREQ_HW_MIN, FREQ_HW_MAX] Hz."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number in Hz.")
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number in Hz.") from None
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite number.")
+    if not FREQ_HW_MIN <= f <= FREQ_HW_MAX:
+        raise ValueError(
+            f"{name} ({f:g} Hz) is outside the E4980A range "
+            f"20 Hz - 2 MHz.")
+    return f
+
+
+def _as_count(value, name):
+    """value as an int >= 1 (integral floats such as 20.0 accepted)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a whole number.")
+    if isinstance(value, (int, np.integer)):
+        n = int(value)
+    else:
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a whole number.") from None
+        if not math.isfinite(f) or not f.is_integer():
+            raise ValueError(f"{name} must be a whole number.")
+        n = int(f)
+    if n < 1:
+        raise ValueError(f"{name} must be at least 1.")
+    return n
+
+
+def build_frequency_array(mode="default", start_hz=FREQ_HW_MIN,
+                          stop_hz=FREQ_HW_MAX, points_per_decade=20,
+                          total_points=100):
+    """Sweep frequencies (1-D float array, ascending) for a density mode.
+
+    "default" ignores every other argument and returns
+    default_sweep_frequencies(). The custom modes span
+    [start_hz, stop_hz] inclusive, both within 20 Hz - 2 MHz, with
+    exact endpoints. Raises ValueError on any invalid input."""
+    if mode not in FREQ_MODES:
+        raise ValueError(f"Unknown frequency mode: {mode!r}.")
+    if mode == "default":
+        return default_sweep_frequencies()
+
+    start = _as_freq(start_hz, "Start frequency")
+    stop = _as_freq(stop_hz, "Stop frequency")
+    if start > stop:
+        raise ValueError("Start frequency must not be above Stop frequency.")
+
+    if mode == "points_per_decade":
+        ppd = _as_count(points_per_decade, "Points per decade")
+        if start == stop:
+            return np.array([start])
+        try:
+            n_float = math.log10(stop / start) * ppd
+        except OverflowError:
+            n_float = math.inf
+        if not n_float + 1 <= MAX_SWEEP_POINTS:
+            raise ValueError(
+                f"{ppd} points per decade gives more than "
+                f"{MAX_SWEEP_POINTS} points.")
+        n_pts = max(2, int(round(n_float)) + 1)
+        arr = np.geomspace(start, stop, n_pts)
+    else:
+        n_pts = _as_count(total_points, "Total points")
+        if n_pts > MAX_SWEEP_POINTS:
+            raise ValueError(
+                f"Total points must be at most {MAX_SWEEP_POINTS}.")
+        if start == stop:
+            return np.array([start])
+        if n_pts < 2:
+            raise ValueError(
+                "Total points must be at least 2 when Start and Stop "
+                "differ.")
+        if mode == "total_log":
+            arr = np.geomspace(start, stop, n_pts)
+        else:
+            arr = np.linspace(start, stop, n_pts)
+
+    arr = np.asarray(arr, dtype=float)
+    arr[0], arr[-1] = start, stop
+    if not (np.all(np.isfinite(arr)) and np.all(arr > 0)
+            and np.all(np.diff(arr) > 0)):
+        raise ValueError(
+            "Start and Stop are too close together for that many points.")
+    return arr
+
+
+def format_hz(f):
+    """Compact ASCII frequency text: 40 Hz, 1.5 kHz, 2 MHz."""
+    f = float(f)
+    for scale, unit in ((1e6, "MHz"), (1e3, "kHz")):
+        if abs(f) >= scale:
+            return f"{f / scale:.6g} {unit}"
+    return f"{f:.6g} Hz"
+
+
+def format_freq_readout(f):
+    """'Measuring:' label text: 1,000 Hz, or 31.62 Hz when fractional."""
+    f = float(f)
+    if f.is_integer():
+        return f"{f:,.0f} Hz"
+    return f"{f:,.2f} Hz"
+
+
+def format_sweep_summary(config, freqs):
+    """One-line ASCII description of a sweep, for the GUI and the
+    '# Sweep:' line of the data file."""
+    config = config or {}
+    mode = config.get("mode", "default")
+    vals = [float(f) for f in freqs]
+    n = len(vals)
+    count = f"{n} pt" if n == 1 else f"{n} pts"
+    if not vals:
+        span = ""
+    elif min(vals) == max(vals):
+        span = format_hz(vals[0])
+    else:
+        span = f"{format_hz(min(vals))} - {format_hz(max(vals))}"
+
+    def with_span(head):
+        return f"{head}, {span}" if span else head
+
+    if mode == "default":
+        text = f"Default ({with_span(count)})"
+    elif mode == "points_per_decade":
+        text = (f"Custom log {config.get('points_per_decade')} pts/dec "
+                f"({with_span(count)})")
+    elif mode == "total_log":
+        text = f"Custom log {count} ({span})" if span else \
+            f"Custom log {count}"
+    elif mode == "total_linear":
+        text = f"Custom linear {count} ({span})" if span else \
+            f"Custom linear {count}"
+    else:
+        text = f"Custom ({with_span(count)})"
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+def parse_freq_inputs(mode, start_text, stop_text, ppd_text, total_text,
+                      fallback=None):
+    """Advanced Options entry texts -> config dict (no array built).
+
+    Default mode keeps the fallback's range/density values, so the
+    custom values the user had are offered again next time. Raises
+    ValueError with a plain message on unreadable input."""
+    fallback = dict(DEFAULT_FREQ_CONFIG, **(fallback or {}))
+    if mode not in FREQ_MODES:
+        raise ValueError(f"Unknown frequency mode: {mode!r}.")
+    if mode == "default":
+        return dict(fallback, mode="default")
+
+    def number(text, name):
+        try:
+            v = float(str(text).strip())
+        except ValueError:
+            raise ValueError(
+                f"{name} must be a number in Hz (e.g. 1000 or 2e6)."
+            ) from None
+        if not math.isfinite(v):
+            raise ValueError(f"{name} must be a finite number.")
+        return v
+
+    config = dict(fallback, mode=mode)
+    config["start_hz"] = number(start_text, "Start frequency")
+    config["stop_hz"] = number(stop_text, "Stop frequency")
+    if mode == "points_per_decade":
+        config["points_per_decade"] = _as_count(
+            str(ppd_text).strip(), "Points per decade")
+    else:
+        config["total_points"] = _as_count(
+            str(total_text).strip(), "Total points")
+    return config
+
+
+def build_from_config(config):
+    """build_frequency_array driven by a freq_config dict."""
+    cfg = dict(DEFAULT_FREQ_CONFIG, **(config or {}))
+    return build_frequency_array(
+        cfg["mode"], cfg["start_hz"], cfg["stop_hz"],
+        cfg["points_per_decade"], cfg["total_points"])
+
+
+# ===============================================================================
 # FRONTEND CLASS - The Main GUI Application
 # ===============================================================================
 
@@ -439,16 +668,11 @@ class LCR_Freq_GUI:
         self.bottom_y_var = tk.StringVar(value=DEFAULT_BOTTOM_Y)
         self._plotted_columns = {}  # axis key -> column last drawn there
 
-        # Frequency array — UNCHANGED per user instruction (40 Hz to 2 MHz)
-        self.sweep_frequencies = np.concatenate(
-            [
-                np.arange(40, 1000, 10),
-                np.arange(1000, 10000, 100),
-                np.arange(10000, 100000, 1000),
-                np.arange(100000, 1000000, 10000),
-                np.arange(1000000, 2000001, 100000),
-            ]
-        )
+        # Frequency array — UNCHANGED by default (40 Hz to 2 MHz, 377
+        # points). Only Advanced Options... can replace it.
+        self.freq_config = dict(DEFAULT_FREQ_CONFIG)
+        self.sweep_frequencies = default_sweep_frequencies()
+        self._advanced_win = None  # the Advanced Options dialog, if open
 
         self.setup_styles()
         self.create_widgets()
@@ -794,7 +1018,28 @@ class LCR_Freq_GUI:
             command=self._browse_file_location,
         ).grid(row=11, column=1, padx=padx, pady=5, sticky="ew")
 
-        # Row 12: Start + Stop buttons
+        # Row 12: Advanced Options (sweep density) + current sweep summary.
+        # wraplength keeps the summary from widening the left panel.
+        self.advanced_button = ttk.Button(
+            frame,
+            text="Advanced Options...",
+            command=self._open_advanced_options,
+        )
+        self.advanced_button.grid(
+            row=12, column=0, padx=padx, pady=5, sticky="ew"
+        )
+        self.lbl_freq_summary = ttk.Label(
+            frame,
+            text=self._freq_summary_text(),
+            font=("Segoe UI", self.FONT_SIZE_BASE - 1),
+            wraplength=210,
+            justify="left",
+        )
+        self.lbl_freq_summary.grid(
+            row=12, column=1, padx=padx, pady=5, sticky="w"
+        )
+
+        # Row 13: Start + Stop buttons
         self.start_button = ttk.Button(
             frame,
             text="Start Sweep",
@@ -802,7 +1047,7 @@ class LCR_Freq_GUI:
             style="Start.TButton",
         )
         self.start_button.grid(
-            row=12, column=0, padx=(padx, 5), pady=15, sticky="ew"
+            row=13, column=0, padx=(padx, 5), pady=15, sticky="ew"
         )
 
         self.stop_button = ttk.Button(
@@ -813,10 +1058,10 @@ class LCR_Freq_GUI:
             state="disabled",
         )
         self.stop_button.grid(
-            row=12, column=1, padx=(5, padx), pady=15, sticky="ew"
+            row=13, column=1, padx=(5, padx), pady=15, sticky="ew"
         )
 
-        # Row 13: Current frequency label
+        # Row 14: Current frequency label
         self.lbl_current_freq = ttk.Label(
             frame,
             text="Measuring: -- Hz",
@@ -824,10 +1069,10 @@ class LCR_Freq_GUI:
             foreground=self.CLR_ACCENT_RED,
         )
         self.lbl_current_freq.grid(
-            row=13, column=0, columnspan=2, pady=5
+            row=14, column=0, columnspan=2, pady=5
         )
 
-        # Row 14: Progress bar
+        # Row 15: Progress bar
         self.progress_bar = ttk.Progressbar(
             frame,
             orient="horizontal",
@@ -835,7 +1080,7 @@ class LCR_Freq_GUI:
             style="green.Horizontal.TProgressbar",
         )
         self.progress_bar.grid(
-            row=14,
+            row=15,
             column=0,
             columnspan=2,
             padx=padx,
@@ -865,7 +1110,10 @@ class LCR_Freq_GUI:
             height=8,
         )
         self.console_widget.pack(pady=5, padx=5, fill="both", expand=True)
-        self.log("Frequency Scan Initialized. Spanning 40 Hz to 2 MHz.")
+        self.log(
+            "Frequency Scan Initialized. Sweep: "
+            + format_sweep_summary(self.freq_config, self.sweep_frequencies)
+        )
         return frame
 
     def create_graph_frame(self, parent):
@@ -1187,6 +1435,16 @@ class LCR_Freq_GUI:
                 self.file_location_path, file_name
             )
 
+            # Immutable snapshot: the worker iterates this, so nothing the
+            # user changes afterwards can alter a sweep in progress.
+            sweep_freqs = tuple(self.sweep_frequencies)
+            if not sweep_freqs:
+                raise ValueError("The frequency list is empty.")
+            sweep_summary = format_sweep_summary(
+                getattr(self, "freq_config", DEFAULT_FREQ_CONFIG),
+                sweep_freqs,
+            )
+
             self.backend.initialize_instrument(params)
 
             with open(self.data_filepath, "w", encoding="utf-8") as f:
@@ -1202,6 +1460,7 @@ class LCR_Freq_GUI:
                     f"Cable: {params['cable_len']} m | "
                     f"Func: RX\n"
                 )
+                f.write(f"# Sweep: {sweep_summary}\n")
                 f.write(self.DATA_HEADER + "\n")
 
             self.log(
@@ -1221,6 +1480,12 @@ class LCR_Freq_GUI:
                 self.start_button.config(state="disabled")
                 self.stop_button.config(state="normal")
                 self.scan_button.config(state="disabled") # Disable scan during sweep
+                # Sweep density is locked while running.
+                self._close_advanced_options()
+                advanced = getattr(self, "advanced_button", None)
+                if advanced is not None:
+                    advanced.config(state="disabled")
+                self._active_sweep_frequencies = sweep_freqs
 
                 # clear() in place keeps the legacy alias keys bound to
                 # the per-column lists. Top/Bottom Y choices are kept.
@@ -1234,11 +1499,12 @@ class LCR_Freq_GUI:
 
                 self.sweep_index = 0
                 self.progress_bar["value"] = 0
-                self.progress_bar["maximum"] = len(
-                    self.sweep_frequencies
-                )
+                self.progress_bar["maximum"] = len(sweep_freqs)
 
-                self.log("Starting Frequency sweep (R-X mode)...")
+                self.log(
+                    f"Starting Frequency sweep (R-X mode)... "
+                    f"Sweep: {sweep_summary}"
+                )
                 
                 # Read delay from Tk in the main thread before starting worker
                 self.sweep_delay = float(self.entries["delay"].get())
@@ -1314,6 +1580,9 @@ class LCR_Freq_GUI:
         self.lbl_current_freq.config(text="Measuring: STOPPED")
         self.start_button.config(state="normal")
         self.scan_button.config(state="normal")  # Re-enable scan
+        advanced = getattr(self, "advanced_button", None)
+        if advanced is not None:
+            advanced.config(state="normal")
         self._stopping = False
 
         if self._close_after_stop:
@@ -1328,8 +1597,11 @@ class LCR_Freq_GUI:
 
     def _sweep_loop(self):
         """Worker thread: performs measurements and puts data in queue."""
+        freqs = getattr(self, "_active_sweep_frequencies", None)
+        if freqs is None:
+            freqs = tuple(self.sweep_frequencies)
         try:
-            for i, target_f in enumerate(self.sweep_frequencies):
+            for i, target_f in enumerate(freqs):
                 if self.stop_event.is_set():
                     break
                 
@@ -1365,7 +1637,7 @@ class LCR_Freq_GUI:
                 else:
                     self.sweep_index = idx
                     self.lbl_current_freq.config(
-                        text=f"Measuring: {f:,.0f} Hz"
+                        text=f"Measuring: {format_freq_readout(f)}"
                     )
                     self._process_sweep_point(f, R, X, status)
                     self._update_sweep_plot()
@@ -1430,6 +1702,228 @@ class LCR_Freq_GUI:
         if path:
             self.file_location_path = path
             self.log(f"Save location set to: {path}")
+
+    # ------------------------------------------------------------------
+    # Advanced Options: frequency sweep density
+    # ------------------------------------------------------------------
+
+    def _freq_summary_text(self):
+        return "Sweep: " + format_sweep_summary(
+            getattr(self, "freq_config", DEFAULT_FREQ_CONFIG),
+            self.sweep_frequencies,
+        )
+
+    def apply_freq_config(self, config):
+        """Validate config, then make it the sweep used by the next Start.
+        Raises ValueError (bad input) or RuntimeError (sweep running)
+        and leaves the current sweep untouched in both cases."""
+        if self.is_running or getattr(self, "_stopping", False):
+            raise RuntimeError(
+                "The sweep cannot be changed while a sweep is running.")
+        cfg = dict(DEFAULT_FREQ_CONFIG, **(config or {}))
+        freqs = build_from_config(cfg)  # raises ValueError
+        self.freq_config = cfg
+        self.sweep_frequencies = freqs
+        label = getattr(self, "lbl_freq_summary", None)
+        if label is not None:
+            label.config(text=self._freq_summary_text())
+        self.log("Frequency sweep updated: "
+                 + format_sweep_summary(cfg, freqs))
+        return freqs
+
+    @staticmethod
+    def _advanced_preview_text(freqs):
+        n = len(freqs)
+        if n <= 6:
+            sample = ", ".join(format_hz(f) for f in freqs)
+        else:
+            head = ", ".join(format_hz(f) for f in freqs[:4])
+            tail = ", ".join(format_hz(f) for f in freqs[-2:])
+            sample = f"{head} ... {tail}"
+        span = (format_hz(freqs[0]) if n == 1
+                else f"{format_hz(freqs[0])} - {format_hz(freqs[-1])}")
+        return (f"Points: {n}\n"
+                f"Span:   {span}\n"
+                f"Values: {sample}")
+
+    def _open_advanced_options(self):
+        """Open (or bring forward) the Advanced Options dialog."""
+        win = getattr(self, "_advanced_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_set()
+                    return win
+            except tk.TclError:
+                pass
+            self._advanced_win = None
+        if self.is_running or getattr(self, "_stopping", False):
+            self.log("Advanced Options are locked while a sweep is running.")
+            return None
+
+        bg, fg = self.CLR_BG_DARK, self.CLR_FG_LIGHT
+        win = tk.Toplevel(self.root)
+        win.title("Advanced Options - Frequency Sweep")
+        win.configure(bg=bg)
+        win.transient(self.root)
+        win.resizable(False, False)
+        self._advanced_win = win
+
+        cfg = dict(DEFAULT_FREQ_CONFIG, **getattr(self, "freq_config", {}))
+
+        def num_text(v):
+            v = float(v)
+            return str(int(v)) if v.is_integer() else f"{v:.12g}"
+
+        self._adv_vars = {
+            "mode": tk.StringVar(win, value=cfg["mode"]),
+            "start_hz": tk.StringVar(win, value=num_text(cfg["start_hz"])),
+            "stop_hz": tk.StringVar(win, value=num_text(cfg["stop_hz"])),
+            "points_per_decade": tk.StringVar(
+                win, value=str(cfg["points_per_decade"])),
+            "total_points": tk.StringVar(
+                win, value=str(cfg["total_points"])),
+        }
+
+        Label(win, text="Frequency Sweep Density", bg=bg,
+              fg=self.CLR_ACCENT_GOLD, font=self.FONT_TITLE).pack(
+            anchor="w", padx=15, pady=(12, 4))
+
+        mode_frame = LabelFrame(win, text="Point spacing", bg=bg, fg=fg,
+                                font=self.FONT_BASE, relief="groove")
+        mode_frame.pack(fill="x", padx=15, pady=5)
+        for mode, text in FREQ_MODES.items():
+            tk.Radiobutton(
+                mode_frame, text=text, value=mode,
+                variable=self._adv_vars["mode"], bg=bg, fg=fg,
+                activebackground=self.CLR_HEADER, selectcolor=self.CLR_HEADER,
+                font=self.FONT_BASE, anchor="w",
+            ).pack(fill="x", padx=8, pady=1)
+
+        range_frame = LabelFrame(win, text="Range and density", bg=bg,
+                                 fg=fg, font=self.FONT_BASE, relief="groove")
+        range_frame.pack(fill="x", padx=15, pady=5)
+        range_frame.grid_columnconfigure(1, weight=1)
+        self._adv_entries = {}
+        for row, (key, text) in enumerate((
+                ("start_hz", "Start Frequency (Hz):"),
+                ("stop_hz", "Stop Frequency (Hz):"),
+                ("points_per_decade", "Points per decade:"),
+                ("total_points", "Total points:"))):
+            Label(range_frame, text=text, bg=bg, fg=fg,
+                  font=self.FONT_BASE).grid(
+                row=row, column=0, padx=8, pady=3, sticky="w")
+            entry = Entry(range_frame, textvariable=self._adv_vars[key],
+                          font=self.FONT_BASE, width=14,
+                          disabledbackground=self.CLR_HEADER)
+            entry.grid(row=row, column=1, padx=8, pady=3, sticky="ew")
+            self._adv_entries[key] = entry
+        Label(range_frame,
+              text=f"Keysight E4980A range: {format_hz(FREQ_HW_MIN)} - "
+                   f"{format_hz(FREQ_HW_MAX)}   (2e6 = 2 MHz)",
+              bg=bg, fg=fg, font=("Segoe UI", self.FONT_SIZE_BASE - 1,
+                                  "italic")).grid(
+            row=4, column=0, columnspan=2, padx=8, pady=(2, 6), sticky="w")
+
+        preview_frame = LabelFrame(win, text="Preview", bg=bg, fg=fg,
+                                   font=self.FONT_BASE, relief="groove")
+        preview_frame.pack(fill="x", padx=15, pady=5)
+        self._adv_preview = Label(
+            preview_frame, text="", bg=self.CLR_CONSOLE_BG,
+            fg=self.CLR_TEXT_DARK, font=self.FONT_CONSOLE, justify="left",
+            anchor="w", wraplength=440, padx=6, pady=4)
+        self._adv_preview.pack(fill="x", padx=8, pady=6)
+
+        button_row = ttk.Frame(win)
+        button_row.pack(fill="x", padx=15, pady=(5, 12))
+        ttk.Button(button_row, text="Reset to Default",
+                   command=self._reset_advanced_options).pack(side="left")
+        ttk.Button(button_row, text="Cancel",
+                   command=self._close_advanced_options).pack(side="right")
+        ttk.Button(button_row, text="Apply",
+                   command=self._apply_advanced_options).pack(
+            side="right", padx=(0, 8))
+
+        for var in self._adv_vars.values():
+            var.trace_add("write", self._refresh_advanced_preview)
+        win.bind("<Return>", lambda e: self._apply_advanced_options())
+        win.bind("<Escape>", lambda e: self._close_advanced_options())
+        win.protocol("WM_DELETE_WINDOW", self._close_advanced_options)
+
+        self._refresh_advanced_preview()
+        win.focus_set()
+        return win
+
+    def _advanced_inputs(self):
+        """Config parsed from the dialog's fields (may raise ValueError)."""
+        v = self._adv_vars
+        return parse_freq_inputs(
+            v["mode"].get(), v["start_hz"].get(), v["stop_hz"].get(),
+            v["points_per_decade"].get(), v["total_points"].get(),
+            fallback=getattr(self, "freq_config", None))
+
+    def _refresh_advanced_preview(self, *_):
+        """Enable the fields the mode uses; show the points or the error."""
+        win = getattr(self, "_advanced_win", None)
+        if win is None:
+            return
+        mode = self._adv_vars["mode"].get()
+        active = {
+            "default": (),
+            "points_per_decade": ("start_hz", "stop_hz",
+                                  "points_per_decade"),
+            "total_log": ("start_hz", "stop_hz", "total_points"),
+            "total_linear": ("start_hz", "stop_hz", "total_points"),
+        }.get(mode, ())
+        for key, entry in self._adv_entries.items():
+            entry.config(state="normal" if key in active else "disabled")
+        try:
+            freqs = build_from_config(self._advanced_inputs())
+        except ValueError as e:
+            self._adv_preview.config(text=f"Invalid: {e}", fg="#C00000")
+            return
+        self._adv_preview.config(text=self._advanced_preview_text(freqs),
+                                 fg=self.CLR_TEXT_DARK)
+
+    def _reset_advanced_options(self):
+        """Back to the default 377-point sweep (still needs Apply)."""
+        v = getattr(self, "_adv_vars", None)
+        if not v:
+            return
+        for key, value in DEFAULT_FREQ_CONFIG.items():
+            if key == "mode":
+                continue
+            text = (str(int(value)) if float(value).is_integer()
+                    else str(value))
+            v[key].set(text)
+        v["mode"].set("default")
+        self._refresh_advanced_preview()
+
+    def _apply_advanced_options(self):
+        """Validate and apply the dialog; True when applied and closed."""
+        win = getattr(self, "_advanced_win", None)
+        if win is None:
+            return False
+        try:
+            self.apply_freq_config(self._advanced_inputs())
+        except (ValueError, RuntimeError) as e:
+            messagebox.showerror("Invalid Frequency Sweep", str(e),
+                                 parent=win)
+            return False
+        self._close_advanced_options()
+        return True
+
+    def _close_advanced_options(self):
+        """Close the dialog (Cancel) without changing the sweep."""
+        win = getattr(self, "_advanced_win", None)
+        self._advanced_win = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
 
     def _on_closing(self):
         if self.is_running:
