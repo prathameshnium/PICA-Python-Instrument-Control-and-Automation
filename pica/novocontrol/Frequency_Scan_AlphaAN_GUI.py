@@ -528,6 +528,73 @@ PICA_HEADER = (
     "R(Rs)\ttheta(deg.)\tRp\t1/lZl\tOmega\tCp''\tCs''"
 )
 
+# Live-plot Y columns: every saved non-frequency column of both files,
+# keyed by its exact header name (WinDETA .txt columns first, then the
+# PICA .dat ones, each in header order) with the axis label shown on the
+# plot. Only the live plot reads these: the choice never changes what is
+# saved, and all 28 columns are computed whichever files are ticked.
+WINDETA_PLOT_COLUMNS = (
+    ("Eps'", "Permittivity, ε′"),
+    ("Eps''", "Dielectric Loss, ε″"),
+    ("Tan(Delta)", "Loss factor, tan δ"),
+    ("Modulus'", "Electric Modulus, M′"),
+    ("Modulus''", "Electric Modulus, M″"),
+    ("Zp' [Ohms]", "Parallel Impedance, Zp′ (Ω)"),
+    ("Zp'' [Ohms]", "Parallel Impedance, Zp″ (Ω)"),
+    ("Sig' [S/cm]", "AC Conductivity, σ′ (S/cm)"),
+    ("Sig'' [S/cm]", "Imaginary Conductivity, σ″ (S/cm)"),
+    ("Phi [Deg]", "Phase Angle, φ (deg)"),
+)
+PICA_PLOT_COLUMNS = (
+    ("Q", "Quality Factor, Q"),
+    ("D", "Dissipation Factor, D"),
+    ("G(1/Rp)", "Conductance, G (S)"),
+    ("B", "Susceptance, B (S)"),
+    ("Cp", "Capacitance, Cp (F)"),
+    ("Lp", "Inductance, Lp (H)"),
+    ("Cs", "Series Capacitance, Cs (F)"),
+    ("Ls", "Series Inductance, Ls (H)"),
+    ("lZl", "Impedance Magnitude, |Z| (Ω)"),
+    ("theta", "Phase Angle, θ (rad)"),
+    ("chi", "Reactance, X (Ω)"),
+    ("R(Rs)", "Series Resistance, Rs (Ω)"),
+    ("theta(deg.)", "Phase Angle, θ (deg)"),
+    ("Rp", "Parallel Resistance, Rp (Ω)"),
+    ("1/lZl", "Admittance Magnitude, |Y| (S)"),
+    ("Omega", "Angular Frequency, ω (rad/s)"),
+    ("Cp''", "Imaginary Capacitance, Cp'' (F)"),
+    ("Cs''", "Series Imaginary Capacitance, Cs'' (F)"),
+)
+PLOT_COLUMN_LABELS = dict(WINDETA_PLOT_COLUMNS + PICA_PLOT_COLUMNS)
+PLOT_COLUMNS = tuple(PLOT_COLUMN_LABELS)
+DEFAULT_TOP_Y = "Eps'"
+DEFAULT_BOTTOM_Y = "Tan(Delta)"
+# Older code and tests read data_storage["eps1"] / ["tand"]: the same
+# list objects as the Eps' / Tan(Delta) columns.
+LEGACY_PLOT_KEYS = {"eps1": DEFAULT_TOP_Y, "tand": DEFAULT_BOTTOM_Y}
+
+
+def new_data_storage():
+    """Empty live-plot store: "freq", the 28 PLOT_COLUMNS, and the legacy
+    "eps1" / "tand" keys aliasing the Eps' / Tan(Delta) lists."""
+    store = {"freq": []}
+    for name in PLOT_COLUMNS:
+        store[name] = []
+    for legacy, name in LEGACY_PLOT_KEYS.items():
+        store[legacy] = store[name]
+    return store
+
+
+def plot_column_of(choice, default):
+    """Column name for a combobox choice (its label or the column name
+    itself); anything unknown falls back to default."""
+    if choice in PLOT_COLUMN_LABELS:
+        return choice
+    for name, label in PLOT_COLUMN_LABELS.items():
+        if label == choice:
+            return name
+    return default
+
 
 # ===============================================================================
 # PURE HELPERS - no VISA, no Tk. These are what the numerical tests exercise.
@@ -1371,7 +1438,7 @@ class AlphaAN_FreqScan_GUI:
         # Forced cleanup: close the backend on crash/exit.
         atexit.register(self.backend.close_instrument)
 
-        self.data_storage = {"freq": [], "eps1": [], "tand": []}
+        self.data_storage = new_data_storage()
         self.logo_image = None
         self.sweep_index = 0
         self.sweep_frequencies = FREQ_PRESETS[DEFAULT_FREQ_PRESET]
@@ -1382,6 +1449,12 @@ class AlphaAN_FreqScan_GUI:
         # over a broadband sweep, so log-Y is on by default.
         self.log_y_var = tk.BooleanVar(value=True)
         self._decade_ylims = {}
+        # Live-plot Y columns (combobox text = the column's label). Never
+        # locked during a run, never reset by Start.
+        self.top_y_var = tk.StringVar(
+            value=PLOT_COLUMN_LABELS[DEFAULT_TOP_Y])
+        self.bottom_y_var = tk.StringVar(
+            value=PLOT_COLUMN_LABELS[DEFAULT_BOTTOM_Y])
 
         self.setup_styles()
         self.create_widgets()
@@ -1976,12 +2049,41 @@ class AlphaAN_FreqScan_GUI:
             ax.set_xlim(10, 1e7)
             ax.set_yticks([])
 
+        # Plot bar: row 0 = log-Y toggle, row 1 = Top / Bottom Y pickers.
+        # Two rows so both pickers fit inside the ~630 px plot pane at the
+        # 1300 px minimum window width; postoffset widens only the dropdown.
+        # The pickers stay live during a sweep (not in _set_inputs_enabled):
+        # switching only changes what is drawn, never what is saved.
+        plot_bar = ttk.Frame(parent)
+        plot_bar.pack(anchor="w", padx=5, pady=(5, 0))
         ttk.Checkbutton(
-            parent,
+            plot_bar,
             text="Log Y scale (decade autoscale)",
             variable=self.log_y_var,
             command=self._on_log_y_toggle,
-        ).pack(anchor="w", padx=5, pady=(5, 0))
+        ).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Style().configure("PlotY.TCombobox", postoffset=(0, 0, 130, 0))
+        labels = [PLOT_COLUMN_LABELS[name] for name in PLOT_COLUMNS]
+        ttk.Label(plot_bar, text="Top Y:").grid(
+            row=1, column=0, sticky="w", pady=(3, 0))
+        self.top_y_combobox = ttk.Combobox(
+            plot_bar, textvariable=self.top_y_var, values=labels,
+            state="readonly", width=24, height=15, style="PlotY.TCombobox",
+        )
+        self.top_y_combobox.grid(
+            row=1, column=1, sticky="w", padx=(6, 0), pady=(3, 0))
+        self.top_y_combobox.bind("<<ComboboxSelected>>",
+                                 self._on_y_column_change)
+        ttk.Label(plot_bar, text="Bottom Y:").grid(
+            row=1, column=2, sticky="w", padx=(16, 0), pady=(3, 0))
+        self.bottom_y_combobox = ttk.Combobox(
+            plot_bar, textvariable=self.bottom_y_var, values=labels,
+            state="readonly", width=24, height=15, style="PlotY.TCombobox",
+        )
+        self.bottom_y_combobox.grid(
+            row=1, column=3, sticky="w", padx=(6, 0), pady=(3, 0))
+        self.bottom_y_combobox.bind("<<ComboboxSelected>>",
+                                    self._on_y_column_change)
 
         self.canvas = FigureCanvasTkAgg(self.figure, parent)
         self.canvas.get_tk_widget().pack(
@@ -1992,6 +2094,36 @@ class AlphaAN_FreqScan_GUI:
         """Re-snap axes from scratch when the log-Y checkbox flips."""
         self._decade_ylims.clear()
         self._update_sweep_plot()
+
+    def _on_y_column_change(self, event=None):
+        """A Y column picker changed: re-snap from scratch and redraw.
+        Safe mid-sweep; the stored data already holds every column."""
+        if event is not None:
+            try:
+                event.widget.selection_clear()  # drop the text highlight
+            except (AttributeError, tk.TclError):
+                pass
+        self._decade_ylims.clear()
+        self._update_sweep_plot()
+
+    def _y_column(self, which):
+        """Selected column name for the "top" or "bottom" plot."""
+        default = DEFAULT_TOP_Y if which == "top" else DEFAULT_BOTTOM_Y
+        var = getattr(self, which + "_y_var", None)
+        return plot_column_of(var.get() if var is not None else default,
+                              default)
+
+    def _plot_storage(self):
+        """data_storage with every plot column present. A store built
+        with only the legacy keys gets its eps1 / tand lists adopted as
+        the Eps' / Tan(Delta) columns, so the aliases stay shared."""
+        store = self.data_storage
+        for legacy, name in LEGACY_PLOT_KEYS.items():
+            if name not in store:
+                store[name] = store.setdefault(legacy, [])
+        for name in ("freq",) + PLOT_COLUMNS:
+            store.setdefault(name, [])
+        return store
 
     def _decade_autoscale_y(self, ax, values, key):
         """LabVIEW-style decade autoscale: snap y-limits to
@@ -2017,7 +2149,9 @@ class AlphaAN_FreqScan_GUI:
         cur = self._decade_ylims.get(key)
         if cur is not None:
             lo, hi = min(lo, cur[0]), max(hi, cur[1])  # expand only
-        if cur != (lo, hi):
+        # Also re-apply if the axis is not log (e.g. a column switch left
+        # it linear while these limits were cached).
+        if cur != (lo, hi) or ax.get_yscale() != 'log':
             self._decade_ylims[key] = (lo, hi)
             ax.set_yscale('log')
             ax.set_ylim(lo, hi)
@@ -2731,9 +2865,14 @@ class AlphaAN_FreqScan_GUI:
         )
         self._write_row(row, extra, derived)
 
-        self.data_storage["freq"].append(f_actual)
-        self.data_storage["eps1"].append(eps1)
-        self.data_storage["tand"].append(extra[0])
+        # Every saved column, from the same file_rows the files use, so
+        # any of them can be plotted whatever files are ticked. eps1 /
+        # tand are aliases of the Eps' / Tan(Delta) lists.
+        windeta, pica = file_rows(row, extra, derived)
+        store = self._plot_storage()
+        store["freq"].append(f_actual)
+        for name, value in zip(PLOT_COLUMNS, windeta[1:] + pica[1:]):
+            store[name].append(value)
 
     def _write_row(self, row, extra, derived):
         """Append one point to every enabled output file and flush.
@@ -2753,19 +2892,28 @@ class AlphaAN_FreqScan_GUI:
                 fh.flush()
 
     def _update_sweep_plot(self):
-        self.line_eps1.set_data(
-            self.data_storage["freq"], self.data_storage["eps1"]
-        )
-        self.line_tand.set_data(
-            self.data_storage["freq"], self.data_storage["tand"]
-        )
-
-        for ax, key, data in (
-            (self.ax_eps1, "eps1", self.data_storage["eps1"]),
-            (self.ax_tand, "tand", self.data_storage["tand"]),
+        store = self._plot_storage()
+        freq = store["freq"]
+        for ax, line, which in (
+            (self.ax_eps1, self.line_eps1, "top"),
+            (self.ax_tand, self.line_tand, "bottom"),
         ):
-            if data:
-                ax.yaxis.set_major_locator(mpl.ticker.AutoLocator())
+            column = self._y_column(which)
+            data = store[column]
+            key = (which, column)
+            line.set_data(freq, data)
+            ax.set_ylabel(PLOT_COLUMN_LABELS[column])
+            if not data:
+                # Nothing measured yet: keep the empty-axis look.
+                self._decade_ylims.pop(key, None)
+                ax.set_yscale('linear')
+                ax.set_yticks([])
+                continue
+            if isinstance(ax.yaxis.get_major_locator(),
+                          mpl.ticker.FixedLocator):
+                # set_yticks([]) of the empty axis: restore the scale's
+                # own tick locator (Auto for linear, Log for log).
+                ax.set_yscale(ax.get_yscale())
             ax.set_autoscalex_on(True)
             ax.relim()
             ax.autoscale_view(scalex=True, scaley=False)

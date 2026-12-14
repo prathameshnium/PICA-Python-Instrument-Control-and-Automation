@@ -291,6 +291,77 @@ class LCR_Backend:
 
 
 # ===============================================================================
+# LIVE-PLOT COLUMNS - every saved column (except Frequency) can be put on
+# either subplot. Order, names and indices MUST match DATA_HEADER and the
+# list returned by calculate_impedance_parameters (checked after the class).
+# Labels are plot-only text; the data file never sees them.
+# ===============================================================================
+
+PLOT_COLUMNS = (
+    # (DATA_HEADER name, calc index, Y-axis label)
+    ("Q", 0, "Quality Factor, Q"),
+    ("D", 1, "Dissipation Factor, D"),
+    ("G(1/Rp)", 2, "Conductance, G (S)"),
+    ("B", 3, "Susceptance, B (S)"),
+    ("Cp", 4, "Capacitance, Cp (F)"),
+    ("Lp", 5, "Inductance, Lp (H)"),
+    ("Cs", 6, "Series Capacitance, Cs (F)"),
+    ("Ls", 7, "Series Inductance, Ls (H)"),
+    ("lZl", 8, "Impedance Magnitude, |Z| (Ω)"),
+    ("theta", 9, "Phase Angle, θ (rad)"),
+    ("chi", 10, "Reactance, X (Ω)"),
+    ("R(Rs)", 11, "Series Resistance, Rs (Ω)"),
+    ("theta(deg.)", 12, "Phase Angle, θ (deg)"),
+    ("Rp", 13, "Parallel Resistance, Rp (Ω)"),
+    ("1/lZl", 14, "Admittance Magnitude, |Y| (S)"),
+    ("Omega", 15, "Angular Frequency, ω (rad/s)"),
+    ("Cp''", 16, "Imaginary Capacitance, Cp'' (F)"),
+    ("Cs''", 17, "Series Imaginary Capacitance, Cs'' (F)"),
+)
+PLOT_COLUMN_NAMES = tuple(name for name, _, _ in PLOT_COLUMNS)
+PLOT_COLUMN_INDEX = {name: idx for name, idx, _ in PLOT_COLUMNS}
+PLOT_COLUMN_LABELS = {name: label for name, _, label in PLOT_COLUMNS}
+PLOT_COLUMN_BY_LABEL = {label: name for name, _, label in PLOT_COLUMNS}
+DEFAULT_TOP_Y = "Cp"
+DEFAULT_BOTTOM_Y = "G(1/Rp)"
+
+# Pre-v2 data_storage keys, kept as aliases of the per-column lists so
+# older code paths keep working ("freq" and "status" are their own lists).
+LEGACY_STORAGE_ALIASES = {
+    "cp": "Cp",
+    "g": "G(1/Rp)",
+    "rs": "R(Rs)",
+    "rp": "Rp",
+}
+
+
+def new_data_storage():
+    """Fresh in-memory store: "freq", "status", one list per PLOT_COLUMNS
+    name, and the legacy keys as aliases (same list objects), so
+    list.clear() on every key keeps the aliases intact."""
+    storage = {"freq": []}
+    for name in PLOT_COLUMN_NAMES:
+        storage[name] = []
+    for alias, name in LEGACY_STORAGE_ALIASES.items():
+        storage[alias] = storage[name]
+    storage["status"] = []
+    return storage
+
+
+def _finite_values(values):
+    """Finite floats from values, skipping NaN/inf/None/non-numbers."""
+    out = []
+    for v in values:
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            out.append(fv)
+    return out
+
+
+# ===============================================================================
 # FRONTEND CLASS - The Main GUI Application
 # ===============================================================================
 
@@ -350,21 +421,23 @@ class LCR_Freq_GUI:
         # Forced Cleanup: register backend close on crash/exit
         atexit.register(self.backend.close_instrument)
 
-        self.data_storage = {
-            "freq": [],
-            "cp": [],
-            "g": [],
-            "rs": [],
-            "rp": [],
-            "status": [],
-        }
+        # All 18 saved columns keyed by DATA_HEADER name, plus the legacy
+        # "cp"/"g"/"rs"/"rp" aliases (see new_data_storage).
+        self.data_storage = new_data_storage()
         self.logo_image = None
         self.sweep_index = 0
 
-        # Y-scale mode: 'auto' uses decade-snapped log when the data
-        # spans >= 1 decade and linear otherwise; 'log'/'linear' force it.
+        # Y-scale mode: 'auto' uses decade-snapped log when the data is
+        # all positive and spans >= 1 decade, linear otherwise;
+        # 'log'/'linear' force it.
         self.y_scale_var = tk.StringVar(value="auto")
         self._decade_ylims = {}
+
+        # Column shown on each subplot (DATA_HEADER names). Survive
+        # start_sweep; changeable before, during and after a sweep.
+        self.top_y_var = tk.StringVar(value=DEFAULT_TOP_Y)
+        self.bottom_y_var = tk.StringVar(value=DEFAULT_BOTTOM_Y)
+        self._plotted_columns = {}  # axis key -> column last drawn there
 
         # Frequency array — UNCHANGED per user instruction (40 Hz to 2 MHz)
         self.sweep_frequencies = np.concatenate(
@@ -802,7 +875,7 @@ class LCR_Freq_GUI:
         self.line_cp, = self.ax_cp.plot(
             [], [], color="#C00000", marker="o", markersize=3, linestyle="-"
         )
-        self.ax_cp.set_ylabel("Capacitance, Cp (F)")
+        self.ax_cp.set_ylabel(self._column_label(self.top_y_var.get()))
         self.ax_cp.set_xscale("log")
         self.ax_cp.grid(True, linestyle="--", alpha=0.7)
 
@@ -813,7 +886,7 @@ class LCR_Freq_GUI:
         self.ax_g.set_xlabel("Frequency (Hz)",
                              fontsize=self.FONT_SIZE_BASE + 3,
                              fontweight="bold")
-        self.ax_g.set_ylabel("Conductance, G (S)")
+        self.ax_g.set_ylabel(self._column_label(self.bottom_y_var.get()))
         self.ax_g.set_xscale("log")
         self.ax_g.grid(True, linestyle="--", alpha=0.7)
 
@@ -832,24 +905,77 @@ class LCR_Freq_GUI:
             left=0.08, right=0.98, top=0.98, bottom=0.09, hspace=0.24
         )
 
+        # Plot control bar: row 1 = Y scale mode, row 2 = which column
+        # each subplot shows. Two rows because the plot pane is only
+        # ~630 px wide at the 1300 px minimum window width.
         scale_bar = ttk.Frame(parent)
         scale_bar.pack(anchor="w", padx=5, pady=(5, 0))
-        ttk.Label(scale_bar, text="Y scale:").pack(side="left")
+        mode_row = ttk.Frame(scale_bar)
+        mode_row.pack(anchor="w")
+        ttk.Label(mode_row, text="Y scale:").pack(side="left")
         for text, val in (("Auto", "auto"), ("Log", "log"),
                           ("Linear", "linear")):
-            ttk.Radiobutton(scale_bar, text=text, value=val,
+            ttk.Radiobutton(mode_row, text=text, value=val,
                             variable=self.y_scale_var,
                             command=self._on_y_scale_change).pack(
                 side="left", padx=(8, 0))
+
+        # Column selectors. They show the plain-language axis label;
+        # top_y_var/bottom_y_var hold the DATA_HEADER name. Always
+        # enabled (before, during and after a sweep). postoffset widens
+        # only the drop-down list so the longest labels are not cut.
+        ttk.Style().configure("PlotY.TCombobox", postoffset=(0, 0, 130, 0))
+        labels = [label for _, _, label in PLOT_COLUMNS]
+        column_row = ttk.Frame(scale_bar)
+        column_row.pack(anchor="w", pady=(3, 0))
+        self._y_combos = {}
+        for text, var, axis_key, pad in (
+                ("Top Y:", self.top_y_var, "cp", (0, 0)),
+                ("Bottom Y:", self.bottom_y_var, "g", (16, 0))):
+            ttk.Label(column_row, text=text).pack(side="left", padx=pad)
+            combo = ttk.Combobox(column_row, values=labels,
+                                 state="readonly", width=24,
+                                 height=len(labels), style="PlotY.TCombobox")
+            combo.set(self._column_label(var.get()))
+            combo.pack(side="left", padx=(6, 0))
+            combo.bind("<<ComboboxSelected>>", self._on_y_column_change)
+            self._y_combos[combo] = (var, axis_key)
 
         self.canvas = FigureCanvasTkAgg(self.figure, parent)
         self.canvas.get_tk_widget().pack(
             fill=tk.BOTH, expand=True, padx=0, pady=0
         )
 
+    @staticmethod
+    def _column_label(name):
+        """Y-axis label for a column name (falls back to the name)."""
+        return PLOT_COLUMN_LABELS.get(name, name)
+
+    def _selected_column(self, var, default):
+        """Column name held by var, or default if it is not a known one."""
+        name = var.get()
+        return name if name in PLOT_COLUMN_INDEX else default
+
     def _on_y_scale_change(self):
         """Re-snap axes from scratch when the Y-scale mode changes."""
         self._decade_ylims.clear()
+        self._update_sweep_plot()
+
+    def _on_y_column_change(self, event=None):
+        """A Top Y / Bottom Y selector changed: store the chosen column
+        name, drop the stale decade limits of that axis and redraw.
+        Works with or without acquired data, and mid-sweep (plot only;
+        the data file always gets all 18 columns)."""
+        combos = getattr(self, "_y_combos", {})
+        widget = getattr(event, "widget", None)
+        if widget in combos:
+            var, axis_key = combos[widget]
+            name = PLOT_COLUMN_BY_LABEL.get(widget.get())
+            if name is not None:
+                var.set(name)
+            self._decade_ylims.pop(axis_key, None)
+        else:
+            self._decade_ylims.clear()
         self._update_sweep_plot()
 
     def _apply_y_scale(self, ax, values, key):
@@ -860,20 +986,23 @@ class LCR_Freq_GUI:
                 expand only (cached in self._decade_ylims[key]) so the
                 scale never jitters per point.
         linear: plain relim/autoscale_view.
-        auto:   log when the positive data spans >= 1 decade, else
-                linear, so narrow-span data is not squashed onto a
-                single decade band. Data only accumulates during a
-                sweep, so the span is monotone and auto cannot flicker
-                back from log to linear mid-sweep.
-        Falls back to linear whenever there is no positive finite data.
-        Returns True when a log scale was applied."""
+        auto:   log only when EVERY finite value is > 0 and the data
+                spans >= 1 decade, else linear, so narrow-span data is
+                not squashed onto a single decade band and negative or
+                zero points (B, chi, theta, ...) never vanish off a log
+                axis. Data only accumulates during a sweep, so the span
+                is monotone; auto can only leave log mid-sweep if a
+                non-positive point arrives.
+        NaN/inf points are ignored. Falls back to linear whenever there
+        is no positive finite data. Returns True when log was applied."""
         mode = self.y_scale_var.get()
-        pos = [v for v in values if isinstance(v, (int, float))
-               and math.isfinite(v) and v > 0]
+        finite = _finite_values(values)
+        pos = [v for v in finite if v > 0]
         use_log = bool(pos) and mode != 'linear'
         if use_log and mode == 'auto':
             span = math.log10(max(pos)) - math.log10(min(pos))
-            use_log = span >= 1.0  # at least one full decade of data
+            use_log = (len(pos) == len(finite)  # all strictly positive
+                       and span >= 1.0)         # >= one full decade
         if not use_log:
             ax.set_yscale('linear')
             ax.relim()
@@ -883,6 +1012,12 @@ class LCR_Freq_GUI:
             return False
         lo = 10.0 ** math.floor(math.log10(min(pos)))
         hi = 10.0 ** math.ceil(math.log10(max(pos)))
+        # log10 rounding (e.g. 9.999999999999999e-11 -> -10.0) can snap
+        # a decade edge just inside the data; step out one decade.
+        if lo > min(pos):
+            lo /= 10.0
+        if hi < max(pos):
+            hi *= 10.0
         if hi <= lo:
             hi = lo * 10.0
         cur = self._decade_ylims.get(key)
@@ -1087,6 +1222,8 @@ class LCR_Freq_GUI:
                 self.stop_button.config(state="normal")
                 self.scan_button.config(state="disabled") # Disable scan during sweep
 
+                # clear() in place keeps the legacy alias keys bound to
+                # the per-column lists. Top/Bottom Y choices are kept.
                 for key in self.data_storage:
                     self.data_storage[key].clear()
 
@@ -1339,27 +1476,29 @@ class LCR_Freq_GUI:
             file.write(row_str + "\n")
             file.flush()
 
-        # Store in memory for plotting
-        # calc_vals indices: Cp=4, G=2, Rs=11, Rp=13
+        # Store all 18 columns in memory for plotting. The legacy keys
+        # ("cp", "g", "rs", "rp") alias these lists, so append once only.
         self.data_storage["freq"].append(f)
-        self.data_storage["cp"].append(calc_vals[4])
-        self.data_storage["g"].append(calc_vals[2])
-        self.data_storage["rs"].append(calc_vals[11])
-        self.data_storage["rp"].append(calc_vals[13])
+        for name, idx, _ in PLOT_COLUMNS:
+            self.data_storage[name].append(calc_vals[idx])
         self.data_storage["status"].append(status)
 
     def _update_sweep_plot(self):
-        self.line_cp.set_data(
-            self.data_storage["freq"], self.data_storage["cp"]
-        )
-        self.line_g.set_data(
-            self.data_storage["freq"], self.data_storage["g"]
-        )
+        freq = self.data_storage["freq"]
+        top = self._selected_column(self.top_y_var, DEFAULT_TOP_Y)
+        bottom = self._selected_column(self.bottom_y_var, DEFAULT_BOTTOM_Y)
 
-        for ax, key, data in (
-            (self.ax_cp, "cp", self.data_storage["cp"]),
-            (self.ax_g, "g", self.data_storage["g"]),
+        for ax, line, key, name in (
+            (self.ax_cp, self.line_cp, "cp", top),
+            (self.ax_g, self.line_g, "g", bottom),
         ):
+            if self._plotted_columns.get(key) != name:
+                # Different column on this axis: old decades are stale.
+                self._decade_ylims.pop(key, None)
+                self._plotted_columns[key] = name
+            data = self.data_storage[name]
+            ax.set_ylabel(self._column_label(name))
+            line.set_data(freq, data)
             ax.relim()
             ax.autoscale_view(scalex=True, scaley=False)
             self._apply_y_scale(ax, data, key)
@@ -1383,6 +1522,12 @@ class LCR_Freq_GUI:
             f"An error occurred during the sweep:\n\n{exception}\n\n"
             "See console for the full traceback.",
         )
+
+
+# The selectable plot columns must mirror the saved file's columns exactly.
+if (list(PLOT_COLUMN_NAMES) != LCR_Freq_GUI.DATA_HEADER.split("\t")[1:]
+        or [idx for _, idx, _ in PLOT_COLUMNS] != list(range(18))):
+    raise RuntimeError("PLOT_COLUMNS is out of step with DATA_HEADER")
 
 
 def main():
