@@ -102,6 +102,8 @@ pica/README.md
 pica/LICENSE
 pica/CONTRIBUTING.md
 gpib_lifeline_report_*.txt
+# launcher v2 "System Under Use" choice, written per lab PC
+pica/launcher_system.json
 # stray file a PowerShell redirect to "$null" can create
 $null
 

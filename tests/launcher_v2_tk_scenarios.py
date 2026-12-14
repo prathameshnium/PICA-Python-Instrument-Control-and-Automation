@@ -118,8 +118,14 @@ def _cancel_every_timer(root):
 
 
 @pytest.fixture
-def app():
+def app(tmp_path, monkeypatch):
     import tkinter as tk
+    # The System Under Use choice is read at startup and written on every
+    # change: point it at a scratch file so a lab PC's saved rig never
+    # narrows Quick Select under these scenarios, and no scenario leaves a
+    # pica/launcher_system.json behind in the repository.
+    monkeypatch.setattr(launcher, "SYSTEM_CONFIG_FILE",
+                        str(tmp_path / "launcher_system.json"))
     shared = _shared_root()
     _cancel_every_timer(shared)
     shared.update()
@@ -1108,3 +1114,257 @@ def test_the_cli_opens_the_pica_cli_module(app):
     if argv is not None:
         assert "pica.cli" in " ".join(argv)
     assert os.path.isfile(os.path.join(cwd, "pica", "cli.py"))
+
+
+# =============================================================================
+#  System Under Use (issue #53, Section G)
+# =============================================================================
+LCR = "LCR Meter (20 Hz – 2 MHz)"
+IMP = "Impedance Spectroscopy"
+
+
+def _click(app, widget):
+    widget.event_generate("<Button-1>")
+    _pump(app.root, 20)
+
+
+def _choose(app, combo, text):
+    """Pick one entry in a Quick Select dropdown, as a click on it would."""
+    values = list(combo.cget('values'))
+    assert text in values, (text, values)
+    combo.current(values.index(text))
+    handler = {id(app.cat_combo): app._on_quick_category,
+               id(app.mod_combo): app._on_quick_module,
+               id(app.proto_combo): app._on_quick_protocol}[id(combo)]
+    handler()
+    _pump(app.root, 10)
+
+
+def _saved(app):
+    path = launcher.SYSTEM_CONFIG_FILE
+    if not os.path.exists(path):
+        return None
+    return launcher.load_system_selection(path)
+
+
+def _quick_keys(app):
+    return {p['key'] for c in app._quick_view for m in c['modules']
+            for p in m['protocols']}
+
+
+def _launch_enabled(app):
+    return str(app.launch_btn.cget('state')) == 'normal'
+
+
+def test_the_selector_starts_on_all_systems_and_writes_nothing(app):
+    assert app._system_id == 'all' and app._mfp_controller == 'both'
+    assert app.system_buttons['all']._pica_active
+    assert app.system_buttons['all'].cget('bg') == app.CLR_ACCENT
+    assert app.system_buttons['all'].cget('fg') == app.CLR_TEXT_LIGHT
+    assert not app.system_buttons['ccr']._pica_active
+    assert app.system_buttons['ccr'].cget('bg') == app.CLR_PANEL
+    assert app._mfp_group.winfo_manager() == ''        # MFP-only controls
+    assert list(app.cat_combo.cget('values')) == \
+        [c['category'] for c in launcher.QUICK_CATALOG]
+    assert app.system_summary.cget('text').startswith("All systems")
+    # Clicking the segment that is already lit changes nothing.
+    _click(app, app.system_buttons['all'])
+    assert _saved(app) is None
+
+
+def test_clicking_ccr_narrows_the_dropdowns_and_remembers_it(app):
+    _click(app, app.system_buttons['ccr'])
+    assert app._system_id == 'ccr'
+    assert app.system_buttons['ccr'].cget('bg') == app.CLR_ACCENT
+    assert app.system_buttons['all'].cget('bg') == app.CLR_PANEL
+    assert _saved(app) == {'system': 'ccr', 'mfp_controller': 'both'}
+    assert app.system_summary.cget('text').startswith(
+        "CCR (Closed-Cycle Refrigerator, 4–350 K)")
+    assert app._mfp_group.winfo_manager() == ''
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    labels = list(app.proto_combo.cget('values'))
+    assert "Dielectric Temp. Scan (T Control, L340)" in labels
+    assert not any("CC34" in label or "PPMS" in label for label in labels)
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
+                                       "Lakeshore 340"}
+    assert any("System under use: CCR" in line for line in app._log_lines)
+
+
+def test_ln2_lcr_module_shows_only_the_lakeshore_350(app):
+    _click(app, app.system_buttons['ln2'])
+    _choose(app, app.cat_combo, IMP)
+    assert "Cryocon 34" not in app._needed_instruments
+    assert "Lakeshore 340" not in app._needed_instruments
+    _choose(app, app.mod_combo, LCR)
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350"}
+    labels = list(app.proto_combo.cget('values'))
+    assert not any("CC34" in label or "L340" in label or "PPMS" in label
+                   for label in labels)
+    assert not (_quick_keys(app) & {"LCR Time Scan (Continuous)",
+                                    "PPMS Sync Freq. Scan"})
+
+
+def test_mfp_shows_the_controller_toggle_and_it_picks_the_thermometer(app):
+    _click(app, app.system_buttons['mfp'])
+    assert app._mfp_group.winfo_manager() == 'grid'
+    assert app.mfp_buttons['both']._pica_active
+    keys = _quick_keys(app)
+    assert {"PPMS Sync Freq. Scan", "PPMS Sync Freq. Scan (CC34)",
+            "LCR Time Scan (Continuous)"} <= keys
+    assert not any("L340" in k for k in keys)
+
+    _click(app, app.mfp_buttons['cc34'])
+    assert app._mfp_controller == 'cc34'
+    assert app.mfp_buttons['cc34'].cget('bg') == app.CLR_ACCENT
+    assert _saved(app) == {'system': 'mfp', 'mfp_controller': 'cc34'}
+    assert "Cryo-con 34" in app.system_summary.cget('text')
+    keys = _quick_keys(app)
+    assert "PPMS Sync Freq. Scan (CC34)" in keys
+    assert "PPMS Sync Freq. Scan" not in keys
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    assert app._needed_instruments == {"Keysight E4980A", "Cryocon 34"}
+
+    # Leaving MFP hides the controller toggle again; it keeps its choice.
+    _click(app, app.system_buttons['ln2'])
+    assert app._mfp_group.winfo_manager() == ''
+    assert app._mfp_controller == 'cc34'
+
+
+def test_a_protocol_still_on_offer_stays_chosen_across_systems(app):
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    _choose(app, app.proto_combo, "Dielectric Frequency Scan")
+    assert _launch_enabled(app)
+    for sid in ('ccr', 'ln2', 'mfp', 'all'):
+        _click(app, app.system_buttons[sid])
+        assert app.cat_var.get() == IMP, sid
+        assert app.mod_var.get() == LCR, sid
+        assert app.proto_var.get() == "Dielectric Frequency Scan", sid
+        assert app._selected_key == "LCR Frequency Scan", sid
+        assert _launch_enabled(app), sid
+        assert app._needed_instruments == {"Keysight E4980A"}, sid
+
+
+def test_a_protocol_the_new_system_cannot_run_is_cleared_alone(app):
+    _click(app, app.system_buttons['ccr'])
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    _choose(app, app.proto_combo, "Dielectric Temp. Scan (T Control)")
+    assert _launch_enabled(app)
+    app._log_lines.clear()
+    _click(app, app.system_buttons['mfp'])
+    # Category and module kept, protocol cleared, Launch/Folder disarmed.
+    assert app.cat_var.get() == IMP and app.mod_var.get() == LCR
+    assert app.proto_var.get() == ''
+    assert app._selected_key is None
+    assert not _launch_enabled(app)
+    assert str(app.folder_btn.cget('state')) == 'disabled'
+    assert app.proto_combo.cget('state') == 'readonly'
+    assert "Dielectric Temp. Scan (T Control)" not in app.proto_combo.cget('values')
+    assert app._desc_blocks['protocol']['title'].cget('text') == "—"
+    # The module's chips, for what MFP / PPMS offers in it.
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
+                                       "Cryocon 34"}
+    assert any("not available on this system" in line
+               and "protocol selection cleared" in line
+               for line in app._log_lines)
+
+
+def test_a_module_the_new_system_empties_is_cleared_with_its_protocol(
+        app, monkeypatch):
+    catalog = [{
+        'category': "Synthetic", 'desc': "Two modules.",
+        'modules': [
+            {'name': "CCR only", 'desc': "",
+             'instruments': ["Keithley 2400", "Lakeshore 340"],
+             'protocols': [{'label': "R vs. T (T Control, Lakeshore 340)",
+                            'key': "K2400 R-T (L340)", 'family': 'control',
+                            'systems': ('ccr',), 'desc': ""}]},
+            {'name': "Everywhere", 'desc': "", 'instruments': ["Keithley 2400"],
+             'protocols': [{'label': "I-V Sweep", 'key': "K2400 I-V",
+                            'family': None, 'desc': ""}]},
+        ]}]
+    monkeypatch.setattr(launcher, "QUICK_CATALOG", catalog)
+    _click(app, app.system_buttons['ccr'])
+    assert list(app.cat_combo.cget('values')) == ["Synthetic"]
+    _choose(app, app.cat_combo, "Synthetic")
+    _choose(app, app.mod_combo, "CCR only")
+    _choose(app, app.proto_combo, "R vs. T (T Control, Lakeshore 340)")
+    assert _launch_enabled(app)
+    _click(app, app.system_buttons['ln2'])
+    assert app.cat_var.get() == "Synthetic"
+    assert app.mod_var.get() == '' and app.proto_var.get() == ''
+    assert list(app.mod_combo.cget('values')) == ["Everywhere"]
+    assert app.proto_combo.cget('state') == 'disabled'
+    assert not _launch_enabled(app)
+    assert any("'CCR only' is not available" in line for line in app._log_lines)
+    # Back on the CCR the module is offered again, nothing is re-armed.
+    _click(app, app.system_buttons['ccr'])
+    assert list(app.mod_combo.cget('values')) == ["CCR only", "Everywhere"]
+    assert not _launch_enabled(app)
+
+
+def test_the_field_step_chips_follow_the_mfp_controller(app):
+    _click(app, app.system_buttons['mfp'])
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    _choose(app, app.proto_combo, "Field Step Freq. Scan (PPMS, manual H)")
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350",
+                                       "Cryocon 34"}
+    _click(app, app.mfp_buttons['ls350'])
+    assert app.proto_var.get() == "Field Step Freq. Scan (PPMS, manual H)"
+    assert app._needed_instruments == {"Keysight E4980A", "Lakeshore 350"}
+    _click(app, app.mfp_buttons['cc34'])
+    assert app._needed_instruments == {"Keysight E4980A", "Cryocon 34"}
+    assert _launch_enabled(app)
+
+
+def test_launch_runs_the_protocol_picked_from_the_filtered_list(app):
+    _click(app, app.system_buttons['mfp'])
+    _click(app, app.mfp_buttons['cc34'])
+    _choose(app, app.cat_combo, IMP)
+    _choose(app, app.mod_combo, LCR)
+    _choose(app, app.proto_combo, "PPMS Sync Freq. Scan (T Sensing, CC34)")
+    app.launch_btn.invoke()
+    assert app.launched == ["PPMS Sync Freq. Scan (CC34)"]
+
+
+def test_a_saved_system_is_restored_at_startup(app):
+    """The choice written by one launcher is what the next one opens on."""
+    import tkinter as tk
+    _click(app, app.system_buttons['mfp'])
+    _click(app, app.mfp_buttons['ls350'])
+    window = tk.Toplevel(app.root)
+    second = V2.__new__(V2)
+    second.start_scan = lambda: None
+    second._open_startup_status = lambda: None
+    second._auto_launch_gpib_scanner = lambda: None
+    try:
+        V2.__init__(second, window)
+        _pump(window, 30)
+        assert second._system_id == 'mfp'
+        assert second._mfp_controller == 'ls350'
+        assert second.system_buttons['mfp']._pica_active
+        assert second._mfp_group.winfo_manager() == 'grid'
+        keys = {p['key'] for c in second._quick_view for m in c['modules']
+                for p in m['protocols']}
+        assert "PPMS Sync Freq. Scan" in keys
+        assert not any("CC34" in k for k in keys)
+    finally:
+        _cancel_every_timer(app.root)
+        window.destroy()
+
+
+def test_the_controller_toggle_drops_below_when_the_bar_is_narrow(app):
+    _click(app, app.system_buttons['mfp'])
+
+    class Ev:
+        def __init__(self, width):
+            self.width = width
+    app._layout_system_bar(Ev(5000))
+    assert app._mfp_group.grid_info()['row'] in (0, '0')
+    app._layout_system_bar(Ev(300))
+    assert app._mfp_group.grid_info()['row'] in (1, '1')
+    assert int(app.system_summary.cget('wraplength')) >= 240

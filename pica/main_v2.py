@@ -1292,11 +1292,25 @@ CATALOG = [
 #     to the SAME delta-mode scripts. They are split because a user thinks in
 #     terms of the sample, not the instrument pair: 10 nOhm of contact
 #     resistance and a 10 mOhm film feel like different measurements.
-#   * Cryo-con 34 protocols are listed for the LCR meter (E4980A), the
-#     electrometer (K6517B) and the two AC benches, next to the Lakeshore 350
-#     ones. The delta-mode and Keithley 2400 modules are Lakeshore 350 only in
-#     Quick Select; their Cryo-con twins still exist and are in Advanced
-#     Options. Pyroelectric has no CC34 twin written yet.
+#   * Every temperature-controller variant of a measurement is listed next to
+#     the Lakeshore 350 one: the Lakeshore 340 T Control / T Sensing twins
+#     (CCR only) and the Cryo-con 34 T Sensing twins (MFP / PPMS only). The
+#     "System Under Use" selector above the three dropdowns then shows only
+#     the ones that apply to the rig in use -- see SYSTEM_PROFILES and
+#     filter_quick_catalog below. Pyroelectric has no CC34 twin written yet,
+#     and the PPMS sequences' Lakeshore 340 twins stay Advanced-only (the
+#     MFP / PPMS insert is read by a Lakeshore 350 or a Cryo-con 34).
+#   * A protocol may carry two optional tags that the selector reads:
+#       'systems'     -- the rigs it belongs to, a tuple of SYSTEM_IDS
+#                        ('ccr', 'ln2', 'mfp'). Without it the family
+#                        decides (protocol_systems): fixed-T and passive
+#                        T Sensing run on every rig, T Control on the CCR
+#                        and the LN2 probe, a PPMS master sequence on MFP.
+#       'controllers' -- the thermometers it can read, a tuple of
+#                        CONTROLLER_IDS ('ls350', 'ls340', 'cc34'). Without
+#                        it the script key decides (protocol_controllers).
+#     A future CCR-only module (the dual-heater Lakeshore 350 scan, the
+#     Lakeshore 350 + 340 dual-sensor scan) needs only 'systems': ('ccr',).
 #   * PICA is the software. The rack it drives is the ITMS (Integrated
 #     Transport Measurement System, formerly ATMS), so descriptions say "the
 #     module" or "the ITMS rack" where they mean the hardware, never "PICA".
@@ -1336,7 +1350,8 @@ QUICK_CATALOG = [
                         "contacts. For superconductors, metallic films and "
                         "contact resistance.",
                 'instruments': ["Keithley 6221", "Keithley 2182",
-                                "Lakeshore 350"],
+                                "Lakeshore 350", "Lakeshore 340",
+                                "Cryocon 34"],
                 'protocols': [
                     {'label': "Delta Mode I-V Sweep",
                      'key': "Delta Mode I-V Sweep", 'family': None,
@@ -1353,6 +1368,23 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while the PPMS, "
                              "or a manual dewar warm-up, drives the "
                              "temperature. The Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "Delta Mode R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "Delta Mode R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "Delta Mode R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp',),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "drives the temperature, with the Cryo-con 34 as "
+                             "the thermometer."},
                 ],
             },
             {
@@ -1364,7 +1396,8 @@ QUICK_CATALOG = [
                         "still removes thermal offsets and drift that a "
                         "single-polarity reading would include.",
                 'instruments': ["Keithley 6221", "Keithley 2182",
-                                "Lakeshore 350"],
+                                "Lakeshore 350", "Lakeshore 340",
+                                "Cryocon 34"],
                 'protocols': [
                     {'label': "Delta Mode I-V Sweep",
                      'key': "Delta Mode I-V Sweep", 'family': None,
@@ -1380,6 +1413,23 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "Delta Mode R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "Delta Mode R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "Delta Mode R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp',),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "drives the temperature, with the Cryo-con 34 as "
+                             "the thermometer."},
                 ],
             },
             {
@@ -1391,7 +1441,8 @@ QUICK_CATALOG = [
                         "picking out small features such as phase "
                         "transitions.",
                 'instruments': ["Keithley 2400", "Keithley 2182",
-                                "Lakeshore 350"],
+                                "Lakeshore 350", "Lakeshore 340",
+                                "Cryocon 34"],
                 'protocols': [
                     {'label': "I-V Sweep", 'key': "K2400_2182 I-V",
                      'family': None,
@@ -1407,6 +1458,23 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K2400_2182 R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K2400_2182 R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "K2400_2182 R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp',),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "drives the temperature, with the Cryo-con 34 as "
+                             "the thermometer."},
                 ],
             },
             {
@@ -1415,7 +1483,8 @@ QUICK_CATALOG = [
                         "current and measures the voltage. The simplest "
                         "wiring on the ITMS rack, and the usual choice for "
                         "semiconductors, oxides and general transport.",
-                'instruments': ["Keithley 2400", "Lakeshore 350"],
+                'instruments': ["Keithley 2400", "Lakeshore 350",
+                                "Lakeshore 340", "Cryocon 34"],
                 'protocols': [
                     {'label': "I-V Sweep", 'key': "K2400 I-V", 'family': None,
                      'desc': "Current sweep at a fixed temperature: linear "
@@ -1437,6 +1506,23 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K2400 R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K2400 R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "K2400 R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp',),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "drives the temperature, with the Cryo-con 34 as "
+                             "the thermometer."},
                 ],
             },
             {
@@ -1447,9 +1533,9 @@ QUICK_CATALOG = [
                         "polymers and dielectric films. The module allows a "
                         "settling delay so the current reaches steady state "
                         "before it is recorded.",
-                # Electrometer bench: both temperature controllers are offered.
+                # Electrometer bench: every temperature controller is offered.
                 'instruments': ["Keithley 6517B", "Lakeshore 350",
-                                "Cryocon 34"],
+                                "Lakeshore 340", "Cryocon 34"],
                 'protocols': [
                     {'label': "I-V Sweep", 'key': "K6517B I-V", 'family': None,
                      'desc': "Voltage sweep at a fixed temperature, with the "
@@ -1464,8 +1550,20 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K6517B R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K6517B R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
                     {'label': "R vs. T (T Sensing, Cryocon 34)",
                      'key': "K6517B R-T (T_Sensing, CC34)", 'family': 'sensing',
+                     'systems': ('mfp',),
                      'desc': "The same passive scan, with the Cryo-con 34 as "
                              "the thermometer."},
                 ],
@@ -1493,7 +1591,8 @@ QUICK_CATALOG = [
                 # either thermometer for T Sensing; both chips must be listed
                 # or the R vs. T protocols show no thermometer at all.
                 'instruments': ["Keithley 6221", "SR830 Lock-in",
-                                "Lakeshore 350", "Cryocon 34"],
+                                "Lakeshore 350", "Lakeshore 340",
+                                "Cryocon 34"],
                 'protocols': [
                     {'label': "SR830 Comms and Control",
                      'key': "SR830 Lock-in Comms", 'family': None,
@@ -1516,19 +1615,31 @@ QUICK_CATALOG = [
                      'desc': "Frequency sweep at a fixed current. A flat R(f) "
                              "is a plain resistance; a roll-off points to "
                              "cable capacitance or contact impedance."},
-                    {'label': "R vs. T (T Control)", 'key': "SR830 AC R-T",
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "SR830 AC R-T",
                      'family': 'control',
                      'desc': "AC resistance against temperature along a "
                              "Lakeshore 350 ramp that the module drives. The "
                              "heater is switched off on every exit path."},
-                    {'label': "R vs. T (T Sensing)",
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "SR830 AC R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "AC resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "SR830 AC R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "SR830 AC R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "AC resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
                     {'label': "R vs. T (T Sensing, Cryocon 34)",
                      'key': "SR830 AC R-T (T_Sensing, CC34)",
-                     'family': 'sensing',
+                     'family': 'sensing', 'systems': ('mfp',),
                      'desc': "The same passive scan, with the Cryo-con 34 as "
                              "the thermometer."},
                 ],
@@ -1545,7 +1656,8 @@ QUICK_CATALOG = [
                         "interface card, and its command table is not yet "
                         "verified against the manual.",
                 'instruments': ["Keithley 6221", "Keithley 197A",
-                                "Lakeshore 350", "Cryocon 34"],
+                                "Lakeshore 350", "Lakeshore 340",
+                                "Cryocon 34"],
                 'protocols': [
                     {'label': "AC I-V Sweep", 'key': "K197A AC I-V",
                      'family': None,
@@ -1557,18 +1669,30 @@ QUICK_CATALOG = [
                      'desc': "Frequency sweep at a fixed current. A roll-off "
                              "at the top of the range is usually the meter's "
                              "own passband, not the sample."},
-                    {'label': "R vs. T (T Control)", 'key': "K197A AC R-T",
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "K197A AC R-T",
                      'family': 'control',
                      'desc': "AC resistance against temperature along a "
                              "Lakeshore 350 ramp that the module drives."},
-                    {'label': "R vs. T (T Sensing)",
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "K197A AC R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "AC resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K197A AC R-T (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR, "
+                             "with the module driving a Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K197A AC R-T (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "AC resistance against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
                     {'label': "R vs. T (T Sensing, Cryocon 34)",
                      'key': "K197A AC R-T (T_Sensing, CC34)",
-                     'family': 'sensing',
+                     'family': 'sensing', 'systems': ('mfp',),
                      'desc': "The same passive scan, with the Cryo-con 34 as "
                              "the thermometer."},
                 ],
@@ -1599,7 +1723,7 @@ QUICK_CATALOG = [
                         "modules. Read the Novocontrol GPIB runbook before "
                         "the first run.",
                 'instruments': ["Novocontrol Alpha-AN", "Lakeshore 350",
-                                "Cryocon 34"],
+                                "Lakeshore 340", "Cryocon 34"],
                 'protocols': [
                     {'label': "Calibration (REF, load-short, open)",
                      'key': "Alpha-AN Calibration", 'family': None,
@@ -1633,7 +1757,7 @@ QUICK_CATALOG = [
                              "Lakeshore 350 is only read."},
                     {'label': "Dielectric Temp. Scan (T Sensing, CC34)",
                      'key': "Alpha-AN Temp. Scan (T_Sensing, CC34)",
-                     'family': 'sensing',
+                     'family': 'sensing', 'systems': ('mfp',),
                      'desc': "The same passive scan with the Cryo-con 34 as "
                              "the thermometer."},
                     {'label': "Temp. Step Freq. Scan (T Control)",
@@ -1642,6 +1766,23 @@ QUICK_CATALOG = [
                      'desc': "Each Lakeshore 350 setpoint is held while a "
                              "full Alpha frequency sweep is run, then the "
                              "next setpoint is taken."},
+                    {'label': "Dielectric Temp. Scan (T Control, L340)",
+                     'key': "Alpha-AN Temp. Scan (T_Control, L340)",
+                     'family': 'control', 'systems': ('ccr',),
+                     'desc': "Permittivity against temperature along a "
+                             "Lakeshore 340 ramp on the CCR that the module "
+                             "drives."},
+                    {'label': "Dielectric Temp. Scan (T Sensing, L340)",
+                     'key': "Alpha-AN Temp. Scan (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Permittivity against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
+                    {'label': "Temp. Step Freq. Scan (T Control, L340)",
+                     'key': "Alpha-AN Temp. Step Freq. Scan (T_Control, L340)",
+                     'family': 'control', 'systems': ('ccr',),
+                     'desc': "Each Lakeshore 340 setpoint on the CCR is held "
+                             "while a full Alpha frequency sweep is run."},
                 ],
             },
             {
@@ -1662,7 +1803,7 @@ QUICK_CATALOG = [
                         "frequency scans, temperature scans and the PPMS "
                         "sequences.",
                 'instruments': ["Keysight E4980A", "Lakeshore 350",
-                                "Cryocon 34"],
+                                "Lakeshore 340", "Cryocon 34"],
                 'protocols': [
                     {'label': "C-V Measurement", 'key': "LCR C-V Measurement",
                      'family': None,
@@ -1686,13 +1827,16 @@ QUICK_CATALOG = [
                              "the sample. The Lakeshore 350 is only read."},
                     {'label': "Dielectric Temp. Scan (T Sensing, CC34)",
                      'key': "LCR Temp. Scan (T_Sensing, CC34)",
-                     'family': 'sensing',
+                     'family': 'sensing', 'systems': ('mfp',),
                      'desc': "The same passive scan with the Cryo-con 34 as "
                              "the thermometer. This is the hardened version: "
                              "it reconnects by itself and writes every point "
                              "to disk as it goes."},
                     {'label': "Dielectric Time Scan (continuous)",
                      'key': "LCR Time Scan (Continuous)", 'family': None,
+                     # Fixed-T in form, but temperature comes from the PPMS
+                     # log afterwards: only meaningful on the MFP / PPMS.
+                     'systems': ('mfp',),
                      'desc': "The frequency list swept over and over from "
                              "Start to Stop, every point time-stamped. No "
                              "thermometer: temperature is matched later "
@@ -1704,9 +1848,28 @@ QUICK_CATALOG = [
                              "full frequency sweep is run, then the next "
                              "setpoint is taken. Stand-alone, no PPMS "
                              "involved."},
+                    {'label': "Dielectric Temp. Scan (T Control, L340)",
+                     'key': "LCR Temp. Scan (T_Control, L340)",
+                     'family': 'control', 'systems': ('ccr',),
+                     'desc': "Setpoint by setpoint on the CCR: the "
+                             "dielectric response is measured once each "
+                             "Lakeshore 340 setpoint has settled."},
+                    {'label': "Dielectric Temp. Scan (T Sensing, L340)",
+                     'key': "LCR Temp. Scan (T_Sensing, L340)",
+                     'family': 'sensing', 'systems': ('ccr',),
+                     'desc': "Permittivity against temperature while the CCR "
+                             "ramps on its own. The Lakeshore 340 is only "
+                             "read."},
+                    {'label': "Temp. Step Freq. Scan (T Control, L340)",
+                     'key': "LCR Temp. Step Freq. Scan (T_Control, L340)",
+                     'family': 'control', 'systems': ('ccr',),
+                     'desc': "Each Lakeshore 340 setpoint on the CCR is held "
+                             "while a full frequency sweep is run."},
                     {'label': "Field Step Freq. Scan (PPMS, manual H)",
                      'key': "LCR Field Step Freq. Scan (PPMS, manual H)",
-                     'family': 'sensing',
+                     'family': 'sensing', 'systems': ('mfp',),
+                     # One script, either thermometer: picked in its form.
+                     'controllers': ('ls350', 'cc34'),
                      'desc': "Magnetic-field-dependent dielectric scan. You "
                              "set T and H by hand on the PPMS; pick the field "
                              "in the list and press Measure for one E4980A "
@@ -1714,22 +1877,26 @@ QUICK_CATALOG = [
                              "Lakeshore 350 or Cryo-con 34 is only read."},
                     {'label': "PPMS Sync Freq. Scan (T Sensing, L350)",
                      'key': "PPMS Sync Freq. Scan", 'family': 'sensing',
+                     'systems': ('mfp',),
                      'desc': "Waits for the PPMS to hold a plateau, runs a "
                              "full frequency sweep there, then waits for the "
                              "next one. Gives a clean grid in frequency and "
                              "temperature."},
                     {'label': "PPMS Sync Freq. Scan (T Sensing, CC34)",
                      'key': "PPMS Sync Freq. Scan (CC34)", 'family': 'sensing',
+                     'systems': ('mfp',),
                      'desc': "The same plateau-synchronised frequency scan "
                              "with the Cryo-con 34 as the thermometer."},
                     {'label': "PPMS Dielectric Master (L350)",
                      'key': "PPMS Dielectric Master", 'family': 'master',
+                     'systems': ('mfp',),
                      'desc': "Temperature scans and frequency scans in one "
                              "run, following a written sequence, with field "
                              "tags and per-run cooldowns. For an overnight "
                              "PPMS campaign."},
                     {'label': "PPMS Dielectric Master (CC34)",
                      'key': "PPMS Dielectric Master (CC34)", 'family': 'master',
+                     'systems': ('mfp',),
                      'desc': "The same master sequence with the Cryo-con 34 "
                              "as the thermometer."},
                 ],
@@ -1753,7 +1920,8 @@ QUICK_CATALOG = [
                         "Pole the sample first with the same instrument's "
                         "voltage source. Proper shielding matters at these "
                         "currents.",
-                'instruments': ["Keithley 6517B", "Lakeshore 350"],
+                'instruments': ["Keithley 6517B", "Lakeshore 350",
+                                "Lakeshore 340"],
                 'protocols': [
                     # T Control, not untyped: the script sets the Lakeshore
                     # 350 start point and drives it with SETP/RAMP to the end
@@ -1763,6 +1931,11 @@ QUICK_CATALOG = [
                      'desc': "The measurement itself: depolarisation current "
                              "against temperature during a linear ramp that "
                              "the module drives on the Lakeshore 350."},
+                    {'label': "Pyroelectric Current vs. T (Lakeshore 340)",
+                     'key': "Pyroelectric Current (L340)", 'family': 'control',
+                     'systems': ('ccr',),
+                     'desc': "The same depolarisation-current ramp on the "
+                             "CCR, driven on a Lakeshore 340."},
                     {'label': "Voltage Polling (Bias / Poling)",
                      'key': "K6517B Polling (Bias)", 'family': None,
                      'desc': "Hold a poling voltage on the sample and watch "
@@ -1780,29 +1953,272 @@ QUICK_CATALOG = [
 TEMPERATURE_CHIPS = ("Lakeshore 350", "Lakeshore 340", "Cryocon 34")
 
 
-def _protocol_instruments(module, proto):
+# -----------------------------------------------------------------------------
+#  System Under Use (Quick Select filter)
+# -----------------------------------------------------------------------------
+# The lab has three cryogenic rigs, and each one can run only some of the
+# Quick Select protocols:
+#
+#   CCR        closed-cycle refrigerator, 4-350 K. Driven by a Lakeshore 350
+#              or a Lakeshore 340: T Control and T Sensing with either.
+#   LN2 probe  liquid-nitrogen dipstick, 77-350 K. One Lakeshore 350, one
+#              heater: T Control and T Sensing with it.
+#   MFP / PPMS the multifunctional probe in the PPMS. The PPMS drives the
+#              temperature, so nothing here may: T Sensing only, read by a
+#              Lakeshore 350 or a Cryo-con 34, plus the PPMS sequences.
+#
+# Fixed-temperature work (I-V, C-V, frequency scans, direct control,
+# calibration) runs on every rig. "All Systems" shows everything and is the
+# default, so a newcomer -- and every test written before the selector --
+# sees exactly the Quick Select it always had. Advanced Options is never
+# filtered: it is the full list on purpose.
+SYSTEM_IDS = ('ccr', 'ln2', 'mfp')
+
+SYSTEM_PROFILES = (
+    {'id': 'all', 'label': "All Systems",
+     'title': "All systems",
+     'detail': "every module and every temperature controller"},
+    {'id': 'ccr', 'label': "CCR",
+     'title': "CCR (Closed-Cycle Refrigerator, 4–350 K)",
+     'detail': "Lake Shore 350 & 340"},
+    {'id': 'ln2', 'label': "LN2 Probe",
+     'title': "LN2 Probe (liquid-nitrogen dipstick, 77–350 K)",
+     'detail': "Lake Shore 350, single heater"},
+    {'id': 'mfp', 'label': "MFP / PPMS",
+     'title': "Multifunctional Probe (MFP / PPMS)",
+     'detail': "PPMS drives T; read by"},
+)
+
+# Which thermometer the MFP / PPMS insert is read with today. 'both' shows
+# the Lakeshore 350 and the Cryo-con 34 variants side by side.
+MFP_CONTROLLERS = (
+    {'id': 'both', 'label': "LS350 & CC34",
+     'detail': "Lake Shore 350 & Cryo-con 34",
+     'controllers': ('ls350', 'cc34')},
+    {'id': 'ls350', 'label': "Lakeshore 350",
+     'detail': "Lake Shore 350", 'controllers': ('ls350',)},
+    {'id': 'cc34', 'label': "Cryocon 34",
+     'detail': "Cryo-con 34", 'controllers': ('cc34',)},
+)
+
+# Temperature controller ids a protocol's 'controllers' tag may name, and
+# the status-strip chip each one lights.
+CONTROLLER_CHIPS = {
+    'ls350': "Lakeshore 350",
+    'ls340': "Lakeshore 340",
+    'cc34': "Cryocon 34",
+}
+CONTROLLER_IDS = tuple(CONTROLLER_CHIPS)
+
+DEFAULT_SYSTEM_SELECTION = {'system': 'all', 'mfp_controller': 'both'}
+
+# The rig last chosen on this PC. Written only when somebody changes the
+# selector, never at startup; ignored by git (lab-PC state, not source).
+SYSTEM_CONFIG_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "launcher_system.json")
+
+_SYSTEM_BY_ID = {p['id']: p for p in SYSTEM_PROFILES}
+_MFP_BY_ID = {c['id']: c for c in MFP_CONTROLLERS}
+
+
+def load_system_selection(path=None):
+    """The saved System Under Use choice. Never raises.
+
+    Returns {'system': <SYSTEM_PROFILES id>, 'mfp_controller':
+    <MFP_CONTROLLERS id>}. A missing, unreadable or corrupt file, or a value
+    that is not a known id, falls back to the default ('all', 'both') for
+    that field: a launcher that refused to start over a stale settings file
+    would be worse than one that shows everything.
+    """
+    path = path or SYSTEM_CONFIG_FILE
+    out = dict(DEFAULT_SYSTEM_SELECTION)
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except Exception:
+        return out
+    if not isinstance(data, dict):
+        return out
+    system = data.get('system')
+    if isinstance(system, str) and system in _SYSTEM_BY_ID:
+        out['system'] = system
+    ctrl = data.get('mfp_controller')
+    if isinstance(ctrl, str) and ctrl in _MFP_BY_ID:
+        out['mfp_controller'] = ctrl
+    return out
+
+
+def save_system_selection(system_id, mfp_controller='both', path=None):
+    """Remember the System Under Use choice. Returns True on success.
+
+    Never raises: an installed copy may sit in a read-only folder, and losing
+    the preference only means the next start shows All Systems. An unknown
+    id is refused (False) rather than written.
+    """
+    if system_id not in _SYSTEM_BY_ID or mfp_controller not in _MFP_BY_ID:
+        return False
+    path = path or SYSTEM_CONFIG_FILE
+    try:
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump({
+                "_comment": "System Under Use last chosen on the PICA "
+                            "launcher's Quick Select screen. system: one of "
+                            + ", ".join(p['id'] for p in SYSTEM_PROFILES)
+                            + "; mfp_controller: one of "
+                            + ", ".join(c['id'] for c in MFP_CONTROLLERS)
+                            + ". Safe to delete.",
+                "system": system_id,
+                "mfp_controller": mfp_controller,
+            }, fh, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def protocol_systems(proto):
+    """The rigs a Quick Select protocol runs on, as a tuple of SYSTEM_IDS.
+
+    An explicit 'systems' tag wins. Otherwise the family decides: a fixed-T
+    protocol (family None) and a passive T Sensing scan run anywhere, a
+    T Control scan needs a heater the launcher may drive (CCR, LN2 probe --
+    never the PPMS), and a master sequence is a PPMS sequence.
+    """
+    explicit = proto.get('systems')
+    if explicit is not None:
+        return tuple(explicit)
+    family = proto.get('family')
+    if family == 'control':
+        return ('ccr', 'ln2')
+    if family == 'master':
+        return ('mfp',)
+    return SYSTEM_IDS
+
+
+def protocol_controllers(proto):
+    """The thermometers a protocol reads, as a tuple of CONTROLLER_IDS.
+
+    () for a protocol with no temperature dimension. An explicit
+    'controllers' tag wins (a script that offers either thermometer in its
+    own form); otherwise the script key names it, as it does for every
+    Cryo-con and Lakeshore 340 variant.
+    """
+    explicit = proto.get('controllers')
+    if explicit is not None:
+        return tuple(explicit)
+    if not proto.get('family'):
+        return ()
+    key = proto['key'].upper()
+    if "CC34" in key or "CRYOCON" in key:
+        return ('cc34',)
+    if "L340" in key or "LAKESHORE 340" in key:
+        return ('ls340',)
+    return ('ls350',)
+
+
+def protocol_matches_system(proto, system_id='all', mfp_controller='both'):
+    """True if a Quick Select protocol belongs on the given rig.
+
+    'all' matches everything. On the MFP / PPMS a protocol that reads a
+    thermometer must read one the active controller choice allows.
+    """
+    if system_id == 'all' or system_id not in _SYSTEM_BY_ID:
+        return True
+    if system_id not in protocol_systems(proto):
+        return False
+    if system_id == 'mfp':
+        wanted = _MFP_BY_ID.get(mfp_controller, _MFP_BY_ID['both'])
+        ctrls = protocol_controllers(proto)
+        if ctrls and not set(ctrls) & set(wanted['controllers']):
+            return False
+    return True
+
+
+def filter_quick_catalog(catalog=None, system_id='all', mfp_controller='both'):
+    """QUICK_CATALOG narrowed to one rig: categories -> modules -> protocols.
+
+    Returns new category and module dicts (the protocol dicts are shared,
+    never changed), so the caller may hold on to it while the catalogue
+    itself stays untouched. A module whose protocols all filter away is
+    dropped; a module that never had any (a planned analyser, such as the
+    E4991B) is kept, since it is not tied to a rig. A category left with no
+    modules is dropped.
+    """
+    if catalog is None:
+        catalog = QUICK_CATALOG
+    out = []
+    for cat in catalog:
+        modules = []
+        for module in cat['modules']:
+            protos = [p for p in module['protocols']
+                      if protocol_matches_system(p, system_id, mfp_controller)]
+            if module['protocols'] and not protos:
+                continue
+            m = dict(module)
+            m['protocols'] = protos
+            modules.append(m)
+        if modules:
+            c = dict(cat)
+            c['modules'] = modules
+            out.append(c)
+    return out
+
+
+def _system_summary(system_id, mfp_controller, n_protocols):
+    """One line under the selector: the rig, its controllers, the count."""
+    profile = _SYSTEM_BY_ID.get(system_id, _SYSTEM_BY_ID['all'])
+    detail = profile['detail']
+    if profile['id'] == 'mfp':
+        ctrl = _MFP_BY_ID.get(mfp_controller, _MFP_BY_ID['both'])
+        detail = f"{detail} {ctrl['detail']}"
+    noun = "protocol" if n_protocols == 1 else "protocols"
+    return (f"{profile['title']} — {detail} · "
+            f"{n_protocols} {noun} available")
+
+
+def _protocol_instruments(module, proto, mfp_controller='both'):
     """The instruments one protocol actually talks to.
 
     Derived from the module's list rather than written out thirty times: the
     module names the hardware, and which thermometer (if any) is in play is
     already stated unambiguously by the protocol itself -- 'CC34' in the
-    script key for the Cryo-con variants, and T Control scripts being
-    Lakeshore throughout. Deriving it keeps this in step with the script keys
+    script key for the Cryo-con variants, 'L340' for the Lakeshore 340 ones,
+    or an explicit 'controllers' tag for a script that offers either (see
+    protocol_controllers). Deriving it keeps this in step with the script keys
     by construction; a hand-written list would drift the first time a protocol
     was renamed.
+
+    mfp_controller narrows a protocol that offers more than one thermometer
+    to the one the MFP / PPMS selector names, when it is one of them.
     """
     names = list(module['instruments'])
-    if not proto['family']:
+    ctrls = protocol_controllers(proto)
+    if not ctrls:
         # No temperature dimension at all -- an I-V or fixed-T sweep.
         return [n for n in names if n not in TEMPERATURE_CHIPS]
-    key = proto['key'].upper()
-    if "CC34" in key or "CRYOCON" in key:
-        keep = "Cryocon 34"
-    elif "L340" in key or "LAKESHORE 340" in key:
-        keep = "Lakeshore 340"
-    else:
-        keep = "Lakeshore 350"
-    return [n for n in names if n not in TEMPERATURE_CHIPS or n == keep]
+    wanted = _MFP_BY_ID.get(mfp_controller, _MFP_BY_ID['both'])['controllers']
+    narrowed = [c for c in ctrls if c in wanted]
+    keep = {CONTROLLER_CHIPS[c] for c in (narrowed or ctrls)}
+    return [n for n in names if n not in TEMPERATURE_CHIPS or n in keep]
+
+
+def _quick_instruments(cat, module=None, proto=None, mfp_controller='both'):
+    """Chips for a Quick Select choice, from its (filtered) protocols.
+
+    A protocol counts what it talks to; a module counts what its protocols
+    talk to (its own list when it has none yet, a planned module); a category
+    counts its modules. Given a filtered catalogue, a thermometer no visible
+    protocol uses never shows up.
+    """
+    if module is not None and proto is not None:
+        return set(_protocol_instruments(module, proto, mfp_controller))
+    modules = [module] if module is not None else cat['modules']
+    names = set()
+    for m in modules:
+        if not m['protocols']:
+            names |= set(m['instruments'])
+        for p in m['protocols']:
+            names |= set(_protocol_instruments(m, p, mfp_controller))
+    return names
 
 
 def _run_legacy_launcher():
@@ -2160,6 +2576,13 @@ class PICALauncherV2:
         self._session_protected = load_protected_addresses()
         # Instrument Status toggle; off by default, read at each scan's start.
         self._skip_secondary = tk.BooleanVar(master=self.root, value=False)
+        # System Under Use: the rig Quick Select is narrowed to. Read once
+        # here; written back only when the user changes it (_select_system).
+        selection = load_system_selection()
+        self._system_id = selection['system']
+        self._mfp_controller = selection['mfp_controller']
+        self._quick_view = filter_quick_catalog(
+            QUICK_CATALOG, self._system_id, self._mfp_controller)
 
         # One cheap lookup (~5 ms): is the icon font installed?
         self._icon_font_ok = self.ICON_FAMILY in font.families(self.root)
@@ -3910,7 +4333,11 @@ class PICALauncherV2:
                       "Each protocol is one PICA program for the ITMS "
                       "(Integrated Transport Measurement System) hardware.",
                  bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                 font=self.FONT_SMALL).pack(anchor='w', pady=(2, 18))
+                 font=self.FONT_SMALL).pack(anchor='w', pady=(2, 12))
+
+        # Which rig is on the bench: narrows the three dropdowns below to
+        # the protocols that can run on it.
+        self._build_system_bar(inner)
 
         grid = tk.Frame(inner, bg=self.CLR_PANEL)
         grid.pack(fill='x')
@@ -3922,7 +4349,7 @@ class PICALauncherV2:
 
         self.cat_combo = self._combo_column(
             grid, 0, "1 · Category", self.cat_var,
-            [c['category'] for c in QUICK_CATALOG], 'readonly',
+            [c['category'] for c in self._quick_categories()], 'readonly',
             self._on_quick_category)
         self.mod_combo = self._combo_column(
             grid, 1, "2 · Module", self.mod_var, [], 'disabled',
@@ -3931,20 +4358,9 @@ class PICALauncherV2:
             grid, 2, "3 · Protocol", self.proto_var, [], 'disabled',
             self._on_quick_protocol)
 
-        # Description stack: one block per level, filled in as the user
-        # narrows down and greyed out until then.
-        desc = tk.Frame(inner, bg=self.CLR_PANEL)
-        desc.pack(fill='both', expand=True, pady=(20, 18))
-        self._desc_blocks = {
-            'category': self._desc_block(desc, "CATEGORY"),
-            'module': self._desc_block(desc, "MODULE"),
-            'protocol': self._desc_block(desc, "PROTOCOL"),
-        }
-        # Body text wraps to whatever width the window currently gives it.
-        desc.bind("<Configure>", self._rewrap_descriptions)
-
-        self._reset_descriptions()
-
+        # The Launch row is packed BEFORE the description stack: pack hands
+        # out space in packing order, so on a short screen the descriptions
+        # are what get clipped, never the Launch button.
         actions = tk.Frame(inner, bg=self.CLR_PANEL)
         actions.pack(fill='x', side='bottom')
         self.launch_btn = ttk.Button(actions, text="▶  Launch Protocol",
@@ -3955,7 +4371,232 @@ class PICALauncherV2:
                                      state='disabled', command=self._folder_selected)
         self.folder_btn.pack(side='left', padx=(8, 0))
 
+        # Description stack: one block per level, filled in as the user
+        # narrows down and greyed out until then.
+        desc = tk.Frame(inner, bg=self.CLR_PANEL)
+        desc.pack(fill='both', expand=True, pady=(18, 16))
+        self._desc_blocks = {
+            'category': self._desc_block(desc, "CATEGORY"),
+            'module': self._desc_block(desc, "MODULE"),
+            'protocol': self._desc_block(desc, "PROTOCOL"),
+        }
+        # Body text wraps to whatever width the window currently gives it.
+        desc.bind("<Configure>", self._rewrap_descriptions)
+
+        self._reset_descriptions()
+
         self._selected_key = None
+
+    # ------------------------------------------------ System Under Use bar
+    # A segmented toggle for the rig (All Systems / CCR / LN2 Probe /
+    # MFP / PPMS), a second one for the MFP thermometer shown only while
+    # MFP / PPMS is chosen, and one line saying what is now on offer. Labels,
+    # not buttons: a tk.Button ignores its colours on some platforms, and
+    # the segments must read as one control in the launcher's palette.
+    FONT_SEGMENT = ('Segoe UI', FONT_SIZE_BASE)
+    FONT_SEGMENT_ON = ('Segoe UI', FONT_SIZE_BASE, 'bold')
+
+    def _quick_categories(self):
+        """The Quick Select catalogue as filtered for the rig in use."""
+        view = getattr(self, '_quick_view', None)
+        return QUICK_CATALOG if view is None else view
+
+    def _active_mfp_controller(self):
+        """The MFP thermometer choice, when it applies ('both' otherwise)."""
+        if getattr(self, '_system_id', 'all') == 'mfp':
+            return getattr(self, '_mfp_controller', 'both')
+        return 'both'
+
+    def _build_system_bar(self, parent):
+        bg = self.CLR_PANEL2
+        bar = tk.Frame(parent, bg=bg, highlightthickness=1,
+                       highlightbackground=self.CLR_BORDER)
+        bar.pack(fill='x', pady=(0, 14))
+        self._system_bar = bar
+        body = tk.Frame(bar, bg=bg)
+        body.pack(fill='x', padx=14, pady=(8, 7))
+
+        row = tk.Frame(body, bg=bg)
+        row.pack(fill='x', anchor='w')
+        caption = tk.Label(row, text="SYSTEM UNDER USE", bg=bg,
+                           fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL)
+        caption.grid(row=0, column=0, sticky='w', padx=(0, 12))
+
+        self.system_buttons = {}
+        group = self._segment_group(
+            row, SYSTEM_PROFILES, self.system_buttons, self._select_system)
+        group.grid(row=0, column=1, sticky='w')
+
+        # MFP / PPMS only: which thermometer reads the insert.
+        mfp = tk.Frame(row, bg=bg)
+        tk.Label(mfp, text="Controller:", bg=bg, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_SMALL).pack(side='left', padx=(0, 8))
+        self.mfp_buttons = {}
+        self._segment_group(mfp, MFP_CONTROLLERS, self.mfp_buttons,
+                            self._select_mfp_controller).pack(side='left')
+        self._mfp_group = mfp
+        self._system_row = (row, caption, group)
+        self._mfp_inline = None     # unknown until the first layout
+
+        self.system_summary = tk.Label(
+            body, text="", bg=bg, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
+            anchor='w', justify='left', wraplength=700)
+        self.system_summary.pack(fill='x', anchor='w', pady=(6, 0))
+
+        bar.bind("<Configure>", self._layout_system_bar)
+        self._paint_system_bar()
+
+    def _segment_group(self, parent, options, registry, command):
+        """A row of joined toggle segments, one per option."""
+        # The 1 px gaps between segments show the frame's border colour, so
+        # the row reads as one outlined control.
+        group = tk.Frame(parent, bg=self.CLR_BORDER, padx=1, pady=1)
+        for i, option in enumerate(options):
+            seg = tk.Label(group, text=option['label'], padx=14, pady=3,
+                           cursor='hand2', takefocus=1,
+                           font=self.FONT_SEGMENT, bg=self.CLR_PANEL,
+                           fg=self.CLR_TEXT, highlightthickness=1,
+                           highlightbackground=self.CLR_PANEL,
+                           highlightcolor=self.CLR_ACCENT)
+            seg.pack(side='left', padx=(0 if i == 0 else 1, 0))
+            seg._pica_active = False
+            choose = (lambda _e=None, oid=option['id']: command(oid))
+            seg.bind("<Button-1>", choose)
+            seg.bind("<Return>", choose)
+            seg.bind("<space>", choose)
+            seg.bind("<Enter>", lambda _e, w=seg: self._hover_segment(w, True))
+            seg.bind("<Leave>", lambda _e, w=seg: self._hover_segment(w, False))
+            registry[option['id']] = seg
+        return group
+
+    def _paint_segment(self, seg, active):
+        seg._pica_active = active
+        if active:
+            seg.config(bg=self.CLR_ACCENT, fg=self.CLR_TEXT_LIGHT,
+                       font=self.FONT_SEGMENT_ON,
+                       highlightbackground=self.CLR_ACCENT)
+        else:
+            seg.config(bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                       font=self.FONT_SEGMENT,
+                       highlightbackground=self.CLR_PANEL)
+
+    def _hover_segment(self, seg, inside):
+        if seg._pica_active:
+            return
+        if inside:
+            seg.config(bg=self.CLR_ACCENT_SOFT, fg=self.CLR_HOVER)
+        else:
+            seg.config(bg=self.CLR_PANEL, fg=self.CLR_TEXT)
+
+    def _paint_system_bar(self):
+        """Light the chosen segments, show or hide the MFP group, recount."""
+        for sid, seg in self.system_buttons.items():
+            self._paint_segment(seg, sid == self._system_id)
+        for cid, seg in self.mfp_buttons.items():
+            self._paint_segment(seg, cid == self._mfp_controller)
+        if self._system_id == 'mfp':
+            self._place_mfp_group()
+        else:
+            self._mfp_group.grid_remove()
+        keys = {p['key'] for c in self._quick_categories()
+                for m in c['modules'] for p in m['protocols']}
+        self.system_summary.config(text=_system_summary(
+            self._system_id, self._mfp_controller, len(keys)))
+
+    def _place_mfp_group(self):
+        """Beside the system toggle if it fits, on its own line if not."""
+        if self._system_id != 'mfp':
+            return
+        if self._mfp_inline is False:
+            self._mfp_group.grid(row=1, column=1, sticky='w', pady=(6, 0))
+        else:
+            self._mfp_group.grid(row=0, column=2, sticky='w', padx=(18, 0))
+
+    def _layout_system_bar(self, event):
+        self.system_summary.config(wraplength=max(240, event.width - 34))
+        row, caption, group = self._system_row
+        needed = (caption.winfo_reqwidth() + 12 + group.winfo_reqwidth()
+                  + 18 + self._mfp_group.winfo_reqwidth() + 32)
+        inline = event.width >= needed
+        if inline != self._mfp_inline:
+            self._mfp_inline = inline
+            self._place_mfp_group()
+
+    def _select_system(self, system_id):
+        """User picked a rig: remember it and narrow Quick Select."""
+        if system_id not in _SYSTEM_BY_ID or system_id == self._system_id:
+            return "break"
+        self._system_id = system_id
+        save_system_selection(self._system_id, self._mfp_controller)
+        self._apply_system_filter()
+        return "break"
+
+    def _select_mfp_controller(self, controller_id):
+        """User picked the MFP thermometer: remember it and re-narrow."""
+        if (controller_id not in _MFP_BY_ID
+                or controller_id == self._mfp_controller):
+            return "break"
+        self._mfp_controller = controller_id
+        save_system_selection(self._system_id, self._mfp_controller)
+        self._apply_system_filter()
+        return "break"
+
+    def _apply_system_filter(self):
+        """Rebuild the dropdowns for the rig in use, keeping what still fits.
+
+        A category, module or protocol that is still on offer stays chosen;
+        the first one that is not is cleared together with everything below
+        it, so a protocol the new rig cannot run is never left armed behind a
+        live Launch button. Returns which level was cleared first
+        ('category', 'module', 'protocol') or None if the choice survived.
+        """
+        old_cat, old_mod = self.cat_var.get(), self.mod_var.get()
+        old_proto = self.proto_var.get()
+        self._quick_view = filter_quick_catalog(
+            QUICK_CATALOG, self._system_id, self._mfp_controller)
+        self._paint_system_bar()
+        view = self._quick_view
+        self.cat_combo.config(values=[c['category'] for c in view])
+
+        cleared = None
+        cat_names = [c['category'] for c in view]
+        if old_cat and old_cat in cat_names:
+            ci = cat_names.index(old_cat)
+            mod_names = [m['name'] for m in view[ci]['modules']]
+            self.cat_combo.current(ci)
+            self._on_quick_category(
+                auto_pick=not old_mod or old_mod in mod_names)
+            if old_mod and old_mod in mod_names:
+                mi = mod_names.index(old_mod)
+                self.mod_combo.current(mi)
+                self._on_quick_module()
+                labels = [p['label']
+                          for p in view[ci]['modules'][mi]['protocols']]
+                if old_proto and old_proto in labels:
+                    self.proto_combo.current(labels.index(old_proto))
+                    self._on_quick_protocol()
+                elif old_proto:
+                    cleared = 'protocol'
+            elif old_mod:
+                cleared = 'module'
+        else:
+            if old_cat:
+                cleared = 'category'
+            self.cat_var.set('')
+            self.mod_var.set('')
+            self.proto_var.set('')
+            self.mod_combo.config(state='disabled', values=[])
+            self.proto_combo.config(state='disabled', values=[])
+            self._reset_descriptions()
+            self._set_quick_actions(False)
+
+        self.log("System under use: " + self.system_summary.cget('text'))
+        gone = {'category': old_cat, 'module': old_mod,
+                'protocol': old_proto}.get(cleared)
+        if gone:
+            self.log(f"  '{gone}' is not available on this system; "
+                     f"{cleared} selection cleared.")
+        return cleared
 
     def _combo_column(self, parent, column, caption, var, values, state, handler):
         """One labelled dropdown in the three-across selector row."""
@@ -4015,11 +4656,11 @@ class PICALauncherV2:
             self._set_strip_chips(row, [])
             row['caption'].config(text="")
 
-    def _on_quick_category(self, _event=None):
+    def _on_quick_category(self, _event=None, auto_pick=True):
         idx = self.cat_combo.current()
         if idx < 0:
             return
-        cat = QUICK_CATALOG[idx]
+        cat = self._quick_categories()[idx]
         self.mod_combo.config(state='readonly',
                               values=[m['name'] for m in cat['modules']])
         self.mod_var.set('')
@@ -4030,8 +4671,10 @@ class PICALauncherV2:
         self._set_quick_actions(False)
         self._update_needed_instruments(cat)
         # A category with a single module is not a choice, so make it for the
-        # user rather than asking them to click through it.
-        if len(cat['modules']) == 1:
+        # user rather than asking them to click through it. (Not when a
+        # System Under Use change has just taken the user's module away:
+        # that clears the module, it does not swap in another one.)
+        if auto_pick and len(cat['modules']) == 1:
             self.mod_combo.current(0)
             self._on_quick_module()
 
@@ -4039,7 +4682,7 @@ class PICALauncherV2:
         cat_idx, mod_idx = self.cat_combo.current(), self.mod_combo.current()
         if cat_idx < 0 or mod_idx < 0:
             return
-        cat = QUICK_CATALOG[cat_idx]
+        cat = self._quick_categories()[cat_idx]
         module = cat['modules'][mod_idx]
         # A planned module with no script yet keeps the protocol box shut.
         self.proto_combo.config(
@@ -4056,7 +4699,8 @@ class PICALauncherV2:
         proto_idx = self.proto_combo.current()
         if cat_idx < 0 or mod_idx < 0 or proto_idx < 0:
             return
-        module = QUICK_CATALOG[cat_idx]['modules'][mod_idx]
+        cat = self._quick_categories()[cat_idx]
+        module = cat['modules'][mod_idx]
         proto = module['protocols'][proto_idx]
         self._selected_key = proto['key']
         tag = {'control': "  ·  T Control",
@@ -4071,15 +4715,15 @@ class PICALauncherV2:
         if inputs:
             text += "\n\nYou enter: " + inputs + "."
         self._set_desc('protocol', proto['label'] + tag, text)
-        self._update_needed_instruments(QUICK_CATALOG[cat_idx], module, proto)
+        self._update_needed_instruments(cat, module, proto)
         self._set_quick_actions(True)
 
     def _update_needed_instruments(self, cat, module=None, proto=None):
         """Record which instruments the current selection needs.
 
         The set narrows one step at a time: a category counts everything its
-        modules can use, a module counts its own list, and a protocol counts
-        only what that script talks to. Nothing is ever empty mid-choice, so
+        modules' protocols can use, a module counts what its protocols use,
+        and a protocol counts only what that script talks to. Nothing is ever empty mid-choice, so
         the row never blinks out between clicks.
 
         The row under the Quick Select descriptions shows the set with each
@@ -4089,14 +4733,11 @@ class PICALauncherV2:
         instrument -- name it in the module's 'instruments' list and nothing
         else has to change.
         """
-        if proto is not None and module is not None:
-            self._needed_instruments = set(_protocol_instruments(module, proto))
-        elif module is not None:
-            self._needed_instruments = set(module['instruments'])
-        else:
-            self._needed_instruments = set()
-            for m in cat['modules']:
-                self._needed_instruments |= set(m['instruments'])
+        # cat and module come from the catalogue as filtered for the System
+        # Under Use, so a thermometer no protocol on offer reads (the
+        # Cryo-con 34 on the LN2 probe, say) never shows up as needed.
+        self._needed_instruments = _quick_instruments(
+            cat, module, proto, self._active_mfp_controller())
         # Keep the reference-table order so chips do not jump around as the
         # selection narrows.
         names = [n for n in self._all_chip_names()
