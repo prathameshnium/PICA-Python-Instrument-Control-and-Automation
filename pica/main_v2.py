@@ -1055,6 +1055,8 @@ CATALOG = [
             ("Delta Mode R vs. T (T Control, L340)", "Delta Mode R-T (L340)", "control"),
             ("Delta Mode R vs. T (T Sensing, L340)", "Delta Mode R-T (T_Sensing, L340)", "sensing"),
             ("Delta Mode R vs. T (T Sensing, Cryocon 34)", "Delta Mode R-T (T_Sensing, CC34)", "sensing"),
+            ("Delta Mode R vs. T (CCR Heating, L350 + L340)", "Delta Mode R-T (CCR)", "control"),
+            ("Delta Mode R vs. T (CCR Cooling, L350 + L340)", "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
         ],
     },
     {
@@ -1158,6 +1160,8 @@ CATALOG = [
         'modules': [
             ("Temperature Ramp (L350)", "Lakeshore Temp Control", "control"),
             ("Temperature Ramp (L340)", "Lakeshore 340 Temp Control", "control"),
+            ("CCR Heating (L350 dual heater + L340)", "Lakeshore CCR Temp Control", "control"),
+            ("CCR Cooling Monitor (L350 + L340)", "Lakeshore CCR Temp Monitor", "sensing"),
             ("Step-wise Control (Basic, L350)", "Lakeshore Step Control", "control"),
             ("Step-wise Control (Advanced, L350)", "Lakeshore Step Control (Advanced)", "control"),
             ("Step-wise Control (Basic, L340)", "Lakeshore 340 Step Control", "control"),
@@ -1386,6 +1390,22 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while the PPMS "
                              "or a manual warm-up drives the temperature, "
                              "with the Cryo-con 34 as the thermometer."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "Delta Mode R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "Delta Mode R-T (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Resistance during a passive CCR cooldown. No "
+                             "heater is used; the Lakeshore 350 reads the "
+                             "sample and the Lakeshore 340 logs sensors A "
+                             "and B."},
                 ],
             },
             {
@@ -1432,6 +1452,22 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while the PPMS "
                              "or a manual warm-up drives the temperature, "
                              "with the Cryo-con 34 as the thermometer."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "Delta Mode R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "Delta Mode R-T (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Resistance during a passive CCR cooldown. No "
+                             "heater is used; the Lakeshore 350 reads the "
+                             "sample and the Lakeshore 340 logs sensors A "
+                             "and B."},
                 ],
             },
             {

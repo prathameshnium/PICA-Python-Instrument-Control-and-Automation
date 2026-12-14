@@ -53,6 +53,11 @@ ALL_GUI_MODULES = [
     "pica.keithley.k6517b.High_Resistance.RT_K6517B_L340_T_Sensing_GUI",
     "pica.keithley.k6517b.Pyroelectricity.Pyroelectric_K6517B_L340_GUI",
     "pica.keysight.Temprature_Scan_Passive_L340_E4980A_GUI",
+    # CCR-only dual-controller modules (LS350 dual heater + LS340 A/B log).
+    "pica.lakeshore.T_Control_L350_L340_CCR_GUI",
+    "pica.lakeshore.T_Sensing_CCR_GUI",
+    "pica.keithley.delta_mode.Delta_RT_K6221_K2182_CCR_T_Control_GUI",
+    "pica.keithley.delta_mode.Delta_RT_K6221_K2182_CCR_Sensing_GUI",
     "pica.cryocon.T_Control_CC34_DirectControl_GUI",
     "pica.cryocon.T_Sensing_CC34_GUI",
     "pica.utils.GPIB_Instrument_Scanner_GUI",

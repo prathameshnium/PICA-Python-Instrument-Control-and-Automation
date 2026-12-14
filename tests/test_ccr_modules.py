@@ -1,0 +1,386 @@
+"""
+Tests for the four CCR-only dual-controller modules (Issue #53 E & F):
+
+  pica/lakeshore/T_Control_L350_L340_CCR_GUI.py          (CCR heating)
+  pica/lakeshore/T_Sensing_CCR_GUI.py                    (CCR cooling log)
+  pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py
+  pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py
+
+PICA scripts are self-contained, so the LS350 + LS340 backend is a CCR
+COMMON BLOCK copied into all four files. The first test keeps the copies
+identical; the rest exercise the block (loaded from the heating module)
+against fake VISA sessions. No Tk window is created.
+
+Runs under pytest or as plain python: python tests/test_ccr_modules.py
+"""
+
+import importlib.util
+import math
+import os
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+CCR_FILES = (
+    "pica/lakeshore/T_Control_L350_L340_CCR_GUI.py",
+    "pica/lakeshore/T_Sensing_CCR_GUI.py",
+    "pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py",
+    "pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py",
+)
+START = "# CCR COMMON BLOCK"
+END = "# END OF CCR COMMON BLOCK"
+
+
+def _read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def _block(rel):
+    text = _read(rel)
+    return text[text.index(START):text.index(END) + len(END)]
+
+
+def _load(rel):
+    name = "ccr_under_test_" + os.path.basename(rel)[:-3]
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, rel))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+M = _load(CCR_FILES[0])
+
+
+# --------------------------------------------------------------- fakes
+
+class FakeInst:
+    """Records writes; answers queries from a dict of state."""
+
+    def __init__(self, idn, state=None, fail_queries=False):
+        self.idn = idn
+        self.writes = []
+        self.state = dict(state or {})
+        self.fail_queries = fail_queries
+        self.closed = False
+
+    def write(self, cmd):
+        self.writes.append(cmd)
+        head, _, args = cmd.partition(" ")
+        parts = args.split(",")
+        if head == "RANGE" and len(parts) == 2:
+            self.state[f"RANGE? {parts[0]}"] = parts[1]
+        elif head == "RANGE" and len(parts) == 1 and parts[0]:
+            self.state["RANGE?"] = parts[0]
+        elif head == "OUTMODE":
+            self.state[f"OUTMODE? {parts[0]}"] = ",".join(parts[1:])
+
+    def query(self, cmd):
+        if cmd == "*IDN?":
+            return self.idn
+        if self.fail_queries:
+            raise RuntimeError("VI_ERROR_TMO (-1073807339): Timeout")
+        self.writes.append(cmd)
+        return self.state.get(cmd, "0")
+
+    def clear(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class FakeRM:
+    def __init__(self, inst):
+        self.inst = inst
+
+    def open_resource(self, addr):
+        return self.inst
+
+
+def _ls350(state=None):
+    inst = FakeInst("LSCI,MODEL350,1234,1.0", state)
+    ctl = M.LS350Control(resource_manager=FakeRM(inst), sleep_fn=lambda s: None)
+    ctl.connect("GPIB0::12::INSTR")
+    inst.writes.clear()
+    return ctl, inst
+
+
+# --------------------------------------------------------------- copies
+
+def test_common_block_identical_and_ascii():
+    ref = _block(CCR_FILES[0])
+    assert ref.isascii()
+    for rel in CCR_FILES[1:]:
+        assert _block(rel) == ref, f"{rel}: CCR COMMON BLOCK drifted"
+
+
+def test_no_shared_import_and_no_rst():
+    for rel in CCR_FILES:
+        text = _read(rel)
+        assert "ccr_dual_controller" not in text, rel
+        assert "'*RST'" not in text and '"*RST"' not in text, rel
+    assert not os.path.exists(
+        os.path.join(ROOT, "pica", "lakeshore", "ccr_dual_controller.py"))
+
+
+def test_registered_in_launchers():
+    from pica import cli, module_info
+    main_text = _read("pica/main.py")
+    for rel in CCR_FILES:
+        dotted = rel[:-3].replace("/", ".")
+        assert dotted in cli.ALL_GUI_MODULES, dotted
+        assert rel.split("pica/", 1)[1] in main_text, rel
+    for key in ("Lakeshore CCR Temp Control", "Lakeshore CCR Temp Monitor",
+                "Delta Mode R-T (CCR)", "Delta Mode R-T (T_Sensing, CCR)"):
+        assert key in module_info.MODULE_INFO, key
+
+
+# --------------------------------------------------------------- physics
+
+def test_power_tables_25_ohm():
+    assert math.isclose(M.out1_full_power(1, 4), 1.732 ** 2 * 25, rel_tol=1e-9)
+    assert math.isclose(M.out2_full_power(25.0), 0.25)
+    assert math.isclose(M.out2_full_power(100.0), 1.0)
+    assert math.isclose(M.range_power(4, 75.0), 7.5)
+    assert M.range_power(0, 75.0) == 0.0
+
+
+def test_bumpless_helpers():
+    assert math.isclose(M.bumpless_p(2.0, 5, 4), 2.0 * 10 ** 0.5)
+    # Current display both sides: P scales by sqrt(Pfs_from / Pfs_to)
+    assert math.isclose(M.cross_bumpless_p(6.3, 7.5, 0.25), round(6.3 * math.sqrt(30), 3))
+    # MOUT seed matches watts and leaves headroom
+    w = M.watts_from_output(50.0, 0.25)
+    seed = M.mout_seed(w, 7.5)
+    assert math.isclose(M.watts_from_output(seed, 7.5), w, rel_tol=1e-3)
+    assert M.mout_seed(100.0, 0.25) == M.MOUT_SEED_MAX_PCT
+
+
+def test_default_preset_uses_cooldown_findings():
+    zones = M.CCR_ZONE_PRESETS[M.DEFAULT_CCR_PRESET]["zones"]
+    assert [z[0] for z in zones] == [6.0, 18.0, 350.0]
+    assert [z[1] for z in zones] == [2, 1, 1]
+    assert zones[0][3][:3] == (10.0, 2.0, 0.0)          # Out 2 P=10
+    assert zones[1][2][4] == 4 and zones[2][2][4] == 5   # Out 1 R4 then R5
+    caps, default = M.parse_rate_table(M.RATE_TABLE_CCR_SLOW)
+    assert caps == ((20.0, 0.3), (60.0, 0.5), (100.0, 1.0)) and default == 2.0
+
+
+# --------------------------------------------------------------- handover
+
+def _state_on_out2():
+    st = M.HandoverState()
+    st.active_zone, st.active_output = 0, 2
+    st.active_range = {1: 0, 2: 5}
+    return st
+
+
+def test_handover_out2_to_out1_at_crossover():
+    zones = M.ZONES_CCR_DUAL
+    st = _state_on_out2()
+    act = M.handover_decision(st, zones, 6.2, 6.5, {1: 0.0, 2: 60.0},
+                              out1_full_w=75.0, out2_full_w=0.25, now=0.0)
+    assert act["action"] == "handover"
+    assert (act["from_output"], act["to_output"], act["range"]) == (2, 1, 4)
+    w0 = M.watts_from_output(60.0, 0.25)
+    assert math.isclose(act["watts"], w0)
+    assert math.isclose(M.watts_from_output(act["mout"], 7.5), w0, rel_tol=1e-3)
+
+
+def test_no_handover_inside_out2_zone():
+    st = _state_on_out2()
+    assert M.handover_decision(st, M.ZONES_CCR_DUAL, 4.5, 5.0, {1: 0.0, 2: 40.0},
+                               out1_full_w=75.0, out2_full_w=0.25, now=0.0) is None
+
+
+def test_out2_saturation_forces_handover_after_30_s():
+    st = _state_on_out2()
+    args = dict(out1_full_w=75.0, out2_full_w=0.25)
+    htr = {1: 0.0, 2: 100.0}
+    assert M.handover_decision(st, M.ZONES_CCR_DUAL, 4.0, 5.0, htr, now=0.0, **args) is None
+    assert M.handover_decision(st, M.ZONES_CCR_DUAL, 4.0, 5.0, htr, now=29.0, **args) is None
+    act = M.handover_decision(st, M.ZONES_CCR_DUAL, 4.0, 5.0, htr, now=31.0, **args)
+    assert act["action"] == "handover" and "saturated" in act["reason"]
+
+
+def test_out1_upshift_when_saturated_below_r5():
+    st = M.HandoverState()
+    st.active_zone, st.active_output = 1, 1
+    st.active_range = {1: 4, 2: 0}
+    args = dict(out1_full_w=75.0, out2_full_w=0.25)
+    htr = {1: 100.0, 2: 0.0}
+    assert M.handover_decision(st, M.ZONES_CCR_DUAL, 10.0, 15.0, htr, now=0.0, **args) is None
+    act = M.handover_decision(st, M.ZONES_CCR_DUAL, 10.0, 15.0, htr, now=31.0, **args)
+    assert act == {"action": "upshift", "output": 1, "from_range": 4, "to_range": 5,
+                   "reason": act["reason"]}
+
+
+def test_ls350_handover_turns_old_heater_off_before_new_on():
+    ctl, inst = _ls350({"OUTMODE? 1": "1,1,0"})
+    ctl.handover(2, 1, "A", (6.3, 2.0, 0.0), 30.0, 4, target_k=300.0,
+                 rate_k_min=0.3, current_temp=6.0, carry_sp=6.4)
+    w = [c for c in inst.writes if not c.endswith("?") and "?" not in c]
+    assert "*RST" not in w
+    off = w.index("RANGE 2,0")
+    on = w.index("RANGE 1,4")
+    assert off < on
+    assert w.index("PID 1,6.3,2,0") < on and w.index("MOUT 1,30.00") < on
+    assert w.index("SETP 1,6.400") < w.index("RAMP 1,1,0.3") < w.index("SETP 1,300.000")
+    assert w[-1] == "SETP 2,6.000"          # idle output pinned to T_meas
+
+
+def test_lower_power_first_ordering():
+    ctl, inst = _ls350({"RANGE? 1": "5"})
+    ctl.send_output_settings(1, 6.3, 2.0, 0.0, 0.0, 4)
+    w = [c for c in inst.writes if "?" not in c]
+    assert w[0] == "RANGE 1,4"              # range down before PID / MOUT
+    inst.writes.clear()
+    inst.state["RANGE? 1"] = "4"
+    ctl.send_output_settings(1, 2.0, 2.0, 0.0, 0.0, 5)
+    w = [c for c in inst.writes if "?" not in c]
+    assert w[-1] == "RANGE 1,5"             # range up only after PID / MOUT
+
+
+def test_safe_off_both_outputs_even_if_one_fails():
+    ctl, inst = _ls350()
+    real_write = inst.write
+
+    def flaky(cmd):
+        if cmd == "RANGE 1,0":
+            raise RuntimeError("bus error")
+        real_write(cmd)
+
+    inst.write = flaky
+    probs = ctl.safe_off()
+    assert any("RANGE 1,0" in p for p in probs)
+    assert "RANGE 2,0" in inst.writes and "MOUT 2,0" in inst.writes
+
+
+def test_connect_rejects_swapped_addresses():
+    inst = FakeInst("LSCI,MODEL340,1234,1.0")
+    ctl = M.LS350Control(resource_manager=FakeRM(inst), sleep_fn=lambda s: None)
+    try:
+        ctl.connect("GPIB0::19::INSTR")
+    except RuntimeError as e:
+        assert "swapped" in str(e)
+    else:
+        raise AssertionError("LS340 accepted as LS350")
+    assert inst.writes == [] and inst.closed
+
+
+# --------------------------------------------------------------- LS340
+
+def test_ls340_read_ab_and_never_raises():
+    inst = FakeInst("LSCI,MODEL340,1,1", {"KRDG? A": "45.5", "KRDG? B": "47.25",
+                                           "RDGST? A": "0", "RDGST? B": "16"})
+    r = M.LS340Reader(resource_manager=FakeRM(inst), sleep_fn=lambda s: None)
+    r.connect("GPIB0::19::INSTR")
+    ta, tb, sa, sb = r.read_ab(now=0.0)
+    assert (ta, tb, sa, sb) == (45.5, 47.25, "OK", "temp underrange")
+    assert all("RANGE" not in c and "SETP" not in c for c in inst.writes)
+
+    # A dead LS340 costs FAIL_LIMIT timeouts, then nothing until the retry.
+    inst.fail_queries = True
+    for k in range(M.LS340Reader.FAIL_LIMIT):
+        ta, tb, sa, sb = r.read_ab(now=float(k))
+        assert math.isnan(ta) and sa == "timeout"
+    assert not r.is_connected and r.is_requested
+    n_queries = len(inst.writes)
+    for k in range(5, 30):
+        assert r.read_ab(now=float(k))[2] == "no response"
+    assert len(inst.writes) == n_queries          # no bus traffic while backing off
+    inst.fail_queries = False
+    assert r.read_ab(now=40.0)[0] == 45.5          # reconnected by itself
+    assert r.is_connected
+
+
+class DeadRM:
+    def open_resource(self, addr):
+        raise RuntimeError("VI_ERROR_RSRC_NFOUND")
+
+
+def test_ls340_missing_at_start_never_raises():
+    r = M.LS340Reader(resource_manager=DeadRM())
+    err = r.try_connect("GPIB0::19::INSTR")
+    assert "RSRC_NFOUND" in err and r.is_requested and not r.is_connected
+    ta, tb, sa, sb = r.read_ab()
+    assert math.isnan(ta) and math.isnan(tb) and sa == "no response"
+
+
+def test_ls340_wrong_model_is_not_retried():
+    r = M.LS340Reader(resource_manager=FakeRM(FakeInst("LSCI,MODEL350,1,1")))
+    assert "not a Lake Shore Model 340" in r.try_connect("GPIB0::12::INSTR")
+    assert not r.is_requested
+
+
+def test_ls340_log_is_a_separate_flagged_file(tmp_path=None):
+    import tempfile
+    folder = str(tmp_path) if tmp_path else tempfile.mkdtemp()
+    data = os.path.join(folder, "run_20261215_CCR.csv")
+    log = M.LS340LogFile()
+    path = log.open(data, "", "Cold Head", "Sample Stage")
+    assert path == os.path.join(folder, "run_20261215_CCR_LS340.csv")
+    assert log.write("2026-12-15 10:00:00", 1.0, 45.5, 47.25, "OK", "OK") is None
+    assert log.write("2026-12-15 10:00:02", 3.0, math.nan, math.nan,
+                     "timeout", "timeout") is None
+    log.close()
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    assert "not answering at start" in lines[0]
+    assert lines[2].split(",") == list(M.LS340LogFile.HEADER)
+    assert lines[3].endswith(",OK,OK,")
+    assert lines[4].endswith("NaN,NaN,timeout,timeout,FLAG")
+
+
+def test_sample_files_carry_no_ls340_columns():
+    for rel in CCR_FILES:
+        gui_part = _read(rel).split(END, 1)[1]
+        assert "T_LS340_A_K" not in gui_part and "RDGST_340A" not in gui_part, rel
+        assert "LS340LogFile()" in gui_part, rel
+
+
+def test_ls340_cannot_stop_the_heating_run():
+    gui_part = _read(CCR_FILES[0]).split(END, 1)[1]
+    assert "LS340 {ch_name} safety cutoff" not in gui_part
+    for rel in CCR_FILES:
+        gui_part = _read(rel).split(END, 1)[1]
+        assert "ls340.connect(" not in gui_part, rel     # only try_connect
+
+
+def test_ls340_reader_without_session():
+    r = M.LS340Reader(resource_manager=FakeRM(None))
+    assert r.read_ab()[2] == "disconnected"
+
+
+# --------------------------------------------------------------- misc
+
+def test_rate_tracker_k_per_min():
+    rt = M.RateTracker(window_s=30.0)
+    rate = 0.0
+    for s in range(0, 61, 2):
+        rate = rt.update(float(s), 100.0 - 0.05 * s)   # -3 K/min
+    assert math.isclose(rate, -3.0, rel_tol=1e-6)
+    assert math.isnan(rt.update(62.0, float("nan")))
+
+
+def test_ascii_label():
+    assert M.ascii_label("R → T, 5 µA, 10 Ω ± 1") == "R -> T, 5 uA, 10 Ohm +/- 1"
+
+
+if __name__ == "__main__":
+    failures = 0
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print("PASS", _name)
+            except Exception as exc:  # noqa: BLE001
+                failures += 1
+                print("FAIL", _name, "-", exc)
+    sys.exit(1 if failures else 0)

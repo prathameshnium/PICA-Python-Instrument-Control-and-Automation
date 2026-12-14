@@ -308,6 +308,32 @@ _add("TPG361 Pressure Log",
      "log file name; logging delay (s); gauge address (COM port, IP address "
      "or VISA string); baud rate (serial only)")
 
+# ---- CCR-only dual-controller modules (Lakeshore 350 + Lakeshore 340) ------
+_CCR_PAIR = ("Lakeshore 350 (sample sensor, both heater outputs), Lakeshore "
+             "340 (sensors A and B, logged only)")
+_CCR_PAIR_SHORT = "Lakeshore 350 (both heaters), Lakeshore 340 (A and B logged)"
+_CCR_HANDOVER = ("Below the crossover (6 K by default) the small Output 2 "
+                 "heater is used; above it the module hands over to Output 1 "
+                 "with matched power, so there is no heating spike or dip. "
+                 "The zone values are untested starting points. ")
+_CCR_PASSIVE = ("Passive CCR cooldown: no heater is used and no setpoint is "
+                "sent (apart from the optional heater-off at start). ")
+
+_add("Delta Mode R-T (CCR)",
+     "Resistance against temperature on a CCR warming ramp. " + _DELTA_WHAT +
+     _CCR_HANDOVER,
+     _DELTA + ", " + _CCR_PAIR_SHORT,
+     "sample name; apply current (A); compliance (V); target temperature "
+     "(K); ramp rate (K/min); safety cutoff (K); read delay (s); zone "
+     "preset; " + _VISA + "; Lakeshore 340 channel labels")
+
+_add("Delta Mode R-T (T_Sensing, CCR)",
+     "Resistance against temperature during a CCR cooldown. " + _DELTA_WHAT +
+     _CCR_PASSIVE,
+     _DELTA + ", " + _CCR_PAIR_SHORT,
+     "sample name; apply current (A); compliance (V); read delay (s); " +
+     _VISA + "; Lakeshore 340 channel labels; heater-off at start")
+
 _add("AFG3022B Function Generator",
      "Direct control of the Tektronix AFG 3022B waveform generator: set each "
      "channel's waveform, frequency, amplitude and offset and switch the "
@@ -333,6 +359,23 @@ _add("Lakeshore 340 Temp Control",
      _L340,
      "control input (A/B); target temperature (K); ramp rate (K/min); heater "
      "range; PID zones or manual PID; Lakeshore VISA address")
+
+_add("Lakeshore CCR Temp Control",
+     "Ramp the CCR to a target temperature with both Lakeshore 350 heater "
+     "outputs and log the Lakeshore 340 sensors A and B alongside. " +
+     _CCR_HANDOVER,
+     _CCR_PAIR,
+     "target temperature (K); ramp rate (K/min); safety maximum (K); done "
+     "tolerance and hold time; zone preset or fixed PID; " + _VISA +
+     "; Lakeshore 340 channel labels")
+
+_add("Lakeshore CCR Temp Monitor",
+     "Log a CCR cooldown against time from the Lakeshore 350 and both "
+     "Lakeshore 340 sensors, with a live cooling rate (K/min). " +
+     _CCR_PASSIVE,
+     _CCR_PAIR,
+     "run name; logging delay (s); " + _VISA + "; Lakeshore 340 channel "
+     "labels; heater-off at start")
 
 for _key, _t in (("Lakeshore Step Control", _L350),
                  ("Lakeshore 340 Step Control", _L340)):
