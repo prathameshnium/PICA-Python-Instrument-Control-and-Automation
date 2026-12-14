@@ -142,6 +142,12 @@ SATURATION_WARN_S = 120.0           # warning threshold (matches v9.1)
 HANDOVER_HYSTERESIS_K = 0.5         # setpoint-led up & return hysteresis
 OUT1_TO_OUT2_POWER_FRAC = 0.6       # return to Out2 only if W1 <= 0.6 * Pfs2
 MOUT_SEED_MAX_PCT = 60.0            # leave PID at least 40 % headroom
+# The LS350 ADDS MOUT to the PID output, so a seeded MOUT left in place acts
+# as a power floor once the integral cannot go far enough below it.  After a
+# handover (or a range change) with an "auto" seed, MOUT is ramped linearly
+# back to 0 over MOUT_BLEED_S; the integral (I 4 -> ~250 s) takes it over.
+MOUT_BLEED_S = 600.0
+MOUT_BLEED_MIN_STEP = 0.5           # % per write (limits GPIB traffic)
 
 # Only probe real instrument buses during *IDN? discovery (never touch ASRL COM ports)
 PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
@@ -326,6 +332,12 @@ PID_CCR1_HIGH = (2.0, 2.0, 0.0)                                   # Out1 R5
 PID_CCR1_LOW = (round(bumpless_p(2.0, 5, 4), 1), 2.0, 0.0)        # Out1 R4: P 6.3
 PID_CCR_OUT2_STAGE = (10.0, 2.0, 0.0)                             # Out2 R5 (14 Dec 2026 cooldown: P 20 too high for ~450 s sensor lag)
 PID_CCR_OUT2_EQUAL = (round(cross_bumpless_p(6.3, 7.5, 0.25), 1), 2.0, 0.0)  # 34.5
+# Lab-optimised CCR values (Sep 2026 lab rule, LS340 on this CCR): P 0.5,
+# I 4, D 0 on range 5 is the tested 100-310 K setting (same as "LN2 Slow").
+# One range down with the same heater power: P x sqrt(10) = 1.6 (the lab
+# rule used 1.5 on range 4).  Out 1 rows of the dual-heater zones use these.
+PID_CCR_LAB_R5 = (0.5, 4.0, 0.0)                                  # Out1 R5 (tested)
+PID_CCR_LAB_R4 = (round(bumpless_p(0.5, 5, 4), 1), 4.0, 0.0)      # Out1 R4: P 1.6
 
 PID_ULTRA = (0.2, 1.0, 0.0)
 PID_SLOW = (0.5, 4.0, 0.0)
@@ -333,6 +345,8 @@ PID_MEDIUM = (20.0, 15.0, 0.0)
 PID_FAST = (50.0, 20.0, 0.0)
 
 PID_PRESETS = {
+    "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5": PID_CCR_LAB_R5,
+    "CCR lab rule (P=1.6, I=4, D=0) - Out1 R4": PID_CCR_LAB_R4,
     "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5": PID_CCR1_HIGH,
     "CCR 1, below 8 K (P=6.3, I=2, D=0) - Out1 R4": PID_CCR1_LOW,
     "CCR Sample Stage (P=10, I=2, D=0) - Out2 R5": PID_CCR_OUT2_STAGE,
@@ -376,15 +390,15 @@ ZONES_LN2 = (
 CCR_CROSSOVER_K = 6.0
 CCR_R4_R5_BOUND_K = 18.0
 ZONES_CCR_DUAL = (
-    (CCR_CROSSOVER_K, 2, PID_CCR1_LOW + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (CCR_R4_R5_BOUND_K, 1, PID_CCR1_LOW + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (350.0, 1, PID_CCR1_HIGH + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (CCR_CROSSOVER_K, 2, PID_CCR_LAB_R4 + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (CCR_R4_R5_BOUND_K, 1, PID_CCR_LAB_R4 + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (350.0, 1, PID_CCR_LAB_R5 + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
 )
 
 ZONES_CCR_DUAL_STAGE = (
-    (6.0, 2, PID_CCR1_LOW + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (12.0, 1, PID_CCR1_LOW + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (350.0, 1, PID_CCR1_HIGH + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (6.0, 2, PID_CCR_LAB_R4 + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (12.0, 1, PID_CCR_LAB_R4 + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (350.0, 1, PID_CCR_LAB_R5 + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
 )
 
 CCR_ZONE_PRESETS = {
@@ -395,7 +409,7 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Untested starting point: Out 2 R5 (0.25 W) below 6 K, bumpless handover to Out 1 R4 (7.5 W) up to 18 K, R5 (75 W) above.",
+        "desc": "Out 2 R5 (0.25 W, P 10) below 6 K, bumpless handover to Out 1 R4 (7.5 W, P 1.6) up to 18 K, R5 (75 W, lab-tested P 0.5, I 4) above.",
     },
     "CCR Dual-Heater, Sample Stage (Out 2 < 6 K -> Out 1)": {
         "zones": ZONES_CCR_DUAL_STAGE,
@@ -589,6 +603,7 @@ class HandoverState:
     out1_sat_since: Optional[float] = None
     post_switch_remaining: int = 0           # readings to tag 'post_switch'
     forced_range_override: Dict[int, int] = None
+    mout_bleed: Dict[int, Tuple[float, float]] = None   # {out: (seed %, t0 monotonic)}
 
     def __post_init__(self):
         if self.active_range is None:
@@ -597,6 +612,44 @@ class HandoverState:
             self.active_mout = {1: 0.0, 2: 0.0}
         if self.forced_range_override is None:
             self.forced_range_override = {}
+        if self.mout_bleed is None:
+            self.mout_bleed = {}
+
+
+def start_mout_bleed(state: "HandoverState", output: int, seed: float, now: Optional[float] = None) -> None:
+    """Start ramping a seeded MOUT on `output` back to 0 (no-op for 0)."""
+    now = time.monotonic() if now is None else float(now)
+    if float(seed) > 0:
+        state.mout_bleed[int(output)] = (float(seed), now)
+    else:
+        state.mout_bleed.pop(int(output), None)
+
+
+def stop_mout_bleed(state: "HandoverState", output: int) -> None:
+    state.mout_bleed.pop(int(output), None)
+
+
+def mout_bleed_due(
+    state: "HandoverState",
+    now: Optional[float] = None,
+    duration_s: float = MOUT_BLEED_S,
+    min_step: float = MOUT_BLEED_MIN_STEP,
+) -> List[Tuple[int, float]]:
+    """MOUT writes due now as [(output, new %)].  Linear seed -> 0 over
+    duration_s; a write is due once it is min_step below the last value, and
+    the final 0 is always written.  The caller writes MOUT, then on success
+    sets state.active_mout[out] (and stop_mout_bleed when the value is 0)."""
+    now = time.monotonic() if now is None else float(now)
+    due = []
+    for n, (seed, t0) in sorted(state.mout_bleed.items()):
+        frac = max(0.0, 1.0 - (now - t0) / max(1e-6, float(duration_s)))
+        target = round(seed * frac, 2)
+        cur = float(state.active_mout.get(n, seed))
+        if target <= 0.0:
+            due.append((n, 0.0))
+        elif cur - target >= min_step:
+            due.append((n, target))
+    return due
 
 
 class LagWatchdog:
@@ -657,7 +710,7 @@ def handover_decision(
     Returns None if no change is needed, or an action dict:
       * {'action': 'handover', 'from_output': 2|1, 'to_output': 1|2,
          'zone_idx': idx, 'reason': str, 'watts': W0,
-         'pid': (P, I, D), 'mout': m, 'range': r}
+         'pid': (P, I, D), 'mout': m, 'mout_auto': bool, 'range': r}
       * {'action': 'zone', 'zone_idx': idx, 'reason': str}
       * {'action': 'upshift', 'output': 1, 'from_range': r0, 'to_range': r1,
          'reason': str}
@@ -697,6 +750,7 @@ def handover_decision(
                 "watts": w0,
                 "pid": (float(t_cfg[0]), float(t_cfg[1]), float(t_cfg[2])),
                 "mout": seed,
+                "mout_auto": t_cfg[3] == MOUT_AUTO,
                 "range": int(t_cfg[4]),
             }
         return {"action": "zone", "zone_idx": desired_idx, "reason": "initial"}
@@ -748,6 +802,7 @@ def handover_decision(
                 "watts": w0,
                 "pid": (float(p1), float(i1), float(d1)),
                 "mout": seed,
+                "mout_auto": m1_cfg == MOUT_AUTO,
                 "range": int(r1),
             }
 
@@ -785,6 +840,7 @@ def handover_decision(
                     "watts": w1,
                     "pid": (float(p2_cfg), float(i2_cfg), float(d2_cfg)),
                     "mout": seed2,
+                    "mout_auto": m2_cfg == MOUT_AUTO,
                     "range": int(r2),
                 }
             # Stay on Output 1 (latched / too much power for Out 2)
@@ -1903,7 +1959,6 @@ class CCRTempControlGUI:
             'resistance': 1, 'max_current': 4, 'user_current': 0.0,
             'display': 1, 'display2': 1, 'known': False,
         }
-        self.out2_resistance = OUT2_DEFAULT_RESISTANCE
         self.curve_headers = {}
         self.sensor_read_input = None
         self.display_read_ok = False
@@ -2451,7 +2506,7 @@ class CCRTempControlGUI:
             command=self._toggle_heater_panel,
         )
         self.htr_toggle_btn.grid(row=0, column=0, sticky='ew')
-        _ToolTip(self.htr_toggle_btn, "Optional advanced settings for LS350 Output 1 HTRSET and Output 2 heater resistance.")
+        _ToolTip(self.htr_toggle_btn, "Optional advanced settings for LS350 Output 1 HTRSET. Both CCR heaters are fixed 25 ohm loads.")
         frame = ttk.LabelFrame(outer, text='Heater Setup (25 ohm CCR default)')
         frame.grid_columnconfigure(3, weight=1)
         self.htr_panel_frame = frame
@@ -2460,18 +2515,12 @@ class CCRTempControlGUI:
         self.htr_edit_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(r0, text="Allow editing Out 1 HTRSET",
                         variable=self.htr_edit_var, command=self._refresh_states).pack(side='left')
-        ttk.Label(r0, text="Out 2 R (ohm):").pack(side='left', padx=(14, 2))
-        self.out2_res_entry = self._inline_entry(r0, f"{OUT2_DEFAULT_RESISTANCE:g}", 6)
-        self.out2_res_entry.bind('<KeyRelease>', lambda e: self._refresh_heater_preview())
+        ttk.Label(r0, text="Heaters: Out 1 and Out 2 fixed at 25 ohm",
+                  style='Muted.TLabel').pack(side='left', padx=(14, 2))
 
         r1 = ttk.Frame(frame, style='Card.TFrame')
         r1.grid(row=1, column=0, columnspan=4, sticky='w', padx=8, pady=3)
-        ttk.Label(r1, text="Out 1 R:").pack(side='left')
-        self.htr_res_var = tk.StringVar(value="25 ohm")
-        self.htr_res_cb = ttk.Combobox(r1, textvariable=self.htr_res_var, state='readonly',
-                                       font=self.FONT_SMALL, values=["25 ohm", "50 ohm"], width=8)
-        self.htr_res_cb.pack(side='left', padx=4)
-        ttk.Label(r1, text="Max I:").pack(side='left', padx=(6, 0))
+        ttk.Label(r1, text="Max I:").pack(side='left')
         self.htr_cur_var = tk.StringVar(value="1.732 A")
         self.htr_cur_cb = ttk.Combobox(
             r1, textvariable=self.htr_cur_var, state='readonly', font=self.FONT_SMALL,
@@ -2485,7 +2534,7 @@ class CCRTempControlGUI:
         self.htr_disp_cb = ttk.Combobox(r1, textvariable=self.htr_disp_var, state='readonly',
                                         font=self.FONT_SMALL, values=["Current", "Power"], width=8)
         self.htr_disp_cb.pack(side='left', padx=4)
-        for wdg in (self.htr_res_cb, self.htr_cur_cb, self.htr_disp_cb):
+        for wdg in (self.htr_cur_cb, self.htr_disp_cb):
             wdg.bind('<<ComboboxSelected>>', lambda e: self._refresh_states())
 
         self.lbl_htr_preview = ttk.Label(frame, text="", style='Muted.TLabel')
@@ -2782,7 +2831,7 @@ class CCRTempControlGUI:
         if n == 1:
             c = self.heater_cfg
             return out1_full_power(c['resistance'], c['max_current'], c['user_current'])
-        return out2_full_power(self.out2_resistance)
+        return out2_full_power(OUT2_DEFAULT_RESISTANCE)
 
     def _display_flags(self):
         return (self.heater_cfg['display'] == 2, self.heater_cfg.get('display2', 1) == 2)
@@ -2865,7 +2914,6 @@ class CCRTempControlGUI:
             self._refresh_zone_row(row, enabled=not fixed)
 
         edit_htr = self.htr_edit_var.get() and idle
-        self._set_state(self.htr_res_cb, edit_htr, readonly_when_on=True)
         self._set_state(self.htr_cur_cb, edit_htr, readonly_when_on=True)
         self._set_state(self.htr_user_entry, edit_htr and self.htr_cur_var.get() == "User")
         self._set_state(self.htr_disp_cb, edit_htr, readonly_when_on=True)
@@ -2995,16 +3043,9 @@ class CCRTempControlGUI:
 
     def _refresh_heater_preview(self):
         try:
-            r2 = max(1.0, float(self.out2_res_entry.get()))
-            if r2 != self.out2_resistance:
-                self.out2_resistance = r2
-                self._refresh_range_labels()
-        except Exception:
-            pass
-        try:
             res, cur, user, _ = self._heater_form()
             p1 = out1_full_power(res, cur, user)
-            p2 = out2_full_power(self.out2_resistance)
+            p2 = out2_full_power(OUT2_DEFAULT_RESISTANCE)
             self.lbl_htr_preview.config(
                 text=f"Full-scale R5: Out 1 = {format_power(p1)}, Out 2 = {format_power(p2)}"
             )
@@ -3012,7 +3053,7 @@ class CCRTempControlGUI:
             self.lbl_htr_preview.config(text="Enter a valid user current (0.1 - 1.732 A).")
 
     def _heater_form(self):
-        res = 1 if self.htr_res_var.get().startswith("25") else 2
+        res = 1   # CCR heaters are fixed 25 ohm loads (HTRSET code 1)
         cur_map = {"0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0}
         cur = cur_map.get(self.htr_cur_var.get(), 4)
         user = float(self.htr_user_entry.get()) if cur == 0 else 0.0
@@ -3257,6 +3298,7 @@ class CCRTempControlGUI:
                 self.ls350.send_output_settings(n, *vals)
                 self.handover_state.active_range[n] = int(vals[4])
                 self.handover_state.active_mout[n] = float(vals[3])
+                stop_mout_bleed(self.handover_state, n)
                 self.log(f"Applied Out {n}: P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} MOUT={vals[3]:g}% R{vals[4]}")
                 self._csv_note(f"manual out{n} P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} M{vals[3]:g} R{vals[4]}")
             self._update_pid_tile()
@@ -3275,7 +3317,9 @@ class CCRTempControlGUI:
             except Exception:
                 cfg['display2'] = 1
             self.heater_cfg = dict(cfg, known=True)
-            self.htr_res_var.set("25 ohm" if cfg['resistance'] == 1 else "50 ohm")
+            if cfg['resistance'] != 1:
+                self.log("WARNING: LS350 Output 1 HTRSET is 50 ohm, but the CCR heaters are "
+                         "25 ohm. 'Send HTRSET 1' writes 25 ohm.")
             names = {1: "0.707 A", 2: "1 A", 3: "1.414 A", 4: "1.732 A", 0: "User"}
             self.htr_cur_var.set(names.get(cfg['max_current'], "1.732 A"))
             self.htr_user_entry.config(state='normal')
@@ -3994,6 +4038,9 @@ class CCRTempControlGUI:
                 except Exception:
                     pass
 
+            # Ramp any seeded "auto" MOUT back to 0 (after a handover / range change)
+            self._run_mout_bleed()
+
             # Dual-heater zone / bumpless handover evaluation
             if self.params['mode'] == 'zones' and self.zones:
                 action = handover_decision(
@@ -4124,6 +4171,11 @@ class CCRTempControlGUI:
                 self.handover_state.active_range[t_out] = action["range"]
                 self.handover_state.active_mout[f_out] = 0.0
                 self.handover_state.active_mout[t_out] = action["mout"]
+                stop_mout_bleed(self.handover_state, f_out)
+                if action.get("mout_auto"):
+                    start_mout_bleed(self.handover_state, t_out, action["mout"])
+                else:
+                    stop_mout_bleed(self.handover_state, t_out)
                 if f_out == 2 and t_out == 1:
                     self.handover_state.out2_latched_off = True
                 self._add_event_marker(elapsed, f"O{f_out}->O{t_out}")
@@ -4132,6 +4184,8 @@ class CCRTempControlGUI:
                     f"HANDOVER Out{f_out}->Out{t_out} ({action['reason']}): "
                     f"R{action['range']}, P{action['pid'][0]:g}/I{action['pid'][1]:g}/D{action['pid'][2]:g}, "
                     f"MOUT={action['mout']:g}% (W0={format_power(action['watts'])})"
+                    + (f", MOUT ramps to 0 over {MOUT_BLEED_S:g} s"
+                       if t_out in self.handover_state.mout_bleed else "")
                 )
                 self.log(msg)
                 self.lbl_zone_status.config(
@@ -4150,6 +4204,8 @@ class CCRTempControlGUI:
                 self.ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
                 self.handover_state.active_range[1] = r_new
                 self.handover_state.active_mout[1] = m_new
+                if 1 in self.handover_state.mout_bleed:
+                    start_mout_bleed(self.handover_state, 1, m_new)
                 self._add_event_marker(elapsed, f"O1 R{r_old}->R{r_new}")
                 self._update_pid_tile()
                 msg = f"AUTO-UPSHIFT Out1 R{r_old}->R{r_new} ({action['reason']}): P={p_new:g}, MOUT={m_new:g}%"
@@ -4166,6 +4222,7 @@ class CCRTempControlGUI:
                         self.ls350.set_mout(n, 0.0)
                         self.handover_state.active_range[n] = 0
                         self.handover_state.active_mout[n] = 0.0
+                        stop_mout_bleed(self.handover_state, n)
                 for n in active_outs:
                     cfg = z[2] if n == 1 else z[3]
                     r_old = current_rng.get(n, self.handover_state.active_range.get(n, cfg[4]))
@@ -4185,6 +4242,10 @@ class CCRTempControlGUI:
                         self.ls350.start_ramp_single(n, self.params['target'], self.params['rate'], sp)
                     self.handover_state.active_range[n] = r_new
                     self.handover_state.active_mout[n] = m_new
+                    if cfg[3] == MOUT_AUTO:
+                        start_mout_bleed(self.handover_state, n, m_new)
+                    else:
+                        stop_mout_bleed(self.handover_state, n)
                 self.handover_state.active_zone = idx
                 self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
                 self._add_event_marker(elapsed, f"Z{idx + 1}")
@@ -4198,6 +4259,21 @@ class CCRTempControlGUI:
             self.log(f"ERROR during {kind}: {e}")
             return f"err:{e}"
         return ""
+
+    def _run_mout_bleed(self):
+        """Write the MOUT ramp-down steps that are due (one short write each)."""
+        st = self.handover_state
+        for n, val in mout_bleed_due(st):
+            try:
+                self.ls350.set_mout(n, val)
+            except Exception as e:
+                self.log(f"WARN: MOUT {n} ramp-down write failed ({e}); retrying next reading.")
+                continue
+            st.active_mout[n] = val
+            if val <= 0.0:
+                stop_mout_bleed(st, n)
+                self.log(f"MOUT {n} ramped to 0 %: the PID loop now holds the heater on its own.")
+                self._csv_note(f"mout{n} ramped to 0")
 
     # ------------------------------------------------------- UI updates & CSV
 

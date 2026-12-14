@@ -193,6 +193,57 @@ def test_handover_out2_to_out1_at_crossover():
     assert math.isclose(M.watts_from_output(act["mout"], 7.5), w0, rel_tol=1e-3)
 
 
+def test_dual_zones_use_lab_tested_out1_pid():
+    # Out 1 R5 = the Sep 2026 lab-tested CCR setting (P 0.5, I 4); R4 = the
+    # same heater power one range down (P x sqrt(10) = 1.6).
+    assert M.PID_CCR_LAB_R5 == (0.5, 4.0, 0.0)
+    assert M.PID_CCR_LAB_R4 == (1.6, 4.0, 0.0)
+    for zones in (M.ZONES_CCR_DUAL, M.ZONES_CCR_DUAL_STAGE):
+        assert zones[1][2][:3] == M.PID_CCR_LAB_R4 and zones[1][2][4] == 4
+        assert zones[2][2][:3] == M.PID_CCR_LAB_R5 and zones[2][2][4] == 5
+
+
+def test_heater_resistance_fixed_25_ohm():
+    # Both CCR heaters are fixed 25 ohm loads: no resistance field in the GUIs.
+    assert M.OUT2_DEFAULT_RESISTANCE == 25.0
+    for rel in (CCR_FILES[0], CCR_FILES[2]):
+        src = _read(rel)
+        assert "out2_res_entry" not in src and "htr_res_cb" not in src, rel
+
+
+def test_auto_handover_flags_mout_for_ramp_down():
+    st = _state_on_out2()
+    act = M.handover_decision(st, M.ZONES_CCR_DUAL, 6.2, 6.5, {1: 0.0, 2: 60.0},
+                              out1_full_w=75.0, out2_full_w=0.25, now=0.0)
+    assert act["mout_auto"] is True and act["mout"] > 0
+
+
+def test_mout_bleed_ramps_seed_linearly_to_zero():
+    st = M.HandoverState()
+    st.active_mout[1] = 30.0
+    M.start_mout_bleed(st, 1, 30.0, now=0.0)
+    assert M.mout_bleed_due(st, now=0.0) == []                 # nothing due yet
+    assert M.mout_bleed_due(st, now=5.0) == []                 # 0.25 % < 0.5 % step
+    assert M.mout_bleed_due(st, now=300.0) == [(1, 15.0)]      # halfway
+    st.active_mout[1] = 15.0
+    assert M.mout_bleed_due(st, now=301.0) == []
+    assert M.mout_bleed_due(st, now=M.MOUT_BLEED_S + 1) == [(1, 0.0)]
+    M.stop_mout_bleed(st, 1)
+    assert M.mout_bleed_due(st, now=9999.0) == []
+
+
+def test_mout_bleed_ignores_zero_seed():
+    st = M.HandoverState()
+    M.start_mout_bleed(st, 2, 0.0, now=0.0)
+    assert st.mout_bleed == {} and M.mout_bleed_due(st, now=100.0) == []
+
+
+def test_heating_modules_run_the_mout_ramp_down():
+    for rel in (CCR_FILES[0], CCR_FILES[2]):
+        src = _read(rel)
+        assert "mout_bleed_due(" in src and "start_mout_bleed(" in src, rel
+
+
 def test_no_handover_inside_out2_zone():
     st = _state_on_out2()
     assert M.handover_decision(st, M.ZONES_CCR_DUAL, 4.5, 5.0, {1: 0.0, 2: 40.0},

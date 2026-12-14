@@ -125,6 +125,12 @@ SATURATION_WARN_S = 120.0           # warning threshold (matches v9.1)
 HANDOVER_HYSTERESIS_K = 0.5         # setpoint-led up & return hysteresis
 OUT1_TO_OUT2_POWER_FRAC = 0.6       # return to Out2 only if W1 <= 0.6 * Pfs2
 MOUT_SEED_MAX_PCT = 60.0            # leave PID at least 40 % headroom
+# The LS350 ADDS MOUT to the PID output, so a seeded MOUT left in place acts
+# as a power floor once the integral cannot go far enough below it.  After a
+# handover (or a range change) with an "auto" seed, MOUT is ramped linearly
+# back to 0 over MOUT_BLEED_S; the integral (I 4 -> ~250 s) takes it over.
+MOUT_BLEED_S = 600.0
+MOUT_BLEED_MIN_STEP = 0.5           # % per write (limits GPIB traffic)
 
 # Only probe real instrument buses during *IDN? discovery (never touch ASRL COM ports)
 PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
@@ -309,6 +315,12 @@ PID_CCR1_HIGH = (2.0, 2.0, 0.0)                                   # Out1 R5
 PID_CCR1_LOW = (round(bumpless_p(2.0, 5, 4), 1), 2.0, 0.0)        # Out1 R4: P 6.3
 PID_CCR_OUT2_STAGE = (10.0, 2.0, 0.0)                             # Out2 R5 (14 Dec 2026 cooldown: P 20 too high for ~450 s sensor lag)
 PID_CCR_OUT2_EQUAL = (round(cross_bumpless_p(6.3, 7.5, 0.25), 1), 2.0, 0.0)  # 34.5
+# Lab-optimised CCR values (Sep 2026 lab rule, LS340 on this CCR): P 0.5,
+# I 4, D 0 on range 5 is the tested 100-310 K setting (same as "LN2 Slow").
+# One range down with the same heater power: P x sqrt(10) = 1.6 (the lab
+# rule used 1.5 on range 4).  Out 1 rows of the dual-heater zones use these.
+PID_CCR_LAB_R5 = (0.5, 4.0, 0.0)                                  # Out1 R5 (tested)
+PID_CCR_LAB_R4 = (round(bumpless_p(0.5, 5, 4), 1), 4.0, 0.0)      # Out1 R4: P 1.6
 
 PID_ULTRA = (0.2, 1.0, 0.0)
 PID_SLOW = (0.5, 4.0, 0.0)
@@ -316,6 +328,8 @@ PID_MEDIUM = (20.0, 15.0, 0.0)
 PID_FAST = (50.0, 20.0, 0.0)
 
 PID_PRESETS = {
+    "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5": PID_CCR_LAB_R5,
+    "CCR lab rule (P=1.6, I=4, D=0) - Out1 R4": PID_CCR_LAB_R4,
     "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5": PID_CCR1_HIGH,
     "CCR 1, below 8 K (P=6.3, I=2, D=0) - Out1 R4": PID_CCR1_LOW,
     "CCR Sample Stage (P=10, I=2, D=0) - Out2 R5": PID_CCR_OUT2_STAGE,
@@ -359,15 +373,15 @@ ZONES_LN2 = (
 CCR_CROSSOVER_K = 6.0
 CCR_R4_R5_BOUND_K = 18.0
 ZONES_CCR_DUAL = (
-    (CCR_CROSSOVER_K, 2, PID_CCR1_LOW + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (CCR_R4_R5_BOUND_K, 1, PID_CCR1_LOW + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (350.0, 1, PID_CCR1_HIGH + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (CCR_CROSSOVER_K, 2, PID_CCR_LAB_R4 + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (CCR_R4_R5_BOUND_K, 1, PID_CCR_LAB_R4 + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (350.0, 1, PID_CCR_LAB_R5 + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
 )
 
 ZONES_CCR_DUAL_STAGE = (
-    (6.0, 2, PID_CCR1_LOW + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (12.0, 1, PID_CCR1_LOW + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
-    (350.0, 1, PID_CCR1_HIGH + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (6.0, 2, PID_CCR_LAB_R4 + (0.0, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (12.0, 1, PID_CCR_LAB_R4 + (MOUT_AUTO, 4), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (350.0, 1, PID_CCR_LAB_R5 + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
 )
 
 CCR_ZONE_PRESETS = {
@@ -378,7 +392,7 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Untested starting point: Out 2 R5 (0.25 W) below 6 K, bumpless handover to Out 1 R4 (7.5 W) up to 18 K, R5 (75 W) above.",
+        "desc": "Out 2 R5 (0.25 W, P 10) below 6 K, bumpless handover to Out 1 R4 (7.5 W, P 1.6) up to 18 K, R5 (75 W, lab-tested P 0.5, I 4) above.",
     },
     "CCR Dual-Heater, Sample Stage (Out 2 < 6 K -> Out 1)": {
         "zones": ZONES_CCR_DUAL_STAGE,
@@ -572,6 +586,7 @@ class HandoverState:
     out1_sat_since: Optional[float] = None
     post_switch_remaining: int = 0           # readings to tag 'post_switch'
     forced_range_override: Dict[int, int] = None
+    mout_bleed: Dict[int, Tuple[float, float]] = None   # {out: (seed %, t0 monotonic)}
 
     def __post_init__(self):
         if self.active_range is None:
@@ -580,6 +595,44 @@ class HandoverState:
             self.active_mout = {1: 0.0, 2: 0.0}
         if self.forced_range_override is None:
             self.forced_range_override = {}
+        if self.mout_bleed is None:
+            self.mout_bleed = {}
+
+
+def start_mout_bleed(state: "HandoverState", output: int, seed: float, now: Optional[float] = None) -> None:
+    """Start ramping a seeded MOUT on `output` back to 0 (no-op for 0)."""
+    now = time.monotonic() if now is None else float(now)
+    if float(seed) > 0:
+        state.mout_bleed[int(output)] = (float(seed), now)
+    else:
+        state.mout_bleed.pop(int(output), None)
+
+
+def stop_mout_bleed(state: "HandoverState", output: int) -> None:
+    state.mout_bleed.pop(int(output), None)
+
+
+def mout_bleed_due(
+    state: "HandoverState",
+    now: Optional[float] = None,
+    duration_s: float = MOUT_BLEED_S,
+    min_step: float = MOUT_BLEED_MIN_STEP,
+) -> List[Tuple[int, float]]:
+    """MOUT writes due now as [(output, new %)].  Linear seed -> 0 over
+    duration_s; a write is due once it is min_step below the last value, and
+    the final 0 is always written.  The caller writes MOUT, then on success
+    sets state.active_mout[out] (and stop_mout_bleed when the value is 0)."""
+    now = time.monotonic() if now is None else float(now)
+    due = []
+    for n, (seed, t0) in sorted(state.mout_bleed.items()):
+        frac = max(0.0, 1.0 - (now - t0) / max(1e-6, float(duration_s)))
+        target = round(seed * frac, 2)
+        cur = float(state.active_mout.get(n, seed))
+        if target <= 0.0:
+            due.append((n, 0.0))
+        elif cur - target >= min_step:
+            due.append((n, target))
+    return due
 
 
 class LagWatchdog:
@@ -640,7 +693,7 @@ def handover_decision(
     Returns None if no change is needed, or an action dict:
       * {'action': 'handover', 'from_output': 2|1, 'to_output': 1|2,
          'zone_idx': idx, 'reason': str, 'watts': W0,
-         'pid': (P, I, D), 'mout': m, 'range': r}
+         'pid': (P, I, D), 'mout': m, 'mout_auto': bool, 'range': r}
       * {'action': 'zone', 'zone_idx': idx, 'reason': str}
       * {'action': 'upshift', 'output': 1, 'from_range': r0, 'to_range': r1,
          'reason': str}
@@ -680,6 +733,7 @@ def handover_decision(
                 "watts": w0,
                 "pid": (float(t_cfg[0]), float(t_cfg[1]), float(t_cfg[2])),
                 "mout": seed,
+                "mout_auto": t_cfg[3] == MOUT_AUTO,
                 "range": int(t_cfg[4]),
             }
         return {"action": "zone", "zone_idx": desired_idx, "reason": "initial"}
@@ -731,6 +785,7 @@ def handover_decision(
                 "watts": w0,
                 "pid": (float(p1), float(i1), float(d1)),
                 "mout": seed,
+                "mout_auto": m1_cfg == MOUT_AUTO,
                 "range": int(r1),
             }
 
@@ -768,6 +823,7 @@ def handover_decision(
                     "watts": w1,
                     "pid": (float(p2_cfg), float(i2_cfg), float(d2_cfg)),
                     "mout": seed2,
+                    "mout_auto": m2_cfg == MOUT_AUTO,
                     "range": int(r2),
                 }
             # Stay on Output 1 (latched / too much power for Out 2)
