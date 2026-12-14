@@ -529,27 +529,47 @@ next to the Lakeshore 350 ones. The delta-mode and Keithley 2400 modules are
 Lakeshore 350 only here; their Cryo-con twins still exist and are in Advanced
 Options.
 
+**Recently used (left rail of the main window).** The last programs launched
+on this PC, newest first, each with its role tag and the same **▶** button
+Advanced Options uses: one click opens it again. Clicking the *name* instead
+fills the three Quick Select dropdowns with it (when the rig in use lists it),
+so its description can be read before launching. The rail shows as many as
+fit whole (two or three on a 1080p screen); **clear** empties the list. The
+list is kept in `pica/local_data/recent_modules.json` — a per-PC folder that
+is never committed. Deleting the file (or the folder) only empties the list;
+a missing, corrupt or read-only file never stops the launcher or a launch.
+
 > **Two shortcuts find any program.** **`Ctrl+Shift+A`** opens **Advanced
 > Options**: every module PICA ships, nothing filtered. **`Ctrl+F`** opens
 > **Search**: a fuzzy search over every program PICA can start, by name,
 > instrument or input field. Both are described below.
 
-**Advanced Options (`Ctrl+Shift+A`, or the View menu).** The complete card
-grid: every module PICA ships, grouped by measurement range and instrument,
-with the folder shortcut on each card. Nothing here is filtered or
-range-limited — this is the expert route, and the one to use for the
-temperature utilities, the bench multimeter, the
+**Advanced Options (`Ctrl+Shift+A`, or the View menu).** Every module PICA
+ships, grouped by measurement range and instrument, with the folder shortcut
+on each card. Nothing here is range-limited — this is the expert route, and
+the one to use for the temperature utilities, the bench multimeter, the
 pressure log, the function generator and the memristor modules, which Quick
-Select does not list. The window opens maximised and reflows its
-cards into up to four columns, so a wide screen shows more of them before you
-scroll; its bottom strip is the compact one, with the Instrument Status button
-in place of the chips. A **Home** button (house icon, beside the scanner
+Select does not list. Each measurement is **one row**, however many editions
+it comes in: "R vs. T" carries a **Reads T only** tag (the controller is only
+read; the heater is left alone) with **▶ LS350 / ▶ LS340 / ▶ CC34** buttons,
+and a **Controls T** tag (the program drives the heater) with its own
+buttons; **Master** marks the PPMS master sequences. Every button opens its
+program on **one click** — its text names the controller it opens with, or
+says **▶ Open** when there is none to choose. Above the grid, the **Filter**
+box (any word: a name, an instrument, "ls340", "dielectric") and the
+**Controller / Temperature / Hide experimental** chips *dim* what does not
+match rather than hide it, and the **Categories** sidebar counts what is left;
+a click on a category jumps to it. **View** switches between **All at once**
+(the cards, in up to four columns on a wide screen), **By category** (one
+category as wide rows) and **Grid** (measurements down, role and controller
+across, so a missing edition shows as a gap). The bottom strip is the compact
+one, with the Instrument Status button in place of the chips. A **Home** button (house icon, beside the scanner
 and plotter icons in its top-right corner) brings the Quick Select window to
 the front. `pica-gui` and `python run_pica.py` open the launcher as this
 window alone: Quick Select stays hidden until Home brings it up, closing
 Advanced Options quits PICA, and the standalone scanner is not opened.
 
-**Hover cards (Advanced Options).** Rest the pointer on any module row for
+**Hover cards (Advanced Options).** Rest the pointer on any ▶ button or row name for
 about a second and a card opens beside it. It is headed by the program's
 full name, instruments first (*Keithley 2400 + 2182 — R vs. T (T Control,
 L350)*), and has four lines: what the program

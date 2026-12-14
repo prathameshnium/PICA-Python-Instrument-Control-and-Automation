@@ -63,7 +63,7 @@ The suite performs automated protocols including:
 <p align="center">
   <img src="pica/assets/Images/screenshots/00b_PICA_Launcher_Advanced.png" alt="PICA Launcher Advanced Options — full catalogue of measurement modules grouped by resistance range and instrument" width="800">
   <br>
-  <em>Advanced Options, the window <code>pica-gui</code> and <code>python run_pica.py</code> open (also Ctrl+Shift+A; the Home button brings up Quick Select): every module PICA ships, grouped by measurement range and instrument, for when you already know which program you want. Hovering a row opens a card describing the measurement, its instruments and its inputs; Ctrl+F opens a search that finds any module by a few letters.</em>
+  <em>Advanced Options, the window <code>pica-gui</code> and <code>python run_pica.py</code> open (also Ctrl+Shift+A; the Home button brings up Quick Select): every module PICA ships, grouped by measurement range and instrument, one row per measurement with a ▶ button for each controller it comes in, for when you already know which program you want. A Filter box and Controller / Temperature chips dim what does not match. Hovering a button opens a card describing the measurement, its instruments and its inputs; Ctrl+F opens a search that finds any module by a few letters.</em>
 </p>
 
 > **More details here:**

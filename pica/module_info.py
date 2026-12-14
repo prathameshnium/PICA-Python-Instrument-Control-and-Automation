@@ -1387,3 +1387,208 @@ def search_modules(index, query, limit=12):
         rec['score'] = total
         out.append(rec)
     return out
+
+
+# -----------------------------------------------------------------------------
+#  Measurement rows: one line per measurement, one button per edition
+# -----------------------------------------------------------------------------
+# Advanced Options lists the same measurement up to five times -- once per
+# thermometer (Lakeshore 350 / 340, Cryo-con 34) and per temperature role
+# (T Control / T Sensing). The browser folds those editions into one row,
+# "R vs. T", carrying a tag that says in words what the edition does with the
+# temperature and one button per thermometer. Every button looks the same and
+# opens its program on a single click; its text names the controller it opens
+# with ("LS350"), or says "Open" when there is none to choose.
+#
+# The thermometer comes from the program's own 'instruments' line
+# (instrument_names), not from its label: "Field Step Freq. Scan (PPMS,
+# manual H, T Sensing)" names no controller in its label and opens none.
+
+# Edition role -> the tag shown in front of its buttons. Plain words, not a
+# colour alone: from across the bench "Reads T only" is readable where a
+# pale-sand stripe is not.
+MODE_TAGS = {
+    'sensing': "Reads T only",
+    'control': "Controls T",
+    'master': "Master",
+}
+MODE_ORDER = ('sensing', 'control', 'master', None)
+
+# Controller id -> button text. Two controllers at once (the CCR pair) and
+# either-of-two (the curve loader) are editions of their own.
+CONTROLLER_TEXT = {
+    'L350': "LS350",
+    'L340': "LS340",
+    'CC34': "CC34",
+    'L350+L340': "LS350+340",      # both at once (the CCR pair)
+    'L350/L340': "LS350/340",      # either one
+}
+CONTROLLER_NAMES = {
+    'L350': "Lakeshore 350",
+    'L340': "Lakeshore 340",
+    'CC34': "Cryo-con 34",
+    'L350+L340': "Lakeshore 350 + 340",
+    'L350/L340': "Lakeshore 350 or 340",
+}
+CONTROLLER_ORDER = ('L350', 'L340', 'L350+L340', 'L350/L340', 'CC34', None)
+# The single controllers the filter chips offer; a pair edition passes the
+# filter for either of its two.
+FILTER_CONTROLLERS = ('L350', 'L340', 'CC34')
+
+_ROLE_WORDS = re.compile(r"^(T Control|T Sensing)$")
+
+
+def edition_controller(key):
+    """The temperature controller a program opens, as a CONTROLLER_TEXT id.
+
+    None for a program that opens no controller.
+    """
+    for name in instrument_names(key):
+        if name.startswith("Lakeshore 350 + 340"):
+            return 'L350+L340'
+        if name.startswith("Lakeshore 350 / 340"):
+            return 'L350/L340'
+        if name.startswith("Lakeshore 350"):
+            return 'L350'
+        if name.startswith("Lakeshore 340"):
+            return 'L340'
+        if name.startswith(("Cryo-con 34", "Cryocon 34")):
+            return 'CC34'
+    return None
+
+
+def measurement_name(label):
+    """A label without its edition: 'R vs. T (T Sensing, L340)' -> 'R vs. T'.
+
+    Drops the role words and the thermometer; whatever else the brackets say
+    stays ('CCR Heating (L350 dual heater + L340)' -> 'CCR Heating (dual
+    heater)').
+    """
+    label = label.rstrip("…").strip()
+    m = re.match(r"^(.*?)\s*\((.*)\)\s*$", label)
+    if not m:
+        return label
+    head, inner = m.group(1), m.group(2)
+    keep = []
+    for part in (p.strip() for p in inner.split(",")):
+        if _ROLE_WORDS.match(part):
+            continue
+        part = re.sub(r"\s*\+?\s*" + _LABEL_THERMOMETER + r"\s*\+?\s*", " ", part)
+        part = re.sub(r"\s+", " ", part).strip(" +,/")
+        if part:
+            keep.append(part)
+    return f"{head} ({', '.join(keep)})" if keep else head
+
+
+def edition_of(label, key, family, category=""):
+    """One launchable program as an edition of a measurement row.
+
+    Returns a dict: label, key, family, 'measurement' (the row it belongs
+    to), 'mode' (a MODE_TAGS key or None) and 'controller' (a CONTROLLER_TEXT
+    id or None). A program carries a role tag only when it has a temperature
+    role -- it opens a controller or says T Control / T Sensing -- so the
+    function generator (family 'control') and the read-only diagnostics
+    (family 'sensing') carry none.
+    """
+    controller = edition_controller(key)
+    has_role = bool(controller) or bool(re.search(r"\bT (Control|Sensing)\b", label))
+    mode = family if (has_role and family in MODE_TAGS
+                      and category != "Diagnostic Tools") else None
+    return {'label': label, 'key': key, 'family': family,
+            'measurement': measurement_name(label),
+            'mode': mode, 'controller': controller}
+
+
+def measurement_rows(category):
+    """A CATALOG category as rows: [{'name': ..., 'editions': [...]}, ...].
+
+    Rows keep the catalogue's order (a row sits where its first edition
+    was); editions inside a row are ordered by role, then controller.
+    Settings rows (category['settings']) come last, one edition each, with
+    'setting': True.
+    """
+    rows, by_name = [], {}
+    for label, key, family in category['modules']:
+        ed = edition_of(label, key, family, category.get('category', ""))
+        row = by_name.get(ed['measurement'])
+        if row is None:
+            row = {'name': ed['measurement'], 'editions': []}
+            by_name[ed['measurement']] = row
+            rows.append(row)
+        row['editions'].append(ed)
+    for row in rows:
+        row['editions'].sort(key=lambda e: (MODE_ORDER.index(e['mode']),
+                                            CONTROLLER_ORDER.index(e['controller'])))
+    for label, key in category.get('settings', []):
+        rows.append({'name': label, 'editions': [
+            {'label': label, 'key': key, 'family': None, 'measurement': label,
+             'mode': None, 'controller': None, 'setting': True}]})
+    return rows
+
+
+def edition_groups(editions):
+    """Editions of one row, grouped by role: [(mode, [editions]), ...]."""
+    out = []
+    for mode in MODE_ORDER:
+        eds = [e for e in editions if e['mode'] == mode]
+        if eds:
+            out.append((mode, eds))
+    return out
+
+
+def edition_button_text(edition):
+    """'LS350', 'CC34' ... or 'Open' for a program with no controller."""
+    return CONTROLLER_TEXT.get(edition['controller'], "Open")
+
+
+def grid_columns(rows):
+    """The (mode, controller) columns a category's grid needs, in order.
+
+    Only combinations some edition has: a category with no Cryo-con edition
+    gets no Cryo-con column.
+    """
+    present = {(e['mode'], e['controller']) for r in rows for e in r['editions']}
+    order = [(None, None)] + [(m, c) for m in MODE_ORDER for c in CONTROLLER_ORDER]
+    return [col for col in dict.fromkeys(order) if col in present]
+
+
+def edition_text(category, edition):
+    """Everything the browser's filter box matches against, lower case."""
+    info = MODULE_INFO.get(edition['key'], {})
+    ctrl = edition['controller'] or ""
+    words = [edition['label'], edition['key'], edition['measurement'],
+             category.get('category', ""), category.get('type', ""),
+             category.get('instruments', ""), info.get('what', ""),
+             MODE_TAGS.get(edition['mode'], ""),
+             CONTROLLER_TEXT.get(ctrl, ""), CONTROLLER_NAMES.get(ctrl, ""),
+             ("ls350 l350 lakeshore" if "L350" in ctrl else ""),
+             ("ls340 l340 lakeshore" if "L340" in ctrl else ""),
+             ("cc34 cryocon cryo-con" if ctrl == "CC34" else ""),
+             ("experimental" if category.get('experimental') else "")]
+    return " ".join(words).lower()
+
+
+def edition_passes(category, edition, words=(), controllers=(), modes=(),
+                   no_controller=False, hide_experimental=False, text=None):
+    """True when an edition passes the browser's filters.
+
+    words: every word must appear in edition_text (AND). controllers: the
+    edition must open one of these (a pair edition counts for both of its
+    controllers); no_controller adds 'opens none'. modes: MODE_TAGS keys.
+    An empty controller / mode choice means "any".
+    """
+    if hide_experimental and category.get('experimental'):
+        return False
+    if controllers or no_controller:
+        ctrl = edition['controller']
+        ok = (no_controller and ctrl is None) or any(
+            c in (ctrl or "") for c in controllers)
+        if not ok:
+            return False
+    if modes and edition['mode'] not in modes:
+        return False
+    if words:
+        hay = text if text is not None else edition_text(category, edition)
+        if not all(w in hay for w in words):
+            return False
+    return True

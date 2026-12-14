@@ -104,6 +104,9 @@ pica/CONTRIBUTING.md
 gpib_lifeline_report_*.txt
 # launcher v2 "System Under Use" choice, written per lab PC
 pica/launcher_system.json
+# per-PC launcher data (Recently used list, future state and diagnostic
+# scratch files); never part of the repository
+pica/local_data/
 # stray file a PowerShell redirect to "$null" can create
 $null
 

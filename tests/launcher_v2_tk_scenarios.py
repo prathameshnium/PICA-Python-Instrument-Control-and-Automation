@@ -175,12 +175,15 @@ def _catalog_row_count():
 
 
 def _rows(win):
+    """Every launch button in Advanced Options: one per program (a row of
+    the browser carries one per edition of its measurement)."""
     from tkinter import ttk
     found = []
 
     def walk(w):
         for c in w.winfo_children():
-            if isinstance(c, ttk.Button) and str(c.cget("style")) == "Mod.TButton":
+            if isinstance(c, ttk.Button) and str(c.cget("style")) in (
+                    "Var.TButton", "VarDim.TButton"):
                 found.append(c)
             walk(c)
     walk(win)
@@ -370,7 +373,7 @@ def test_quitting_the_launcher_mid_use_is_clean(app):
 # ------------------------------------------------------------------- hover
 def test_resting_on_a_row_opens_its_card(app):
     win = _open_advanced(app)
-    row = next(r for r in _rows(win) if r.cget("text") == "R vs. T (T Control)")
+    row = next(r for r in _rows(win) if r._pica_label == "R vs. T (T Control)")
     row.event_generate("<Enter>")
     _pump(app.root, V2.HOVER_DELAY_MS + 150)
     card = app._hover_win
@@ -413,9 +416,9 @@ def test_every_row_arms_and_disarms_its_own_card(app):
     assert len(rows) == _catalog_row_count()
     for row in rows:
         row.event_generate("<Enter>")
-        assert app._hover_after is not None, row.cget("text")
+        assert app._hover_after is not None, row._pica_label
         row.event_generate("<Leave>")
-        assert app._hover_after is None, row.cget("text")
+        assert app._hover_after is None, row._pica_label
     app.root.update()
 
 
@@ -434,14 +437,14 @@ def test_every_row_card_describes_that_row(app):
     assert {row._pica_key for row in rows} == set(category_of)
     for row in rows:
         key = row._pica_key
-        app._show_hover(row, key, row.cget("text"), category_of[key],
+        app._show_hover(row, key, row._pica_label, category_of[key],
                         family_of[key])
         card = app._hover_win
         assert card is not None
         texts = _labels(card)
         assert mi.module_info(key)["what"] in texts, key
         # Headed by the program's full name, which contains the row label.
-        full = mi.display_name(key, row.cget("text"), family_of[key])
+        full = mi.display_name(key, row._pica_label, family_of[key])
         assert full in texts, key
         app._hide_hover()
     app.root.update()
@@ -472,11 +475,15 @@ def _entries(widget):
 
 
 def test_no_search_box_sits_on_either_window(app):
-    """The search is a Ctrl+F panel now; no window carries a search field."""
+    """The search is a Ctrl+F panel; the main window carries no search field.
+
+    Advanced Options carries exactly one text box: the module browser's
+    filter, which dims rows in place and is not the Ctrl+F search.
+    """
     assert app._search_panels == {}
     assert _entries(app.root) == []
     win = _open_advanced(app)
-    assert _entries(win) == []
+    assert _entries(win) == [app._adv_entry]
     assert app._search_panels == {}
 
 
@@ -1002,7 +1009,8 @@ def test_pressure_gauge_is_a_named_row_on_the_vacuum_card(app, monkeypatch):
     walk(win)
     assert icons == []
     row = next(r for r in _rows(win) if r._pica_key == "Pressure Gauge Setup")
-    assert row.cget("text") == "Gauge Address Setup"
+    assert row._pica_label == "Gauge Address Setup"
+    assert row.cget("text") == "▶ Open"
     vacuum = next(c for c in launcher.CATALOG
                   if c["category"] == "Vacuum Gauge Logging")
     assert ("Gauge Address Setup", "Pressure Gauge Setup") in vacuum["settings"]

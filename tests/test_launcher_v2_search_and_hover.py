@@ -346,9 +346,12 @@ def test_the_tools_menu_offers_the_search_with_its_shortcut():
     assert "self.open_search(w)" in source
 
 
-def test_every_card_row_gets_a_hover_card():
-    source = _method_source("_make_card")
-    assert "_add_module_hover(button, key, label, cat['category']" in source
+def test_every_launch_button_gets_a_hover_card():
+    source = _method_source("_launch_button")
+    assert "_add_module_hover(button, ed['key'], ed['label'], cat['category']" in source
+    # Every row of the browser builds its buttons through that one method.
+    assert "_launch_button(" in _method_source("_make_row")
+    assert "_launch_button(" in _method_source("_make_grid_table")
 
 
 def test_the_hover_waits_before_it_opens():
@@ -458,7 +461,7 @@ def test_tk_advanced_rows_open_a_hover_card(tk_launcher):
 
     def collect(widget):
         for child in widget.winfo_children():
-            if isinstance(child, ttk.Button) and str(child.cget("style")) == "Mod.TButton":
+            if isinstance(child, ttk.Button) and str(child.cget("style")) == "Var.TButton":
                 rows.append(child)
             collect(child)
     collect(app._adv_win)

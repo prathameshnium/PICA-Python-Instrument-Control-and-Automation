@@ -107,6 +107,15 @@ from pica.spawn_target import run_script_process, use_pica_icon
 # for -- the text behind the hover card in Advanced Options and the corpus
 # the Ctrl+F search ranks. Tk-free, so it is tested on its own.
 from pica.module_info import (
+    CONTROLLER_TEXT,
+    FILTER_CONTROLLERS,
+    MODE_TAGS,
+    edition_button_text,
+    edition_groups,
+    edition_passes,
+    edition_text,
+    grid_columns,
+    measurement_rows,
     UTILITY_TOOLS,
     SETTINGS_TOOLS,
     display_name,
@@ -2157,6 +2166,131 @@ def save_system_selection(system_id, controller=None, path=None):
         return False
 
 
+# -----------------------------------------------------------------------------
+#  Recently used modules (the "Recently used" list on the main window's rail)
+# -----------------------------------------------------------------------------
+# The last few programs launched from this PC, newest first, so a measurement
+# run every day is one click away. Kept in pica/local_data/, the folder for
+# files that belong to one lab PC and never to the repository (gitignored as
+# a whole): this list now, further launcher state and diagnostic scratch
+# files later. The folder is made on the first save.
+#
+# Nothing depends on the file. Missing, unreadable, corrupt or hand-edited:
+# it reads as an empty list and the rail section simply stays hidden. An
+# entry naming a program that no longer exists is dropped. A folder that
+# cannot be written (a read-only install) means the list is not remembered;
+# the launch itself never fails because of it. Writes go to a temporary file
+# that then replaces the old one, so a crash mid-save cannot leave half a
+# file behind.
+LOCAL_DATA_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "local_data")
+RECENT_FILE = os.path.join(LOCAL_DATA_DIR, "recent_modules.json")
+RECENT_KEEP = 8         # entries kept in the file
+RECENT_SHOWN = 4        # entries shown on the rail
+_RECENT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def load_recent(path=None, valid_keys=None):
+    """[{'key': ..., 'time': datetime}, ...], newest first. Never raises.
+
+    valid_keys: when given, entries for any other key are dropped (a module
+    renamed or removed since it was last launched).
+    """
+    path = path or RECENT_FILE
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except Exception:
+        return []
+    items = data.get('recent') if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    out, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key, stamp = item.get('key'), item.get('time')
+        if not isinstance(key, str) or key in seen:
+            continue
+        if valid_keys is not None and key not in valid_keys:
+            continue
+        try:
+            when = datetime.strptime(stamp, _RECENT_TIME_FORMAT)
+        except Exception:
+            continue
+        seen.add(key)
+        out.append({'key': key, 'time': when})
+        if len(out) >= RECENT_KEEP:
+            break
+    return out
+
+
+def save_recent(entries, path=None):
+    """Write the list (newest first). Never raises; True on success."""
+    path = path or RECENT_FILE
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump({
+                "_comment": "Programs last launched from the PICA launcher on "
+                            "this PC, newest first. Safe to delete.",
+                "recent": [{'key': e['key'],
+                            'time': e['time'].strftime(_RECENT_TIME_FORMAT)}
+                           for e in entries[:RECENT_KEEP]],
+            }, fh, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def record_recent(key, path=None, now=None, valid_keys=None):
+    """Put `key` at the top of the list and save it. Returns the new list.
+
+    Never raises: an unwritable file still returns the list as it would be.
+    """
+    now = (now or datetime.now()).replace(microsecond=0)
+    entries = [e for e in load_recent(path, valid_keys) if e['key'] != key]
+    entries.insert(0, {'key': key, 'time': now})
+    entries = entries[:RECENT_KEEP]
+    save_recent(entries, path)
+    return entries
+
+
+def recent_when(then, now=None):
+    """'just now', '5 min ago', '3 h ago', 'yesterday', '4 days ago', '12 Dec'."""
+    now = now or datetime.now()
+    seconds = (now - then).total_seconds()
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)} min ago"
+    days = (now.date() - then.date()).days
+    if days == 0:
+        return f"{int(seconds // 3600)} h ago"
+    if days == 1:
+        return "yesterday"
+    if days < 7:
+        return f"{days} days ago"
+    return f"{then.day} {then.strftime('%b')}"
+
+
+def catalog_editions(catalog=None):
+    """SCRIPT_PATHS key -> (category, edition) for every catalogue program."""
+    out = {}
+    for cat in (catalog if catalog is not None else CATALOG):
+        for row in measurement_rows(cat):
+            for ed in row['editions']:
+                if not ed.get('setting'):
+                    out[ed['key']] = (cat, ed)
+    return out
+
+
 def protocol_systems(proto):
     """The rigs a Quick Select protocol runs on, as a tuple of SYSTEM_IDS.
 
@@ -2769,6 +2903,9 @@ class PICALauncherV2:
                         font=self.FONT_INFO)
         style.configure('Institute.TLabel', background=self.CLR_PANEL, foreground=self.CLR_TEXT,
                         font=self.FONT_INSTITUTE)
+        style.configure('RailInstitute.TLabel', background=self.CLR_PANEL,
+                        foreground=self.CLR_TEXT,
+                        font=('Segoe UI', self.FONT_SIZE_BASE - 1, 'bold'))
         style.configure('InfoBold.TLabel', background=self.CLR_PANEL, foreground=self.CLR_TEXT,
                         font=self.FONT_INFO_BOLD)
 
@@ -2789,6 +2926,28 @@ class PICALauncherV2:
                         foreground=self.CLR_TEXT, background=self.CLR_PANEL,
                         borderwidth=0, focusthickness=0, focuscolor=self.CLR_PANEL, padding=(8, 6))
         style.map('Mod.TButton', background=[('active', self.CLR_HOVER)],
+                  foreground=[('active', self.CLR_TEXT_LIGHT)])
+
+        # Edition launch button in Advanced Options ("▶ LS350", "▶ Open").
+        # Every launch control there is this one button, white and outlined,
+        # so a controller name never reads as a label: it is the button.
+        # Segoe UI Symbol carries the ▶ and the Latin letters both.
+        style.configure('Var.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
+                        foreground=self.CLR_TEXT, background='#FFFFFF',
+                        bordercolor=self.CLR_BORDER_STRONG, lightcolor='#FFFFFF',
+                        darkcolor='#FFFFFF', borderwidth=1, focusthickness=0,
+                        focuscolor='#FFFFFF', padding=(6, 1))
+        style.map('Var.TButton', background=[('active', self.CLR_HOVER)],
+                  foreground=[('active', self.CLR_TEXT_LIGHT)],
+                  lightcolor=[('active', self.CLR_HOVER)],
+                  darkcolor=[('active', self.CLR_HOVER)])
+        # The same button ruled out by the filter: dimmed, still clickable.
+        style.configure('VarDim.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
+                        foreground=self.CLR_DIM_TEXT, background=self.CLR_PANEL,
+                        bordercolor=self.CLR_BORDER, lightcolor=self.CLR_PANEL,
+                        darkcolor=self.CLR_PANEL, borderwidth=1, focusthickness=0,
+                        focuscolor=self.CLR_PANEL, padding=(6, 1))
+        style.map('VarDim.TButton', background=[('active', self.CLR_HOVER)],
                   foreground=[('active', self.CLR_TEXT_LIGHT)])
 
         # Auxiliary / secondary button (outlined)
@@ -4039,7 +4198,7 @@ class PICALauncherV2:
         card.pack(fill='both', expand=True)
         self._fill_module_info(card, key, label, category, family,
                                experimental=experimental)
-        tk.Label(card, text="Click the row to launch", bg=self.CLR_PANEL2,
+        tk.Label(card, text="Click its button to open it", bg=self.CLR_PANEL2,
                  fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP,
                  anchor='w').pack(fill='x', pady=(4, 0))
         win.update_idletasks()
@@ -4133,21 +4292,29 @@ class PICALauncherV2:
 
         # Wraps to the rail width rather than at hardcoded newlines, so the
         # institute name can carry a larger size without overflowing.
+        # A size under the old FONT_INSTITUTE: three lines instead of five,
+        # which is what leaves the Recently used list room on a 1080p screen.
         ttk.Label(pad, text="UGC-DAE Consortium for Scientific Research, Mumbai Centre",
-                  style='Institute.TLabel', justify='left',
-                  wraplength=self.RAIL_WIDTH - 32).pack(anchor='w', pady=(0, 10))
+                  style='RailInstitute.TLabel', justify='left',
+                  wraplength=self.RAIL_WIDTH - 32).pack(anchor='w', pady=(0, 8))
         # Wordmark carries the largest type (v1 title size); the expansion sits
         # under it as a subtitle -- the acronym is what the eye lands on first.
         ttk.Label(pad, text="PICA", background=self.CLR_PANEL,
                   foreground=self.CLR_ACCENT, font=self.FONT_WORDMARK).pack(anchor='w')
         ttk.Label(pad, text="Python Instrument\nControl & Automation",
                   style='CardTitle.TLabel', justify='left').pack(anchor='w', pady=(0, 12))
-        ttk.Label(pad, text="Prathamesh Deshmukh", style='InfoBold.TLabel').pack(anchor='w')
-        ttk.Label(pad, text="Development", style='Dim.TLabel').pack(anchor='w', pady=(0, 6))
-        ttk.Label(pad, text="Dr. Sudip Mukherjee", style='InfoBold.TLabel').pack(anchor='w')
-        ttk.Label(pad, text="Vision & Guidance", style='Dim.TLabel').pack(anchor='w', pady=(0, 12))
+        # Name and role stacked tight, a size under the old credit lines:
+        # the room they give back is what the Recently used list uses.
+        for name, role in (("Prathamesh Deshmukh", "Development"),
+                           ("Dr. Sudip Mukherjee", "Vision & Guidance")):
+            tk.Label(pad, text=name, bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                     font=(self.FONT_SMALL[0], self.FONT_SMALL[1], 'bold'),
+                     anchor='w', pady=0).pack(fill='x')
+            tk.Label(pad, text=role, bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                     font=self.FONT_STRIP, anchor='w', pady=0
+                     ).pack(fill='x', pady=(0, 4))
 
-        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=8)
+        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=6)
 
         links = tk.Frame(pad, bg=self.CLR_PANEL)
         links.pack(side='bottom', fill='x', pady=(6, 10))
@@ -4162,6 +4329,153 @@ class PICALauncherV2:
             lnk.pack(side='left', padx=(0, 12))
             lnk.bind("<Button-1>", lambda _e, a=action: a())
 
+        # Recently used: the last few programs launched on this PC, in the
+        # rail's empty middle. Packed after the links (which hold the bottom
+        # edge), so on a short screen it is this list that gets cut, never
+        # the links. Empty -- no file, or nothing launched yet -- it shows
+        # nothing at all.
+        self._recent_box = tk.Frame(pad, bg=self.CLR_PANEL)
+        self._recent_box.pack(fill='both', expand=True, anchor='n')
+        self._recent_editions = catalog_editions()
+        self._recent_fit_height = None
+        self._render_recent()
+        # Only as many entries as the rail has room for, whole: re-fitted
+        # whenever the room changes (window resized, maximised).
+        self._recent_box.bind('<Configure>', self._fit_recent, add='+')
+
+
+    # ------------------------------------------------- Recently used (rail)
+    def _render_recent(self, entries=None):
+        """Fill the rail's Recently used list (from the file unless given).
+
+        Each entry: the measurement's name and when it ran, then its role tag
+        and the same ▶ button Advanced Options uses -- one click opens it.
+        Clicking the name instead fills the three Quick Select dropdowns with
+        it, when the rig in use lists it there, so its description can be
+        read before launching.
+        """
+        box = getattr(self, '_recent_box', None)
+        if not self._alive(box):
+            return
+        for w in box.winfo_children():
+            w.destroy()
+        known = self._recent_editions
+        if entries is None:
+            entries = load_recent(valid_keys=known)
+        entries = [e for e in entries if e['key'] in known][:RECENT_SHOWN]
+        self._recent_items = []
+        if not entries:
+            return
+        head = tk.Frame(box, bg=self.CLR_PANEL)
+        head.pack(fill='x', pady=(2, 4))
+        tk.Label(head, text="RECENTLY USED", bg=self.CLR_PANEL,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side='left')
+        clear = tk.Label(head, text="clear", bg=self.CLR_PANEL,
+                         fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP,
+                         cursor="hand2")
+        clear.pack(side='right')
+        clear.bind("<Button-1>", lambda _e: self._clear_recent())
+        now = datetime.now()
+        for i, entry in enumerate(entries):
+            cat, ed = known[entry['key']]
+            item = tk.Frame(box, bg=self.CLR_PANEL2)
+            item.pack(fill='x', pady=(0, 2))
+            self._recent_items.append(item)
+            tk.Frame(item, bg=self.CLR_ACCENT if i == 0 else self.CLR_PANEL2,
+                     width=3).pack(side='left', fill='y')
+            body = tk.Frame(item, bg=self.CLR_PANEL2)
+            body.pack(side='left', fill='x', expand=True, padx=(6, 6), pady=2)
+            line1 = tk.Frame(body, bg=self.CLR_PANEL2)
+            line1.pack(fill='x')
+            tk.Label(line1, text=recent_when(entry['time'], now),
+                     bg=self.CLR_PANEL2, fg=self.CLR_TEXT_FAINT,
+                     font=self.FONT_STRIP).pack(side='right', anchor='n')
+            in_quick = self._quick_path(ed['key']) is not None
+            name = tk.Label(line1, text=ed['measurement'], bg=self.CLR_PANEL2,
+                            fg=self.CLR_TEXT, font=self.FONT_SMALL, anchor='w',
+                            justify='left', wraplength=self.RAIL_WIDTH - 120,
+                            cursor="hand2" if in_quick else "")
+            name.pack(side='left', fill='x')
+            if in_quick:
+                name.bind("<Button-1>",
+                          lambda _e, k=ed['key']: self._select_in_quick(k))
+            self._add_module_hover(name, ed['key'], ed['label'], cat['category'],
+                                   ed['family'], bool(cat.get('experimental')))
+            line2 = tk.Frame(body, bg=self.CLR_PANEL2)
+            line2.pack(fill='x', pady=(1, 0))
+            if ed['mode'] is not None:
+                self._mode_tag(line2, ed['mode']).pack(side='left', padx=(0, 4))
+            button = ttk.Button(line2, text="▶ " + edition_button_text(ed),
+                                style='Var.TButton', width=0,
+                                command=lambda k=ed['key']: self.launch_script(k))
+            button._pica_key = ed['key']
+            button.pack(side='left')
+            self._add_module_hover(button, ed['key'], ed['label'], cat['category'],
+                                   ed['family'], bool(cat.get('experimental')))
+
+    def _fit_recent(self, _event=None):
+        """Drop the entries the rail cannot show whole, from the oldest.
+
+        The rail's identity block takes most of a 1080 px screen; a list cut
+        through its middle read as broken. Re-rendered in full first when the
+        room has grown, so a maximise brings the hidden ones back.
+        """
+        box = getattr(self, '_recent_box', None)
+        if not self._alive(box):
+            return
+        height = box.winfo_height()
+        if height <= 1 or height == self._recent_fit_height:
+            return
+        grew = self._recent_fit_height is None or height > self._recent_fit_height
+        self._recent_fit_height = height
+        if grew:
+            self._render_recent()
+        items = getattr(self, '_recent_items', [])
+        box.update_idletasks()
+        while items and box.winfo_reqheight() > height:
+            items.pop().destroy()
+            box.update_idletasks()
+        if not items:
+            # No room for a single entry: no heading on its own either.
+            for w in box.winfo_children():
+                w.destroy()
+
+    def _remember_launch(self, key):
+        """Put a launched program at the top of Recently used."""
+        known = getattr(self, '_recent_editions', None) or {}
+        if key not in known:
+            return              # a utility (plotter ...), not a measurement
+        self._render_recent(record_recent(key, valid_keys=known))
+        self._recent_fit_height = None
+        self.root.after_idle(self._fit_recent)
+
+    def _clear_recent(self):
+        save_recent([])
+        self._render_recent([])
+        self.log("Recently used list cleared.")
+
+    def _quick_path(self, key):
+        """(category, module, protocol) indices of `key` in Quick Select as
+        the rig in use shows it, or None when it is not listed there."""
+        for ci, cat in enumerate(self._quick_categories()):
+            for mi_, module in enumerate(cat['modules']):
+                for pi, proto in enumerate(module['protocols']):
+                    if proto['key'] == key:
+                        return ci, mi_, pi
+        return None
+
+    def _select_in_quick(self, key):
+        """Fill the three Quick Select dropdowns with `key`'s protocol."""
+        path = self._quick_path(key)
+        if path is None or not self._alive(getattr(self, 'cat_combo', None)):
+            return
+        ci, mi_, pi = path
+        self.cat_combo.current(ci)
+        self._on_quick_category(auto_pick=False)
+        self.mod_combo.current(mi_)
+        self._on_quick_module()
+        self.proto_combo.current(pi)
+        self._on_quick_protocol()
 
     def _logo_photo(self, size):
         """Institute logo scaled to fit a size x size box, or None.
@@ -4206,33 +4520,88 @@ class PICALauncherV2:
         self.logo_canvas.create_image(self.LOGO_SIZE / 2, self.LOGO_SIZE / 2,
                                       image=self.logo_image)
 
-    # ---------------------------------------------------- Browse (card grid)
-    def _build_family_legend(self, parent):
-        """Key to the coloured strip down the left of each module row.
+    # ---------------------------------------------------- Browse (all modules)
+    # Advanced Options lists every module PICA ships. Each measurement is ONE
+    # row ("R vs. T"), however many editions it comes in: a tag says in words
+    # what an edition does with the temperature (Reads T only / Controls T /
+    # Master) and one button per controller opens it. Every launch button
+    # looks the same and does the same thing -- one click opens the program;
+    # its text names the controller it opens with ("▶ LS350"), or says
+    # "▶ Open" when there is none to choose. The grouping is Tk-free
+    # (module_info.measurement_rows) and tested on its own.
+    #
+    # Three views of the same rows, picked on the filter bar:
+    #   all   -- every category as a card, masonry columns (the old grid);
+    #   list  -- the sidebar's category (or all of them) as wide rows;
+    #   grid  -- per category, measurements x (role, controller) columns, so
+    #            a missing combination shows as a gap.
+    # The filter box and chips DIM what does not match rather than hide it,
+    # so nothing ever disappears; the sidebar counts what still matches.
+    ADV_SIDEBAR_WIDTH = 300     # as wide as the main window's rail
+    ADV_VIEWS = (("all", "All at once"), ("list", "By category"), ("grid", "Grid"))
+    ADV_FILTER_DELAY_MS = 150   # typing pause before the filter is applied
+    # Role tag colours: (background, text) normal, then dimmed.
+    MODE_TAG_COLOURS = {
+        'sensing': (('#F3DFC6', '#7A4A17'), ('#F4ECE3', '#CDB9A2')),
+        'control': (('#B04A38', '#FFFFFF'), ('#DDB3AA', '#F7ECE9')),
+        'master': (('#4A3222', '#FFFFFF'), ('#B3A69C', '#EEE8E3')),
+        None: (('#D9CFC5', '#5B4F47'), ('#E7E0D9', '#B5A99E')),
+    }
+    CLR_DIM_TEXT = '#BAAEA3'
 
-        It rides in the Advanced header rather than on a row of its own: it is
-        three words, and a full-width band for them cost the card grid a line
-        of cards on a laptop screen.
-        """
+    def _build_family_legend(self, parent):
+        """Key to the role tags, in the Advanced header: three tags, three
+        plain-language glosses. Words, not a colour strip: the strip could
+        not be told apart at a glance from across the bench."""
         legend = tk.Frame(parent, bg=self.CLR_APP)
-        for text, color in [("T Sensing", self.CLR_FAMILY_SENSING),
-                            ("T Control", self.CLR_FAMILY_CONTROL),
-                            ("Master Sequence", self.CLR_FAMILY_MASTER)]:
-            item = tk.Frame(legend, bg=self.CLR_APP)
-            item.pack(side='left', padx=(16, 0))
-            tk.Frame(item, bg=color, width=10, height=10).pack(side='left', padx=(0, 5))
-            tk.Label(item, text=text, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
+        for mode, gloss in (('sensing', "heater left alone"),
+                            ('control', "drives the heater"),
+                            ('master', "full PPMS run")):
+            self._mode_tag(legend, mode, bg_parent=self.CLR_APP).pack(
+                side='left', padx=(14, 4))
+            tk.Label(legend, text=gloss, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
                      font=self.FONT_SMALL).pack(side='left')
         return legend
 
+    def _mode_tag(self, parent, mode, bg_parent=None, text=None):
+        (bg, fg), _dim = self.MODE_TAG_COLOURS[mode]
+        tag = tk.Label(parent, text=text or MODE_TAGS.get(mode, "No T"),
+                       bg=bg, fg=fg, font=self.FONT_LABEL, padx=5, pady=0)
+        tag._pica_mode = mode
+        return tag
+
+    def _adv_state(self):
+        """Filter and view state of the browser; kept for the session, so
+        Advanced Options reopens the way it was left."""
+        st = self.__dict__.get('_adv')
+        if st is None:
+            st = {'view': 'all', 'cat': None, 'query': "",
+                  'controllers': set(), 'modes': set(),
+                  'no_controller': False, 'hide_exp': False}
+            self._adv = st
+        return st
+
     def _build_browse(self, parent):
+        st = self._adv_state()
+        self._adv_items = []        # one per launch button, for the filter
+        self._adv_rows = []         # one per measurement row (name + tags)
+        self._adv_cards = {}        # category index -> its card / header
+        self._adv_nav = {}          # sidebar: key -> (row, name, count)
+        self._adv_chips = {}
+        self._adv_filter_after = None
+        self._adv_text = {}         # edition key -> filter text, built once
+
+        self._build_adv_filters(parent)
+
         container = tk.Frame(parent, bg=self.CLR_APP)
         container.pack(fill='both', expand=True)
+        self._build_adv_sidebar(container)
 
         # Scrollable canvas
         canvas = tk.Canvas(container, bg=self.CLR_APP, highlightthickness=0)
         scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
         self.browse_frame = tk.Frame(canvas, bg=self.CLR_APP)
+        self._browse_canvas = canvas
         self.browse_frame.bind(
             "<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         window_id = canvas.create_window((0, 0), window=self.browse_frame, anchor="nw")
@@ -4252,6 +4621,236 @@ class PICALauncherV2:
 
         self._render_cards()
 
+    # ------------------------------------------------------------ filter bar
+    def _chip(self, parent, text, on, command, small=False):
+        chip = tk.Label(parent, text=text, cursor="hand2", padx=9, pady=2,
+                        font=self.FONT_SMALL if not small else self.FONT_STRIP,
+                        highlightthickness=1)
+        chip._pica_command = command
+        chip.bind("<Button-1>", lambda _e: command())
+        self._paint_chip(chip, on)
+        return chip
+
+    def _paint_chip(self, chip, on):
+        if on:
+            chip.configure(bg=self.CLR_ACCENT, fg=self.CLR_TEXT_LIGHT,
+                           highlightbackground=self.CLR_ACCENT)
+        else:
+            chip.configure(bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+                           highlightbackground=self.CLR_BORDER_STRONG)
+        chip._pica_on = on
+
+    def _build_adv_filters(self, parent):
+        st = self._adv_state()
+        top = tk.Frame(parent, bg=self.CLR_APP)
+        top.pack(fill='x', padx=18, pady=(8, 0))
+        # Chips on a line of their own: beside the box they ran off the
+        # right edge of a 1366 px screen.
+        bar = tk.Frame(parent, bg=self.CLR_APP)
+        bar.pack(fill='x', padx=18, pady=(6, 0))
+
+        box = tk.Frame(top, bg=self.CLR_PANEL2, highlightthickness=2,
+                       highlightbackground=self.CLR_BORDER_STRONG,
+                       highlightcolor=self.CLR_ACCENT)
+        box.pack(side='left')
+        tk.Label(box, text="Filter", bg=self.CLR_PANEL2, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_SMALL).pack(side='left', padx=(8, 4))
+        entry = tk.Entry(box, width=44, relief='flat', bg=self.CLR_PANEL2,
+                         fg=self.CLR_TEXT, font=self.FONT_BASE,
+                         insertbackground=self.CLR_TEXT)
+        entry.insert(0, st['query'])
+        entry.pack(side='left', ipady=3, padx=(0, 6))
+        entry.bind("<KeyRelease>", lambda _e: self._adv_query_typed())
+        entry.bind("<Escape>", lambda _e: self._adv_clear_query())
+        self._adv_entry = entry
+
+        def section(caption, first=False):
+            if not first:
+                tk.Frame(bar, bg=self.CLR_BORDER_STRONG, width=1, height=22).pack(
+                    side='left', padx=10)
+            tk.Label(bar, text=caption, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
+                     font=self.FONT_LABEL).pack(side='left', padx=(0, 4))
+
+        section("CONTROLLER", first=True)
+        for ctrl in FILTER_CONTROLLERS:
+            c = self._chip(bar, CONTROLLER_TEXT[ctrl], ctrl in st['controllers'],
+                           lambda k=ctrl: self._adv_toggle('controllers', k))
+            c.pack(side='left', padx=2)
+            self._adv_chips[('controllers', ctrl)] = c
+        c = self._chip(bar, "None", st['no_controller'],
+                       lambda: self._adv_toggle('no_controller'))
+        c.pack(side='left', padx=2)
+        self._adv_chips[('no_controller', None)] = c
+
+        section("TEMPERATURE")
+        for mode in ('sensing', 'control', 'master'):
+            c = self._chip(bar, MODE_TAGS[mode], mode in st['modes'],
+                           lambda k=mode: self._adv_toggle('modes', k))
+            c.pack(side='left', padx=2)
+            self._adv_chips[('modes', mode)] = c
+        tk.Frame(bar, bg=self.CLR_BORDER_STRONG, width=1, height=22).pack(
+            side='left', padx=10)
+        c = self._chip(bar, "Hide experimental", st['hide_exp'],
+                       lambda: self._adv_toggle('hide_exp'))
+        c.pack(side='left', padx=2)
+        self._adv_chips[('hide_exp', None)] = c
+        clear = tk.Label(bar, text="Clear", bg=self.CLR_APP, fg=self.CLR_ACCENT,
+                         font=self.FONT_SMALL, cursor="hand2")
+        clear.pack(side='left', padx=(10, 0))
+        clear.bind("<Button-1>", lambda _e: self._adv_clear_all())
+
+        views = tk.Frame(top, bg=self.CLR_APP)
+        views.pack(side='right')
+        tk.Label(views, text="VIEW", bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_LABEL).pack(side='left', padx=(0, 6))
+        for view, text in self.ADV_VIEWS:
+            c = self._chip(views, text, st['view'] == view,
+                           lambda v=view: self._adv_set_view(v))
+            c.pack(side='left', padx=1)
+            self._adv_chips[('view', view)] = c
+
+        info = tk.Frame(parent, bg=self.CLR_APP)
+        info.pack(fill='x', padx=18, pady=(6, 0))
+        self._adv_status = tk.Label(info, text="", bg=self.CLR_APP,
+                                    fg=self.CLR_TEXT, font=self.FONT_SMALL,
+                                    anchor='w')
+        self._adv_status.pack(side='left')
+        self._build_family_legend(info).pack(side='right')
+
+
+    def _adv_query_typed(self):
+        if self._adv_filter_after is not None:
+            try:
+                self.root.after_cancel(self._adv_filter_after)
+            except (tk.TclError, ValueError):
+                pass
+        self._adv_filter_after = self.root.after(
+            self.ADV_FILTER_DELAY_MS, self._adv_query_apply)
+
+    def _adv_query_apply(self):
+        self._adv_filter_after = None
+        entry = getattr(self, '_adv_entry', None)
+        if not self._alive(entry):
+            return
+        self._adv_state()['query'] = entry.get()
+        self._apply_adv_filter()
+
+    def _adv_clear_query(self):
+        entry = getattr(self, '_adv_entry', None)
+        if self._alive(entry):
+            entry.delete(0, 'end')
+        self._adv_state()['query'] = ""
+        self._apply_adv_filter()
+
+    def _adv_toggle(self, what, key=None):
+        st = self._adv_state()
+        if key is None:
+            st[what] = not st[what]
+            on = st[what]
+        else:
+            group = st[what]
+            group.symmetric_difference_update({key})
+            on = key in group
+        chip = self._adv_chips.get((what, key))
+        if chip is not None:
+            self._paint_chip(chip, on)
+        self._apply_adv_filter()
+
+    def _adv_clear_all(self):
+        st = self._adv_state()
+        st['controllers'].clear()
+        st['modes'].clear()
+        st['no_controller'] = st['hide_exp'] = False
+        for (what, key), chip in self._adv_chips.items():
+            if what != 'view':
+                self._paint_chip(chip, False)
+        self._adv_clear_query()
+
+    def _adv_set_view(self, view):
+        st = self._adv_state()
+        if st['view'] == view:
+            return
+        st['view'] = view
+        for (what, key), chip in self._adv_chips.items():
+            if what == 'view':
+                self._paint_chip(chip, key == view)
+        self._render_cards()
+        self._adv_scroll_to(st['cat'] if view == 'all' else None)
+
+    # --------------------------------------------------------------- sidebar
+    def _build_adv_sidebar(self, parent):
+        side = tk.Frame(parent, bg=self.CLR_PANEL, width=self.ADV_SIDEBAR_WIDTH,
+                        highlightthickness=1, highlightbackground=self.CLR_BORDER)
+        side.pack(side='left', fill='y', padx=(18, 0), pady=(6, 8))
+        side.pack_propagate(False)
+        tk.Label(side, text="CATEGORIES", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_LABEL, anchor='w').pack(fill='x', padx=14, pady=(10, 4))
+        # One line per category, so all fifteen entries fit the height of a
+        # 768 px laptop screen: the name without its range, no wrapping.
+        short = {"Broadband Dielectric Spectroscopy": "Broadband Dielectric",
+                 "AC Transport without a Lock-in": "AC Transport (no lock-in)",
+                 "Pyroelectric Measurement": "Pyroelectric"}
+        entries = [(None, "All modules")] + [
+            (i, short.get(cat['category'].split(" (")[0],
+                          cat['category'].split(" (")[0])
+             + (" (Precision)" if "Precision" in cat['category'] else ""))
+            for i, cat in enumerate(CATALOG)]
+        for key, text in entries:
+            row = tk.Frame(side, bg=self.CLR_PANEL, cursor="hand2")
+            row.pack(fill='x')
+            bar = tk.Frame(row, bg=self.CLR_PANEL, width=4)
+            bar.pack(side='left', fill='y')
+            count = tk.Label(row, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                             font=self.FONT_STRIP)
+            count.pack(side='right', padx=(0, 10))
+            name = tk.Label(row, text=text, bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                            anchor='w', font=self.FONT_SMALL)
+            name.pack(side='left', fill='x', expand=True, padx=(10, 4), pady=0)
+            for w in (row, bar, name, count):
+                w.bind("<Button-1>", lambda _e, k=key: self._adv_pick_category(k))
+            self._adv_nav[key] = (row, bar, name, count)
+            if key is None:
+                tk.Frame(side, bg=self.CLR_BORDER, height=1).pack(
+                    fill='x', padx=14, pady=4)
+        self._paint_adv_sidebar()
+
+    def _paint_adv_sidebar(self):
+        current = self._adv_state()['cat']
+        for key, (row, bar, name, count) in self._adv_nav.items():
+            on = key == current
+            bg = self.CLR_PANEL2 if on else self.CLR_PANEL
+            for w in (row, name, count):
+                w.configure(bg=bg)
+            bar.configure(bg=self.CLR_ACCENT if on else bg)
+            name.configure(font=(self.FONT_SMALL[0], self.FONT_SMALL[1], 'bold')
+                           if on else self.FONT_SMALL)
+
+    def _adv_pick_category(self, key):
+        st = self._adv_state()
+        st['cat'] = key
+        self._paint_adv_sidebar()
+        if st['view'] == 'all':
+            self._adv_scroll_to(key)        # every card is on screen already
+        else:
+            self._render_cards()
+            self._adv_scroll_to(None)
+
+    def _adv_scroll_to(self, key):
+        canvas = getattr(self, '_browse_canvas', None)
+        if not self._alive(canvas):
+            return
+        card = self._adv_cards.get(key) if key is not None else None
+        try:
+            if card is None or not card.winfo_exists():
+                canvas.yview_moveto(0)
+                return
+            canvas.update_idletasks()
+            total = max(1, self.browse_frame.winfo_height())
+            canvas.yview_moveto(max(0, card.winfo_y() - 6) / total)
+        except tk.TclError:
+            pass
+
+    # -------------------------------------------------------------- rendering
     def _reflow_cards(self, width):
         """Re-lay the card grid if the available width changed the column count."""
         if self._rendering or not self._browse_alive():
@@ -4260,7 +4859,9 @@ class PICALauncherV2:
         self._browse_width = width
         if cols != self._browse_cols:
             self._browse_cols = cols
-            self._render_cards()
+            # Only the card view has columns; the others are one wide column.
+            if self._adv_state()['view'] == 'all':
+                self._render_cards()
 
     def _browse_alive(self):
         """True while the Advanced Options card grid exists."""
@@ -4281,82 +4882,96 @@ class PICALauncherV2:
             self._render_cards_inner()
         finally:
             self._rendering = False
+        self._apply_adv_filter()
         # A resize that arrived while we were building is applied now.
         self._reflow_cards(self._browse_width)
 
     def _render_cards_inner(self):
         for w in self.browse_frame.winfo_children():
             w.destroy()
-        cols = self._browse_cols
+        self._adv_items = []
+        self._adv_rows = []
+        self._adv_cards = {}
+        view = self._adv_state()['view']
+        cols = self._browse_cols if view == 'all' else 1
         for c in range(self.MAX_CARD_COLS):
             self.browse_frame.columnconfigure(
                 c, weight=1 if c < cols else 0, uniform='cols' if c < cols else '')
         # Titles wrap inside their own column, not at a fixed 2-column width.
         wrap = max(180, self._browse_width // cols - 90)
+        if view != 'all':
+            self._render_wide(view, wrap)
+            return
 
         # Masonry layout. A grid row is as tall as its tallest card, so a
         # 1-module card next to a 7-module one left ~200 px of dead space under
         # it. Independent columns let each card sit right under the previous
         # one; every card goes to whichever column is currently shortest.
         #
-        # "Shortest" is counted in rows, not measured in pixels: a card is its
-        # header plus one row per module, so the count is as good as a
-        # measurement (a header of four rows reproduces the measured layout
-        # exactly). Measuring meant a full geometry pass after every card,
-        # which both cost most of the build time and painted the grid on
-        # screen one card at a time.
+        # "Shortest" is counted in lines, not measured in pixels: a card is its
+        # header plus its rows, and a row is one line, or one line for its
+        # name and one per role when it carries several editions. Measuring
+        # meant a full geometry pass after every card, which both cost most
+        # of the build time and painted the grid on screen card by card.
         columns = []
         for c in range(cols):
             col = tk.Frame(self.browse_frame, bg=self.CLR_APP)
             col.grid(row=0, column=c, sticky='new', padx=6)
             columns.append([col, 0])
-        for cat in CATALOG:
+        for ci, cat in enumerate(CATALOG):
             target = min(columns, key=lambda c: c[1])
-            self._make_card(target[0], cat, wrap).pack(fill='x', pady=(0, 12))
-            target[1] += (self.CARD_HEADER_ROWS + len(cat['modules'])
-                          + len(cat.get('settings', [])))
+            card = self._make_card(target[0], cat, wrap, ci)
+            card.pack(fill='x', pady=(0, 12))
+            self._adv_cards[ci] = card
+            target[1] += self.CARD_HEADER_ROWS + sum(
+                self._row_lines(r) for r in measurement_rows(cat))
 
-    def _rebuild_browse(self):
-        if not self._browse_alive():
-            self.log("Module list is rebuilt when Advanced Options opens.")
-            return
-        self._render_cards()
-        self.log("Module list refreshed.")
+    @staticmethod
+    def _row_lines(row):
+        eds = row['editions']
+        return 1 if len(eds) == 1 else 1 + len(edition_groups(eds))
 
-    def _fit_row_label(self, text, width):
-        """Break a module row's label onto more lines, at spaces, if it is
-        wider than `width` px. ttk buttons cannot wrap, so a row too long
-        for its column was cut off at the card's edge. `width` is the title
-        wrap plus the 90 px it leaves for the folder button, less the row's
-        strip, padding and the card's insets."""
-        measure = font.Font(font=self.FONT_MOD).measure
-        if measure(text) <= width:
-            return text
-        lines, line = [], ""
-        for word in text.split(" "):
-            trial = f"{line} {word}" if line else word
-            if line and measure(trial) > width:
-                lines.append(line)
-                line = word
+    def _render_wide(self, view, wrap):
+        """'By category' and 'Grid': one wide column, the sidebar's category
+        or every category stacked."""
+        current = self._adv_state()['cat']
+        col = tk.Frame(self.browse_frame, bg=self.CLR_APP)
+        col.grid(row=0, column=0, sticky='new', padx=6)
+        for ci, cat in enumerate(CATALOG):
+            if current is not None and ci != current:
+                continue
+            panel = tk.Frame(col, bg=self.CLR_PANEL, highlightthickness=1,
+                             highlightbackground=self.CLR_BORDER)
+            panel.pack(fill='x', pady=(0, 12))
+            self._adv_cards[ci] = panel
+            self._card_header(panel, cat, wrap, ci)
+            body = tk.Frame(panel, bg=self.CLR_PANEL)
+            body.pack(fill='x', padx=10, pady=8)
+            if view == 'grid':
+                self._make_grid_table(body, cat)
             else:
-                line = trial
-        lines.append(line)
-        return "\n".join(lines)
+                for row in measurement_rows(cat):
+                    self._make_row(body, cat, row, wrap, wide=True)
 
-    def _make_card(self, parent, cat, wrap=320):
-        card = tk.Frame(parent, bg=self.CLR_PANEL, highlightthickness=1,
-                        highlightbackground=self.CLR_BORDER)
+    def _card_header(self, card, cat, wrap, ci):
         head = tk.Frame(card, bg=self.CLR_PANEL)
         head.pack(fill='x', padx=12, pady=(10, 6))
 
         top = tk.Frame(head, bg=self.CLR_PANEL)
         top.pack(fill='x')
-        tk.Label(top, text=cat['category'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                 font=self.FONT_CARD_TITLE, anchor='w', justify='left',
-                 wraplength=wrap).pack(side='left', anchor='w')
+        title = tk.Label(top, text=cat['category'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                         font=self.FONT_CARD_TITLE, anchor='w', justify='left',
+                         wraplength=wrap)
+        title.pack(side='left', anchor='w')
+        count = tk.Label(top, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                         font=self.FONT_STRIP)
         first_key = cat['modules'][0][1]
         ttk.Button(top, text=self._icon('folder'), style='AuxIcon.TButton', width=3,
                    command=lambda k=first_key: self.open_script_folder(k)).pack(side='right')
+        count.pack(side='right', padx=(0, 8))
+        card._pica_title = title
+        card._pica_count = count
+        card._pica_ci = ci
 
         meta = tk.Frame(head, bg=self.CLR_PANEL)
         meta.pack(fill='x', pady=(6, 0))
@@ -4385,32 +5000,238 @@ class PICALauncherV2:
 
         tk.Frame(card, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=0, pady=(6, 0))
 
+    def _make_card(self, parent, cat, wrap=320, ci=None):
+        card = tk.Frame(parent, bg=self.CLR_PANEL, highlightthickness=1,
+                        highlightbackground=self.CLR_BORDER)
+        self._card_header(card, cat, wrap, ci)
         body = tk.Frame(card, bg=self.CLR_PANEL)
         body.pack(fill='x', padx=6, pady=6)
-        family_colors = {'sensing': self.CLR_FAMILY_SENSING,
-                         'control': self.CLR_FAMILY_CONTROL,
-                         'master': self.CLR_FAMILY_MASTER}
-        rows = [(label, key, family, self.launch_script)
-                for label, key, family in cat['modules']]
-        rows += [(label, key, None, self._open_setting)
-                 for label, key in cat.get('settings', [])]
-        for label, key, family, action in rows:
-            # No pady: consecutive rows butt together so the family strips form
-            # one continuous bar instead of a dashed column of 4 px stubs.
-            row = tk.Frame(body, bg=self.CLR_PANEL)
-            row.pack(fill='x')
-            strip = tk.Frame(row, bg=family_colors.get(family, self.CLR_PANEL2), width=5)
-            strip.pack(side='left', fill='y')
-            button = ttk.Button(row, text=self._fit_row_label(label, wrap + 30),
-                                style='Mod.TButton',
-                                command=lambda k=key, a=action: a(k))
-            button._pica_key = key      # which program this row launches
-            button.pack(side='left', fill='x', expand=True)
-            # Rest the pointer on the row and the card says what the program
-            # measures, which instruments it opens and what it asks for.
-            self._add_module_hover(button, key, label, cat['category'],
-                                   family, bool(cat.get('experimental')))
+        for row in measurement_rows(cat):
+            self._make_row(body, cat, row, wrap)
         return card
+
+    def _launch_button(self, parent, cat, ed):
+        """One edition's launch button: '▶ LS350', or '▶ Open'.
+
+        Every launch control in the browser is this button, so they all look
+        alike and all open their program on one click. A settings row (the
+        gauge address) opens its dialog instead of a script.
+        """
+        action = self._open_setting if ed.get('setting') else self.launch_script
+        button = ttk.Button(parent, text="▶ " + edition_button_text(ed),
+                            style='Var.TButton', width=0,
+                            command=lambda k=ed['key'], a=action: a(k))
+        button._pica_key = ed['key']        # which program this button opens
+        button._pica_label = ed['label']    # its catalogue label
+        # Rest the pointer on the button and the card says what the program
+        # measures, which instruments it opens and what it asks for.
+        self._add_module_hover(button, ed['key'], ed['label'], cat['category'],
+                               ed['family'], bool(cat.get('experimental')))
+        key = ed['key']
+        if key not in self._adv_text:
+            self._adv_text[key] = edition_text(cat, ed)
+        self._adv_items.append({'cat': cat, 'ed': ed, 'widget': button,
+                                'text': self._adv_text[key], 'dim': False})
+        return button
+
+    def _make_row(self, parent, cat, row, wrap, wide=False):
+        """One measurement: its name, then its editions grouped by role.
+
+        In a card a row with one edition is one line (name left, tag and
+        button right); a row with several puts each role on its own line
+        under the name. In the wide view everything sits on one line.
+        """
+        eds = row['editions']
+        groups = edition_groups(eds)
+        line = tk.Frame(parent, bg=self.CLR_PANEL)
+        line.pack(fill='x', pady=(2, 1))
+        line.columnconfigure(0, weight=1 if not wide else 0,
+                             minsize=380 if wide else 0)
+        line.columnconfigure(1, weight=1 if wide else 0)
+        single = len(eds) == 1
+        beside = False
+        if wide:
+            name_wrap = 360
+        elif single:
+            # Tag and button beside the name when the three fit on one line,
+            # otherwise under it like a row with several editions.
+            measure = font.Font(font=self.FONT_MOD).measure
+            ed = eds[0]
+            need = (measure(row['name'])
+                    + font.Font(font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3,
+                                      'bold')).measure("▶ " + edition_button_text(ed))
+                    + 40
+                    + (font.Font(font=self.FONT_LABEL).measure(MODE_TAGS[ed['mode']]) + 20
+                       if ed['mode'] else 0))
+            beside = need <= wrap + 60
+            name_wrap = wrap
+        else:
+            name_wrap = wrap
+        name = tk.Label(line, text=row['name'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                        font=self.FONT_MOD, anchor='w', justify='left',
+                        wraplength=name_wrap)
+        name.grid(row=0, column=0, sticky='w', padx=(6, 8), pady=1)
+        self._add_module_hover(name, eds[0]['key'], eds[0]['label'],
+                               cat['category'], eds[0]['family'],
+                               bool(cat.get('experimental')))
+        first_item = len(self._adv_items)
+        tags = []
+        many_roles = len(groups) > 1
+        for gi, (mode, group) in enumerate(groups):
+            if beside:
+                holder = tk.Frame(line, bg=self.CLR_PANEL)
+                holder.grid(row=0, column=1, sticky='e', padx=(0, 4))
+            elif wide:
+                if gi == 0:
+                    wide_holder = tk.Frame(line, bg=self.CLR_PANEL)
+                    wide_holder.grid(row=0, column=1, sticky='w')
+                holder = tk.Frame(wide_holder, bg=self.CLR_PANEL)
+                holder.pack(side='left', padx=(0, 18))
+            else:
+                holder = tk.Frame(line, bg=self.CLR_PANEL)
+                holder.grid(row=1 + gi, column=0, columnspan=2, sticky='w',
+                            padx=(22, 4), pady=1)
+            if mode is not None or many_roles:
+                tag = self._mode_tag(holder, mode)
+                tag.pack(side='left', padx=(0, 4))
+                tags.append((tag, [e['key'] for e in group]))
+            for ed in group:
+                self._launch_button(holder, cat, ed).pack(side='left', padx=(0, 3))
+        self._adv_rows.append({'name': name, 'tags': tags,
+                               'items': self._adv_items[first_item:],
+                               'dim': False})
+
+    def _make_grid_table(self, parent, cat):
+        """Measurements down, (role, controller) across; a gap where that
+        edition does not exist."""
+        rows = measurement_rows(cat)
+        cols = grid_columns(rows)
+        table = tk.Frame(parent, bg=self.CLR_BORDER)
+        table.pack(anchor='w')
+        cell_bg = self.CLR_PANEL2
+        tk.Label(table, text="Measurement", bg=self.CLR_ACCENT_SOFT,
+                 fg=self.CLR_TEXT, font=self.FONT_LABEL, anchor='w', padx=8
+                 ).grid(row=0, column=0, sticky='nsew', padx=(0, 1), pady=(0, 1))
+        for c, (mode, ctrl) in enumerate(cols, start=1):
+            head = tk.Frame(table, bg=self.CLR_ACCENT_SOFT)
+            head.grid(row=0, column=c, sticky='nsew', padx=(0, 1), pady=(0, 1))
+            self._mode_tag(head, mode).pack(padx=6, pady=(4, 0))
+            tk.Label(head, text=CONTROLLER_TEXT.get(ctrl, "none"),
+                     bg=self.CLR_ACCENT_SOFT, fg=self.CLR_TEXT_DIM,
+                     font=self.FONT_STRIP).pack(padx=6, pady=(0, 4))
+        for r, row in enumerate(rows, start=1):
+            name = tk.Label(table, text=row['name'], bg=self.CLR_PANEL,
+                            fg=self.CLR_TEXT, font=self.FONT_MOD, anchor='w',
+                            justify='left', wraplength=300, padx=8)
+            name.grid(row=r, column=0, sticky='nsew', padx=(0, 1), pady=(0, 1))
+            first_item = len(self._adv_items)
+            for c, col in enumerate(cols, start=1):
+                ed = next((e for e in row['editions']
+                           if (e['mode'], e['controller']) == col), None)
+                cell = tk.Frame(table, bg=cell_bg)
+                cell.grid(row=r, column=c, sticky='nsew', padx=(0, 1), pady=(0, 1))
+                if ed is None:
+                    tk.Label(cell, text="—", bg=cell_bg, fg=self.CLR_DIM_TEXT,
+                             font=self.FONT_SMALL).pack(padx=8, pady=3)
+                else:
+                    self._launch_button(cell, cat, ed).pack(padx=8, pady=3)
+            self._add_module_hover(name, row['editions'][0]['key'],
+                                   row['editions'][0]['label'], cat['category'],
+                                   row['editions'][0]['family'],
+                                   bool(cat.get('experimental')))
+            self._adv_rows.append({'name': name, 'tags': [],
+                                   'items': self._adv_items[first_item:],
+                                   'dim': False})
+
+    def _rebuild_browse(self):
+        if not self._browse_alive():
+            self.log("Module list is rebuilt when Advanced Options opens.")
+            return
+        self._render_cards()
+        self.log("Module list refreshed.")
+
+    # ---------------------------------------------------------------- filter
+    def _adv_filter_args(self):
+        st = self._adv_state()
+        return {'words': [w for w in st['query'].lower().split() if w],
+                'controllers': tuple(st['controllers']),
+                'modes': tuple(st['modes']),
+                'no_controller': st['no_controller'],
+                'hide_experimental': st['hide_exp']}
+
+    def _adv_filtering(self):
+        args = self._adv_filter_args()
+        return bool(args['words'] or args['controllers'] or args['modes']
+                    or args['no_controller'] or args['hide_experimental'])
+
+    def _apply_adv_filter(self):
+        """Dim what the filter box and chips rule out; count what is left.
+
+        Restyles the widgets already built -- no rebuild -- and only those
+        whose state changed, so typing stays instant.
+        """
+        if not self._browse_alive():
+            return
+        args = self._adv_filter_args()
+        passing = set()
+        for item in self._adv_items:
+            ok = edition_passes(item['cat'], item['ed'], text=item['text'], **args)
+            if ok:
+                passing.add(item['ed']['key'])
+            if item['dim'] == (not ok):
+                continue
+            item['dim'] = not ok
+            if self._alive(item['widget']):
+                item['widget'].configure(
+                    style='VarDim.TButton' if not ok else 'Var.TButton')
+        for row in self._adv_rows:
+            dim = not any(i['ed']['key'] in passing for i in row['items'])
+            if dim != row['dim'] and self._alive(row['name']):
+                row['dim'] = dim
+                row['name'].configure(fg=self.CLR_DIM_TEXT if dim else self.CLR_TEXT)
+            for tag, keys in row['tags']:
+                tdim = not any(k in passing for k in keys)
+                if getattr(tag, '_pica_dim', False) != tdim and self._alive(tag):
+                    tag._pica_dim = tdim
+                    bg, fg = self.MODE_TAG_COLOURS[tag._pica_mode][1 if tdim else 0]
+                    tag.configure(bg=bg, fg=fg)
+
+        # Counts: per category, on the cards and in the sidebar.
+        filtering = self._adv_filtering()
+        total_all, hits_all, cats_hit = 0, 0, 0
+        for ci, cat in enumerate(CATALOG):
+            keys = [k for _l, k, _f in cat['modules']]
+            total = len(keys)
+            hits = sum(1 for k in keys if k in passing) if filtering else total
+            if not filtering:
+                hits = total
+            total_all += total
+            hits_all += hits
+            cats_hit += bool(hits)
+            text = f"{hits} / {total}" if filtering else str(total)
+            nav = self._adv_nav.get(ci)
+            if nav is not None and self._alive(nav[3]):
+                nav[3].configure(text=text)
+                nav[2].configure(fg=self.CLR_TEXT if hits else self.CLR_DIM_TEXT)
+            card = self._adv_cards.get(ci)
+            if card is not None and self._alive(card):
+                card._pica_count.configure(text=text if filtering else "")
+                card._pica_title.configure(
+                    fg=self.CLR_TEXT if hits else self.CLR_DIM_TEXT)
+        nav = self._adv_nav.get(None)
+        if nav is not None and self._alive(nav[3]):
+            nav[3].configure(text=f"{hits_all} / {total_all}" if filtering
+                             else str(total_all))
+        status = getattr(self, '_adv_status', None)
+        if self._alive(status):
+            if filtering:
+                status.configure(text=f"{hits_all} of {total_all} modules match, "
+                                      f"in {cats_hit} categor"
+                                      f"{'y' if cats_hit == 1 else 'ies'}  "
+                                      f"(the rest are dimmed, not hidden)")
+            else:
+                status.configure(text=f"{total_all} modules in "
+                                      f"{len(CATALOG)} categories")
 
     # ------------------------------------------------ Quick Select (main screen)
     # Three questions, asked in plain language and in the order a person
@@ -5202,15 +6023,17 @@ class PICALauncherV2:
         title_blk.pack(side='right', fill='y')
         tk.Label(title_blk, text="Advanced Options", bg=self.CLR_APP,
                  fg=self.CLR_ACCENT, font=self.FONT_TITLE).pack(anchor='e')
-        self._build_family_legend(title_blk).pack(anchor='e', pady=(2, 0))
         brand.pack(side='left', fill='both', expand=True)
 
         tk.Frame(win, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=18,
                                                          pady=(10, 6))
         intro = tk.Label(win,
-                         text="Every module PICA ships, grouped by measurement range and "
-                              "instrument. Quick Select in the main window is the guided route.",
-                         bg=self.CLR_APP, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
+                         text="Every module PICA ships, one row per measurement. Its ▶ "
+                              "buttons open the program at once, with the controller they "
+                              "name; rest the pointer on one to read what it does first. "
+                              "Quick Select in the main window is the guided route.",
+                         bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
+                         font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2),
                          anchor='w', justify='left')
         intro.pack(fill='x', padx=18)
         # Wraps to the window on a narrow screen instead of running off it.
@@ -5260,7 +6083,8 @@ class PICALauncherV2:
         except (tk.TclError, ValueError):
             width = 1400
         # Less the canvas padding and the scrollbar beside it.
-        return max(self.CARD_MIN_WIDTH, width - 40)
+        # Less the sidebar, the canvas padding and the scrollbar beside it.
+        return max(self.CARD_MIN_WIDTH, width - 60 - self.ADV_SIDEBAR_WIDTH)
 
     def _grid_columns(self, width):
         return max(1, min(self.MAX_CARD_COLS, width // self.CARD_MIN_WIDTH))
@@ -5311,6 +6135,13 @@ class PICALauncherV2:
             # The card grid lives in this window; drop the reference so a
             # stray refresh cannot reach into a destroyed widget tree.
             self.browse_frame = None
+            pending = getattr(self, '_adv_filter_after', None)
+            self._adv_filter_after = None
+            if pending is not None:
+                try:
+                    self.root.after_cancel(pending)
+                except (tk.TclError, ValueError):
+                    pass
         except Exception as e:      # noqa: BLE001 - closing must not fail
             self.log(f"WARNING: Advanced Options clean-up: {e}")
         finally:
@@ -5912,6 +6743,7 @@ class PICALauncherV2:
             proc.start()
             self.launched_processes.append(proc)
             self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
+            self._remember_launch(script_key)
         except Exception as e:
             self.log(f"ERROR: Failed to launch. {e}")
             messagebox.showerror("Launch Error", f"Could not launch the module:\n\n{e}")
