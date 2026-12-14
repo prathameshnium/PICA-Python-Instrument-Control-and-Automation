@@ -2588,6 +2588,13 @@ class _OverlayPopup:
         self._rows = []
         self._selectable = []
         self._idx = -1
+        # Where the pointer rested when the popup opened. Windows can post a
+        # synthetic mouse-move when a window appears under the cursor, so
+        # hover events at this exact spot are ignored until it really moves.
+        try:
+            self._rest_pointer = self.top.winfo_pointerxy()
+        except tk.TclError:
+            self._rest_pointer = None
 
         frame = tk.Frame(
             self.top, bg=colours['field'], highlightthickness=1,
@@ -2617,7 +2624,10 @@ class _OverlayPopup:
             sel_pos = len(self._selectable)
             self._selectable.append((row, callback))
             self._rows.append(row)
-            row.bind("<Enter>", lambda _e, p=sel_pos: self._highlight(p))
+            # Hover on <Motion>, not <Enter>: a popup opening under a resting
+            # pointer gets an <Enter> with no mouse movement, which stole the
+            # keyboard highlight from the current item (Windows CI, 7ca9036).
+            row.bind("<Motion>", lambda e, p=sel_pos: self._hover(e, p))
             row.bind("<Button-1>", lambda _e, p=sel_pos: self._invoke(p))
 
         frame.bind("<Down>", lambda _e: self._move(+1))
@@ -2752,6 +2762,14 @@ class _OverlayPopup:
             row.configure(bg=c['accent'], fg=c['light'])
         except tk.TclError:
             pass
+
+    def _hover(self, event, pos):
+        rest = self._rest_pointer
+        if rest is not None:
+            if (event.x_root, event.y_root) == tuple(rest):
+                return
+            self._rest_pointer = None
+        self._highlight(pos)
 
     def _move(self, delta):
         if not self._selectable:

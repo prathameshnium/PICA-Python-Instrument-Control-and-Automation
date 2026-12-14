@@ -877,6 +877,72 @@ def test_quick_select_dropdown_supports_keyboard_and_click_selection(app):
     assert app.cat_combo.get() == values[1]
 
 
+def _open_cat_dropdown_at_first_item(app, settle_ms=30):
+    app.cat_combo.current(0)
+    app.cat_combo._open()
+    _pump(app.root, settle_ms)
+    popup = launcher._OverlayPopup._active
+    assert popup is not None and popup._idx == 0
+    return popup
+
+
+def test_quick_select_dropdown_ignores_enter_from_a_resting_pointer(app):
+    """A dropdown mapped under a resting pointer gets <Enter> with no mouse
+    movement; that must not move the keyboard highlight (Windows CI, 7ca9036
+    picked values[2] instead of values[1])."""
+    values = list(app.cat_combo.cget('values'))
+    assert len(values) >= 3
+    popup = _open_cat_dropdown_at_first_item(app)
+    popup._rows[1].event_generate("<Enter>")
+    _pump(app.root, 30)
+    assert popup._idx == 0
+    popup.frame.event_generate("<Down>")
+    popup.frame.event_generate("<Return>")
+    _pump(app.root, 30)
+    assert app.cat_combo.get() == values[1]
+
+
+def test_quick_select_dropdown_ignores_motion_at_the_rest_position(app):
+    """A synthetic mouse-move at the exact spot the pointer rested when the
+    popup opened (Windows posts one when a window appears under the cursor)
+    does not highlight; a real move afterwards does."""
+    popup = _open_cat_dropdown_at_first_item(app)
+    row = popup._rows[1]
+    rx, ry = row.winfo_rootx() + 20, row.winfo_rooty() + 5
+    popup._rest_pointer = (rx, ry)
+    row.event_generate("<Motion>", rootx=rx, rooty=ry)
+    _pump(app.root, 30)
+    assert popup._idx == 0
+    row.event_generate("<Motion>", rootx=rx + 3, rooty=ry)
+    _pump(app.root, 30)
+    assert popup._idx == 1
+    # Once the pointer has moved, returning to the rest spot is a real hover.
+    popup._rows[2].event_generate("<Motion>", rootx=rx, rooty=ry)
+    _pump(app.root, 30)
+    assert popup._idx == 2
+
+
+def test_quick_select_dropdown_ignores_a_real_resting_pointer(app):
+    """End to end: park the real pointer where row 1 appears, reopen, and
+    keyboard selection still starts from the current item."""
+    values = list(app.cat_combo.cget('values'))
+    assert len(values) >= 3
+    popup = _open_cat_dropdown_at_first_item(app)
+    row1 = popup._rows[1]
+    x = row1.winfo_rootx() - app.root.winfo_rootx() + 20
+    y = row1.winfo_rooty() - app.root.winfo_rooty() + 5
+    launcher._OverlayPopup.close_active()
+    _pump(app.root, 30)
+    app.root.event_generate("<Motion>", warp=True, x=x, y=y)
+    _pump(app.root, 60)
+    # Long enough for the pointer's <Enter>/<Motion> to arrive.
+    popup = _open_cat_dropdown_at_first_item(app, settle_ms=120)
+    popup.frame.event_generate("<Down>")
+    popup.frame.event_generate("<Return>")
+    _pump(app.root, 30)
+    assert app.cat_combo.get() == values[1]
+
+
 def test_recently_used_has_its_own_scrollbar_and_scrolls(app):
     """When Recently Used overflows the rail's height, it shows its own
     vertical scrollbar and scrolls smoothly without hiding items."""
