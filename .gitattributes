@@ -1,0 +1,19 @@
+# Exclude README/User Manual screenshots and unused logos from GitHub's
+# "Download ZIP" and release source archives (matching MANIFEST.in).
+# Files stay tracked in git and in `git clone` for GitHub, Sphinx docs,
+# and the PyInstaller portable build.
+#
+# Runtime logos kept in archives:
+#   UGC_DAE_CSR_NBG.jpeg
+#   UGC_DAE_CSR_NBG_140.png
+#   UGC_DAE_CSR_NBG_64.png
+#   PICA_LOGO_ICON.ico
+
+/pica/assets/Images/screenshots export-ignore
+/pica/assets/LOGO/PICA_LOGO.png export-ignore
+/pica/assets/LOGO/PICA_LOGO_NBG.png export-ignore
+/pica/assets/LOGO/PICA_LOGO.ico export-ignore
+/pica/assets/LOGO/PICA_LOGO_ICON.png export-ignore
+/pica/assets/LOGO/UGC_DAE_CSR.ico export-ignore
+/pica/assets/LOGO/UGC_DAE_CSR.jpeg export-ignore
+/pica/assets/LOGO/UGC_DAE_CSR_NBG_Full_Size.jpeg export-ignore
