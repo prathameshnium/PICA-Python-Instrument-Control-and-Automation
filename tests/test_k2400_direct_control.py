@@ -709,6 +709,32 @@ def test_closing_cancels_both_chains():
     assert gui._blink_after_id is None
 
 
+def test_default_terminals_and_sensing_sync_on_connect_without_writing():
+    """Before connect, Rear + 4-Wire are the UI defaults; on connect, read-only
+    queries sync the checkboxes to the instrument's actual state without
+    writing :ROUTe:TERMinals or :SYSTem:RSENse."""
+    gui, root, fake = _make_gui()
+    if gui is None:
+        return
+    try:
+        assert gui.rear_var.get() is True
+        assert gui.four_wire_var.get() is True
+        gui.visa_cb['values'] = ["GPIB0::24::INSTR"]
+        gui.visa_cb.set("GPIB0::24::INSTR")
+        gui._do_connect()
+        assert ":ROUTe:TERMinals?" in fake.queries
+        assert ":SYSTem:RSENse?" in fake.queries
+        assert not any("TERMinals" in w or "RSENse" in w for w in fake.writes), fake.writes
+        # FakeK2400 answers FRON and 0, so checkboxes reflect live hardware.
+        assert gui.rear_var.get() is False
+        assert gui.four_wire_var.get() is False
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Source-level policy checks
 # ---------------------------------------------------------------------------

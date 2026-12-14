@@ -185,6 +185,18 @@ def describe_reading_status(status):
 # all default to 12. A hint only: the IDN check decides.
 LAKESHORE340_ADDRESS_HINT = "::19::"
 
+TERMINAL_REAR = "Rear"
+TERMINAL_FRONT = "Front"
+TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
+
+SENSE_4WIRE = "4-Wire"
+SENSE_2WIRE = "2-Wire"
+SENSE_OPTIONS = (SENSE_4WIRE, SENSE_2WIRE)
+
+K2400_MAX_CURRENT_A = 1.05
+K2400_MAX_COMPLIANCE_V = 210.0
+K2400_OVERFLOW = 9.9e37
+
 
 class RT_Backend_Active:
     """ Manages communication with the K2400 and Lakeshore 340. """
@@ -235,6 +247,7 @@ class RT_Backend_Active:
     def is_model_340(self):
         idn = self.lakeshore_idn.upper().replace(' ', '')
         return any(tok.replace(' ', '') in idn for tok in self.MODEL_TOKENS)
+        self.last_compliance_tripped = False
 
     def connect(self, k2400_visa, ls_visa, control_input='A'):
         if not self.rm:
@@ -258,9 +271,11 @@ class RT_Backend_Active:
                 "Lake Shore Model 340. Refusing to send 340-only commands "
                 "(CSET, RANGE n) to it. Pick the right address.")
 
-    def configure_instruments(self, current_ma, compliance_v):
+    def configure_instruments(self, current_ma, compliance_v,
+                              terminals=TERMINAL_REAR, wires=4):
         """Lakeshore: *CLS, Loop 1 enabled and verified, ramp off, CLIMIT?
-        read.  Keithley: unchanged.  Returns the CLIMIT? dict."""
+        read. Keithley: rear/front terminals and 4/2-wire sensing while output
+        is OFF; measure_voltage() before compliance_voltage. Returns CLIMIT? dict."""
         # No *RST: on a 340 it resets loop, setpoint and ramp (printed 9-24).
         self._ls_write('*CLS')
         time.sleep(0.2)
@@ -268,12 +283,31 @@ class RT_Backend_Active:
 
         # Keithley 2400 setup
         self.k2400.reset()
-        self.k2400.use_front_terminals()
+        term_key = str(terminals).strip().lower()
+        if term_key == "rear":
+            self.k2400.use_rear_terminals()
+        elif term_key == "front":
+            self.k2400.use_front_terminals()
+        else:
+            raise ValueError(
+                f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
+
+        if wires in (4, "4", SENSE_4WIRE):
+            self.k2400.wires = 4
+        elif wires in (2, "2", SENSE_2WIRE):
+            self.k2400.wires = 2
+        else:
+            raise ValueError(
+                f"Unknown sensing mode '{wires}'. Use 2 or 4 wires.")
+
         self.k2400.apply_current()
-        self.k2400.source_current_range = abs(current_ma * 1e-3) * 1.05
-        self.k2400.compliance_voltage = compliance_v
-        self.k2400.source_current = current_ma * 1e-3
         self.k2400.measure_voltage()
+        current_a = float(current_ma) * 1e-3
+        rng = abs(current_a)
+        self.k2400.source_current_range = rng if rng > 0 else 1e-6
+        self.k2400.compliance_voltage = float(compliance_v)
+        self.k2400.source_current = current_a
+        self.last_compliance_tripped = False
         self.k2400.enable_source()
         return limits
 
@@ -384,19 +418,38 @@ class RT_Backend_Active:
         code = int(float(self._ls_query('HTRST?')))
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
+    def _check_compliance_tripped(self):
+        """Query K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?)."""
+        if self.k2400 is None or not hasattr(self.k2400, "ask"):
+            return False
+        try:
+            return str(self.k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
+        except Exception:
+            return False
+
     def get_measurement(self):
         """-> (temperature K, voltage V, RDGST? code)."""
-        voltage = self.k2400.voltage
+        voltage_reading = self.k2400.voltage
+        if isinstance(voltage_reading, (list, tuple)):
+            voltage_reading = voltage_reading[0]
+        voltage = float(voltage_reading)
+        if abs(voltage) >= K2400_OVERFLOW:
+            voltage = float('nan')
         temperature = float(self._ls_query(f'KRDG? {self.control_input}'))
         rd_status = self.get_reading_status()
+        self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage, rd_status
 
     def shutdown(self):
+        self.last_compliance_tripped = False
         if self.k2400:
             try:
                 self.k2400.shutdown()
             except BaseException:
-                pass
+                try:
+                    self.k2400.write("OUTPUT OFF")
+                except BaseException:
+                    pass
         if self.lakeshore:
             try:
                 self.stop_ramp()
@@ -415,7 +468,7 @@ class RT_Backend_Active:
 
 
 class RT_GUI_Active:
-    PROGRAM_VERSION = "3.1"  # UI/UX Update
+    PROGRAM_VERSION = "3.2"  # Rear/Front terminals, 2/4-wire sensing, K2400 fixes
     CLR_BG = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG = '#2C2825'
@@ -781,6 +834,26 @@ class RT_GUI_Active:
         self._create_entry(iv_frame, "Compliance (V)", "10", 1)
         self._create_entry(iv_frame, "Logging Delay (s)", "1", 2)
 
+        ttk.Label(iv_frame, text="Terminals:").grid(
+            row=3, column=0, sticky='w', padx=10, pady=3)
+        self.terminals_var = tk.StringVar(master=self.root, value=TERMINAL_REAR)
+        self.terminals_cb = ttk.Combobox(
+            iv_frame, textvariable=self.terminals_var, font=self.FONT_BASE,
+            values=list(TERMINAL_OPTIONS), state='readonly', style='TCombobox')
+        self.terminals_cb.grid(
+            row=3, column=1, sticky='ew', padx=10, pady=3, columnspan=3)
+        self.terminals_cb.set(TERMINAL_REAR)
+
+        ttk.Label(iv_frame, text="Sensing:").grid(
+            row=4, column=0, sticky='w', padx=10, pady=3)
+        self.sense_mode_var = tk.StringVar(master=self.root, value=SENSE_4WIRE)
+        self.sense_mode_cb = ttk.Combobox(
+            iv_frame, textvariable=self.sense_mode_var, font=self.FONT_BASE,
+            values=list(SENSE_OPTIONS), state='readonly', style='TCombobox')
+        self.sense_mode_cb.grid(
+            row=4, column=1, sticky='ew', padx=10, pady=3, columnspan=3)
+        self.sense_mode_cb.set(SENSE_4WIRE)
+
         visa_frame = ttk.LabelFrame(container, text='Instrument Addresses')
         visa_frame.pack(fill='x', expand=True)
         visa_frame.grid_columnconfigure(1, weight=1)
@@ -843,6 +916,7 @@ class RT_GUI_Active:
             pass
 
     def start_experiment(self):
+        self._compliance_active = False
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -851,8 +925,12 @@ class RT_GUI_Active:
                 self.params['ls_visa'],
                 self.params['input'])
             self.log(f"Lakeshore: {self.backend.lakeshore_idn}")
+            terminals = self.params.get('terminals', TERMINAL_REAR)
+            sense_mode = self.params.get('sense_mode', SENSE_4WIRE)
+            wires = self.params.get('wires', 4 if sense_mode == SENSE_4WIRE else 2)
             limits = self.backend.configure_instruments(
-                self.params['current_ma'], self.params['compliance_v'])
+                self.params['current_ma'], self.params['compliance_v'],
+                terminals=terminals, wires=wires)
             cur = self.backend.MAX_CURRENT_CODES.get(
                 limits['max_current'], f"code {limits['max_current']}")
             self.log(f"Loop 1 enabled on input {self.backend.control_input} "
@@ -875,13 +953,18 @@ class RT_GUI_Active:
                 raise RuntimeError(f"Heater error HTRST? {code:02d}: {text}. "
                                    "Fix the heater circuit before ramping.")
             self.last_htr_error = 0
-            self.log("All instruments connected and configured.")
+            self.log(
+                f"All instruments connected and configured "
+                f"(K2400: {terminals} terminals, {sense_mode}).")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = f"{self.params['name']}_{ts}_RT_Active.csv"
             self.data_filepath = os.path.join(
                 self.params['save_path'], filename)
             with open(self.data_filepath, 'w', newline='') as f:
+                f.write(
+                    f"# Instrument: Keithley 2400 at {self.params['k2400_visa']} "
+                    f"({terminals.lower()} terminals, {sense_mode})\n")
                 writer = csv.writer(f)
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)"])
@@ -999,6 +1082,14 @@ class RT_GUI_Active:
 
             elif self.experiment_state == 'ramping':
                 temp, voltage, rd_status = self.backend.get_measurement()
+                tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))
+                if tripped and not getattr(self, '_compliance_active', False):
+                    self.log(
+                        "WARNING: Keithley 2400 voltage compliance tripped! "
+                        "Check terminals (Rear/Front), sensing wires, or compliance limit.")
+                elif not tripped and getattr(self, '_compliance_active', False):
+                    self.log("Keithley 2400 voltage compliance cleared.")
+                self._compliance_active = tripped
                 rd_text = describe_reading_status(rd_status)
                 resistance = voltage / \
                     (self.params['current_ma'] * 1e-3) if self.params['current_ma'] != 0 else float('inf')
@@ -1040,9 +1131,11 @@ class RT_GUI_Active:
 
     def _validate_and_get_params(self):
         try:
+            terminals = self.terminals_var.get()
+            sense_mode = self.sense_mode_var.get()
             params = {
-                'name': self.entries["Sample Name"].get(),
-                'save_path': self.entries["Save Location"].get(),
+                'name': self.entries["Sample Name"].get().strip(),
+                'save_path': self.entries["Save Location"].get().strip(),
                 'start_temp': float(
                     self.entries["Start Temp (K)"].get()),
                 'end_temp': float(
@@ -1059,10 +1152,27 @@ class RT_GUI_Active:
                     self.entries["Compliance (V)"].get()),
                 'delay_s': float(
                     self.entries["Logging Delay (s)"].get()),
-                'k2400_visa': self.k2400_cb.get()}
-            if not all([p for k, p in params.items()
-                       if k not in ['rate', 'cutoff']]):
+                'k2400_visa': self.k2400_cb.get(),
+                'terminals': terminals,
+                'sense_mode': sense_mode,
+                'wires': 4 if sense_mode == SENSE_4WIRE else 2}
+            if not all([params['name'], params['save_path'],
+                        params['ls_visa'], params['input'],
+                        params['k2400_visa']]):
                 raise ValueError("A required field is empty.")
+            if terminals not in TERMINAL_OPTIONS:
+                raise ValueError("Select Rear or Front terminals.")
+            if sense_mode not in SENSE_OPTIONS:
+                raise ValueError("Select 4-Wire or 2-Wire sensing.")
+            if params['current_ma'] == 0 or abs(params['current_ma'] * 1e-3) > K2400_MAX_CURRENT_A:
+                raise ValueError(
+                    f"Source Current must be non-zero and within +/-"
+                    f"{K2400_MAX_CURRENT_A:g} A.")
+            if not (0 < params['compliance_v'] <= K2400_MAX_COMPLIANCE_V):
+                raise ValueError(
+                    f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+            if params['delay_s'] <= 0:
+                raise ValueError("Logging Delay (s) must be greater than 0.")
             if not (0.1 <= abs(params['rate']) <= 100):
                 raise ValueError(
                     "Ramp rate magnitude must be 0.1-100 K/min on a Model 340 "
@@ -1084,9 +1194,12 @@ class RT_GUI_Active:
         self.start_button.config(state=state)
         for w in self.entries.values():
             w.config(state=state)
-        for cb in [self.ls_cb, self.k2400_cb]:
-            cb.config(state=state if state == 'normal' else 'readonly')
-        self.input_cb.config(state='disabled' if running else 'readonly')
+        cb_state = 'disabled' if running else 'readonly'
+        for cb in (self.ls_cb, self.k2400_cb, self.input_cb,
+                   getattr(self, 'terminals_cb', None),
+                   getattr(self, 'sense_mode_cb', None)):
+            if cb is not None:
+                cb.config(state=cb_state)
         self.stop_button.config(state='normal' if running else 'disabled')
 
     def _scan_for_visa(self):

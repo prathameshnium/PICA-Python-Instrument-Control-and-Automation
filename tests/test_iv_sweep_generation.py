@@ -337,9 +337,15 @@ def test_k6517b_linear_mode_is_the_default_and_uses_point_count():
             raise AssertionError(f"accepted num_points={n!r}")
 
 
-def test_k2182_linear_mode_is_the_default_and_uses_step():
+def test_k2182_neg_max_to_max_is_default_and_linear_uses_step():
     m = MODULES["k2182"]
-    assert m.SWEEP_TYPES[0] == m.SWEEP_LINEAR
+    assert m.SWEEP_TYPES == (
+        m.SWEEP_NEG_MAX_TO_MAX,
+        m.SWEEP_LINEAR,
+        m.SWEEP_ZERO_TO_MAX,
+        m.SWEEP_LOOP,
+        m.SWEEP_CUSTOM,
+    )
     pts = m.build_sweep_points(m.SWEEP_LINEAR, start_val=-1, stop_val=1, step_val=0.5)
     assert _close(pts, [-1, -0.5, 0, 0.5, 1])
     # direction from start/stop; the step sign is ignored
@@ -363,34 +369,35 @@ def test_k2400_module_offers_four_types_with_neg_max_to_max_default():
 
 
 def test_k2400_neg_max_to_max_sweep_generation():
-    m = MODULES["k2400"]
-    # Exact multiple: symmetric -Max -> 0 -> Max, no duplicate zero
-    pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.5)
-    assert _close(pts, [-1.0, -0.5, 0.0, 0.5, 1.0]), pts
-    assert list(np.where(pts == 0.0)[0]) == [2]
+    for key in ("k2400", "k2182"):
+        m = MODULES[key]
+        # Exact multiple: symmetric -Max -> 0 -> Max, no duplicate zero
+        pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.5)
+        assert _close(pts, [-1.0, -0.5, 0.0, 0.5, 1.0]), (key, pts)
+        assert list(np.where(pts == 0.0)[0]) == [2], key
 
-    # Non-multiple step hits both endpoints exactly with no duplicates
-    pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.3)
-    assert _close(pts, [-1.0, -0.9, -0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.0]), pts
-    assert pts[0] == -1.0 and pts[-1] == 1.0
-    assert np.all(np.abs(np.diff(pts)) > 0)
+        # Non-multiple step hits both endpoints exactly with no duplicates
+        pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.3)
+        assert _close(pts, [-1.0, -0.9, -0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.0]), (key, pts)
+        assert pts[0] == -1.0 and pts[-1] == 1.0
+        assert np.all(np.abs(np.diff(pts)) > 0)
 
-    # Negative max sweeps from +|Max| through 0 to -|Max|
-    pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=-1.0, step_val=0.5)
-    assert _close(pts, [1.0, 0.5, 0.0, -0.5, -1.0]), pts
+        # Negative max sweeps from +|Max| through 0 to -|Max|
+        pts = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=-1.0, step_val=0.5)
+        assert _close(pts, [1.0, 0.5, 0.0, -0.5, -1.0]), (key, pts)
 
-    # Multiple loops tile the whole pattern
-    two = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.5, num_loops=2)
-    assert _close(two, [-1.0, -0.5, 0.0, 0.5, 1.0, -1.0, -0.5, 0.0, 0.5, 1.0]), two
+        # Multiple loops tile the whole pattern
+        two = m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, max_val=1.0, step_val=0.5, num_loops=2)
+        assert _close(two, [-1.0, -0.5, 0.0, 0.5, 1.0, -1.0, -0.5, 0.0, 0.5, 1.0]), (key, two)
 
-    # Zero max / zero step rejected
-    for kwargs in (dict(max_val=0.0, step_val=0.1), dict(max_val=1.0, step_val=0.0)):
-        try:
-            m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, **kwargs)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"accepted {kwargs}")
+        # Zero max / zero step rejected
+        for kwargs in (dict(max_val=0.0, step_val=0.1), dict(max_val=1.0, step_val=0.0)):
+            try:
+                m.build_sweep_points(m.SWEEP_NEG_MAX_TO_MAX, **kwargs)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{key}: accepted {kwargs}")
 
 
 def test_all_three_copies_of_the_generator_agree():

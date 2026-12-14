@@ -192,6 +192,12 @@ STAT_COMPLIANCE = 1 << 3            # p. 18-50: bit 3 real compliance (decimal 8
 STAT_OVP = 1 << 4                   # bit 4 over-voltage protection (decimal 16)
 STAT_RANGE_COMPLIANCE = 1 << 16     # bit 16 range compliance (decimal 65536)
 PROTECTION_CHOICES = ("20", "40", "60", "80", "100", "120", "160", "210")  # p. 3-12; 210 = no clamp
+TERMINAL_REAR = "Rear"
+TERMINAL_FRONT = "Front"
+TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
+SENSE_2WIRE = "2-Wire"
+SENSE_4WIRE = "4-Wire"
+SENSE_OPTIONS = (SENSE_2WIRE, SENSE_4WIRE)
 PROTECTION_NONE_VALUE = 210.0       # p. 18-79: 161 to 210 or DEFault means NONE (shown as "210")
 PROTECTION_WARN_FRACTION = 0.95     # p. 3-12: "absolute values with 5% tolerance"
 SOURCE_RANGES_V = (2.0, 20.0, 200.0)    # lowest range at or above the largest |V|
@@ -704,14 +710,34 @@ class K2400Link:
         return self.idn
 
     def configure(self, source_range_v, protection_v, i_cc, dwell_s,
-                  nplc=NPLC_DEFAULT):
+                  nplc=NPLC_DEFAULT, terminals=TERMINAL_REAR, sense=SENSE_2WIRE):
         """Steps 2 to 5 of the startup sequence. Remembered for reconnect."""
+        term_key = str(terminals).strip().lower()
+        if term_key == "rear":
+            term_cmd = "REAR"
+            term_norm = TERMINAL_REAR
+        elif term_key == "front":
+            term_cmd = "FRON"
+            term_norm = TERMINAL_FRONT
+        else:
+            raise ValueError(f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
+
+        if sense in (2, "2", SENSE_2WIRE) or str(sense).strip().lower() == "2-wire":
+            rsen_cmd = "OFF"
+            sense_norm = SENSE_2WIRE
+        elif sense in (4, "4", SENSE_4WIRE) or str(sense).strip().lower() == "4-wire":
+            rsen_cmd = "ON"
+            sense_norm = SENSE_4WIRE
+        else:
+            raise ValueError(f"Unknown sensing mode '{sense}'. Use '2-Wire' or '4-Wire'.")
+
         self.config = dict(source_range_v=float(source_range_v),
                            protection_v=protection_v, i_cc=float(i_cc),
-                           dwell_s=float(dwell_s), nplc=float(nplc))
+                           dwell_s=float(dwell_s), nplc=float(nplc),
+                           terminals=term_norm, sense=sense_norm)
         # step 2
-        self.write(":ROUT:TERM FRON")
-        self.write(":SYST:RSEN OFF")
+        self.write(f":ROUT:TERM {term_cmd}")
+        self.write(f":SYST:RSEN {rsen_cmd}")
         self.write(":SOUR:FUNC VOLT")
         self.write(":SOUR:VOLT:MODE FIXED")
         self.write(":SENS:FUNC:CONC ON")
@@ -856,7 +882,9 @@ class K2400Link:
             smode, clear_auto = self.smode, self.clear_auto
             self.compliance_now = i_cc      # re-assert in the A6 order (RANG first), as before 15 Oct 2026
             self.configure(cfg["source_range_v"], cfg["protection_v"], i_cc,
-                           delay, nplc)
+                           delay, nplc,
+                           terminals=cfg.get("terminals", TERMINAL_REAR),
+                           sense=cfg.get("sense", SENSE_2WIRE))
             if smode != "NORM":
                 self.set_output_off_mode(smode)
             if clear_auto:
@@ -1044,7 +1072,10 @@ class WorkerBase:
         self.link.open()
         self.link.ramp_step_v = self.shutdown_step_v()
         idn = self.link.reset_and_identify()
-        self.link.configure(source_range_v, protection_v, i_cc, dwell_s, NPLC_DEFAULT)
+        self.link.configure(
+            source_range_v, protection_v, i_cc, dwell_s, NPLC_DEFAULT,
+            terminals=self.p.get("terminals", TERMINAL_REAR),
+            sense=self.p.get("sense", SENSE_2WIRE))
         self.log_compliance()
         self.link.source(0.0)
         self.link.output(True)
@@ -1574,6 +1605,8 @@ class MemristorGuiBase:
                                           values=[DEFAULT_GPIB_ADDRESS], font=self.FONT_BASE)
         self.visa_combobox.grid(row=r + 1, column=c, columnspan=span, padx=padx, pady=(0, 5), sticky='ew')
         self.add_combo(frame, 0, "Never-exceed V", "protection", PROTECTION_CHOICES, "20", ":SOUR:VOLT:PROT")
+        self.add_combo(frame, 0, "Terminals", "terminals", TERMINAL_OPTIONS, TERMINAL_REAR, ":ROUT:TERM")
+        self.add_combo(frame, 1, "Sensing", "sense", SENSE_OPTIONS, SENSE_2WIRE, ":SYST:RSEN")
         self.scan_button = self.add_wide_button(frame, "Scan for Instruments", self._scan_for_visa_instruments)
         self.folder_label = self.add_file_row(frame, "Browse Save Location...", self._browse_file_location,
                                               self.file_location_path)
@@ -1703,6 +1736,14 @@ class MemristorGuiBase:
             raise ValueError("Sample name is mandatory.")
         p["visa_address"] = self.get_str("visa_address") or DEFAULT_GPIB_ADDRESS
         p["protection_v"] = parse_protection(self.get_str("protection"))
+        terminals = self.get_str("terminals") or TERMINAL_REAR
+        if terminals not in TERMINAL_OPTIONS:
+            raise ValueError("Terminals must be Rear or Front.")
+        p["terminals"] = terminals
+        sense = self.get_str("sense") or SENSE_2WIRE
+        if sense not in SENSE_OPTIONS:
+            raise ValueError("Sensing must be 2-Wire or 4-Wire.")
+        p["sense"] = sense
         p["folder"] = self.file_location_path
         if not p["folder"] or not os.path.isdir(p["folder"]):
             raise ValueError("Choose an existing output folder first.")
@@ -1717,7 +1758,8 @@ class MemristorGuiBase:
                  ("meas_range", "AUTO"), ("NPLC", f"{NPLC_DEFAULT:g}"), ("I_cc_A", f"{i_cc:g}")]
         pairs += list(extra or [])
         pairs += [("V_protection_V", f"{protection_command_value(p['protection_v']):g}"),
-                  ("terminals", "FRONT"), ("sense", "2-wire"), ("read_delay_s", "0"),
+                  ("terminals", p.get("terminals", TERMINAL_REAR).upper()),
+                  ("sense", p.get("sense", SENSE_2WIRE).lower()), ("read_delay_s", "0"),
                   ("pacing_s", f"{PACING_S:g}"), ("rst_sleep_s", f"{RST_SLEEP_S:g}"),
                   ("settle_s", f"{SETTLE_S:g}"), ("n_settle", str(N_SETTLE_READINGS)),
                   ("ramp_step_s", f"{RAMP_STEP_S:g}"), ("compliance_flag", "STAT bit3 or bit16"),
@@ -2156,7 +2198,10 @@ class SweepWorker(WorkerBase):
         self.link.ramp_step_v = self.shutdown_step_v()
         idn = self.link.reset_and_identify()
         try:
-            self.link.configure(source_range_v, protection_v, i_cc, dwell_s, NPLC_DEFAULT)
+            self.link.configure(
+                source_range_v, protection_v, i_cc, dwell_s, NPLC_DEFAULT,
+                terminals=self.p.get("terminals", TERMINAL_REAR),
+                sense=self.p.get("sense", SENSE_2WIRE))
         except ConfigMismatch:
             self.log_error_queue("configure refused")     # output still off; the refusal is unchanged
             raise
@@ -2272,7 +2317,8 @@ class SweepWorker(WorkerBase):
                  ("meas_range", "AUTO"), ("NPLC", f"{NPLC_DEFAULT:g}"), ("I_cc_A", f"{p['i_cc_plus']:g}"),
                  ("I_cc_minus_A", f"{p['i_cc_minus']:g}"),
                  ("V_protection_V", f"{protection_command_value(p['protection_v']):g}"),
-                 ("terminals", "FRONT"), ("sense", "2-wire"), ("read_delay_s", f"{p['dwell_s']:g}"),
+                 ("terminals", p.get("terminals", TERMINAL_REAR).upper()),
+                 ("sense", p.get("sense", SENSE_2WIRE).lower()), ("read_delay_s", f"{p['dwell_s']:g}"),
                  ("pacing_s", f"{PACING_S:g}"), ("rst_sleep_s", f"{RST_SLEEP_S:g}"), ("settle_s", f"{SETTLE_S:g}"),
                  ("n_settle", str(N_SETTLE_READINGS)), ("ramp_step_s", f"{RAMP_STEP_S:g}"),
                  ("compliance_flag", "STAT bit3 or bit16"), ("trip_query", ":SENS:CURR:PROT:TRIP?"),

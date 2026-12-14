@@ -2,6 +2,15 @@
 Module: IV_K2400_K2182_GUI.py
 Purpose: GUI module for IV K2400 K2182 GUI v3.
 
+v3.1 (14 Dec 2026) - Rear/Front terminals, -Max to Max default sweep
+  * Added Keithley 2400 Terminals selector ("Rear" / "Front", default "Rear")
+    in the GUI, wired to use_rear_terminals() / use_front_terminals() before
+    enabling output, and recorded in the output file header. (Sensing mode is
+    not exposed because the K2182 nanovoltmeter measures sample voltage.)
+  * Added "-Max to Max" symmetric sweep mode (-Max -> 0 -> Max with exact
+    endpoints and no duplicate zero) and set it as the default sweep type,
+    keeping "Start -> Stop (linear)", "0 to Max", "Loop" and "Custom List".
+
 v3.0 (05 Oct 2026) - sweep types, verified logic, hardened run path
   * Sweep types: "Start → Stop (linear)" (the original behaviour, still
     the default), "0 to Max", "Loop (0 → Max → 0 → -Max → 0)" and
@@ -141,11 +150,22 @@ def launch_gpib_scanner():
 # The same code is carried by IV_K2400_GUI.py and IV_K6517B_GUI.py.)
 # ===============================================================================
 
+SWEEP_NEG_MAX_TO_MAX = "-Max to Max"
 SWEEP_LINEAR = "Start → Stop (linear)"
 SWEEP_ZERO_TO_MAX = "0 to Max"
 SWEEP_LOOP = "Loop (0 → Max → 0 → -Max → 0)"
 SWEEP_CUSTOM = "Custom List"
-SWEEP_TYPES = (SWEEP_LINEAR, SWEEP_ZERO_TO_MAX, SWEEP_LOOP, SWEEP_CUSTOM)
+SWEEP_TYPES = (
+    SWEEP_NEG_MAX_TO_MAX,
+    SWEEP_LINEAR,
+    SWEEP_ZERO_TO_MAX,
+    SWEEP_LOOP,
+    SWEEP_CUSTOM,
+)
+
+TERMINAL_REAR = "Rear"
+TERMINAL_FRONT = "Front"
+TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
 
 # Keithley 2400: 1.05 A is the full scale of the 1 A source range
 # (manual Table 18-63 / :SOUR:CURR:RANG, -1.05 to 1.05 A).
@@ -259,7 +279,11 @@ def build_sweep_points(sweep_type, max_val=0.0, step_val=0.0, num_loops=1,
     if loops < 1:
         raise ValueError("Loops must be 1 or more.")
 
-    if sweep_type == SWEEP_LINEAR:
+    if sweep_type == SWEEP_NEG_MAX_TO_MAX:
+        up = _zero_to_max_segment(max_val, step_val)          # 0 -> Max
+        neg = [-v for v in up[1:][::-1]]                      # -Max -> -step
+        base = neg + up                                       # -Max -> 0 -> Max
+    elif sweep_type == SWEEP_LINEAR:
         base = _linear_segment(start_val, stop_val, step_val)
     elif sweep_type == SWEEP_ZERO_TO_MAX:
         base = _zero_to_max_segment(max_val, step_val)
@@ -329,11 +353,21 @@ class IV_Backend:
         self.k2182 = self.rm.open_resource(k2182_visa)
         log(f"  K2182 Connected: {self.k2182.query('*IDN?').strip()}")
 
-    def configure_instruments(self, compliance_v, current_range_a):
+    def configure_instruments(self, compliance_v, current_range_a,
+                              terminals=TERMINAL_REAR):
         """current_range_a is the largest |set-point| of the whole sweep
         (:SOUR:CURR:RANG picks the lowest range that accommodates it)."""
         # Keithley 2400 setup: source I; the 2182 does the measuring.
+        # Terminal routing (rear/front) is set while the output is OFF.
         self.k2400.reset()
+        term_key = str(terminals).strip().lower()
+        if term_key == "rear":
+            self.k2400.use_rear_terminals()
+        elif term_key == "front":
+            self.k2400.use_front_terminals()
+        else:
+            raise ValueError(
+                f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
         self.k2400.apply_current()
         rng = abs(float(current_range_a))
         self.k2400.source_current_range = rng if rng > 0 else 1e-6
@@ -407,7 +441,7 @@ class IV_Backend:
 
 
 class IV_GUI:
-    PROGRAM_VERSION = "3.0"
+    PROGRAM_VERSION = "3.1"
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
@@ -743,7 +777,7 @@ class IV_GUI:
             values=list(SWEEP_TYPES))
         self.sweep_type_cb.grid(
             row=0, column=1, sticky='ew', padx=10, pady=3, columnspan=2)
-        self.sweep_type_cb.set(SWEEP_LINEAR)
+        self.sweep_type_cb.set(SWEEP_NEG_MAX_TO_MAX)
         self.sweep_type_cb.bind("<<ComboboxSelected>>", self._on_sweep_type_change)
 
         # Row widgets are remembered per sweep type so the panel only shows
@@ -781,6 +815,16 @@ class IV_GUI:
         self.k2182_cb = self._create_combobox(
             visa_frame, "Keithley 2182 VISA", 1)
 
+        ttk.Label(visa_frame, text="K2400 Terminals:").grid(
+            row=2, column=0, sticky='w', padx=10, pady=3)
+        self.terminals_var = tk.StringVar(master=self.root, value=TERMINAL_REAR)
+        self.terminals_cb = ttk.Combobox(
+            visa_frame, textvariable=self.terminals_var, font=self.FONT_BASE,
+            values=list(TERMINAL_OPTIONS), state='readonly', style='TCombobox')
+        self.terminals_cb.grid(
+            row=2, column=1, sticky='ew', padx=10, pady=3, columnspan=3)
+        self.terminals_cb.set(TERMINAL_REAR)
+
     def _on_sweep_type_change(self, event=None):
         """Show only the entries that the chosen sweep type uses."""
         if not hasattr(self, 'sweep_type_var'):
@@ -789,8 +833,8 @@ class IV_GUI:
         visible = {
             "Start Current (mA)": selection == SWEEP_LINEAR,
             "Stop Current (mA)": selection == SWEEP_LINEAR,
-            "Max Current (mA)": selection in (SWEEP_ZERO_TO_MAX, SWEEP_LOOP),
-            "Step Current (mA)": selection in (SWEEP_LINEAR, SWEEP_ZERO_TO_MAX, SWEEP_LOOP),
+            "Max Current (mA)": selection in (SWEEP_NEG_MAX_TO_MAX, SWEEP_ZERO_TO_MAX, SWEEP_LOOP),
+            "Step Current (mA)": selection in (SWEEP_NEG_MAX_TO_MAX, SWEEP_LINEAR, SWEEP_ZERO_TO_MAX, SWEEP_LOOP),
         }
         for key, show in visible.items():
             for w in self._rows[key]:
@@ -926,7 +970,8 @@ class IV_GUI:
         self.log(
             f"Starting sweep '{params['sweep_type']}': {len(points)} points, "
             f"|I|max = {params['max_abs_current_A'] * 1e3:g} mA, "
-            f"compliance {params['compliance_v']:g} V.")
+            f"compliance {params['compliance_v']:g} V, "
+            f"K2400 terminals: {params.get('terminals', TERMINAL_REAR)}.")
 
         self.measurement_thread = threading.Thread(
             target=self._measurement_worker, args=(params, points), daemon=True)
@@ -951,7 +996,9 @@ class IV_GUI:
             f.write(f"# Program: I-V Sweep (K2400 + K2182) v{self.PROGRAM_VERSION}\n")
             f.write(f"# Sample: {params['name']}\n")
             f.write(f"# Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"# Instruments: Keithley 2400 at {params['k2400_visa']} (source I), "
+            terminals = params.get('terminals', TERMINAL_REAR)
+            f.write(f"# Instruments: Keithley 2400 at {params['k2400_visa']} "
+                    f"(source I, {terminals.lower()} terminals), "
                     f"Keithley 2182 at {params['k2182_visa']} (measure V)\n")
             f.write(f"# Sweep type: {ascii_label(params['sweep_type'])}\n")
             t = params['sweep_type']
@@ -989,9 +1036,12 @@ class IV_GUI:
         try:
             log("Connecting to instruments...")
             self.backend.connect(params['k2400_visa'], params['k2182_visa'], log=log)
+            terminals = params.get('terminals', TERMINAL_REAR)
             self.backend.configure_instruments(
-                params['compliance_v'], params['max_abs_current_A'])
-            log("All instruments connected and configured. Output ON at 0 A.")
+                params['compliance_v'], params['max_abs_current_A'],
+                terminals=terminals)
+            log(f"All instruments connected and configured "
+                f"(K2400 {terminals} terminals). Output ON at 0 A.")
             q.put(("STATE", "RUNNING"))
 
             delay = params['delay_s']
@@ -1089,12 +1139,14 @@ class IV_GUI:
         Raises ValueError with a message the user can act on. Nothing here
         touches the instruments."""
         sweep_type = self.sweep_type_var.get()
+        terminals = self.terminals_var.get()
         params = {
             'name': self.entries["Sample Name"].get().strip(),
             'save_path': self.entries["Save Location"].get().strip(),
             'sweep_type': sweep_type,
             'k2400_visa': self.k2400_cb.get(),
             'k2182_visa': self.k2182_cb.get(),
+            'terminals': terminals,
             'start_mA': 0.0, 'stop_mA': 0.0, 'max_mA': 0.0, 'step_mA': 0.0,
             'custom_list_str': '',
         }
@@ -1108,6 +1160,8 @@ class IV_GUI:
             raise ValueError("Select both VISA addresses (Scan).")
         if params['k2400_visa'] == params['k2182_visa']:
             raise ValueError("The 2400 and the 2182 cannot share one VISA address.")
+        if params['terminals'] not in TERMINAL_OPTIONS:
+            raise ValueError("Select Rear or Front terminals.")
 
         def _num(key, label):
             try:
@@ -1134,7 +1188,7 @@ class IV_GUI:
             params['step_mA'] = _num("Step Current (mA)", "Step Current (mA)")
             if params['step_mA'] <= 0:
                 raise ValueError("Step Current must be greater than zero.")
-        elif sweep_type in (SWEEP_ZERO_TO_MAX, SWEEP_LOOP):
+        elif sweep_type in (SWEEP_NEG_MAX_TO_MAX, SWEEP_ZERO_TO_MAX, SWEEP_LOOP):
             params['max_mA'] = _num("Max Current (mA)", "Max Current (mA)")
             params['step_mA'] = _num("Step Current (mA)", "Step Current (mA)")
             if params['max_mA'] == 0:
@@ -1168,8 +1222,10 @@ class IV_GUI:
             w.config(state=state)
         self.custom_list_text.config(state=state)
         self.sweep_type_cb.config(state='disabled' if running else 'readonly')
-        for cb in [self.k2400_cb, self.k2182_cb]:
-            cb.config(state='disabled' if running else 'readonly')
+        for cb in (self.k2400_cb, self.k2182_cb,
+                   getattr(self, 'terminals_cb', None)):
+            if cb is not None:
+                cb.config(state='disabled' if running else 'readonly')
         self.stop_button.config(state='normal' if running else 'disabled')
 
     def _scan_for_visa(self):

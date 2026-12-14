@@ -104,7 +104,9 @@ def test_drain_error_queue_stops_at_zero_garbage_or_12_reads():
 def test_writes_and_rows_are_identical_to_v14_apart_from_the_prot_rang_order():
     for name, (extra, expected) in V14_CASES.items():
         with tempfile.TemporaryDirectory() as d:
-            worker, _, path = run_sweep(FakeK2400(1e6), d, **extra)
+            # v1.4 hardcoded Front terminals; pass terminals="Front" to verify
+            # every SCPI write and data row still matches v1.4 byte-for-byte.
+            worker, _, path = run_sweep(FakeK2400(1e6), d, terminals=sweep.TERMINAL_FRONT, **extra)
             assert worker.reason == "completed", name
             assert _fingerprint(worker, path) == expected, name
 

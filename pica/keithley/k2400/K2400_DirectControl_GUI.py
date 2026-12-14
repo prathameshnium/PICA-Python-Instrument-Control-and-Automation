@@ -703,7 +703,7 @@ class K2400DirectControlGUI:
     against the joint voltage/current/power envelope before a byte is sent.
     """
 
-    PROGRAM_VERSION = "1.0"
+    PROGRAM_VERSION = "1.1"
     PROGRAM_NAME = "Keithley 2400 Direct Control Utility"
 
     # Colour scheme, matched to the other PICA direct-control modules.
@@ -1133,13 +1133,13 @@ class K2400DirectControlGUI:
         ttk.Button(frame, text="Send", command=self._apply_delay).grid(
             row=1, column=2, sticky='ew', padx=10, pady=4)
 
-        self.four_wire_var = tk.BooleanVar(value=False)
+        self.four_wire_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame, text="Four-wire sensing",
                         variable=self.four_wire_var,
                         command=self._apply_sense_mode).grid(
             row=2, column=0, columnspan=3, sticky='w', padx=10, pady=4)
 
-        self.rear_var = tk.BooleanVar(value=False)
+        self.rear_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(frame, text="Use rear terminals",
                         variable=self.rear_var,
                         command=self._apply_terminals).grid(
@@ -1373,6 +1373,23 @@ class K2400DirectControlGUI:
 
         self.log(f"  {'Safe ceiling':<16}{limits.effective_v:g} V / "
                  f"{limits.effective_i:g} A in force now")
+
+        # Sync terminal routing and sensing checkboxes to the instrument's
+        # live hardware state (read-only queries; never changes settings).
+        try:
+            rear = self.backend.get_terminals()
+            self.rear_var.set(rear)
+            self.log(f"  {'Terminals':<16}{'Rear' if rear else 'Front'}")
+        except Exception as e:
+            self.log(f"  {'Terminals':<16}unverified (query failed: {e})")
+
+        try:
+            four_wire = self.backend.get_sense_mode()
+            self.four_wire_var.set(four_wire)
+            self.log(f"  {'Sensing':<16}{'4-Wire' if four_wire else '2-Wire'}")
+        except Exception as e:
+            self.log(f"  {'Sensing':<16}unverified (query failed: {e})")
+
         self.log("---------------------------------")
 
         try:

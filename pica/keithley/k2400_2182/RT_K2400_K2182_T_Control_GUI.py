@@ -2,6 +2,14 @@
 Module: RT_K2400_K2182_T_Control_GUI.py
 Purpose: GUI module for RT K2400 K2182 T Control GUI.
 Legacy tag: v3 (old file-series number; current version is PROGRAM_VERSION)
+
+v2.3 (K2400-TERM-SENSE-1) - K2400 Rear/Front terminals and safety fixes
+- Added K2400 Terminals selector ("Rear" / "Front", default "Rear") wired to
+  use_rear_terminals()/use_front_terminals() before enabling output, and
+  recorded in the output file header. (Sensing mode is not exposed because
+  the K2182 nanovoltmeter measures sample voltage.)
+- Fixed source_current_range calculation (no * 1.05 overshoot), added K2400
+  limit validation and OUTPUT OFF shutdown fallback.
 """
 
 # -------------------------------------------------------------------------------
@@ -105,6 +113,15 @@ def launch_gpib_scanner():
 # -------------------------------------------------------------------------------
 # --- BACKEND INSTRUMENT CONTROL ---
 # -------------------------------------------------------------------------------
+
+TERMINAL_REAR = "Rear"
+TERMINAL_FRONT = "Front"
+TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
+
+K2400_MAX_CURRENT_A = 1.05
+K2400_MAX_COMPLIANCE_V = 210.0
+
+
 class VT_Backend:
     """ Manages communication with the K2400, K2182, and Lakeshore 350. """
 
@@ -120,6 +137,7 @@ class VT_Backend:
                 self.rm = None
         else:
             self.rm = None
+        self.last_compliance_tripped = False
 
     def connect(self, k2400_visa, k2182_visa, ls_visa):
         if not self.rm:
@@ -137,19 +155,31 @@ class VT_Backend:
         print(
             f"  Lakeshore Connected: {self.lakeshore.query('*IDN?').strip()}")
 
-    def configure_instruments(self, current_ma, compliance_v):
+    def configure_instruments(self, current_ma, compliance_v,
+                              terminals=TERMINAL_REAR):
         # Lakeshore setup
         self.lakeshore.write('*RST')
         time.sleep(0.5)
         self.lakeshore.write('*CLS')
         self.lakeshore.write('HTRSET 1,1,2,0,1')  # 25Ω heater, 1A max
 
-        # Keithley 2400/2182 setup
+        # Keithley 2400/2182 setup (K2400 sources I; K2182 measures V)
         self.k2400.reset()
+        term_key = str(terminals).strip().lower()
+        if term_key == "rear":
+            self.k2400.use_rear_terminals()
+        elif term_key == "front":
+            self.k2400.use_front_terminals()
+        else:
+            raise ValueError(
+                f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
         self.k2400.apply_current()
-        self.k2400.source_current_range = abs(current_ma * 1e-3) * 1.05
-        self.k2400.compliance_voltage = compliance_v
-        self.k2400.source_current = current_ma * 1e-3
+        current_a = float(current_ma) * 1e-3
+        rng = abs(current_a)
+        self.k2400.source_current_range = rng if rng > 0 else 1e-6
+        self.k2400.compliance_voltage = float(compliance_v)
+        self.k2400.source_current = current_a
+        self.last_compliance_tripped = False
         self.k2400.enable_source()
         self.k2182.write("*rst; status:preset; *cls")
         time.sleep(1)
@@ -174,6 +204,15 @@ class VT_Backend:
         self.lakeshore.write(f'RAMP 1,1,{rate_k_min}')
         self.lakeshore.write('RANGE 1,5')  # Heater High for ramp
 
+    def _check_compliance_tripped(self):
+        """Query K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?)."""
+        if self.k2400 is None or not hasattr(self.k2400, "ask"):
+            return False
+        try:
+            return str(self.k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
+        except Exception:
+            return False
+
     def get_measurement(self):
         # K2182 measurement sequence
         self.k2182.write("status:measurement:enable 512; *sre 1")
@@ -192,14 +231,19 @@ class VT_Backend:
 
         # Lakeshore temperature reading
         temperature = float(self.lakeshore.query('KRDG? A').strip())
+        self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage
 
     def shutdown(self):
+        self.last_compliance_tripped = False
         if self.k2400:
             try:
                 self.k2400.shutdown()
             except Exception:
-                pass
+                try:
+                    self.k2400.write("OUTPUT OFF")
+                except Exception:
+                    pass
         if self.k2182:
             try:
                 self.k2182.write("*rst")
@@ -219,7 +263,7 @@ class VT_Backend:
 # --- FRONT END (GUI) ---
 # -------------------------------------------------------------------------------
 class VT_GUI_Active:
-    PROGRAM_VERSION = "2.2"
+    PROGRAM_VERSION = "2.3"
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
@@ -549,6 +593,16 @@ class VT_GUI_Active:
         self.k2182_cb = self._create_combobox(
             iv_frame, "Keithley 2182 VISA", 4)
 
+        ttk.Label(iv_frame, text="K2400 Terminals:").grid(
+            row=5, column=0, sticky='w', padx=10, pady=3)
+        self.terminals_var = tk.StringVar(master=self.root, value=TERMINAL_REAR)
+        self.terminals_cb = ttk.Combobox(
+            iv_frame, textvariable=self.terminals_var, font=self.FONT_BASE,
+            values=list(TERMINAL_OPTIONS), state='readonly', style='TCombobox')
+        self.terminals_cb.grid(
+            row=5, column=1, sticky='ew', padx=10, pady=3, columnspan=3)
+        self.terminals_cb.set(TERMINAL_REAR)
+
     def _create_control_panel(self, parent, grid_row):
         frame = ttk.LabelFrame(parent, text='Experiment Control')
         frame.grid(row=grid_row, column=0, sticky='new', pady=5)
@@ -602,6 +656,7 @@ class VT_GUI_Active:
         self.console.config(state='disabled')
 
     def start_experiment(self):
+        self._compliance_active = False
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -609,15 +664,23 @@ class VT_GUI_Active:
                 self.params['k2400_visa'],
                 self.params['k2182_visa'],
                 self.params['ls_visa'])
+            terminals = self.params.get('terminals', TERMINAL_REAR)
             self.backend.configure_instruments(
-                self.params['current_ma'], self.params['compliance_v'])
-            self.log("All instruments connected and configured.")
+                self.params['current_ma'], self.params['compliance_v'],
+                terminals=terminals)
+            self.log(
+                f"All instruments connected and configured "
+                f"(K2400: {terminals} terminals).")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = f"{self.params['name']}_{ts}_VT_Active.csv"
             self.data_filepath = os.path.join(
                 self.params['save_path'], filename)
             with open(self.data_filepath, 'w', newline='') as f:
+                f.write(
+                    f"# Instrument: Keithley 2400 at {self.params['k2400_visa']} "
+                    f"(source I, {terminals.lower()} terminals), "
+                    f"Keithley 2182 at {self.params['k2182_visa']}\n")
                 writer = csv.writer(f)
                 writer.writerow(
                     ["Temperature (K)", "Voltage (V)", "Elapsed Time (s)"])
@@ -705,6 +768,14 @@ class VT_GUI_Active:
 
             elif self.experiment_state == 'ramping':
                 temp, voltage = self.backend.get_measurement()
+                tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))
+                if tripped and not getattr(self, '_compliance_active', False):
+                    self.log(
+                        "WARNING: Keithley 2400 voltage compliance tripped! "
+                        "Check terminals (Rear/Front), sensing wires, or compliance limit.")
+                elif not tripped and getattr(self, '_compliance_active', False):
+                    self.log("Keithley 2400 voltage compliance cleared.")
+                self._compliance_active = tripped
                 elapsed = time.time() - self.start_time
                 resistance = voltage / \
                     (self.params['current_ma'] * 1e-3) if self.params['current_ma'] != 0 else float('inf')
@@ -789,9 +860,10 @@ class VT_GUI_Active:
 
     def _validate_and_get_params(self):
         try:
+            terminals = self.terminals_var.get()
             params = {
-                'name': self.entries["Sample Name"].get(),
-                'save_path': self.entries["Save Location"].get(),
+                'name': self.entries["Sample Name"].get().strip(),
+                'save_path': self.entries["Save Location"].get().strip(),
                 'start_temp': float(self.entries["Start Temp (K)"].get()),
                 'end_temp': float(self.entries["End Temp (K)"].get()),
                 'rate': float(self.entries["Ramp Rate (K/min)"].get()),
@@ -801,11 +873,23 @@ class VT_GUI_Active:
                 'compliance_v': float(self.entries["Compliance (V)"].get()),
                 'delay_s': float(self.entries["Logging Delay (s)"].get()),
                 'k2400_visa': self.k2400_cb.get(),
-                'k2182_visa': self.k2182_cb.get()
+                'k2182_visa': self.k2182_cb.get(),
+                'terminals': terminals
             }
-            if not all([p for k, p in params.items()
-                       if k not in ['rate', 'cutoff']]):
+            if not all([params['name'], params['save_path'], params['ls_visa'],
+                        params['k2400_visa'], params['k2182_visa']]):
                 raise ValueError("A required field is empty.")
+            if terminals not in TERMINAL_OPTIONS:
+                raise ValueError("Select Rear or Front terminals.")
+            if params['current_ma'] == 0 or abs(params['current_ma'] * 1e-3) > K2400_MAX_CURRENT_A:
+                raise ValueError(
+                    f"Source Current must be non-zero and within +/-"
+                    f"{K2400_MAX_CURRENT_A:g} A.")
+            if not (0 < params['compliance_v'] <= K2400_MAX_COMPLIANCE_V):
+                raise ValueError(
+                    f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+            if params['delay_s'] <= 0:
+                raise ValueError("Logging Delay (s) must be greater than 0.")
             if params['rate'] == 0:
                 raise ValueError(
                     "Ramp Rate cannot be zero for an active sweep.")
@@ -826,8 +910,11 @@ class VT_GUI_Active:
         self.start_button.config(state=state)
         for w in self.entries.values():
             w.config(state=state)
-        for cb in [self.ls_cb, self.k2400_cb, self.k2182_cb]:
-            cb.config(state=state if state == 'normal' else 'readonly')
+        cb_state = 'disabled' if running else 'readonly'
+        for cb in (self.ls_cb, self.k2400_cb, self.k2182_cb,
+                   getattr(self, 'terminals_cb', None)):
+            if cb is not None:
+                cb.config(state=cb_state)
         self.stop_button.config(state='normal' if running else 'disabled')
 
     def _scan_for_visa(self):

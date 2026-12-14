@@ -94,6 +94,12 @@ class FakeK2400:
     def reset(self):
         self._call("reset")
 
+    def use_rear_terminals(self):
+        self._call("use_rear_terminals")
+
+    def use_front_terminals(self):
+        self._call("use_front_terminals")
+
     def apply_current(self, *a, **k):
         self._call("apply_current")
 
@@ -169,8 +175,8 @@ class FakeBackend:
         if self.fail_connect:
             raise ConnectionError("no 2182")
 
-    def configure_instruments(self, compliance, rng):
-        self.calls.append(("configure", compliance, rng))
+    def configure_instruments(self, compliance, rng, terminals=iv.TERMINAL_REAR):
+        self.calls.append(("configure", compliance, rng, terminals))
 
     def measure_voltage_at_current(self, current, delay, wait=None):
         n = sum(1 for c in self.calls if c[0] == "measure")
@@ -235,9 +241,10 @@ BASE = {"Sample Name": "S1", "Save Location": tempfile.gettempdir(), "Loops": "1
 
 
 def _make_param_gui(sweep_type, entries, custom="", k2400="GPIB0::24::INSTR",
-                    k2182="GPIB0::7::INSTR"):
+                    k2182="GPIB0::7::INSTR", terminals=iv.TERMINAL_REAR):
     gui = object.__new__(iv.IV_GUI)
     gui.sweep_type_var = _Entry(sweep_type)
+    gui.terminals_var = _Entry(terminals)
     gui.entries = {k: _Entry(v) for k, v in entries.items()}
     gui.k2400_cb = _Entry(k2400)
     gui.k2182_cb = _Entry(k2182)
@@ -247,6 +254,7 @@ def _make_param_gui(sweep_type, entries, custom="", k2400="GPIB0::24::INSTR",
 
 def _params(delay=0.0):
     return {'name': 'S1', 'k2400_visa': 'GPIB0::24::INSTR', 'k2182_visa': 'GPIB0::7::INSTR',
+            'terminals': iv.TERMINAL_REAR,
             'compliance_v': 10.0, 'max_abs_current_A': 1e-3, 'delay_s': delay}
 
 
@@ -284,9 +292,14 @@ def test_linear_direction_and_range_from_largest_point():
 
 
 def test_zero_to_max_loop_and_custom_from_entries():
-    gui = _make_param_gui(iv.SWEEP_ZERO_TO_MAX, BASE)
-    _, pts = gui._validate_and_get_params()
+    gui = _make_param_gui(iv.SWEEP_NEG_MAX_TO_MAX, BASE)
+    params, pts = gui._validate_and_get_params()
+    assert [round(p * 1e3, 9) for p in pts] == [-1, -0.5, 0, 0.5, 1]
+    assert params['terminals'] == iv.TERMINAL_REAR
+    gui = _make_param_gui(iv.SWEEP_ZERO_TO_MAX, BASE, terminals=iv.TERMINAL_FRONT)
+    params, pts = gui._validate_and_get_params()
     assert [round(p * 1e3, 9) for p in pts] == [0, 0.5, 1]
+    assert params['terminals'] == iv.TERMINAL_FRONT
     gui = _make_param_gui(iv.SWEEP_LOOP, dict(BASE, **{"Loops": "3"}))
     _, pts = gui._validate_and_get_params()
     assert len(pts) == 3 * 9
@@ -311,6 +324,7 @@ def test_refusals():
         ("no save", iv.SWEEP_LINEAR, dict(BASE, **{"Save Location": ""}), "", {}),
         ("no 2182", iv.SWEEP_LINEAR, BASE, "", {"k2182": ""}),
         ("same address", iv.SWEEP_LINEAR, BASE, "", {"k2182": "GPIB0::24::INSTR"}),
+        ("bad terminals", iv.SWEEP_NEG_MAX_TO_MAX, BASE, "", {"terminals": "Side"}),
     ]
     for label, st, entries, custom, extra in cases:
         gui = _make_param_gui(st, entries, custom=custom, **extra)
@@ -339,11 +353,29 @@ def test_connect_and_configure_order_and_values():
     finally:
         time.sleep = saved
     names = [e[1] for e in be.k2400.events]
-    assert names == ["reset", "apply_current", "source_current_range", "compliance_voltage",
-                     "source_current", "enable_source"], names
+    assert names == ["reset", "use_rear_terminals", "apply_current", "source_current_range",
+                     "compliance_voltage", "source_current", "enable_source"], names
     vals = {e[1]: e[2] for e in be.k2400.events if e[0] == "set"}
     assert vals == {"source_current_range": 5e-3, "compliance_voltage": 10.0, "source_current": 0}
     assert be.rm.k2182.actions[-1] == "*rst; status:preset; *cls"
+
+    # Front terminals option works too, and unknown terminals are refused.
+    be2 = _real_backend()
+    be2.connect("GPIB0::24::INSTR", "GPIB0::7::INSTR", log=lambda m: None)
+    saved = time.sleep
+    time.sleep = lambda s: None
+    try:
+        be2.configure_instruments(10.0, 5e-3, terminals=iv.TERMINAL_FRONT)
+        try:
+            be2.configure_instruments(10.0, 5e-3, terminals="Side")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted unknown terminal selection")
+    finally:
+        time.sleep = saved
+    names2 = [e[1] for e in be2.k2400.events]
+    assert names2[:3] == ["reset", "use_front_terminals", "apply_current"], names2
 
 
 def test_read_voltage_sequence_mean_and_compliance():
@@ -408,7 +440,7 @@ def test_worker_paths():
         assert items[-1] == ("DONE", "finished")
         assert [i[3] for i in items if i[0] == "DATA"] == [0.0, 1e-3]
         c = gui.backend.calls
-        assert c[0][0] == "connect" and c[1] == ("configure", 10.0, 1e-3)
+        assert c[0][0] == "connect" and c[1] == ("configure", 10.0, 1e-3, iv.TERMINAL_REAR)
         assert c.count(("shutdown",)) == 1 and c[-1] == ("shutdown",)
 
         gui = _make_gui(d)
@@ -478,6 +510,7 @@ def test_queue_pump_rows_and_no_dialog():
             with open(gui.data_filepath, encoding="utf-8") as f:
                 lines = f.read().splitlines()
             assert any(ln.startswith("# Sweep type:") for ln in lines)
+            assert any("rear terminals" in ln for ln in lines)
             rows = [ln for ln in lines if not ln.startswith("#")]
             assert rows[0] == "Current (A),Voltage (V),Resistance (Ohm),Compliance"
             body = [r.split(",") for r in rows[1:]]
@@ -521,11 +554,18 @@ def test_worker_owns_shutdown_and_uses_interruptible_wait():
     assert "self.backend.connect(" not in _body("start_experiment")
 
 
-def test_gui_offers_sweep_types_with_example_and_default_linear():
-    assert iv.SWEEP_TYPES == (iv.SWEEP_LINEAR, iv.SWEEP_ZERO_TO_MAX, iv.SWEEP_LOOP, iv.SWEEP_CUSTOM)
+def test_gui_offers_sweep_types_with_example_and_default_neg_max_to_max():
+    assert iv.SWEEP_TYPES == (
+        iv.SWEEP_NEG_MAX_TO_MAX,
+        iv.SWEEP_LINEAR,
+        iv.SWEEP_ZERO_TO_MAX,
+        iv.SWEEP_LOOP,
+        iv.SWEEP_CUSTOM,
+    )
     assert "CUSTOM_LIST_EXAMPLE" in _body("_on_sweep_type_change")
-    assert "self.sweep_type_cb.set(SWEEP_LINEAR)" in SOURCE
-    assert iv.IV_GUI.PROGRAM_VERSION == "3.0"
+    assert "self.sweep_type_cb.set(SWEEP_NEG_MAX_TO_MAX)" in SOURCE
+    assert "self.terminals_cb.set(TERMINAL_REAR)" in SOURCE
+    assert iv.IV_GUI.PROGRAM_VERSION == "3.1"
 
 
 if __name__ == "__main__":

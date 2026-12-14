@@ -232,6 +232,9 @@ def _k2400_factory(made):
         def reset(self):
             self.calls.append("reset")
 
+        def use_rear_terminals(self):
+            self.calls.append("use_rear_terminals")
+
         def use_front_terminals(self):
             self.calls.append("use_front_terminals")
 
@@ -322,7 +325,7 @@ class FakeBackend:
     def connect(self, *args):
         self.connects += 1
 
-    def configure_instruments(self, *args):
+    def configure_instruments(self, *args, **kwargs):
         pass
 
     def get_measurement(self):
@@ -531,7 +534,13 @@ def test_backend_reconnect_rebuilds_every_session_from_the_start_settings():
         assert ("source_current", 1.5e-3) in made[1].calls, key
         assert ("compliance_voltage", 10.0) in made[1].calls, key
         assert "enable_source" in made[1].calls, key
+        assert "use_rear_terminals" in made[1].calls, key
         assert made[1].calls[0] == "reset", key
+        if key == "k2400":
+            assert ("wires", 4) in made[1].calls, key
+            assert made[1].calls.index("measure_voltage") < made[1].calls.index(("compliance_voltage", 10.0)), key
+        else:
+            assert not any(isinstance(c, tuple) and c[0] == "wires" for c in made[1].calls), key
 
         cryocons = bus.of(CRYOCON_ADDR)
         assert len(cryocons) == 2, key

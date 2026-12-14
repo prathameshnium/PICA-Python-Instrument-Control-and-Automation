@@ -227,6 +227,7 @@ def _k2182_gui(custom):
     m = IV["k2182"]
     gui = object.__new__(m.IV_GUI)
     gui.sweep_type_var = _Entry(m.SWEEP_CUSTOM)
+    gui.terminals_var = _Entry(m.TERMINAL_REAR)
     gui.entries = {k: _Entry(v) for k, v in {"Sample Name": "LM", "Save Location": tempfile.gettempdir(),
                                               "Loops": "1", "Compliance (V)": "10", "Dwell Time (s)": "0.5",
                                               "Start Current (mA)": "", "Stop Current (mA)": "",

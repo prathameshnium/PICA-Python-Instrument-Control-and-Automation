@@ -210,9 +210,10 @@ def test_link_startup_order_follows_a6_and_remembers_config():
     assert i_rang < i_prot < i_auto                         # 10 uA is not above 105 uA: A6 order
     assert ":SENS:CURR:NPLC 1" in w and ":SOUR:DEL 0.1" in w
     assert ":OUTP:SMOD NORM" in w and ":SOUR:CLE:AUTO OFF" in w
-    assert ":ROUT:TERM FRON" in w and ":SYST:RSEN OFF" in w
-    link.configure(20, None, 1e-5, 0.1)
+    assert ":ROUT:TERM REAR" in w and ":SYST:RSEN OFF" in w
+    link.configure(20, None, 1e-5, 0.1, terminals=sweep.TERMINAL_FRONT, sense=sweep.SENSE_4WIRE)
     assert ":SOUR:VOLT:PROT 210" in fake.writes
+    assert ":ROUT:TERM FRON" in fake.writes and ":SYST:RSEN ON" in fake.writes
     rd = link.read_point(True)
     assert rd.compliance_flag == 0 and rd.trip_query == 0 and rd.v == 0.0
     fake.v = 20.0
