@@ -321,6 +321,51 @@ def test_pyro_ranks_the_pyroelectric_programs_first():
     assert not any("Plotter" in k for k in keys)
 
 
+def test_physics_notation_queries_match_expected_modules():
+    assert _keys("r vs t", limit=5)[0] == "K2400 R-T"
+    assert _keys("r(t)", limit=5)[0] == "K2400 R-T"
+    assert _keys("c vs v", limit=5)[0] == "LCR C-V Measurement"
+    assert _keys("c(v)", limit=5)[0] == "LCR C-V Measurement"
+    assert _keys("i(v)", limit=5)[0] == "K2400 I-V"
+    assert _keys("p(e)") == ["PE Plotter"]
+    assert _keys("p-e") == ["PE Plotter"]
+    assert _keys("pe") == ["PE Plotter"]
+    assert set(_keys("m(t)")) == {"PPMS Plotter Utility", "PPMS Time Estimator"}
+    assert set(_keys("m(h)")) == {"PPMS Plotter Utility", "PPMS Time Estimator"}
+    assert "K2400_2182 I-V" in _keys("4-wire", limit=10)
+    assert "K2400 I-V" in _keys("2 wire", limit=10)
+
+
+def test_short_transposition_typos_still_find_modules():
+    assert _keys("rmap")
+    assert _keys("setp")
+    assert _keys("tmep")
+    assert _keys("kiethley")
+    assert _keys("novocontrl")
+
+
+def test_search_avoids_scattered_subsequence_and_category_pollution():
+    # No scattered-letter noise from unrelated names.
+    assert _keys("afg") == ["AFG3022B Function Generator"]
+    assert _keys("tpg") == ["TPG361 Pressure Log"]
+    assert "K2400 Memristor Endurance" not in _keys("ethernet", limit=20)
+    # Multi-controller category headers must not pollute sibling controllers.
+    assert "Lakeshore 340 Direct Control" not in _keys("lakeshore 350 direct", limit=10)
+    # Direct instrument/LCR hits outrank broader dielectric synonyms.
+    lcr_ctrl = _keys("lcr control l350", limit=5)
+    assert lcr_ctrl[0].startswith("LCR ") and lcr_ctrl[1].startswith("LCR ")
+    # Whole-word "34" ranks Cryo-con 34 ahead of Lakeshore 340.
+    assert all("Cryocon" in k for k in _keys("34", limit=3))
+    # Whole-word "COM port" beats mid-word "compliance"/"transport".
+    assert "K197A AC I-V" not in _keys("com port", limit=2)
+    # Role phrases and symmetric resistance/resistivity & TSDC aliases work.
+    assert "T_Sensing" in _keys("reads t only", limit=5)[0]
+    assert _keys("controls t", limit=5)[0] == "K2400 R-T"
+    assert _keys("ac resistance", limit=5)[0] == "SR830 AC Resistivity"
+    assert _keys("tsdc", limit=5)[0] == "Pyroelectric Current"
+    assert _keys("open short", limit=5)[0] == "LCR Open/Short Correction"
+
+
 # ---------------------------------------------------------- launcher wiring
 def _method_source(name):
     return inspect.getsource(getattr(launcher.PICALauncherV2, name))
@@ -455,13 +500,15 @@ def test_tk_advanced_rows_open_a_hover_card(tk_launcher):
     from tkinter import ttk
     root, app = tk_launcher
     app.open_advanced()
+    app._adv_pick_category(None)
     root.update()
 
     rows = []
 
     def collect(widget):
         for child in widget.winfo_children():
-            if isinstance(child, ttk.Button) and str(child.cget("style")) == "Var.TButton":
+            if isinstance(child, ttk.Button) and str(child.cget("style")) in (
+                    "Var.TButton", "VarDim.TButton", "VarBest.TButton"):
                 rows.append(child)
             collect(child)
     collect(app._adv_win)

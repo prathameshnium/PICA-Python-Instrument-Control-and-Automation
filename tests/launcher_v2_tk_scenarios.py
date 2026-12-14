@@ -206,6 +206,14 @@ def _open_advanced(app):
     return app._adv_win
 
 
+def _open_advanced_all(app):
+    """Open Advanced Options and switch to All modules (all 14 categories)."""
+    win = _open_advanced(app)
+    app._adv_pick_category(None)
+    _pump(app.root, 60)
+    return win
+
+
 def _close_by_title_bar(win):
     """What the window manager's X button does: run WM_DELETE_WINDOW."""
     win.tk.call(win.protocol("WM_DELETE_WINDOW"))
@@ -342,8 +350,8 @@ def test_advanced_closes_even_if_the_clean_up_fails(app):
 
 
 def test_the_card_grid_reflows_after_a_hover_without_error(app):
-    """A reflow destroys and rebuilds every row; it hit the same fault."""
-    win = _open_advanced(app)
+    """A reflow repacks every card; it hit the same fault."""
+    win = _open_advanced_all(app)
     for row in _rows(win)[:10]:
         row.event_generate("<Enter>")
         row.event_generate("<Leave>")
@@ -372,7 +380,7 @@ def test_quitting_the_launcher_mid_use_is_clean(app):
 
 # ------------------------------------------------------------------- hover
 def test_resting_on_a_row_opens_its_card(app):
-    win = _open_advanced(app)
+    win = _open_advanced_all(app)
     row = next(r for r in _rows(win) if r._pica_label == "R vs. T (T Control)")
     row.event_generate("<Enter>")
     _pump(app.root, V2.HOVER_DELAY_MS + 150)
@@ -411,7 +419,7 @@ def test_clicking_a_row_closes_the_card_and_launches(app):
 
 
 def test_every_row_arms_and_disarms_its_own_card(app):
-    win = _open_advanced(app)
+    win = _open_advanced_all(app)
     rows = _rows(win)
     assert len(rows) == _catalog_row_count()
     for row in rows:
@@ -424,7 +432,7 @@ def test_every_row_arms_and_disarms_its_own_card(app):
 
 def test_every_row_card_describes_that_row(app):
     """Each row's card carries that row's own description, not a neighbour's."""
-    win = _open_advanced(app)
+    win = _open_advanced_all(app)
     category_of = {key: cat["category"] for cat in launcher.CATALOG
                    for _label, key, _family in cat["modules"]}
     family_of = {key: family for cat in launcher.CATALOG
@@ -822,13 +830,87 @@ def test_the_panel_fits_a_narrow_window(app):
     assert panel.winfo_x() + panel.winfo_width() <= app.root.winfo_width()
 
 
+def test_ctrl_f_opens_search_while_a_quick_select_dropdown_is_open(app):
+    """Pressing Ctrl+F while a Quick Select dropdown box is open must dismiss
+    the dropdown and launch the search panel immediately."""
+    assert app.cat_combo._open() == "break"
+    _pump(app.root, 30)
+    popup = launcher._OverlayPopup._active
+    assert popup is not None and popup.frame.winfo_ismapped()
+    # Trigger Ctrl+F right from the open dropdown overlay.
+    entry = _ctrl_f(app, popup.frame)
+    assert launcher._OverlayPopup._active is None
+    assert app._search_win is not None and app._search_win.winfo_ismapped()
+    assert app.root.focus_get() is entry
+    _type(app, entry, "k2400 rt")
+    _settle_search(app)
+    assert app._search_results and app._search_results[0]["key"] == "K2400 R-T"
+    entry.event_generate("<Escape>")
+    _pump(app.root, 30)
+    assert app._search_win is None
+    assert app.root.focus_get() is app.cat_combo
+
+
+def test_quick_select_dropdown_supports_keyboard_and_click_selection(app):
+    """The non-blocking WrapDropdown overlay selects items cleanly by keyboard
+    and click, and Escape closes it without changing the selection."""
+    values = list(app.cat_combo.cget('values'))
+    assert len(values) >= 2
+    app.cat_combo.current(0)
+    app.cat_combo._open()
+    _pump(app.root, 30)
+    popup = launcher._OverlayPopup._active
+    assert popup is not None and popup.frame.winfo_ismapped()
+    popup.frame.event_generate("<Down>")
+    popup.frame.event_generate("<Return>")
+    _pump(app.root, 30)
+    assert launcher._OverlayPopup._active is None
+    assert app.cat_combo.get() == values[1]
+    # Escape dismisses without changing the value.
+    app.cat_combo._open()
+    _pump(app.root, 30)
+    popup = launcher._OverlayPopup._active
+    assert popup is not None
+    popup.frame.event_generate("<Escape>")
+    _pump(app.root, 30)
+    assert launcher._OverlayPopup._active is None
+    assert app.cat_combo.get() == values[1]
+
+
+def test_recently_used_has_its_own_scrollbar_and_scrolls(app):
+    """When Recently Used overflows the rail's height, it shows its own
+    vertical scrollbar and scrolls smoothly without hiding items."""
+    from datetime import datetime
+    now = datetime.now()
+    sample_keys = [
+        "K2400 I-V", "K2400 R-T", "Delta Mode I-V Sweep",
+        "LCR Frequency Scan", "LCR C-V Measurement", "Pyroelectric Current",
+    ]
+    app._render_recent([{"key": k, "time": now} for k in sample_keys])
+    _pump(app.root, 60)
+    assert app._recent_vp is not None
+    assert len(app._recent_items) == len(sample_keys)
+    # Constrain the main window so the recent list must overflow and scroll.
+    app.root.geometry("1100x560+0+0")
+    _pump(app.root, 120)
+    app._recent_vp.sync()
+    _pump(app.root, 30)
+    assert app._recent_vsb_shown is True
+    lo0, hi0 = app._recent_vp.yview()
+    assert lo0 == 0.0 and hi0 < 1.0
+    app._recent_vp.yview_scroll(4, 'units')
+    _pump(app.root, 30)
+    lo1, _hi1 = app._recent_vp.yview()
+    assert lo1 > 0.0
+    app._clear_recent()
+    _pump(app.root, 30)
+    assert app._recent_vp is None and app._recent_items == []
+
+
 # ------------------------------------------------- Advanced Options opening
 def test_advanced_builds_its_grid_once_while_hidden(app):
-    """Opening Advanced Options lays the cards out once, before it is shown.
-
-    It used to be shown first and filled in on screen card by card, then laid
-    out a second time when the maximise arrived -- slow, and it flickered.
-    """
+    """Opening Advanced Options lays out its initial view once, while hidden,
+    opening Category-First for speed and switching to All modules on demand."""
     builds = []
     real = V2._render_cards_inner
 
@@ -840,6 +922,12 @@ def test_advanced_builds_its_grid_once_while_hidden(app):
     _pump(app.root, 200)
     assert builds == [False], builds        # one build, window still hidden
     assert win.winfo_ismapped()             # and then it is shown
+    assert app._adv_state()['cat'] == 0
+    assert len(_rows(win)) == len(launcher.CATALOG[0]["modules"])
+    # Clicking All modules expands every category on demand.
+    app._adv_pick_category(None)
+    _pump(app.root, 60)
+    assert app._adv_state()['view'] == 'all'
     assert len(_rows(win)) == _catalog_row_count()
 
 
@@ -994,7 +1082,7 @@ def test_pressure_gauge_is_a_named_row_on_the_vacuum_card(app, monkeypatch):
     opened = []
     monkeypatch.setattr(app, "open_pressure_gauge_dialog",
                         lambda: opened.append(True))
-    win = _open_advanced(app)
+    win = _open_advanced_all(app)
     assert win is not None
     from tkinter import ttk
     # No icon for it anywhere: the only buttons left with a bare symbol are

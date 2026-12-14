@@ -191,6 +191,7 @@ KNOWN_INSTRUMENTS = [
     # none of them appear in an IEEE-488.2 vendor/model field.
     ("Keithley 197A",   ["DCV+", "ACV+", "DCA+", "ACA+", "OHM+"]),
 ]
+_KNOWN_INSTRUMENT_NAMES = frozenset(name for name, _ in KNOWN_INSTRUMENTS)
 
 
 def _idn_head(idn):
@@ -2189,7 +2190,7 @@ LOCAL_DATA_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "local_data")
 RECENT_FILE = os.path.join(LOCAL_DATA_DIR, "recent_modules.json")
 RECENT_KEEP = 8         # entries kept in the file
-RECENT_SHOWN = 4        # entries shown on the rail
+RECENT_SHOWN = 8        # entries shown in the scrollable rail list
 _RECENT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -2400,6 +2401,10 @@ def filter_quick_catalog(catalog=None, system_id='ccr', controller=None):
     dropped; a module that never had any (a planned analyser, such as the
     E4991B) is kept, since it is not tied to a rig. A category left with no
     modules is dropped.
+
+    When CCR is selected and a module offers CCR-dedicated protocols
+    (systems == ('ccr',)), those protocols are placed directly below fixed-T
+    protocols (such as I-V sweeps) and ahead of single-controller scans.
     """
     if catalog is None:
         catalog = QUICK_CATALOG
@@ -2411,6 +2416,12 @@ def filter_quick_catalog(catalog=None, system_id='ccr', controller=None):
                       if protocol_matches_system(p, system_id, controller)]
             if module['protocols'] and not protos:
                 continue
+            if system_id == 'ccr' and any(
+                    protocol_systems(p) == ('ccr',) for p in protos):
+                protos.sort(key=lambda p: (
+                    0 if (p.get('family') is None
+                          and not protocol_controllers(p)) else
+                    1 if protocol_systems(p) == ('ccr',) else 2))
             m = dict(module)
             m['protocols'] = protos
             modules.append(m)
@@ -2501,14 +2512,243 @@ def _run_legacy_launcher():
     legacy_main()
 
 
+class _OverlayPopup:
+    """Non-blocking Tk dropdown overlay placed inside the owner's toplevel.
+
+    Unlike tk.Menu.tk_popup (which enters Win32's modal TrackPopupMenu loop
+    and swallows every global keyboard shortcut such as Ctrl+F), a placed
+    Frame inside the toplevel keeps Tk's event loop live: pressing Ctrl+F,
+    Ctrl+Shift+A, Ctrl+U or any other shortcut works immediately even while a
+    dropdown box is open.
+    """
+
+    _active = None
+
+    def __init__(self, anchor, items, font, colours, on_close=None):
+        self.anchor = anchor
+        self.top = anchor.winfo_toplevel()
+        self._on_close = on_close
+        self._c = colours
+        self._rows = []
+        self._selectable = []
+        self._idx = -1
+
+        frame = tk.Frame(
+            self.top, bg=colours['field'], highlightthickness=1,
+            highlightbackground=colours.get('border_strong', colours['border']),
+            highlightcolor=colours['accent'], bd=0,
+        )
+        self.frame = frame
+
+        for item in items:
+            if item is None:
+                tk.Frame(frame, bg=colours['border'], height=1).pack(
+                    fill='x', padx=6, pady=3)
+                continue
+            label, callback = item
+            if callback is None:
+                tk.Label(
+                    frame, text=label, font=font, bg=colours['field'],
+                    fg=colours['faint'], anchor='w', padx=10, pady=3,
+                ).pack(fill='x')
+                continue
+            row = tk.Label(
+                frame, text=label, font=font, bg=colours['field'],
+                fg=colours['text'], anchor='w', padx=10, pady=4,
+                cursor='hand2',
+            )
+            row.pack(fill='x')
+            sel_pos = len(self._selectable)
+            self._selectable.append((row, callback))
+            self._rows.append(row)
+            row.bind("<Enter>", lambda _e, p=sel_pos: self._highlight(p))
+            row.bind("<Button-1>", lambda _e, p=sel_pos: self._invoke(p))
+
+        frame.bind("<Down>", lambda _e: self._move(+1))
+        frame.bind("<Up>", lambda _e: self._move(-1))
+        frame.bind("<Return>", lambda _e: self._invoke_current())
+        frame.bind("<KP_Enter>", lambda _e: self._invoke_current())
+        frame.bind("<space>", lambda _e: self._invoke_current())
+        frame.bind("<Escape>", lambda _e: self._escape())
+        frame.bind("<FocusOut>", lambda _e: self._focus_out())
+
+        self._bind_toplevel(self.top)
+        self._place()
+
+    @classmethod
+    def _bind_toplevel(cls, top):
+        if getattr(top, '_pica_overlay_bound', False):
+            return
+        top._pica_overlay_bound = True
+        top.bind("<Button-1>", cls._on_top_click, add='+')
+        top.bind("<Configure>", cls._on_top_configure, add='+')
+
+    @classmethod
+    def _on_top_click(cls, event):
+        active = cls._active
+        if active is None:
+            return
+        if cls._inside(event.widget, active.frame):
+            return
+        cls.close_active(restore_focus=False)
+
+    @classmethod
+    def _on_top_configure(cls, event):
+        active = cls._active
+        if active is not None and event.widget is active.top:
+            cls.close_active(restore_focus=False)
+
+    @staticmethod
+    def _inside(widget, container):
+        if widget is None or container is None:
+            return False
+        try:
+            path, root = str(widget), str(container)
+        except tk.TclError:
+            return False
+        return path == root or path.startswith(root + ".")
+
+    @classmethod
+    def is_open_for(cls, anchor):
+        return cls._active is not None and cls._active.anchor is anchor
+
+    @classmethod
+    def show(cls, anchor, items, font, colours, initial=0, on_close=None):
+        """Open a dropdown overlay under `anchor`, closing any previous one."""
+        cls.close_active(restore_focus=False)
+        if not items:
+            return None
+        popup = cls(anchor, items, font, colours, on_close=on_close)
+        cls._active = popup
+        if popup._selectable:
+            start = initial if 0 <= initial < len(popup._selectable) else 0
+            popup._highlight(start)
+        try:
+            popup.frame.focus_set()
+        except tk.TclError:
+            pass
+        return popup
+
+    @classmethod
+    def close_active(cls, restore_focus=True):
+        active = cls._active
+        if active is None:
+            return False
+        cls._active = None
+        anchor = active.anchor
+        on_close = active._on_close
+        try:
+            if active.frame.winfo_exists():
+                active.frame.destroy()
+        except tk.TclError:
+            pass
+        if on_close is not None:
+            try:
+                on_close()
+            except Exception:
+                pass
+        if restore_focus and anchor is not None:
+            try:
+                if anchor.winfo_exists():
+                    anchor.focus_set()
+            except tk.TclError:
+                pass
+        return True
+
+    def _place(self):
+        top = self.top
+        anchor = self.anchor
+        try:
+            top.update_idletasks()
+            top_w = max(1, top.winfo_width())
+            top_h = max(1, top.winfo_height())
+            ax = anchor.winfo_rootx() - top.winfo_rootx()
+            ay = anchor.winfo_rooty() - top.winfo_rooty()
+            aw = max(1, anchor.winfo_width())
+            ah = max(1, anchor.winfo_height())
+            pw = max(aw, self.frame.winfo_reqwidth())
+            ph = self.frame.winfo_reqheight()
+            pw = min(pw, max(120, top_w - 16))
+            x = max(8, min(ax, top_w - pw - 8))
+            y = ay + ah
+            if y + ph > top_h - 8 and ay - ph >= 8:
+                y = ay - ph
+            self.frame.place(x=x, y=y, width=pw)
+            self.frame.lift()
+        except tk.TclError:
+            pass
+
+    def _highlight(self, pos):
+        if not (0 <= pos < len(self._selectable)):
+            return
+        if self._idx == pos:
+            return
+        c = self._c
+        if 0 <= self._idx < len(self._selectable):
+            old_row, _ = self._selectable[self._idx]
+            try:
+                old_row.configure(bg=c['field'], fg=c['text'])
+            except tk.TclError:
+                pass
+        self._idx = pos
+        row, _ = self._selectable[pos]
+        try:
+            row.configure(bg=c['accent'], fg=c['light'])
+        except tk.TclError:
+            pass
+
+    def _move(self, delta):
+        if not self._selectable:
+            return "break"
+        nxt = (self._idx + delta) % len(self._selectable)
+        self._highlight(nxt)
+        return "break"
+
+    def _invoke_current(self):
+        if 0 <= self._idx < len(self._selectable):
+            return self._invoke(self._idx)
+        return "break"
+
+    def _invoke(self, pos):
+        if not (0 <= pos < len(self._selectable)):
+            return "break"
+        _row, callback = self._selectable[pos]
+        _OverlayPopup.close_active(restore_focus=True)
+        callback()
+        return "break"
+
+    def _escape(self):
+        _OverlayPopup.close_active(restore_focus=True)
+        return "break"
+
+    def _focus_out(self):
+        top = self.top
+        try:
+            top.after_idle(self._close_if_focus_left)
+        except tk.TclError:
+            pass
+
+    def _close_if_focus_left(self):
+        if _OverlayPopup._active is not self:
+            return
+        try:
+            focused = self.top.focus_get()
+        except (tk.TclError, KeyError):
+            return
+        if focused is None or self._inside(focused, self.frame):
+            return
+        _OverlayPopup.close_active(restore_focus=False)
+
+
 class WrapDropdown(tk.Frame):
     """A Quick Select dropdown whose text wraps instead of being cut off.
 
     A ttk.Combobox shows one line, and its popup list is exactly as wide as
     the box, so a long name such as "Broadband Dielectric Spectroscopy
     (3 µHz – 20 MHz)" lost its tail in both places. Here the box is two lines
-    tall and wraps to its own width, and the list is a popup menu that sizes
-    itself to the longest entry.
+    tall and wraps to its own width, and the list is a non-blocking overlay
+    that sizes itself to the longest entry without blocking Ctrl+F or other
+    launcher shortcuts.
 
     It answers to the part of the Combobox interface the launcher uses --
     current(), current(i), get(), config(state=..., values=...) and the
@@ -2540,7 +2780,8 @@ class WrapDropdown(tk.Frame):
         # Wrap to whatever width the column gives the box.
         self._wrap = 0
         self._label.bind("<Configure>", self._rewrap)
-        # One menu per box, refilled on each open rather than rebuilt.
+        # Kept for backwards compatibility with inspection tests; the live
+        # popup uses _OverlayPopup so global shortcuts (Ctrl+F) stay active.
         self._menu = tk.Menu(self, tearoff=0, font=font, bg=c['field'],
                              fg=c['text'], activebackground=c['accent'],
                              activeforeground=c['light'], relief='flat', bd=1)
@@ -2609,24 +2850,101 @@ class WrapDropdown(tk.Frame):
     def _open(self, _event=None):
         if self._state == 'disabled' or not self._values:
             return "break"
+        if _OverlayPopup.is_open_for(self):
+            _OverlayPopup.close_active(restore_focus=True)
+            return "break"
         self.focus_set()
-        menu = self._menu
-        menu.delete(0, 'end')
         chosen = self.current()
-        for i, value in enumerate(self._values):
-            menu.add_command(label=("●  " if i == chosen else "    ") + value,
-                             command=lambda i=i: self._pick(i))
-        # Drops from the box's left edge, as wide as its longest entry.
-        x, y = self.winfo_rootx(), self.winfo_rooty() + self.winfo_height()
-        try:
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
+        items = [
+            (("●  " if i == chosen else "    ") + value,
+             lambda i=i: self._pick(i))
+            for i, value in enumerate(self._values)
+        ]
+        _OverlayPopup.show(self, items, self._font, self._c,
+                           initial=max(0, chosen))
         return "break"
 
     def _pick(self, index):
         self.current(index)
         self.event_generate("<<ComboboxSelected>>")
+
+
+class _ScrollViewport(tk.Frame):
+    """Fast native-clipped scrollable viewport (replaces tk.Canvas+create_window).
+
+    On Windows Tk 8.6, hosting hundreds of child widgets inside a Canvas
+    window item forces repeated Canvas layout/paint passes (~60x slower than
+    a plain Frame). Sliding a placed inner Frame inside a clipping Frame gives
+    native Win32 clipping, instant paint and smooth pixel scrolling while
+    speaking the yview / yscrollcommand protocol ttk.Scrollbar expects.
+    """
+
+    def __init__(self, parent, bg, step=24, yscrollcommand=None,
+                 skip_sync=None):
+        super().__init__(parent, bg=bg, highlightthickness=0)
+        self._step = step
+        self._yscrollcommand = yscrollcommand
+        self._skip_sync = skip_sync
+        self._offset = 0
+        self.content = tk.Frame(self, bg=bg)
+        self.content.place(x=0, y=0, relwidth=1.0)
+        self.bind("<Configure>", self._on_configure, add='+')
+        self.content.bind("<Configure>", self._on_configure, add='+')
+
+    def _heights(self):
+        vh = max(1, self.winfo_height())
+        ch = max(1, self.content.winfo_reqheight(), self.content.winfo_height())
+        return vh, ch
+
+    def _apply_offset(self, offset):
+        vh, ch = self._heights()
+        max_off = max(0, ch - vh)
+        offset = max(0, min(int(round(offset)), max_off))
+        if offset != self._offset:
+            self._offset = offset
+            self.content.place_configure(y=-offset)
+        if self._yscrollcommand is not None:
+            if ch <= vh:
+                lo, hi = 0.0, 1.0
+            else:
+                lo = self._offset / ch
+                hi = min(1.0, (self._offset + vh) / ch)
+            try:
+                self._yscrollcommand(lo, hi)
+            except tk.TclError:
+                pass
+
+    def _on_configure(self, _event=None):
+        if self._skip_sync is not None and self._skip_sync():
+            return
+        self._apply_offset(self._offset)
+
+    def sync(self):
+        self._apply_offset(self._offset)
+
+    def yview(self, *args):
+        if not args:
+            vh, ch = self._heights()
+            if ch <= vh:
+                return (0.0, 1.0)
+            return (self._offset / ch, min(1.0, (self._offset + vh) / ch))
+        cmd = args[0]
+        if cmd == 'moveto':
+            self.yview_moveto(float(args[1]))
+        elif cmd == 'scroll':
+            self.yview_scroll(int(args[1]), args[2])
+
+    def yview_moveto(self, fraction):
+        _vh, ch = self._heights()
+        self._apply_offset(float(fraction) * ch)
+
+    def yview_scroll(self, number, what='units'):
+        vh, _ch = self._heights()
+        if what == 'pages':
+            delta = int(number) * max(self._step, int(vh * 0.85))
+        else:
+            delta = int(number) * self._step
+        self._apply_offset(self._offset + delta)
 
 
 class PICALauncherV2:
@@ -2721,7 +3039,7 @@ class PICALauncherV2:
     SCRIPT_PATHS = PICALauncherApp.SCRIPT_PATHS
     LOGO_FILE = resource_path("assets/LOGO/UGC_DAE_CSR_NBG.jpeg")
     LOGO_SIZE = PICALauncherApp.LOGO_SIZE                    # 140, as in v1
-    ADV_LOGO_SIZE = 64          # header badge in the Advanced Options window
+    ADV_LOGO_SIZE = 32          # compact header badge in Advanced Options
     RAIL_WIDTH = 300
     # Card grid reflows with the window: a maximised 1920 px screen fits four
     # columns, a 1440 px one three, a restored window two, a narrow one a
@@ -2790,6 +3108,18 @@ class PICALauncherV2:
         self._browse_cols = 2
         self._browse_width = 900
         self._rendering = False
+        self._font_cache = {}
+        self._adv_rows_cache = {}
+        self._adv_cat_keys = [tuple(k for _l, k, _f in c['modules']) for c in CATALOG]
+        self._adv_reflow_after = None
+        self._adv_view_built = None
+        self._adv_col_frames = []
+        self._adv_wide_col = None
+        self._adv_items_by_key = {}
+        self._adv_best_item = None
+        self._adv_counts = (0, 0, 0, False)
+        self._adv_layout_dirty = False
+        self._hover_bindtag = None
         # Folder the File menu's pickers open in (last one the user visited).
         self._last_data_dir = os.getcwd()
         # Every status strip alive right now (Quick Select, and Advanced
@@ -2870,7 +3200,7 @@ class PICALauncherV2:
 
         self.log(f"PICA Launcher v{self.PROGRAM_VERSION} initialized.")
         # First (and only automatic) instrument scan, shortly after the UI draws.
-        self.root.after(400, self.start_scan)
+        self.root.after(250, self.start_scan)
         self._blink_tick()
         # The Instrument Status window comes up right after the launcher
         # draws, on its own timer rather than off the back of the scan: the
@@ -2882,20 +3212,70 @@ class PICALauncherV2:
         # a second process and a second pass over the bus, what that window
         # already shows. Advanced Options opens it, and it is in the Tools
         # menu and on the toolbar.
-        self.root.after(600, self._open_startup_status)
+        self._startup_status_after = self.root.after(450, self._open_startup_status)
         # Backstop for _reveal: shown even if the logo canvas is never exposed.
-        self.root.after(1500, self._reveal)
+        self._reveal_after = self.root.after(1500, self._reveal)
 
     def _reveal(self):
         """Make the launcher visible, once, after its first layout."""
         if self._revealed:
             return
         self._revealed = True
+        self._reveal_after = None
         self.root.update_idletasks()
         try:
             self.root.attributes('-alpha', 1.0)
         except tk.TclError:
             pass
+
+    def _measure_font(self, font_spec):
+        """Cached tk.font.Font for pixel width measurements (avoids Tcl churn)."""
+        cache = self.__dict__.setdefault('_font_cache', {})
+        f = cache.get(font_spec)
+        if f is None:
+            f = font.Font(root=self.root, font=font_spec)
+            cache[font_spec] = f
+        return f
+
+    def _cat_rows(self, cat):
+        """Cached measurement_rows(cat) keyed by object identity and size."""
+        cache = self.__dict__.setdefault('_adv_rows_cache', {})
+        sig = (id(cat), len(cat['modules']), len(cat.get('settings', ())))
+        rows = cache.get(sig)
+        if rows is None:
+            rows = measurement_rows(cat)
+            cache[sig] = rows
+        return rows
+
+    def _fast_destroy_children(self, container):
+        """Destroy every child of `container` in minimal Tcl calls without leaks."""
+        children = list(container.children.values())
+        if not children:
+            return
+        cmds = []
+        stack = list(children)
+        while stack:
+            w = stack.pop()
+            tc = getattr(w, '_tclCommands', None)
+            if tc:
+                cmds.extend(tc)
+                w._tclCommands = None
+            ch = getattr(w, 'children', None)
+            if ch:
+                stack.extend(ch.values())
+                ch.clear()
+        container.children.clear()
+        tk_call = self.root.tk.call
+        for w in children:
+            try:
+                tk_call('destroy', w._w)
+            except tk.TclError:
+                pass
+        for cmd in cmds:
+            try:
+                self.root.deletecommand(cmd)
+            except tk.TclError:
+                pass
 
     def _open_startup_status(self):
         """Show the Instrument Status window once, just after startup."""
@@ -2972,28 +3352,28 @@ class PICALauncherV2:
         # Every launch control there is this one button, white and outlined,
         # so a controller name never reads as a label: it is the button.
         # Segoe UI Symbol carries the ▶ and the Latin letters both.
-        style.configure('Var.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
+        style.configure('Var.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2, 'bold'),
                         foreground=self.CLR_TEXT, background='#FFFFFF',
                         bordercolor=self.CLR_BORDER_STRONG, lightcolor='#FFFFFF',
                         darkcolor='#FFFFFF', borderwidth=1, focusthickness=0,
-                        focuscolor='#FFFFFF', padding=(6, 1))
+                        focuscolor='#FFFFFF', padding=(8, 3))
         style.map('Var.TButton', background=[('active', self.CLR_HOVER)],
                   foreground=[('active', self.CLR_TEXT_LIGHT)],
                   lightcolor=[('active', self.CLR_HOVER)],
                   darkcolor=[('active', self.CLR_HOVER)])
         # The filter's current best match: filled, so the eye lands on it.
-        style.configure('VarBest.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
+        style.configure('VarBest.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2, 'bold'),
                         foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
                         bordercolor=self.CLR_HOVER, lightcolor=self.CLR_ACCENT,
                         darkcolor=self.CLR_ACCENT, borderwidth=1, focusthickness=0,
-                        focuscolor=self.CLR_ACCENT, padding=(6, 1))
+                        focuscolor=self.CLR_ACCENT, padding=(8, 3))
         style.map('VarBest.TButton', background=[('active', self.CLR_HOVER)])
         # The same button ruled out by the filter: dimmed, still clickable.
-        style.configure('VarDim.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3, 'bold'),
+        style.configure('VarDim.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2, 'bold'),
                         foreground=self.CLR_DIM_TEXT, background=self.CLR_PANEL,
                         bordercolor=self.CLR_BORDER, lightcolor=self.CLR_PANEL,
                         darkcolor=self.CLR_PANEL, borderwidth=1, focusthickness=0,
-                        focuscolor=self.CLR_PANEL, padding=(6, 1))
+                        focuscolor=self.CLR_PANEL, padding=(8, 3))
         style.map('VarDim.TButton', background=[('active', self.CLR_HOVER)],
                   foreground=[('active', self.CLR_TEXT_LIGHT)])
 
@@ -3185,22 +3565,83 @@ class PICALauncherV2:
                                                     selection_chips=True)
 
     def _build_status_strip(self, parent, chip_names, console_button=False,
-                            console=False, selection_chips=False):
+                            console=False, selection_chips=False,
+                            compact=False):
         """Build one bottom status band and register it for scan updates.
 
         `chip_names` is the list of instruments to show as chips, or None for
-        a strip that carries the Instrument Status button instead. Quick
-        Select uses the button: a newcomer reading that screen is choosing a
-        measurement, not auditing the bus, and every chip under the question
-        answered a question nobody had asked yet. Advanced Options uses the
-        button too; the full chip list lives in the Instrument Status window.
+        a strip that carries the Instrument Status button instead. `compact`
+        renders a slim single-line strip (used by Advanced Options) with a
+        clickable latest-log ticker instead of the tall multi-line console box.
         """
         bar = tk.Frame(parent, bg=self.CLR_PANEL, highlightthickness=1,
                        highlightbackground=self.CLR_BORDER)
         bar.pack(side='bottom', fill='x')
         inner = tk.Frame(bar, bg=self.CLR_PANEL)
-        inner.pack(fill='x', padx=10, pady=5)
-        strip = {'bar': bar, 'chips': {}, 'names': []}
+        inner.pack(fill='x', padx=12 if compact else 10,
+                   pady=4 if compact else 5)
+        strip = {'bar': bar, 'chips': {}, 'names': [], 'compact': compact}
+
+        if compact:
+            # Slim single-line status bar for Advanced Options: T, P, latest
+            # log ticker (clicks open full Console), and the three action buttons.
+            tk.Label(inner, text="T:", bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
+                     font=self.FONT_LABEL).pack(side='left', padx=(0, 3))
+            strip['temp_value'] = ttk.Label(inner, text="—", style='StripStat.TLabel',
+                                            anchor='w')
+            strip['temp_value'].pack(side='left')
+            strip['temp_sub'] = tk.Label(inner, text="not scanned",
+                                         bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                                         font=self.FONT_ADV_STATUS)
+            strip['temp_sub'].pack(side='left', padx=(6, 0))
+
+            tk.Frame(inner, bg=self.CLR_BORDER, width=1, height=18).pack(
+                side='left', padx=10)
+
+            tk.Label(inner, text="P:", bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
+                     font=self.FONT_LABEL).pack(side='left', padx=(0, 3))
+            strip['pres_value'] = ttk.Label(inner, text="—", style='StripStat.TLabel',
+                                            anchor='w')
+            strip['pres_value'].pack(side='left')
+            strip['pres_sub'] = tk.Label(inner, text="no gauge",
+                                         bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                                         font=self.FONT_ADV_STATUS)
+            strip['pres_sub'].pack(side='left', padx=(6, 0))
+
+            tk.Frame(inner, bg=self.CLR_BORDER, width=1, height=18).pack(
+                side='left', padx=10)
+
+            strip['reload_btn'] = ttk.Button(inner, text=self._reload_text(),
+                                             style='Aux.TButton',
+                                             command=self._on_reload_click)
+            strip['reload_btn'].pack(side='right', padx=(6, 0))
+            strip['reload_btn'].bind('<ButtonPress-1>', self._on_reload_press, add='+')
+            strip['reload_btn'].bind('<ButtonRelease-1>', self._on_reload_release, add='+')
+            strip['reload_btn'].bind('<Button-3>',
+                                     lambda e: self.open_continuous_logging(), add='+')
+
+            strip['status_btn'] = ttk.Button(
+                inner, text="⚡ Instrument Status", style='Aux.TButton',
+                command=self.open_instrument_status)
+            strip['status_btn'].pack(side='right', padx=(6, 0))
+
+            if console_button:
+                ttk.Button(inner, text="Console", style='Aux.TButton',
+                           command=self.open_console).pack(side='right', padx=(6, 0))
+
+            last_line = self._log_lines[-1].strip() if self._log_lines else ""
+            ticker = tk.Label(inner, text=last_line, bg=self.CLR_PANEL,
+                              fg=self.CLR_TEXT_DIM, font=self.FONT_MONO,
+                              anchor='w', cursor='hand2')
+            ticker.pack(side='left', fill='x', expand=True, padx=(0, 10))
+            ticker.bind("<Button-1>", lambda _e: self.open_console())
+            self._add_tooltip(ticker, "Click to open full Console log")
+            strip['log_ticker'] = ticker
+
+            self._strips.append(strip)
+            self._render_strip(strip)
+            self._mark_strip_scanning(strip)
+            return strip
 
         # Temperature snapshot tile. Fixed width: the value grows from "—" to
         # "300.00 K" on every scan and an elastic tile would shove the rest of
@@ -3398,20 +3839,8 @@ class PICALauncherV2:
         scan found that the reference table does not list (always lit, marked
         "new" -- it answered, so it is certainly there).
         """
-        frame = strip['chips_frame']
-        for w in frame.winfo_children():
-            w.destroy()
-        strip['chips'] = {}
-        strip['names'] = list(chip_names)
-        known = set(self._all_chip_names())
-        # Only the Instrument Status window marks what the current Quick
-        # Select choice needs; a general list of the bus should not.
+        names_list = list(chip_names)
         needed = self._needed_instruments if strip.get('mark_needed') else set()
-        # Six natural-width columns: the full list lands in two rows, which
-        # is roughly the height the temperature tile already sets, and a
-        # filtered handful stays on one. Six used to overrun the dot key at
-        # the right edge; the key now sits on the caption line, so the whole
-        # strip width belongs to the chips and six fits.
         cols = strip.get('cols', 6)
         if strip.get('big'):
             # The selection chips run at reading size, so how many fit on a
@@ -3422,8 +3851,25 @@ class PICALauncherV2:
             # for -- the next selection change lays it out for real.
             available = strip['chips_frame'].winfo_width()
             if available > 1:
-                cols = max(2, min(len(chip_names) or 1, available // 150))
-        for i, name in enumerate(chip_names):
+                cols = max(2, min(len(names_list) or 1, available // 150))
+        marked_sig = frozenset(n for n in names_list if n in needed)
+        if (strip.get('names') == names_list
+                and strip.get('_marked_sig') == marked_sig
+                and strip.get('_last_cols') == cols
+                and (not names_list or strip.get('chips'))):
+            if render:
+                self._render_strip(strip)
+            return
+
+        frame = strip['chips_frame']
+        self._fast_destroy_children(frame)
+        strip['chips'] = {}
+        strip['names'] = names_list
+        strip['_marked_sig'] = marked_sig
+        strip['_last_cols'] = cols
+        known = _KNOWN_INSTRUMENT_NAMES
+        big = strip.get('big')
+        for i, name in enumerate(names_list):
             chip = tk.Frame(frame, bg=self.CLR_PANEL)
             chip.grid(row=i // cols, column=i % cols, sticky='w', padx=(0, 10))
             # The mark is an accent bar and bold text, not a background tint:
@@ -3444,7 +3890,6 @@ class PICALauncherV2:
             else:
                 mode, glyph, colour = None, "●", self.CLR_TEXT_FAINT
                 text, fg = name, self.CLR_TEXT_DIM
-            big = strip.get('big')
             dot = tk.Label(chip, text=glyph, bg=self.CLR_PANEL, fg=colour,
                            font=self.FONT_CHIP_DOT if big else self.FONT_DOT)
             dot.pack(side='left', padx=(0, 5))
@@ -3536,7 +3981,9 @@ class PICALauncherV2:
                 # PICA never speaks to it, so it has no state to report. The
                 # ring stays hollow and grey whatever the scan says.
                 continue
-            if mode == 'unknown' or detected.get(name):
+            live = mode == 'unknown' or bool(detected.get(name))
+            dot._pica_live = live
+            if live:
                 dot.config(fg=self.CLR_LIVE)
                 lbl.config(fg=self.CLR_TEXT)
             else:
@@ -3555,13 +4002,17 @@ class PICALauncherV2:
         stops the chain when Tk raises on the next config.
         """
         self._blink_on = not self._blink_on
-        colour = self.CLR_LIVE if self._blink_on else self.CLR_LIVE_DIM
         try:
-            for strip in self._strips:
-                for name in self._live_chips:
-                    widgets = strip['chips'].get(name)
-                    if widgets and widgets[2] != 'protected':
-                        widgets[0].config(fg=colour)
+            if self._live_chips:
+                colour = self.CLR_LIVE if self._blink_on else self.CLR_LIVE_DIM
+                for strip in self._strips:
+                    chips = strip['chips']
+                    if not chips:
+                        continue
+                    for name in self._live_chips:
+                        widgets = chips.get(name)
+                        if widgets and widgets[2] != 'protected':
+                            widgets[0].config(fg=colour)
             self.root.after(650, self._blink_tick)
         except tk.TclError:
             pass
@@ -3596,9 +4047,23 @@ class PICALauncherV2:
         """
         self._advanced_start = True
         self.root.withdraw()
-        # After the startup Instrument Status window (600 ms), so Advanced
+        # Cancel the main-window reveal backstop while hidden, and move the
+        # startup Instrument Status + Advanced Options sequence up so startup
+        # does not sit idle for 700 ms.
+        for attr in ('_reveal_after', '_startup_status_after'):
+            pending = getattr(self, attr, None)
+            if pending is not None:
+                setattr(self, attr, None)
+                try:
+                    self.root.after_cancel(pending)
+                except (tk.TclError, ValueError):
+                    pass
+        if not self._startup_status_shown:
+            self._startup_status_after = self.root.after(
+                150, self._open_startup_status)
+        # After the startup Instrument Status window (150 ms), so Advanced
         # Options lands on top of it.
-        self.root.after(700, self.open_advanced)
+        self.root.after(250, self.open_advanced)
 
     def _main_hidden(self):
         try:
@@ -3621,6 +4086,7 @@ class PICALauncherV2:
     def _focus_main(self):
         """Bring the main (Quick Select) window back to the front."""
         self.root.deiconify()
+        self._reveal()
         self.root.lift()
         self.root.focus_force()
 
@@ -3677,14 +4143,14 @@ class PICALauncherV2:
     #
     # The ranking lives in pica/module_info.py (search_modules) and has no Tk
     # in it, so it is tested on its own.
-    SEARCH_DEBOUNCE_MS = 150    # pause in typing before the list refreshes
+    SEARCH_DEBOUNCE_MS = 80     # pause in typing before the list refreshes
     SEARCH_WIDTH = 1400         # widest the panel gets; narrower on a small window
     SEARCH_HINT = ("Type a module, an instrument, a quantity or an input field "
                    "— for example  k2400 rt,  lakeshore 340,  dielectric,  "
                    "pyro.")
-    _SEARCH_IGNORED_KEYS = ("Up", "Down", "Return", "KP_Enter", "Escape", "Tab",
-                            "Shift_L", "Shift_R", "Control_L", "Control_R",
-                            "Alt_L", "Alt_R", "Caps_Lock")
+    _SEARCH_IGNORED_KEYS = ("Up", "Down", "Prior", "Next", "Return", "KP_Enter",
+                            "Escape", "Tab", "Shift_L", "Shift_R", "Control_L",
+                            "Control_R", "Alt_L", "Alt_R", "Caps_Lock")
 
     # --- opening and closing -------------------------------------------------
     def _search_window_for(self, widget=None):
@@ -3715,6 +4181,9 @@ class PICALauncherV2:
 
     def open_search(self, window=None):
         """Open the search panel centred over `window` (default: main)."""
+        # Dismiss any open dropdown overlay first so its trigger regains focus
+        # before we snapshot `returning` and open the search panel.
+        _OverlayPopup.close_active(restore_focus=True)
         window = window if window is not None else self.root
         if not self._alive(window):
             window = self.root
@@ -3775,8 +4244,10 @@ class PICALauncherV2:
                 frame.place_forget()
             except tk.TclError:
                 pass
+        panel = self._search_panels.get(str(window)) if window is not None else None
+        if panel is not None:
+            panel['_placed'] = False
         if restore_focus and window is not None and self._alive(window):
-            panel = self._search_panels.get(str(window))
             back = panel.get('return_focus') if panel else None
             try:
                 if back is not None and self._alive(back):
@@ -3806,9 +4277,9 @@ class PICALauncherV2:
         head.pack(fill='x', padx=14, pady=(10, 4))
         tk.Label(head, text="Search modules", bg=self.CLR_PANEL,
                  fg=self.CLR_ACCENT, font=self.FONT_CARD).pack(side='left')
-        tk.Label(head, text="Esc closes", bg=self.CLR_PANEL,
-                 fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP
-                 ).pack(side='right')
+        status = tk.Label(head, text="Esc closes", bg=self.CLR_PANEL,
+                          fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP)
+        status.pack(side='right')
 
         box = tk.Frame(frame, bg=self.CLR_PANEL2, highlightthickness=1,
                        highlightbackground=self.CLR_BORDER)
@@ -3878,6 +4349,8 @@ class PICALauncherV2:
         entry.bind("<KeyRelease>", lambda e: self._search_typed(entry, e))
         entry.bind("<Down>", lambda _e: self._search_move(entry, +1))
         entry.bind("<Up>", lambda _e: self._search_move(entry, -1))
+        entry.bind("<Next>", lambda _e: self._search_move(entry, self.SEARCH_ROWS))
+        entry.bind("<Prior>", lambda _e: self._search_move(entry, -self.SEARCH_ROWS))
         entry.bind("<Return>", lambda _e: self._search_return(entry))
         entry.bind("<KP_Enter>", lambda _e: self._search_return(entry))
         entry.bind("<Escape>", lambda _e: self._search_escape(entry))
@@ -3892,9 +4365,11 @@ class PICALauncherV2:
         window.bind("<Configure>",
                     lambda e: self._search_window_resized(window, e), add='+')
 
-        panel = {'frame': frame, 'entry': entry, 'hint': hint, 'empty': empty,
-                 'body': body, 'keys': keys, 'list': listbox, 'card': card,
-                 'return_focus': None}
+        panel = {'frame': frame, 'entry': entry, 'status': status,
+                 'hint': hint, 'empty': empty, 'body': body, 'keys': keys,
+                 'list': listbox, 'card': card, 'return_focus': None,
+                 '_mode': None, '_last_keys': None, '_last_height': None,
+                 '_placed': False}
         self._search_panels[key] = panel
         return panel
 
@@ -3902,10 +4377,33 @@ class PICALauncherV2:
         window = self._search_window
         return self._search_panels.get(str(window)) if window is not None else None
 
-    def _show_search_hint(self, panel):
-        for part in ('empty', 'body', 'keys'):
+    def _set_search_mode(self, panel, mode):
+        if panel.get('_mode') == mode:
+            return
+        for part in ('hint', 'empty', 'body', 'keys'):
             panel[part].pack_forget()
-        panel['hint'].pack(fill='x', padx=16, pady=(0, 12))
+        if mode == 'hint':
+            panel['hint'].pack(fill='x', padx=16, pady=(0, 12))
+        elif mode == 'empty':
+            panel['empty'].pack(fill='x', padx=16, pady=(0, 12))
+        elif mode == 'results':
+            panel['body'].pack(fill='both', expand=True)
+            panel['keys'].pack(fill='x', padx=16, pady=(0, 8))
+        panel['_mode'] = mode
+
+    def _set_search_status(self, panel, text):
+        status = panel.get('status')
+        if status is not None and panel.get('_last_status') != text:
+            panel['_last_status'] = text
+            try:
+                status.configure(text=text)
+            except tk.TclError:
+                pass
+
+    def _show_search_hint(self, panel):
+        self._set_search_mode(panel, 'hint')
+        self._set_search_status(panel, "Esc closes")
+        panel['_last_keys'] = None
         self._search_results = []
 
     def _place_search_panel(self):
@@ -3914,23 +4412,33 @@ class PICALauncherV2:
         if frame is None or window is None:
             return
         try:
-            window.update_idletasks()
+            panel = self._current_panel()
+            win_w = window.winfo_width()
+            win_h = window.winfo_height()
+            lb_req = panel['list'].winfo_reqwidth() if panel is not None else 0
+            # Only force a layout flush when dimensions are not known yet;
+            # flushing on every keystroke forces a full-window Tk redraw.
+            if win_w <= 1 or win_h <= 1 or (panel is not None and lb_req <= 1):
+                window.update_idletasks()
+                win_w = window.winfo_width()
+                win_h = window.winfo_height()
+                if panel is not None:
+                    lb_req = panel['list'].winfo_reqwidth()
             # As wide as the full-width list plus the card, so no row is cut,
             # but never wider than the window (or SEARCH_WIDTH).
-            panel = self._current_panel()
             need = self.SEARCH_WIDTH
             if panel is not None:
-                lb = panel['list']
-                need = lb.winfo_reqwidth() + 20 + self.INFO_WRAP + 70
-            width = min(need, self.SEARCH_WIDTH,
-                        max(320, window.winfo_width() - 40))
-            for part in ('hint', 'empty'):
-                panel = self._current_panel()
-                if panel is not None:
+                need = lb_req + 20 + self.INFO_WRAP + 70
+            width = min(need, self.SEARCH_WIDTH, max(320, win_w - 40))
+            if panel is not None and panel.get('_last_wrap') != width - 40:
+                panel['_last_wrap'] = width - 40
+                for part in ('hint', 'empty'):
                     panel[part].configure(wraplength=width - 40)
-            y = max(12, int(window.winfo_height() * 0.10))
+            y = max(12, int(win_h * 0.10))
             frame.place(relx=0.5, y=y, anchor='n', width=width)
             frame.lift()
+            if panel is not None:
+                panel['_placed'] = True
         except tk.TclError:
             pass
 
@@ -4026,26 +4534,35 @@ class PICALauncherV2:
         if not query.strip():
             self._show_search_hint(panel)
             entry._search_shown = query
-            self._place_search_panel()
+            if not panel.get('_placed'):
+                self._place_search_panel()
             return []
         results = search_modules(self._search_index, query,
                                  limit=self.SEARCH_LIMIT)
         self._search_results = results
-        for part in ('hint', 'empty', 'body', 'keys'):
-            panel[part].pack_forget()
         if not results:
-            panel['empty'].pack(fill='x', padx=16, pady=(0, 12))
+            self._set_search_mode(panel, 'empty')
+            self._set_search_status(panel, "0 matches  ·  Esc closes")
+            panel['_last_keys'] = ()
         else:
+            n = len(results)
+            self._set_search_status(
+                panel, f"{n} match{'es' if n != 1 else ''}  ·  Esc closes")
+            new_keys = tuple(rec['key'] for rec in results)
             listbox = panel['list']
-            listbox.delete(0, 'end')
-            for rec in results:
-                listbox.insert('end', f" {rec['name']}")
-            listbox.configure(height=min(self.SEARCH_ROWS, len(results)))
-            panel['body'].pack(fill='both', expand=True)
-            panel['keys'].pack(fill='x', padx=16, pady=(0, 8))
+            if panel.get('_last_keys') != new_keys:
+                panel['_last_keys'] = new_keys
+                listbox.delete(0, 'end')
+                listbox.insert('end', *[f" {rec['name']}" for rec in results])
+                want_h = min(self.SEARCH_ROWS, n)
+                if panel.get('_last_height') != want_h:
+                    panel['_last_height'] = want_h
+                    listbox.configure(height=want_h)
+            self._set_search_mode(panel, 'results')
             self._search_select(0)
         entry._search_shown = query
-        self._place_search_panel()
+        if not panel.get('_placed'):
+            self._place_search_panel()
         return results
 
     # --- choosing and launching --------------------------------------------------
@@ -4077,8 +4594,6 @@ class PICALauncherV2:
         card = self._search_card
         if rec is None or card is None:
             return
-        for w in card.winfo_children():
-            w.destroy()
         self._fill_module_info(card, rec['key'], rec['label'],
                                rec['category'], rec['family'],
                                experimental=rec.get('experimental'))
@@ -4140,34 +4655,74 @@ class PICALauncherV2:
     def _fill_module_info(self, parent, key, label, category, family=None,
                           experimental=False, wrap=None):
         wrap = wrap or self.INFO_WRAP
-        bg = parent.cget('bg')
         info = module_info(key, QUICK_CATALOG)
+        slots = getattr(parent, '_pica_info_slots', None)
+        sig = (key, label, category, family, bool(experimental), wrap)
+        if slots is not None and slots.get('last_sig') == sig:
+            return
+        if slots is None:
+            bg = parent.cget('bg')
+            title = tk.Label(parent, text="", bg=bg, fg=self.CLR_TEXT,
+                             font=self.FONT_INFO_BOLD, wraplength=wrap,
+                             justify='left', anchor='w')
+            title.pack(fill='x', anchor='w')
+            meta = tk.Frame(parent, bg=bg)
+            meta.pack(fill='x', anchor='w', pady=(3, 8))
+            fam_lbl = tk.Label(meta, text="", bg=bg, fg=self.CLR_TEXT_LIGHT,
+                               font=self.FONT_LABEL, padx=5, pady=1)
+            exp_lbl = tk.Label(meta, text="", bg=self.CLR_WARN,
+                               fg=self.CLR_TEXT_LIGHT, font=self.FONT_LABEL,
+                               padx=5, pady=1)
+            cat_lbl = tk.Label(meta, text="", bg=bg, fg=self.CLR_TEXT_DIM,
+                               font=self.FONT_SMALL, wraplength=wrap - 100,
+                               justify='left', anchor='w')
+            detail_slots = []
+            for _ in range(5):
+                row = tk.Frame(parent, bg=bg)
+                cap = tk.Label(row, text="", bg=bg, fg=self.CLR_TEXT_FAINT,
+                               font=self.FONT_LABEL, width=14, anchor='nw',
+                               justify='left')
+                cap.pack(side='left', anchor='n')
+                body = tk.Label(row, text="", bg=bg, fg=self.CLR_TEXT,
+                                font=self.FONT_SMALL, wraplength=wrap - 125,
+                                justify='left', anchor='w')
+                body.pack(side='left', anchor='n', fill='x')
+                detail_slots.append((row, cap, body))
+            slots = {'title': title, 'fam': fam_lbl, 'exp': exp_lbl,
+                     'cat': cat_lbl, 'rows': detail_slots, 'wrap': wrap,
+                     'last_sig': None}
+            parent._pica_info_slots = slots
+        slots['last_sig'] = sig
 
         # The full name -- instruments, then the label -- on a line of its
         # own, so the card says which bench it is for even away from its
         # Advanced Options card, and a long name wraps cleanly.
-        tk.Label(parent, text=display_name(key, label, family), bg=bg,
-                 fg=self.CLR_TEXT, font=self.FONT_INFO_BOLD, wraplength=wrap,
-                 justify='left', anchor='w').pack(fill='x', anchor='w')
+        slots['title'].configure(text=display_name(key, label, family))
+
         # Under it: the T Control / T Sensing / Master tag, the experimental
-        # mark, then the category.
-        meta = tk.Frame(parent, bg=bg)
-        meta.pack(fill='x', anchor='w', pady=(3, 8))
+        # mark, then the category. Unused tags are cleared so widget-tree
+        # inspections never see text left over from an earlier selection.
+        fam_lbl, exp_lbl, cat_lbl = slots['fam'], slots['exp'], slots['cat']
+        fam_lbl.pack_forget()
+        exp_lbl.pack_forget()
+        cat_lbl.pack_forget()
         tag = self.FAMILY_TAGS.get(family)
         if tag:
             fg = self.CLR_TEXT_DARK if family == 'sensing' else self.CLR_TEXT_LIGHT
             colour = {'sensing': self.CLR_FAMILY_SENSING,
                       'control': self.CLR_FAMILY_CONTROL,
                       'master': self.CLR_FAMILY_MASTER}[family]
-            tk.Label(meta, text=tag, bg=colour, fg=fg, font=self.FONT_LABEL,
-                     padx=5, pady=1).pack(side='left', padx=(0, 8))
+            fam_lbl.configure(text=tag, bg=colour, fg=fg)
+            fam_lbl.pack(side='left', padx=(0, 8))
+        else:
+            fam_lbl.configure(text="")
         if experimental:
-            tk.Label(meta, text="EXPERIMENTAL", bg=self.CLR_WARN,
-                     fg=self.CLR_TEXT_LIGHT, font=self.FONT_LABEL,
-                     padx=5, pady=1).pack(side='left', padx=(0, 8))
-        tk.Label(meta, text=category, bg=bg, fg=self.CLR_TEXT_DIM,
-                 font=self.FONT_SMALL, wraplength=wrap - 100, justify='left',
-                 anchor='w').pack(side='left', anchor='w')
+            exp_lbl.configure(text="EXPERIMENTAL")
+            exp_lbl.pack(side='left', padx=(0, 8))
+        else:
+            exp_lbl.configure(text="")
+        cat_lbl.configure(text=category)
+        cat_lbl.pack(side='left', anchor='w')
 
         rows = [("MEASURES", info['what']),
                 ("INSTRUMENTS", info['instruments']),
@@ -4177,43 +4732,54 @@ class PICALauncherV2:
         script = os.path.basename(self.SCRIPT_PATHS.get(key, "") or "")
         if script:
             rows.append(("SCRIPT", script))
-        for caption, text in rows:
-            if not text:
-                continue
-            row = tk.Frame(parent, bg=bg)
-            row.pack(fill='x', anchor='w', pady=(0, 5))
-            tk.Label(row, text=caption, bg=bg, fg=self.CLR_TEXT_FAINT,
-                     font=self.FONT_LABEL, width=14, anchor='nw',
-                     justify='left').pack(side='left', anchor='n')
-            # 14 characters: room for the longest caption, INPUT FIELDS,
-            # with a gap before the text in a bold Windows font too.
-            body = tk.Label(row, text=text, bg=bg, fg=self.CLR_TEXT,
-                            font=self.FONT_SMALL, wraplength=wrap - 125,
-                            justify='left', anchor='w')
-            body.pack(side='left', anchor='n', fill='x')
+        active = [(c, t) for c, t in rows if t]
+        for idx, (row, cap, body) in enumerate(slots['rows']):
+            if idx < len(active):
+                caption, text = active[idx]
+                cap.configure(text=caption)
+                body.configure(text=text)
+                row.pack(fill='x', anchor='w', pady=(0, 5))
+            else:
+                row.pack_forget()
+                cap.configure(text="")
+                body.configure(text="")
 
     # ------------------------------------------------------------ hover card
+    _hover_tag_seq = 0
+
     def _add_module_hover(self, widget, key, label, category, family=None,
                           experimental=False):
         """Open the module card after the pointer rests on `widget`."""
-        def arm(_event):
-            self._cancel_hover()
-            # On self.root, not on the row: see the note at the head of the
-            # search-box section on why a timer is cancelled where it was
-            # scheduled.
-            self._hover_after = self.root.after(
-                self.HOVER_DELAY_MS,
-                lambda: self._show_hover(widget, key, label, category,
-                                         family, experimental))
+        tag = self._hover_bindtag
+        if tag is None:
+            PICALauncherV2._hover_tag_seq += 1
+            tag = f"pica_hover_{PICALauncherV2._hover_tag_seq}"
+            self._hover_bindtag = tag
 
-        def disarm(_event):
-            self._cancel_hover()
-            self._hide_hover()
+            def arm(event):
+                w = event.widget
+                args = getattr(w, '_pica_hover_args', None)
+                if args is None:
+                    return
+                self._cancel_hover()
+                # On self.root, not on the row: see the note at the head of the
+                # search-box section on why a timer is cancelled where it was
+                # scheduled.
+                self._hover_after = self.root.after(
+                    self.HOVER_DELAY_MS,
+                    lambda w=w, a=args: self._show_hover(w, *a))
 
-        widget.bind("<Enter>", arm, add='+')
-        widget.bind("<Leave>", disarm, add='+')
-        widget.bind("<ButtonPress>", disarm, add='+')
-        widget.bind("<Destroy>", disarm, add='+')
+            def disarm(_event):
+                self._cancel_hover()
+                self._hide_hover()
+
+            self.root.bind_class(tag, "<Enter>", arm)
+            self.root.bind_class(tag, "<Leave>", disarm)
+            self.root.bind_class(tag, "<ButtonPress>", disarm)
+            self.root.bind_class(tag, "<Destroy>", disarm)
+
+        widget._pica_hover_args = (key, label, category, family, experimental)
+        widget.bindtags((tag,) + widget.bindtags())
 
     def _cancel_hover(self):
         pending = self._hover_after
@@ -4236,8 +4802,10 @@ class PICALauncherV2:
         except tk.TclError:
             return
         # Parented to the window, not to the row: the row is destroyed (and
-        # rebuilt) whenever the card grid reflows.
+        # rebuilt) whenever the card grid reflows. Built hidden so it never
+        # flashes at (0, 0) before landing beside the pointer.
         win = Toplevel(top)
+        win.withdraw()
         win.wm_overrideredirect(True)
         card = tk.Frame(win, bg=self.CLR_PANEL2, highlightthickness=1,
                         highlightbackground=self.CLR_BORDER_STRONG,
@@ -4254,6 +4822,7 @@ class PICALauncherV2:
                                     widget.winfo_screenwidth(),
                                     widget.winfo_screenheight())
         win.wm_geometry(f"+{x}+{y}")
+        win.deiconify()
         self._hover_win = win
 
     @staticmethod
@@ -4292,11 +4861,13 @@ class PICALauncherV2:
             x = widget.winfo_rootx() + widget.winfo_width() // 2
             y = widget.winfo_rooty() + widget.winfo_height() + 4
             win = Toplevel(widget)
+            win.withdraw()
             win.wm_overrideredirect(True)
-            win.wm_geometry(f"+{x}+{y}")
             tk.Label(win, text=text, bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
                      font=self.FONT_SMALL, bd=1, relief='solid',
                      padx=6, pady=2).pack()
+            win.wm_geometry(f"+{x}+{y}")
+            win.deiconify()
             tip['win'] = win
 
         def hide(_event):
@@ -4377,18 +4948,17 @@ class PICALauncherV2:
             lnk.bind("<Button-1>", lambda _e, a=action: a())
 
         # Recently used: the last few programs launched on this PC, in the
-        # rail's empty middle. Packed after the links (which hold the bottom
-        # edge), so on a short screen it is this list that gets cut, never
-        # the links. Empty -- no file, or nothing launched yet -- it shows
-        # nothing at all.
+        # rail's empty middle with its own vertical scrollbar so entries are
+        # never cut off or hidden on shorter screens, while the footer links
+        # stay anchored at the bottom. Empty -- no file, or nothing launched
+        # yet -- it shows nothing at all.
         self._recent_box = tk.Frame(pad, bg=self.CLR_PANEL)
         self._recent_box.pack(fill='both', expand=True, anchor='n')
         self._recent_editions = catalog_editions()
-        self._recent_fit_height = None
+        self._recent_vp = None
+        self._recent_vsb = None
+        self._recent_vsb_shown = False
         self._render_recent()
-        # Only as many entries as the rail has room for, whole: re-fitted
-        # whenever the room changes (window resized, maximised).
-        self._recent_box.bind('<Configure>', self._fit_recent, add='+')
 
 
     # ------------------------------------------------- Recently used (rail)
@@ -4404,17 +4974,22 @@ class PICALauncherV2:
         box = getattr(self, '_recent_box', None)
         if not self._alive(box):
             return
-        for w in box.winfo_children():
-            w.destroy()
+        self._fast_destroy_children(box)
         known = self._recent_editions
         if entries is None:
             entries = load_recent(valid_keys=known)
         entries = [e for e in entries if e['key'] in known][:RECENT_SHOWN]
+        self._recent_head = None
         self._recent_items = []
+        self._recent_vp = None
+        self._recent_vsb = None
+        self._recent_vsb_shown = False
+        self._recent_shown_count = 0
         if not entries:
             return
         head = tk.Frame(box, bg=self.CLR_PANEL)
         head.pack(fill='x', pady=(2, 4))
+        self._recent_head = head
         tk.Label(head, text="RECENTLY USED", bg=self.CLR_PANEL,
                  fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side='left')
         clear = tk.Label(head, text="clear", bg=self.CLR_PANEL,
@@ -4422,16 +4997,45 @@ class PICALauncherV2:
                          cursor="hand2")
         clear.pack(side='right')
         clear.bind("<Button-1>", lambda _e: self._clear_recent())
+
+        list_wrap = tk.Frame(box, bg=self.CLR_PANEL)
+        list_wrap.pack(fill='both', expand=True)
+        list_wrap.columnconfigure(0, weight=1)
+        list_wrap.rowconfigure(0, weight=1)
+
+        vsb = ttk.Scrollbar(list_wrap, orient='vertical')
+        self._recent_vsb = vsb
+
+        def _sync_recent_sb(lo, hi):
+            if not self._alive(vsb):
+                return
+            vsb.set(lo, hi)
+            need = (float(hi) - float(lo)) < 0.999
+            if need and not self._recent_vsb_shown:
+                vsb.grid(row=0, column=1, sticky='ns', padx=(4, 0))
+                self._recent_vsb_shown = True
+            elif not need and self._recent_vsb_shown:
+                vsb.grid_remove()
+                self._recent_vsb_shown = False
+
+        vp = _ScrollViewport(
+            list_wrap, bg=self.CLR_PANEL, step=20,
+            yscrollcommand=_sync_recent_sb)
+        vp.grid(row=0, column=0, sticky='nsew')
+        vsb.configure(command=vp.yview)
+        self._recent_vp = vp
+        content = vp.content
+
         now = datetime.now()
         for i, entry in enumerate(entries):
             cat, ed = known[entry['key']]
-            item = tk.Frame(box, bg=self.CLR_PANEL2)
-            item.pack(fill='x', pady=(0, 2))
+            item = tk.Frame(content, bg=self.CLR_PANEL2)
+            item.pack(fill='x', pady=(0, 3))
             self._recent_items.append(item)
             tk.Frame(item, bg=self.CLR_ACCENT if i == 0 else self.CLR_PANEL2,
                      width=3).pack(side='left', fill='y')
             body = tk.Frame(item, bg=self.CLR_PANEL2)
-            body.pack(side='left', fill='x', expand=True, padx=(6, 6), pady=2)
+            body.pack(side='left', fill='x', expand=True, padx=(6, 6), pady=3)
             line1 = tk.Frame(body, bg=self.CLR_PANEL2)
             line1.pack(fill='x')
             tk.Label(line1, text=recent_when(entry['time'], now),
@@ -4440,7 +5044,7 @@ class PICALauncherV2:
             in_quick = self._quick_path(ed['key']) is not None
             name = tk.Label(line1, text=ed['measurement'], bg=self.CLR_PANEL2,
                             fg=self.CLR_TEXT, font=self.FONT_SMALL, anchor='w',
-                            justify='left', wraplength=self.RAIL_WIDTH - 120,
+                            justify='left', wraplength=self.RAIL_WIDTH - 134,
                             cursor="hand2" if in_quick else "")
             name.pack(side='left', fill='x')
             if in_quick:
@@ -4459,33 +5063,36 @@ class PICALauncherV2:
             button.pack(side='left')
             self._add_module_hover(button, ed['key'], ed['label'], cat['category'],
                                    ed['family'], bool(cat.get('experimental')))
+        self._recent_shown_count = len(self._recent_items)
+
+        def _on_recent_wheel(event):
+            if self._search_win is not None or not self._recent_vsb_shown:
+                return
+            if getattr(event, 'num', None) == 4:
+                delta = -1
+            elif getattr(event, 'num', None) == 5:
+                delta = 1
+            else:
+                delta = -1 if event.delta > 0 else 1 if event.delta < 0 else 0
+            if delta:
+                vp.yview_scroll(delta * 2, 'units')
+            return "break"
+
+        def _bind_wheel_tree(w):
+            w.bind("<MouseWheel>", _on_recent_wheel, add='+')
+            w.bind("<Button-4>", _on_recent_wheel, add='+')
+            w.bind("<Button-5>", _on_recent_wheel, add='+')
+            for child in w.winfo_children():
+                _bind_wheel_tree(child)
+        _bind_wheel_tree(vp)
+        vp.yview_moveto(0.0)
+        self.root.after_idle(self._fit_recent)
 
     def _fit_recent(self, _event=None):
-        """Drop the entries the rail cannot show whole, from the oldest.
-
-        The rail's identity block takes most of a 1080 px screen; a list cut
-        through its middle read as broken. Re-rendered in full first when the
-        room has grown, so a maximise brings the hidden ones back.
-        """
-        box = getattr(self, '_recent_box', None)
-        if not self._alive(box):
-            return
-        height = box.winfo_height()
-        if height <= 1 or height == self._recent_fit_height:
-            return
-        grew = self._recent_fit_height is None or height > self._recent_fit_height
-        self._recent_fit_height = height
-        if grew:
-            self._render_recent()
-        items = getattr(self, '_recent_items', [])
-        box.update_idletasks()
-        while items and box.winfo_reqheight() > height:
-            items.pop().destroy()
-            box.update_idletasks()
-        if not items:
-            # No room for a single entry: no heading on its own either.
-            for w in box.winfo_children():
-                w.destroy()
+        """Sync the Recently used scroll viewport and scrollbar."""
+        vp = getattr(self, '_recent_vp', None)
+        if vp is not None and self._alive(vp):
+            vp.sync()
 
     def _remember_launch(self, key):
         """Put a launched program at the top of Recently used."""
@@ -4493,8 +5100,6 @@ class PICALauncherV2:
         if key not in known:
             return              # a utility (plotter ...), not a measurement
         self._render_recent(record_recent(key, valid_keys=known))
-        self._recent_fit_height = None
-        self.root.after_idle(self._fit_recent)
 
     def _clear_recent(self):
         save_recent([])
@@ -4542,6 +5147,16 @@ class PICALauncherV2:
                 return cache[size]
             except tk.TclError:
                 pass               # unreadable: fall back to Pillow
+        # Half-size badge (32 px) derived cleanly from the pre-scaled 64 px PNG
+        # without importing Pillow.
+        prescaled_2x = self.LOGO_FILE.replace('.jpeg', f'_{size * 2}.png')
+        if os.path.exists(prescaled_2x):
+            try:
+                base = tk.PhotoImage(file=prescaled_2x, master=self.root)
+                cache[size] = base.subsample(2, 2)
+                return cache[size]
+            except tk.TclError:
+                pass
         if not (PIL_AVAILABLE and os.path.exists(self.LOGO_FILE)):
             self.log("Logo not loaded: PIL unavailable or file missing.")
             return None
@@ -4584,9 +5199,22 @@ class PICALauncherV2:
     #            a missing combination shows as a gap.
     # The filter box and chips DIM what does not match rather than hide it,
     # so nothing ever disappears; the sidebar counts what still matches.
-    ADV_SIDEBAR_WIDTH = 300     # as wide as the main window's rail
-    ADV_VIEWS = (("all", "All at once"), ("list", "By category"), ("grid", "Grid"))
-    ADV_FILTER_DELAY_MS = 150   # typing pause before the filter is applied
+    ADV_SIDEBAR_WIDTH = 286     # grouped rail sized for readable 12 pt labels
+    ADV_VIEWS = (("list", "List"), ("grid", "Matrix"), ("all", "All cards"))
+    # Standing-at-the-rack type scale for the decluttered Advanced Options UI.
+    FONT_ADV_BRAND = ('Segoe UI', FONT_SIZE_BASE + 2, 'bold')      # 16 pt
+    FONT_ADV_BAR = ('Segoe UI', FONT_SIZE_BASE - 1)                # 13 pt
+    FONT_ADV_NAV = ('Segoe UI', FONT_SIZE_BASE - 2)                # 12 pt
+    FONT_ADV_NAV_BOLD = ('Segoe UI', FONT_SIZE_BASE - 2, 'bold')   # 12 pt bold
+    FONT_ADV_NAV_CAP = ('Segoe UI', FONT_SIZE_BASE - 4, 'bold')    # 10 pt bold
+    FONT_ADV_COUNT = ('Consolas', FONT_SIZE_BASE - 3)              # 11 pt
+    FONT_ADV_CARD_TITLE = ('Segoe UI', FONT_SIZE_BASE + 2, 'bold') # 16 pt bold
+    FONT_ADV_META = ('Consolas', FONT_SIZE_BASE - 3)               # 11 pt
+    FONT_ADV_ROW = ('Segoe UI', FONT_SIZE_BASE, 'bold')            # 14 pt bold
+    FONT_ADV_ROW_COMPACT = ('Segoe UI', FONT_SIZE_BASE - 1)        # 13 pt
+    FONT_ADV_SUB = ('Segoe UI', FONT_SIZE_BASE - 3)                # 11 pt
+    FONT_ADV_STATUS = ('Segoe UI', FONT_SIZE_BASE - 3)             # 11 pt
+    ADV_FILTER_DELAY_MS = 80    # typing pause before the filter is applied
     # The filter box ranks with the Ctrl+F fuzzy search (typos, "lcr",
     # "k2400rt"), keeping hits that score within this fraction of the best:
     # the search alone is loose enough to match half the catalogue.
@@ -4602,36 +5230,39 @@ class PICALauncherV2:
     CLR_DIM_TEXT = '#BAAEA3'
 
     def _build_family_legend(self, parent):
-        """Key to the role tags, in the Advanced header: three tags, three
-        plain-language glosses. Words, not a colour strip: the strip could
-        not be told apart at a glance from across the bench."""
+        """Compact key to the role tags: four colour badges with hover glosses
+        instead of a full-width prose band."""
         legend = tk.Frame(parent, bg=self.CLR_APP)
-        for mode, gloss in (('sensing', "heater left alone"),
-                            ('control', "drives the heater"),
-                            ('master', "full PPMS run"),
-                            ('ccr', "LS350 + LS340 together")):
-            self._mode_tag(legend, mode, bg_parent=self.CLR_APP).pack(
-                side='left', padx=(14, 4))
-            tk.Label(legend, text=gloss, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
-                     font=self.FONT_SMALL).pack(side='left')
+        for mode, gloss in (('sensing', "Reads T only — heater left alone"),
+                            ('control', "Controls T — drives the heater"),
+                            ('master', "Master — full PPMS sequence run"),
+                            ('ccr', "CCR — LS350 + LS340 together")):
+            tag = self._mode_tag(legend, mode, bg_parent=self.CLR_APP)
+            tag.pack(side='left', padx=(6, 0))
+            self._add_tooltip(tag, gloss)
         return legend
 
     def _mode_tag(self, parent, mode, bg_parent=None, text=None):
         (bg, fg), _dim = self.MODE_TAG_COLOURS[mode]
         tag = tk.Label(parent, text=text or MODE_TAGS.get(mode, "No T"),
-                       bg=bg, fg=fg, font=self.FONT_LABEL, padx=5, pady=0)
+                       bg=bg, fg=fg, font=self.FONT_LABEL, padx=6, pady=1)
         tag._pica_mode = mode
         return tag
 
     def _adv_state(self):
         """Filter and view state of the browser; kept for the session, so
-        Advanced Options reopens the way it was left."""
+        Advanced Options reopens the way it was left.
+
+        Defaults to Category-First (first category in wide List view) so the
+        window renders ~100 widgets instead of 600+; clicking 'All modules' in
+        the sidebar or 'All cards' opens the full multi-column card grid.
+        """
         st = self.__dict__.get('_adv')
         if st is None:
             # The rig starts on the System Under Use chosen in Quick Select,
             # with its controller, and follows it while the session lasts.
             system = getattr(self, '_system_id', 'all')
-            st = {'view': 'all', 'cat': None, 'query': "",
+            st = {'view': 'list', 'cat': 0, 'query': "",
                   'controllers': set(), 'modes': set(), 'kinds': set(),
                   'no_controller': False, 'hide_exp': False,
                   'rig': system if system in SYSTEM_IDS else None,
@@ -4642,40 +5273,103 @@ class PICALauncherV2:
     def _build_browse(self, parent):
         st = self._adv_state()
         self._adv_items = []        # one per launch button, for the filter
+        self._adv_items_by_key = {}
+        self._adv_best_item = None
         self._adv_rows = []         # one per measurement row (name + tags)
         self._adv_cards = {}        # category index -> its card / header
-        self._adv_nav = {}          # sidebar: key -> (row, name, count)
+        self._adv_nav = {}          # sidebar: key -> (row, bar, name, count)
         self._adv_chips = {}
         self._adv_filter_after = None
+        self._adv_reflow_after = None
+        self._adv_view_built = None
+        self._adv_col_frames = []
+        self._adv_wide_col = None
+        self._adv_wide_wrap = 900
+        self._adv_layout_dirty = False
         self._adv_text = {}         # edition key -> filter text, built once
 
-        self._build_adv_filters(parent)
+        self._build_adv_filters(parent, getattr(self, '_adv_topbar', None))
 
         container = tk.Frame(parent, bg=self.CLR_APP)
         container.pack(fill='both', expand=True)
         self._build_adv_sidebar(container)
 
-        # Scrollable canvas
-        canvas = tk.Canvas(container, bg=self.CLR_APP, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        self.browse_frame = tk.Frame(canvas, bg=self.CLR_APP)
+        right = tk.Frame(container, bg=self.CLR_APP)
+        right.pack(side='left', fill='both', expand=True, padx=(10, 12), pady=(6, 6))
+
+        # Quiet single-line footer under the module pane: match count / clear
+        # link on the left, compact role badge key on the right.
+        footer = tk.Frame(right, bg=self.CLR_APP)
+        footer.pack(side='bottom', fill='x', pady=(5, 0))
+        self._adv_status = tk.Label(footer, text="", bg=self.CLR_APP,
+                                    fg=self.CLR_TEXT, font=self.FONT_ADV_STATUS,
+                                    anchor='w')
+        self._adv_status.pack(side='left')
+        self._adv_clear_link = tk.Label(
+            footer, text="Clear filters", bg=self.CLR_APP, fg=self.CLR_HOVER,
+            font=(self.FONT_ADV_STATUS[0], self.FONT_ADV_STATUS[1], 'bold'),
+            cursor="hand2")
+        self._adv_clear_link.bind("<Button-1>", lambda _e: self._adv_clear_all())
+        self._build_family_legend(footer).pack(side='right')
+
+        scroll_row = tk.Frame(right, bg=self.CLR_APP)
+        scroll_row.pack(fill='both', expand=True)
+
+        # Native-clipped scrollable viewport (much faster paint and smoother
+        # pixel scrolling on Windows Tk than tk.Canvas.create_window).
+        scrollbar = ttk.Scrollbar(scroll_row, orient="vertical")
+        canvas = _ScrollViewport(
+            scroll_row, bg=self.CLR_APP, step=24,
+            yscrollcommand=scrollbar.set,
+            skip_sync=lambda: self._rendering)
+        scrollbar.configure(command=canvas.yview)
+        self.browse_frame = canvas.content
         self._browse_canvas = canvas
-        self.browse_frame.bind(
-            "<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        window_id = canvas.create_window((0, 0), window=self.browse_frame, anchor="nw")
+        self._sync_browse_scrollregion = canvas.sync
 
         def _on_canvas_resize(event):
-            canvas.itemconfig(window_id, width=event.width)
-            self._reflow_cards(event.width)
-        canvas.bind("<Configure>", _on_canvas_resize)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side='left', fill='both', expand=True, padx=(12, 0), pady=(6, 8))
-        scrollbar.pack(side='right', fill='y', pady=(6, 8))
+            w = event.width
+            self._browse_width = w
+            if (self._rendering or not self._browse_alive()
+                    or self._adv_state()['view'] != 'all'):
+                return
+            if self._grid_columns(w) != self._browse_cols:
+                pending = getattr(self, '_adv_reflow_after', None)
+                if pending is not None:
+                    try:
+                        self.root.after_cancel(pending)
+                    except (tk.TclError, ValueError):
+                        pass
+                self._adv_reflow_after = self.root.after(
+                    60, self._run_debounced_reflow)
+        canvas.bind("<Configure>", _on_canvas_resize, add='+')
+        canvas.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y', padx=(4, 0))
 
         def _wheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        container.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _wheel))
-        container.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+            if not self._alive(canvas):
+                return
+            # Never hijack mousewheel from an open Ctrl+F search overlay.
+            if self._search_window is parent and self._search_win is not None:
+                return
+            # Nothing to scroll when the whole grid fits inside the canvas.
+            lo, hi = canvas.yview()
+            if lo <= 0.0 and hi >= 1.0:
+                return
+            if getattr(event, 'num', None) == 4:
+                steps = -3
+            elif getattr(event, 'num', None) == 5:
+                steps = 3
+            else:
+                delta = event.delta
+                if not delta:
+                    return
+                steps = (-int(delta / 40) if abs(delta) >= 40
+                         else (-1 if delta > 0 else 1))
+            canvas.yview_scroll(steps, "units")
+        parent.bind("<MouseWheel>", _wheel, add='+')
+        parent.bind("<Button-4>", _wheel, add='+')
+        parent.bind("<Button-5>", _wheel, add='+')
 
         self._render_cards()
 
@@ -4698,128 +5392,210 @@ class PICALauncherV2:
                            highlightbackground=self.CLR_BORDER_STRONG)
         chip._pica_on = on
 
-    def _build_adv_filters(self, parent):
+    def _build_adv_filters(self, parent, topbar=None):
+        """Compact single-row filter bar: live search box, Rig dropdown,
+        Filters dropdown (controller / temperature role / experimental), and
+        List | Matrix | All cards view switcher — tucked right into the header
+        bar so the modules claim the full screen height."""
         st = self._adv_state()
-        top = tk.Frame(parent, bg=self.CLR_APP)
-        top.pack(fill='x', padx=18, pady=(8, 0))
-        # Chips on lines of their own: beside the box they ran off the
-        # right edge of a 1366 px screen. First what to measure, in plain
-        # words; then the rig and the finer controller / role choices.
-        measure = tk.Frame(parent, bg=self.CLR_APP)
-        measure.pack(fill='x', padx=18, pady=(6, 0))
-        bar = tk.Frame(parent, bg=self.CLR_APP)
-        bar.pack(fill='x', padx=18, pady=(6, 0))
+        host = topbar
+        if host is None:
+            host = tk.Frame(parent, bg=self.CLR_APP)
+            host.pack(fill='x', padx=14, pady=(6, 0))
 
-        box = tk.Frame(top, bg=self.CLR_PANEL2, highlightthickness=2,
+        # View segmented toggle (packed right before the filter dropdowns so
+        # the search box can expand smoothly into the center).
+        views = tk.Frame(host, bg=self.CLR_BORDER_STRONG, padx=1, pady=1)
+        views.pack(side='right', padx=(8, 0))
+        for view, text in self.ADV_VIEWS:
+            c = self._chip(views, text, st['view'] == view,
+                           lambda v=view: self._adv_set_view(v))
+            c.configure(font=self.FONT_ADV_NAV, highlightthickness=0,
+                        padx=10, pady=4)
+            c.pack(side='left')
+            self._adv_chips[('view', view)] = c
+
+        # Filters dropdown (Controller, Temperature role, Hide experimental, Clear)
+        self._adv_filter_btn = tk.Label(
+            host, text="Filters ▾", cursor="hand2", padx=10, pady=4,
+            font=self.FONT_ADV_BAR, highlightthickness=1)
+        self._adv_filter_btn.pack(side='right', padx=(6, 0))
+        self._adv_filter_btn.bind("<Button-1>", self._open_adv_filter_menu)
+        self._adv_filter_menu = tk.Menu(
+            self._adv_filter_btn, tearoff=0, font=self.FONT_ADV_NAV,
+            bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+            activebackground=self.CLR_ACCENT,
+            activeforeground=self.CLR_TEXT_LIGHT, relief='flat', bd=1)
+
+        # System Under Use dropdown (no prefix — shows e.g. "CCR · LS350 & 340 ▾"
+        # or "All Systems ▾", synced with Quick Select's System Under Use).
+        self._adv_rig_btn = tk.Label(
+            host, text="", cursor="hand2", padx=10, pady=4,
+            font=self.FONT_ADV_BAR, highlightthickness=1)
+        self._adv_rig_btn.pack(side='right', padx=(6, 0))
+        self._adv_rig_btn.bind("<Button-1>", self._open_adv_rig_menu)
+        self._add_tooltip(self._adv_rig_btn, "System Under Use — click to switch")
+        self._adv_rig_menu = tk.Menu(
+            self._adv_rig_btn, tearoff=0, font=self.FONT_ADV_NAV,
+            bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+            activebackground=self.CLR_ACCENT,
+            activeforeground=self.CLR_TEXT_LIGHT, relief='flat', bd=1)
+
+        # Search / filter box fills the calm center of the top bar.
+        box = tk.Frame(host, bg=self.CLR_PANEL2, highlightthickness=1,
                        highlightbackground=self.CLR_BORDER_STRONG,
                        highlightcolor=self.CLR_ACCENT)
-        box.pack(side='left')
-        tk.Label(box, text="Filter", bg=self.CLR_PANEL2, fg=self.CLR_TEXT_DIM,
-                 font=self.FONT_SMALL).pack(side='left', padx=(8, 4))
-        entry = tk.Entry(box, width=44, relief='flat', bg=self.CLR_PANEL2,
-                         fg=self.CLR_TEXT, font=self.FONT_BASE,
+        box.pack(side='left', fill='x', expand=True, padx=(14, 8))
+        tk.Label(box, text=self._icon('search'), bg=self.CLR_PANEL2,
+                 fg=self.CLR_TEXT_DIM,
+                 font=(self._icon_family, self.FONT_SIZE_BASE - 1)
+                 ).pack(side='left', padx=(9, 5))
+        entry = tk.Entry(box, width=26, relief='flat', bg=self.CLR_PANEL2,
+                         fg=self.CLR_TEXT, font=self.FONT_ADV_BAR,
                          insertbackground=self.CLR_TEXT)
         entry.insert(0, st['query'])
-        entry.pack(side='left', ipady=3, padx=(0, 6))
+        entry.pack(side='left', fill='x', expand=True, ipady=4, padx=(0, 4))
         entry.bind("<KeyRelease>", self._adv_key_released)
         entry.bind("<Escape>", lambda _e: self._adv_clear_query())
         # Enter opens the best match; the arrows step through the matches,
-        # scrolling each one into view.
+        # jumping categories when needed.
         entry.bind("<Return>", lambda _e: self._adv_open_best())
         entry.bind("<Down>", lambda _e: self._adv_step(1))
         entry.bind("<Up>", lambda _e: self._adv_step(-1))
         self._adv_entry = entry
 
-        def section(caption, first=False):
-            if not first:
-                tk.Frame(bar, bg=self.CLR_BORDER_STRONG, width=1, height=22).pack(
-                    side='left', padx=10)
-            tk.Label(bar, text=caption, bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
-                     font=self.FONT_LABEL).pack(side='left', padx=(0, 4))
+        clear_q = tk.Label(box, text="✕", bg=self.CLR_PANEL2,
+                           fg=self.CLR_TEXT_FAINT,
+                           font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2),
+                           cursor="hand2", padx=6)
+        clear_q.bind("<Button-1>", lambda _e: self._adv_clear_query())
+        self._adv_clear_q = clear_q
+        if st['query']:
+            clear_q.pack(side='right')
 
-        tk.Label(measure, text="I WANT TO MEASURE", bg=self.CLR_APP,
-                 fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side='left', padx=(0, 4))
-        for kind, text in MEASURE_KINDS:
-            c = self._chip(measure, text, kind in st['kinds'],
-                           lambda k=kind: self._adv_toggle('kinds', k))
-            c.pack(side='left', padx=2)
-            c._pica_text = text
-            self._adv_chips[('kinds', kind)] = c
-
-        section("RIG", first=True)
-        for rig in SYSTEM_IDS:
-            c = self._chip(bar, "", False, lambda r=rig: self._adv_pick_rig(r))
-            c.pack(side='left', padx=2)
-            self._adv_chips[('rig', rig)] = c
         self._paint_rig_chips()
+        self._paint_adv_filter_btn()
 
-        section("CONTROLLER")
-        for ctrl in FILTER_CONTROLLERS:
-            c = self._chip(bar, CONTROLLER_TEXT[ctrl], ctrl in st['controllers'],
-                           lambda k=ctrl: self._adv_toggle('controllers', k))
-            c.pack(side='left', padx=2)
-            self._adv_chips[('controllers', ctrl)] = c
-        c = self._chip(bar, "None", st['no_controller'],
-                       lambda: self._adv_toggle('no_controller'))
-        c.pack(side='left', padx=2)
-        self._adv_chips[('no_controller', None)] = c
-
-        section("TEMPERATURE")
-        for mode in ('sensing', 'control', 'master', 'ccr'):
-            c = self._chip(bar, MODE_TAGS[mode], mode in st['modes'],
-                           lambda k=mode: self._adv_toggle('modes', k))
-            c.pack(side='left', padx=2)
-            self._adv_chips[('modes', mode)] = c
-        tk.Frame(measure, bg=self.CLR_BORDER_STRONG, width=1, height=22).pack(
-            side='left', padx=10)
-        c = self._chip(measure, "Hide experimental", st['hide_exp'],
-                       lambda: self._adv_toggle('hide_exp'))
-        c.pack(side='left', padx=2)
-        self._adv_chips[('hide_exp', None)] = c
-        clear = tk.Label(measure, text="Clear all", bg=self.CLR_APP, fg=self.CLR_ACCENT,
-                         font=self.FONT_SMALL, cursor="hand2")
-        clear.pack(side='left', padx=(10, 0))
-        clear.bind("<Button-1>", lambda _e: self._adv_clear_all())
-
-        views = tk.Frame(top, bg=self.CLR_APP)
-        views.pack(side='right')
-        tk.Label(views, text="VIEW", bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
-                 font=self.FONT_LABEL).pack(side='left', padx=(0, 6))
-        for view, text in self.ADV_VIEWS:
-            c = self._chip(views, text, st['view'] == view,
-                           lambda v=view: self._adv_set_view(v))
-            c.pack(side='left', padx=1)
-            self._adv_chips[('view', view)] = c
-
-        info = tk.Frame(parent, bg=self.CLR_APP)
-        info.pack(fill='x', padx=18, pady=(6, 0))
-        self._adv_status = tk.Label(info, text="", bg=self.CLR_APP,
-                                    fg=self.CLR_TEXT, font=self.FONT_SMALL,
-                                    anchor='w')
-        self._adv_status.pack(side='left')
-        self._build_family_legend(info).pack(side='right')
-
-
-    # Rig chips: one at a time. The chosen one says which controller it is
-    # judged with (the Quick Select choice for that rig, else its default).
+    # System labels used in the compact dropdown and status line.
     RIG_SHORT = {'ccr': "CCR", 'mfp': "MFP / PPMS", 'ln2': "LN2 probe"}
     RIG_CTRL_SHORT = {'ls350_340': "LS350 & 340", 'ls350': "LS350",
                       'ls340': "LS340", 'cc34': "CC34", '': "any controller"}
 
     def _paint_rig_chips(self):
         st = self._adv_state()
-        for rig in SYSTEM_IDS:
-            chip = self._adv_chips.get(('rig', rig))
-            if not self._alive(chip):
-                continue
+        btn = getattr(self, '_adv_rig_btn', None)
+        if not self._alive(btn):
+            return
+        rig = st['rig']
+        if rig:
+            ctrl = st['rig_ctrl'] if st['rig_ctrl'] is not None else \
+                default_controller_for(rig)
+            text = f"{self.RIG_SHORT[rig]} · {self.RIG_CTRL_SHORT.get(ctrl, ctrl)} ▾"
+            btn.configure(text=text, bg=self.CLR_ACCENT_SOFT, fg=self.CLR_HOVER,
+                          highlightbackground=self.CLR_ACCENT)
+        else:
+            btn.configure(text="All Systems ▾", bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+                          highlightbackground=self.CLR_BORDER_STRONG)
+
+    def _paint_adv_filter_btn(self):
+        btn = getattr(self, '_adv_filter_btn', None)
+        if not self._alive(btn):
+            return
+        st = self._adv_state()
+        n = (len(st['controllers']) + len(st['modes']) + len(st['kinds'])
+             + int(bool(st['no_controller'])) + int(bool(st['hide_exp'])))
+        if n:
+            btn.configure(text=f"Filters ({n}) ▾", bg=self.CLR_ACCENT,
+                          fg=self.CLR_TEXT_LIGHT,
+                          highlightbackground=self.CLR_ACCENT)
+        else:
+            btn.configure(text="Filters ▾", bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+                          highlightbackground=self.CLR_BORDER_STRONG)
+
+    def _popup_colours(self):
+        return {
+            'field': self.CLR_PANEL2,
+            'text': self.CLR_TEXT,
+            'dim': self.CLR_TEXT_DIM,
+            'faint': self.CLR_TEXT_FAINT,
+            'accent': self.CLR_ACCENT,
+            'light': self.CLR_TEXT_LIGHT,
+            'border': self.CLR_BORDER,
+            'border_strong': self.CLR_BORDER_STRONG,
+        }
+
+    def _open_adv_rig_menu(self, _event=None):
+        btn = getattr(self, '_adv_rig_btn', None)
+        if not self._alive(btn):
+            return
+        if _OverlayPopup.is_open_for(btn):
+            _OverlayPopup.close_active(restore_focus=True)
+            return "break"
+        st = self._adv_state()
+        items = [("SYSTEM UNDER USE", None)]
+        initial = 0
+        for idx, rig in enumerate(SYSTEM_IDS):
             on = st['rig'] == rig
-            text = self.RIG_SHORT[rig]
             if on:
-                ctrl = st['rig_ctrl'] if st['rig_ctrl'] is not None else \
-                    default_controller_for(rig)
-                text += f" · {self.RIG_CTRL_SHORT.get(ctrl, ctrl)}  ✕"
-            chip.configure(text=text)
-            self._paint_chip(chip, on)
+                initial = idx
+            ctrl = (st['rig_ctrl'] if on and st['rig_ctrl'] is not None else
+                    self._controller if rig == getattr(self, '_system_id', None)
+                    else default_controller_for(rig))
+            prefix = "●  " if on else "    "
+            label = f"{prefix}{self.RIG_SHORT[rig]}  ({self.RIG_CTRL_SHORT.get(ctrl, ctrl)})"
+            items.append((label, lambda r=rig: self._adv_pick_rig(r)))
+        items.append(None)
+        all_prefix = "●  " if st['rig'] is None else "    "
+        if st['rig'] is None:
+            initial = len(SYSTEM_IDS)
+        items.append((f"{all_prefix}All Systems (no filter)",
+                      lambda: self._adv_set_rig(None)))
+        _OverlayPopup.show(btn, items, self.FONT_ADV_NAV,
+                           self._popup_colours(), initial=initial)
+        return "break"
+
+    def _adv_set_rig(self, rig):
+        st = self._adv_state()
+        if st['rig'] == rig:
+            return
+        st['rig'] = rig
+        if rig is not None:
+            st['rig_ctrl'] = (self._controller if rig == getattr(self, '_system_id', None)
+                              else default_controller_for(rig))
+        self._paint_rig_chips()
+        self._apply_adv_filter()
+
+    def _open_adv_filter_menu(self, _event=None):
+        btn = getattr(self, '_adv_filter_btn', None)
+        if not self._alive(btn):
+            return
+        if _OverlayPopup.is_open_for(btn):
+            _OverlayPopup.close_active(restore_focus=True)
+            return "break"
+        st = self._adv_state()
+        items = [("CONTROLLER", None)]
+        for ctrl in FILTER_CONTROLLERS:
+            mark = "✓  " if ctrl in st['controllers'] else "    "
+            items.append((mark + CONTROLLER_TEXT[ctrl],
+                          lambda k=ctrl: self._adv_toggle('controllers', k)))
+        mark = "✓  " if st['no_controller'] else "    "
+        items.append((mark + "No controller",
+                      lambda: self._adv_toggle('no_controller')))
+        items.append(None)
+        items.append(("TEMPERATURE ROLE", None))
+        for mode in ('sensing', 'control', 'master', 'ccr'):
+            mark = "✓  " if mode in st['modes'] else "    "
+            items.append((mark + MODE_TAGS[mode],
+                          lambda k=mode: self._adv_toggle('modes', k)))
+        items.append(None)
+        mark = "✓  " if st['hide_exp'] else "    "
+        items.append((mark + "Hide experimental",
+                      lambda: self._adv_toggle('hide_exp')))
+        items.append(None)
+        items.append(("Clear all filters", self._adv_clear_all))
+        _OverlayPopup.show(btn, items, self.FONT_ADV_NAV,
+                           self._popup_colours(), initial=0)
+        return "break"
 
     def _adv_pick_rig(self, rig):
         st = self._adv_state()
@@ -4833,7 +5609,7 @@ class PICALauncherV2:
         self._apply_adv_filter()
 
     def _adv_follow_system(self):
-        """Quick Select's System Under Use changed: the rig chip follows."""
+        """Quick Select's System Under Use changed: the rig picker follows."""
         st = self._adv_state()
         st['rig'] = self._system_id if self._system_id in SYSTEM_IDS else None
         st['rig_ctrl'] = self._controller
@@ -4850,7 +5626,7 @@ class PICALauncherV2:
         if sig not in cache:
             quick = quick_protocols_by_key()
             cache[sig] = {ed['key'] for cat in CATALOG
-                          for row in measurement_rows(cat)
+                          for row in self._cat_rows(cat)
                           for ed in row['editions']
                           if edition_runs_on(ed, st['rig'], st['rig_ctrl'], quick)}
         return cache[sig]
@@ -4869,25 +5645,34 @@ class PICALauncherV2:
         return matches[self._adv_best]
 
     def _adv_label(self, key):
-        for item in getattr(self, '_adv_items', []):
-            if item['ed']['key'] == key:
-                ed = item['ed']
-                tag = MODE_TAGS.get(ed['mode'])
-                return " · ".join([ed['measurement']] + ([tag] if tag else [])
-                                  + [edition_button_text(ed)])
+        item = self._adv_items_by_key.get(key)
+        if item is None:
+            for it in getattr(self, '_adv_items', []):
+                if it['ed']['key'] == key:
+                    item = it
+                    break
+        if item is not None:
+            ed = item['ed']
+            tag = MODE_TAGS.get(ed['mode'])
+            return " · ".join([ed['measurement']] + ([tag] if tag else [])
+                              + [edition_button_text(ed)])
         return key
 
     def _adv_paint_best(self):
-        """Fill the best match's button; every other one back to its state."""
+        """Fill the best match's button; restore the previous one in O(1)."""
         best = self._adv_best_key()
-        for item in getattr(self, '_adv_items', []):
-            w = item['widget']
-            if not self._alive(w):
-                continue
-            want = ('VarBest.TButton' if item['ed']['key'] == best else
-                    'VarDim.TButton' if item['dim'] else 'Var.TButton')
-            if str(w.cget('style')) != want:
-                w.configure(style=want)
+        new_item = self._adv_items_by_key.get(best) if best is not None else None
+        prev_item = getattr(self, '_adv_best_item', None)
+        if prev_item is not None and prev_item is not new_item:
+            pw = prev_item['widget']
+            if self._alive(pw):
+                want = 'VarDim.TButton' if prev_item['dim'] else 'Var.TButton'
+                pw.configure(style=want)
+        if new_item is not None:
+            nw = new_item['widget']
+            if self._alive(nw):
+                nw.configure(style='VarBest.TButton')
+        self._adv_best_item = new_item
 
     def _adv_go_to_best(self):
         """Bring the best match into view: switch the By category / Grid
@@ -4896,15 +5681,16 @@ class PICALauncherV2:
         if key is None:
             return
         st = self._adv_state()
-        item = next((i for i in self._adv_items if i['ed']['key'] == key), None)
-        if item is None and st['view'] != 'all':
+        item = self._adv_items_by_key.get(key)
+        if (item is None or (st['view'] != 'all' and st['cat'] is not None
+                             and item['ci'] != st['cat'])) and st['view'] != 'all':
             st['cat'] = next((ci for ci, cat in enumerate(CATALOG)
                               if any(k == key for _l, k, _f in cat['modules'])
                               or any(k == key for _l, k in cat.get('settings', []))),
                              None)
             self._paint_adv_sidebar()
-            self._render_cards()
-            item = next((i for i in self._adv_items if i['ed']['key'] == key), None)
+            self._show_wide_category(st['cat'])
+            item = self._adv_items_by_key.get(key)
         if item is None:
             return
         self._adv_paint_best()
@@ -4912,15 +5698,19 @@ class PICALauncherV2:
         self._apply_adv_status_only()
 
     def _apply_adv_status_only(self):
-        # The status line carries "match i of n"; refresh it after a step.
-        self._apply_adv_filter()
+        # The status line carries "match i of n"; refresh only that label
+        # instead of re-evaluating the whole filter across 107 buttons.
+        self._paint_adv_status()
 
     def _adv_scroll_into_view(self, widget):
         canvas = getattr(self, '_browse_canvas', None)
         if not (self._alive(canvas) and self._alive(widget)):
             return
         try:
-            canvas.update_idletasks()
+            if (self._adv_layout_dirty or self.browse_frame.winfo_height() <= 1
+                    or widget.winfo_height() <= 1):
+                canvas.update_idletasks()
+                self._adv_layout_dirty = False
             total = max(1, self.browse_frame.winfo_height())
             y = widget.winfo_rooty() - self.browse_frame.winfo_rooty()
             # A third of the way down the view, not hard against its top
@@ -4942,7 +5732,7 @@ class PICALauncherV2:
         key = self._adv_best_key()
         if key is None:
             return "break"
-        item = next((i for i in self._adv_items if i['ed']['key'] == key), None)
+        item = self._adv_items_by_key.get(key)
         if item is not None and self._alive(item['widget']):
             item['widget'].invoke()
         return "break"
@@ -4961,7 +5751,14 @@ class PICALauncherV2:
         entry = getattr(self, '_adv_entry', None)
         if not self._alive(entry):
             return
-        self._adv_state()['query'] = entry.get()
+        q = entry.get()
+        self._adv_state()['query'] = q
+        cq = getattr(self, '_adv_clear_q', None)
+        if self._alive(cq):
+            if q:
+                cq.pack(side='right')
+            else:
+                cq.pack_forget()
         self._apply_adv_filter()
         self._adv_best = 0
         self._adv_go_to_best()
@@ -4970,6 +5767,9 @@ class PICALauncherV2:
         entry = getattr(self, '_adv_entry', None)
         if self._alive(entry):
             entry.delete(0, 'end')
+        cq = getattr(self, '_adv_clear_q', None)
+        if self._alive(cq):
+            cq.pack_forget()
         self._adv_state()['query'] = ""
         self._apply_adv_filter()
 
@@ -4985,6 +5785,7 @@ class PICALauncherV2:
         chip = self._adv_chips.get((what, key))
         if chip is not None:
             self._paint_chip(chip, on)
+        self._paint_adv_filter_btn()
         self._apply_adv_filter()
 
     def _adv_clear_all(self):
@@ -4998,54 +5799,83 @@ class PICALauncherV2:
             if what != 'view':
                 self._paint_chip(chip, False)
         self._paint_rig_chips()
+        self._paint_adv_filter_btn()
         self._adv_clear_query()
+
+    def _paint_adv_view_chips(self):
+        view = self._adv_state()['view']
+        for (what, key), chip in self._adv_chips.items():
+            if what == 'view' and self._alive(chip):
+                self._paint_chip(chip, key == view)
 
     def _adv_set_view(self, view):
         st = self._adv_state()
         if st['view'] == view:
             return
         st['view'] = view
-        for (what, key), chip in self._adv_chips.items():
-            if what == 'view':
-                self._paint_chip(chip, key == view)
+        if view == 'all':
+            st['cat'] = None
+            self._paint_adv_sidebar()
+        self._paint_adv_view_chips()
         self._render_cards()
         self._adv_scroll_to(st['cat'] if view == 'all' else None)
 
     # --------------------------------------------------------------- sidebar
+    ADV_SIDEBAR_GROUPS = (
+        ("RESISTANCE", ('resistance',)),
+        ("DIELECTRIC & PYRO", ('dielectric', 'pyro')),
+        ("UTILITIES & DIAGNOSTICS", ('temperature', 'logging', 'diagnostics')),
+    )
+
     def _build_adv_sidebar(self, parent):
         side = tk.Frame(parent, bg=self.CLR_PANEL, width=self.ADV_SIDEBAR_WIDTH,
                         highlightthickness=1, highlightbackground=self.CLR_BORDER)
-        side.pack(side='left', fill='y', padx=(18, 0), pady=(6, 8))
+        side.pack(side='left', fill='y', padx=(12, 0), pady=(6, 6))
         side.pack_propagate(False)
-        tk.Label(side, text="CATEGORIES", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                 font=self.FONT_LABEL, anchor='w').pack(fill='x', padx=14, pady=(10, 4))
-        # One line per category, so all fifteen entries fit the height of a
-        # 768 px laptop screen: the name without its range, no wrapping.
+
         short = {"Broadband Dielectric Spectroscopy": "Broadband Dielectric",
                  "AC Transport without a Lock-in": "AC Transport (no lock-in)",
-                 "Pyroelectric Measurement": "Pyroelectric"}
-        entries = [(None, "All modules")] + [
-            (i, short.get(cat['category'].split(" (")[0],
-                          cat['category'].split(" (")[0])
-             + (" (Precision)" if "Precision" in cat['category'] else ""))
-            for i, cat in enumerate(CATALOG)]
-        for key, text in entries:
+                 "Pyroelectric Measurement": "Pyroelectric",
+                 "Bench Multimeter Logging": "Bench Multimeter",
+                 "Vacuum Gauge Logging": "Vacuum Gauge"}
+
+        def add_nav_row(key, text, pady=2):
             row = tk.Frame(side, bg=self.CLR_PANEL, cursor="hand2")
             row.pack(fill='x')
             bar = tk.Frame(row, bg=self.CLR_PANEL, width=4)
             bar.pack(side='left', fill='y')
             count = tk.Label(row, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                             font=self.FONT_STRIP)
+                             font=self.FONT_ADV_COUNT)
             count.pack(side='right', padx=(0, 10))
             name = tk.Label(row, text=text, bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                            anchor='w', font=self.FONT_SMALL)
-            name.pack(side='left', fill='x', expand=True, padx=(10, 4), pady=0)
+                            anchor='w', font=self.FONT_ADV_NAV)
+            name.pack(side='left', fill='x', expand=True, padx=(10, 4), pady=pady)
             for w in (row, bar, name, count):
                 w.bind("<Button-1>", lambda _e, k=key: self._adv_pick_category(k))
             self._adv_nav[key] = (row, bar, name, count)
-            if key is None:
-                tk.Frame(side, bg=self.CLR_BORDER, height=1).pack(
-                    fill='x', padx=14, pady=4)
+
+        add_nav_row(None, "All modules", pady=5)
+        tk.Frame(side, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=10, pady=(2, 2))
+
+        placed = set()
+        for group_title, kinds in self.ADV_SIDEBAR_GROUPS:
+            members = [i for i, cat in enumerate(CATALOG)
+                       if measure_kind(cat) in kinds and i not in placed]
+            if not members:
+                continue
+            tk.Label(side, text=group_title, bg=self.CLR_PANEL,
+                     fg=self.CLR_TEXT_FAINT, font=self.FONT_ADV_NAV_CAP,
+                     anchor='w').pack(fill='x', padx=14, pady=(7, 2))
+            for i in members:
+                placed.add(i)
+                cat = CATALOG[i]
+                base = cat['category'].split(" (")[0]
+                label = short.get(base, base) + (
+                    " (Precision)" if "Precision" in cat['category'] else "")
+                add_nav_row(i, label, pady=2)
+        for i, cat in enumerate(CATALOG):
+            if i not in placed:
+                add_nav_row(i, cat['category'].split(" (")[0], pady=2)
         self._paint_adv_sidebar()
 
     def _paint_adv_sidebar(self):
@@ -5056,17 +5886,34 @@ class PICALauncherV2:
             for w in (row, name, count):
                 w.configure(bg=bg)
             bar.configure(bg=self.CLR_ACCENT if on else bg)
-            name.configure(font=(self.FONT_SMALL[0], self.FONT_SMALL[1], 'bold')
-                           if on else self.FONT_SMALL)
+            name.configure(font=self.FONT_ADV_NAV_BOLD if on else self.FONT_ADV_NAV)
 
     def _adv_pick_category(self, key):
         st = self._adv_state()
         st['cat'] = key
+        # Clicking 'All modules' opens the multi-column card overview (unless
+        # already in Matrix); clicking a single category focuses it in List
+        # (or keeps Matrix if already in Matrix).
+        if key is None:
+            if st['view'] == 'list':
+                st['view'] = 'all'
+                self._paint_adv_view_chips()
+                self._paint_adv_sidebar()
+                self._render_cards()
+                self._adv_scroll_to(None)
+                return
+        elif st['view'] == 'all':
+            st['view'] = 'list'
+            self._paint_adv_view_chips()
+            self._paint_adv_sidebar()
+            self._render_cards()
+            self._adv_scroll_to(None)
+            return
         self._paint_adv_sidebar()
         if st['view'] == 'all':
-            self._adv_scroll_to(key)        # every card is on screen already
+            self._adv_scroll_to(key)
         else:
-            self._render_cards()
+            self._show_wide_category(key)
             self._adv_scroll_to(None)
 
     def _adv_scroll_to(self, key):
@@ -5078,13 +5925,19 @@ class PICALauncherV2:
             if card is None or not card.winfo_exists():
                 canvas.yview_moveto(0)
                 return
-            canvas.update_idletasks()
+            if self._adv_layout_dirty or self.browse_frame.winfo_height() <= 1:
+                canvas.update_idletasks()
+                self._adv_layout_dirty = False
             total = max(1, self.browse_frame.winfo_height())
             canvas.yview_moveto(max(0, card.winfo_y() - 6) / total)
         except tk.TclError:
             pass
 
     # -------------------------------------------------------------- rendering
+    def _run_debounced_reflow(self):
+        self._adv_reflow_after = None
+        self._reflow_cards(self._browse_width)
+
     def _reflow_cards(self, width):
         """Re-lay the card grid if the available width changed the column count."""
         if self._rendering or not self._browse_alive():
@@ -5114,18 +5967,16 @@ class PICALauncherV2:
         self._rendering = True
         try:
             self._render_cards_inner()
+            self._apply_adv_filter()
         finally:
             self._rendering = False
-        self._apply_adv_filter()
+        sync = getattr(self, '_sync_browse_scrollregion', None)
+        if sync is not None:
+            sync()
         # A resize that arrived while we were building is applied now.
         self._reflow_cards(self._browse_width)
 
     def _render_cards_inner(self):
-        for w in self.browse_frame.winfo_children():
-            w.destroy()
-        self._adv_items = []
-        self._adv_rows = []
-        self._adv_cards = {}
         view = self._adv_state()['view']
         cols = self._browse_cols if view == 'all' else 1
         for c in range(self.MAX_CARD_COLS):
@@ -5133,7 +5984,47 @@ class PICALauncherV2:
                 c, weight=1 if c < cols else 0, uniform='cols' if c < cols else '')
         # Titles wrap inside their own column, not at a fixed 2-column width.
         wrap = max(180, self._browse_width // cols - 90)
+
+        # Fast in-place column reflow when the card view is already built:
+        # re-packing the 14 existing cards into column frames via `in_=`
+        # avoids destroying and recreating ~600 Win32 widgets on resize.
+        if (view == 'all' and self._adv_view_built == 'all'
+                and len(self._adv_cards) == len(CATALOG)
+                and self._adv_col_frames
+                and self._alive(self._adv_col_frames[0])):
+            for card in self._adv_cards.values():
+                card.pack_forget()
+            columns = []
+            for c, col in enumerate(self._adv_col_frames):
+                if c < cols:
+                    col.grid(row=0, column=c, sticky='new', padx=6)
+                    columns.append([col, 0])
+                else:
+                    col.grid_forget()
+            for ci, cat in enumerate(CATALOG):
+                target = min(columns, key=lambda c: c[1])
+                card = self._adv_cards[ci]
+                if str(card._pica_title.cget('wraplength')) != str(wrap):
+                    card._pica_title.configure(wraplength=wrap)
+                card.pack(in_=target[0], fill='x', pady=(0, 12))
+                target[1] += self.CARD_HEADER_ROWS + sum(
+                    self._row_lines(r) for r in self._cat_rows(cat))
+            self._adv_layout_dirty = True
+            return
+
+        self._fast_destroy_children(self.browse_frame)
+        self._adv_items = []
+        self._adv_items_by_key = {}
+        self._adv_best_item = None
+        self._adv_rows = []
+        self._adv_cards = {}
+        self._adv_col_frames = []
+        self._adv_wide_col = None
+        self._adv_layout_dirty = True
+
         if view != 'all':
+            self._adv_view_built = view
+            self._adv_wide_wrap = wrap
             self._render_wide(view, wrap)
             return
 
@@ -5142,28 +6033,48 @@ class PICALauncherV2:
         # it. Independent columns let each card sit right under the previous
         # one; every card goes to whichever column is currently shortest.
         #
-        # "Shortest" is counted in lines, not measured in pixels: a card is its
-        # header plus its rows, and a row is one line, or one line for its
-        # name and one per role when it carries several editions. Measuring
-        # meant a full geometry pass after every card, which both cost most
-        # of the build time and painted the grid on screen card by card.
+        # Create all MAX_CARD_COLS column frames before the cards so every card
+        # (parented to browse_frame and packed `in_=col`) always stays above
+        # the column frames in stacking order across future column reflows.
+        for c in range(self.MAX_CARD_COLS):
+            col = tk.Frame(self.browse_frame, bg=self.CLR_APP)
+            self._adv_col_frames.append(col)
         columns = []
         for c in range(cols):
-            col = tk.Frame(self.browse_frame, bg=self.CLR_APP)
+            col = self._adv_col_frames[c]
             col.grid(row=0, column=c, sticky='new', padx=6)
             columns.append([col, 0])
         for ci, cat in enumerate(CATALOG):
             target = min(columns, key=lambda c: c[1])
-            card = self._make_card(target[0], cat, wrap, ci)
-            card.pack(fill='x', pady=(0, 12))
+            card = self._make_card(self.browse_frame, cat, wrap, ci)
+            card.pack(in_=target[0], fill='x', pady=(0, 12))
             self._adv_cards[ci] = card
             target[1] += self.CARD_HEADER_ROWS + sum(
-                self._row_lines(r) for r in measurement_rows(cat))
+                self._row_lines(r) for r in self._cat_rows(cat))
+        self._adv_view_built = 'all'
 
     @staticmethod
     def _row_lines(row):
         eds = row['editions']
         return 1 if len(eds) == 1 else 1 + len(edition_groups(eds))
+
+    def _build_wide_panel(self, col, ci, cat, view, wrap):
+        panel = tk.Frame(col, bg=self.CLR_PANEL, highlightthickness=1,
+                         highlightbackground=self.CLR_BORDER)
+        self._card_header(panel, cat, wrap, ci, wide=True)
+        body = tk.Frame(panel, bg=self.CLR_PANEL)
+        body.pack(fill='x', padx=10, pady=8)
+        if view == 'grid':
+            self._make_grid_table(body, cat, ci)
+        else:
+            rows = self._cat_rows(cat)
+            for ri, row in enumerate(rows):
+                if ri > 0:
+                    tk.Frame(body, bg='#D6CBC0', height=1).pack(
+                        fill='x', padx=6, pady=2)
+                self._make_row(body, cat, row, wrap, wide=True, ci=ci)
+        self._adv_cards[ci] = panel
+        return panel
 
     def _render_wide(self, view, wrap):
         """'By category' and 'Grid': one wide column, the sidebar's category
@@ -5171,66 +6082,73 @@ class PICALauncherV2:
         current = self._adv_state()['cat']
         col = tk.Frame(self.browse_frame, bg=self.CLR_APP)
         col.grid(row=0, column=0, sticky='new', padx=6)
+        self._adv_wide_col = col
         for ci, cat in enumerate(CATALOG):
             if current is not None and ci != current:
                 continue
-            panel = tk.Frame(col, bg=self.CLR_PANEL, highlightthickness=1,
-                             highlightbackground=self.CLR_BORDER)
+            panel = self._build_wide_panel(col, ci, cat, view, wrap)
             panel.pack(fill='x', pady=(0, 12))
-            self._adv_cards[ci] = panel
-            self._card_header(panel, cat, wrap, ci)
-            body = tk.Frame(panel, bg=self.CLR_PANEL)
-            body.pack(fill='x', padx=10, pady=8)
-            if view == 'grid':
-                self._make_grid_table(body, cat)
-            else:
-                for row in measurement_rows(cat):
-                    self._make_row(body, cat, row, wrap, wide=True)
 
-    def _card_header(self, card, cat, wrap, ci):
+    def _show_wide_category(self, target_cat):
+        """Switch the displayed category in 'By category' / 'Grid' without
+        destroying panels already built."""
+        view = self._adv_state()['view']
+        col = self._adv_wide_col
+        if (view == 'all' or self._adv_view_built != view
+                or not self._alive(col)):
+            self._render_cards()
+            return
+        wrap = self._adv_wide_wrap
+        built_any = False
+        want = range(len(CATALOG)) if target_cat is None else (target_cat,)
+        for ci in want:
+            if ci not in self._adv_cards:
+                self._build_wide_panel(col, ci, CATALOG[ci], view, wrap)
+                built_any = True
+        for panel in self._adv_cards.values():
+            panel.pack_forget()
+        for ci in want:
+            panel = self._adv_cards.get(ci)
+            if panel is not None:
+                panel.pack(fill='x', pady=(0, 12))
+        self._adv_layout_dirty = True
+        if built_any:
+            self._apply_adv_filter()
+        sync = getattr(self, '_sync_browse_scrollregion', None)
+        if sync is not None:
+            sync()
+
+    def _card_header(self, card, cat, wrap, ci, wide=False):
         head = tk.Frame(card, bg=self.CLR_PANEL)
-        head.pack(fill='x', padx=12, pady=(10, 6))
+        head.pack(fill='x', padx=14, pady=(12 if wide else 10, 6))
 
         top = tk.Frame(head, bg=self.CLR_PANEL)
         top.pack(fill='x')
         title = tk.Label(top, text=cat['category'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                         font=self.FONT_CARD_TITLE, anchor='w', justify='left',
-                         wraplength=wrap)
+                         font=self.FONT_ADV_CARD_TITLE if wide else self.FONT_CARD,
+                         anchor='w', justify='left', wraplength=wrap)
         title.pack(side='left', anchor='w')
+        if cat.get('experimental'):
+            tk.Label(top, text="EXPERIMENTAL", bg=self.CLR_WARN, fg=self.CLR_TEXT_LIGHT,
+                     font=self.FONT_LABEL, padx=6, pady=1).pack(side='left', padx=(8, 0))
         count = tk.Label(top, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                         font=self.FONT_STRIP)
+                         font=self.FONT_ADV_COUNT)
         first_key = cat['modules'][0][1]
-        ttk.Button(top, text=self._icon('folder'), style='AuxIcon.TButton', width=3,
-                   command=lambda k=first_key: self.open_script_folder(k)).pack(side='right')
+        folder_btn = ttk.Button(
+            top, text=self._icon('folder'), style='AuxIcon.TButton', width=3,
+            command=lambda k=first_key: self.open_script_folder(k))
+        folder_btn.pack(side='right')
+        self._add_tooltip(folder_btn, "Open script folder")
         count.pack(side='right', padx=(0, 8))
         card._pica_title = title
         card._pica_count = count
         card._pica_ci = ci
 
-        meta = tk.Frame(head, bg=self.CLR_PANEL)
-        meta.pack(fill='x', pady=(6, 0))
-        badge = tk.Label(meta, text=cat['type'].upper(), bg=self.CLR_ACCENT,
-                         fg=self.CLR_TEXT_DARK, font=self.FONT_LABEL, padx=6, pady=2)
-        badge.pack(side='left')
-        # Badges first, so a long instrument line can never squeeze them:
-        # packed after it, EXPERIMENTAL was cut down to an "M".
-        if cat.get('experimental'):
-            tk.Label(meta, text="EXPERIMENTAL", bg=self.CLR_WARN, fg=self.CLR_TEXT_LIGHT,
-                     font=self.FONT_LABEL, padx=6, pady=2).pack(side='left', padx=(8, 0))
-        # The instrument line sits beside the badges when it fits, and on its
-        # own wrapped line under them when it does not. A one-line label that
-        # did not fit was clipped at both ends ("221 · K2182 · ... or Cryocon").
-        meta.update_idletasks()
-        text_w = font.Font(font=self.FONT_CARD_META).measure(cat['instruments'])
-        if meta.winfo_reqwidth() + 8 + text_w <= wrap:
-            tk.Label(meta, text=cat['instruments'], bg=self.CLR_PANEL,
-                     fg=self.CLR_TEXT_DIM, font=self.FONT_CARD_META
-                     ).pack(side='left', padx=(8, 0))
-        else:
-            tk.Label(head, text=cat['instruments'], bg=self.CLR_PANEL,
-                     fg=self.CLR_TEXT_DIM, font=self.FONT_CARD_META,
-                     anchor='w', justify='left', wraplength=wrap
-                     ).pack(fill='x', pady=(4, 0))
+        meta_text = f"{cat['type']}  ·  {cat['instruments']}" if cat.get('type') else cat['instruments']
+        tk.Label(head, text=meta_text, bg=self.CLR_PANEL,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_ADV_META,
+                 anchor='w', justify='left', wraplength=wrap
+                 ).pack(fill='x', pady=(3, 0))
 
         tk.Frame(card, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=0, pady=(6, 0))
 
@@ -5240,11 +6158,11 @@ class PICALauncherV2:
         self._card_header(card, cat, wrap, ci)
         body = tk.Frame(card, bg=self.CLR_PANEL)
         body.pack(fill='x', padx=6, pady=6)
-        for row in measurement_rows(cat):
-            self._make_row(body, cat, row, wrap)
+        for row in self._cat_rows(cat):
+            self._make_row(body, cat, row, wrap, ci=ci)
         return card
 
-    def _launch_button(self, parent, cat, ed):
+    def _launch_button(self, parent, cat, ed, ci=None):
         """One edition's launch button: '▶ LS350', or '▶ Open'.
 
         Every launch control in the browser is this button, so they all look
@@ -5264,11 +6182,13 @@ class PICALauncherV2:
         key = ed['key']
         if key not in self._adv_text:
             self._adv_text[key] = edition_text(cat, ed)
-        self._adv_items.append({'cat': cat, 'ed': ed, 'widget': button,
-                                'text': self._adv_text[key], 'dim': False})
+        item = {'cat': cat, 'ci': ci, 'ed': ed, 'widget': button,
+                'text': self._adv_text[key], 'dim': False}
+        self._adv_items.append(item)
+        self._adv_items_by_key[key] = item
         return button
 
-    def _make_row(self, parent, cat, row, wrap, wide=False):
+    def _make_row(self, parent, cat, row, wrap, wide=False, ci=None):
         """One measurement: its name, then its editions grouped by role.
 
         In a card a row with one edition is one line (name left, tag and
@@ -5278,33 +6198,52 @@ class PICALauncherV2:
         eds = row['editions']
         groups = edition_groups(eds)
         line = tk.Frame(parent, bg=self.CLR_PANEL)
-        line.pack(fill='x', pady=(2, 1))
+        line.pack(fill='x', pady=(4 if wide else 2, 3 if wide else 1))
         line.columnconfigure(0, weight=1 if not wide else 0,
-                             minsize=380 if wide else 0)
+                             minsize=440 if wide else 0)
         line.columnconfigure(1, weight=1 if wide else 0)
         single = len(eds) == 1
         beside = False
         if wide:
-            name_wrap = 360
+            name_wrap = 420
         elif single:
             # Tag and button beside the name when the three fit on one line,
             # otherwise under it like a row with several editions.
-            measure = font.Font(font=self.FONT_MOD).measure
+            mod_font = self._measure_font(self.FONT_ADV_ROW_COMPACT)
+            btn_font = self._measure_font(
+                (self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2, 'bold'))
             ed = eds[0]
-            need = (measure(row['name'])
-                    + font.Font(font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 3,
-                                      'bold')).measure("▶ " + edition_button_text(ed))
-                    + 40
-                    + (font.Font(font=self.FONT_LABEL).measure(MODE_TAGS[ed['mode']]) + 20
-                       if ed['mode'] else 0))
+            need = (mod_font.measure(row['name'])
+                    + btn_font.measure("▶ " + edition_button_text(ed))
+                    + 44
+                    + (self._measure_font(self.FONT_LABEL).measure(
+                        MODE_TAGS[ed['mode']]) + 22 if ed['mode'] else 0))
             beside = need <= wrap + 60
             name_wrap = wrap
         else:
             name_wrap = wrap
-        name = tk.Label(line, text=row['name'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                        font=self.FONT_MOD, anchor='w', justify='left',
-                        wraplength=name_wrap)
-        name.grid(row=0, column=0, sticky='w', padx=(6, 8), pady=1)
+        name_font = self.FONT_ADV_ROW if wide else self.FONT_ADV_ROW_COMPACT
+        if wide:
+            name_box = tk.Frame(line, bg=self.CLR_PANEL)
+            name_box.grid(row=0, column=0, sticky='w', padx=(8, 14), pady=4)
+            name = tk.Label(name_box, text=row['name'], bg=self.CLR_PANEL,
+                            fg=self.CLR_TEXT, font=name_font, anchor='w',
+                            justify='left', wraplength=name_wrap)
+            name.pack(anchor='w')
+            what = module_info(eds[0]['key']).get('what', '')
+            if what:
+                first_sent = what.split('. ')[0].rstrip('.')
+                if len(first_sent) > 105:
+                    first_sent = first_sent[:102].rstrip() + "…"
+                tk.Label(name_box, text=first_sent, bg=self.CLR_PANEL,
+                         fg=self.CLR_TEXT_DIM, font=self.FONT_ADV_SUB,
+                         anchor='w', justify='left', wraplength=name_wrap
+                         ).pack(anchor='w', pady=(2, 0))
+        else:
+            name = tk.Label(line, text=row['name'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                            font=name_font, anchor='w', justify='left',
+                            wraplength=name_wrap)
+            name.grid(row=0, column=0, sticky='w', padx=(6, 8), pady=2)
         self._add_module_hover(name, eds[0]['key'], eds[0]['label'],
                                cat['category'], eds[0]['family'],
                                bool(cat.get('experimental')))
@@ -5330,15 +6269,15 @@ class PICALauncherV2:
                 tag.pack(side='left', padx=(0, 4))
                 tags.append((tag, [e['key'] for e in group]))
             for ed in group:
-                self._launch_button(holder, cat, ed).pack(side='left', padx=(0, 3))
+                self._launch_button(holder, cat, ed, ci=ci).pack(side='left', padx=(0, 3))
         self._adv_rows.append({'name': name, 'tags': tags,
                                'items': self._adv_items[first_item:],
                                'dim': False})
 
-    def _make_grid_table(self, parent, cat):
+    def _make_grid_table(self, parent, cat, ci=None):
         """Measurements down, (role, controller) across; a gap where that
         edition does not exist."""
-        rows = measurement_rows(cat)
+        rows = self._cat_rows(cat)
         cols = grid_columns(rows)
         table = tk.Frame(parent, bg=self.CLR_BORDER)
         table.pack(anchor='w')
@@ -5353,23 +6292,27 @@ class PICALauncherV2:
             tk.Label(head, text=(variant.capitalize() if variant
                                  else CONTROLLER_TEXT.get(ctrl, "none")),
                      bg=self.CLR_ACCENT_SOFT, fg=self.CLR_TEXT_DIM,
-                     font=self.FONT_STRIP).pack(padx=6, pady=(0, 4))
+                     font=self.FONT_ADV_STATUS).pack(padx=6, pady=(0, 4))
         for r, row in enumerate(rows, start=1):
             name = tk.Label(table, text=row['name'], bg=self.CLR_PANEL,
-                            fg=self.CLR_TEXT, font=self.FONT_MOD, anchor='w',
-                            justify='left', wraplength=300, padx=8)
+                            fg=self.CLR_TEXT, font=self.FONT_ADV_ROW_COMPACT,
+                            anchor='w', justify='left', wraplength=320, padx=10)
             name.grid(row=r, column=0, sticky='nsew', padx=(0, 1), pady=(0, 1))
             first_item = len(self._adv_items)
+            by_col = {edition_column(e): e for e in row['editions']}
             for c, col in enumerate(cols, start=1):
-                ed = next((e for e in row['editions']
-                           if edition_column(e) == col), None)
-                cell = tk.Frame(table, bg=cell_bg)
-                cell.grid(row=r, column=c, sticky='nsew', padx=(0, 1), pady=(0, 1))
+                ed = by_col.get(col)
                 if ed is None:
-                    tk.Label(cell, text="—", bg=cell_bg, fg=self.CLR_DIM_TEXT,
-                             font=self.FONT_SMALL).pack(padx=8, pady=3)
+                    # One Label directly in the grid (no wrapper Frame): cuts
+                    # hundreds of Win32 HWNDs from the Grid view.
+                    tk.Label(table, text="—", bg=cell_bg, fg=self.CLR_DIM_TEXT,
+                             font=self.FONT_SMALL, padx=8, pady=3
+                             ).grid(row=r, column=c, sticky='nsew',
+                                    padx=(0, 1), pady=(0, 1))
                 else:
-                    self._launch_button(cell, cat, ed).pack(padx=8, pady=3)
+                    cell = tk.Frame(table, bg=cell_bg)
+                    cell.grid(row=r, column=c, sticky='nsew', padx=(0, 1), pady=(0, 1))
+                    self._launch_button(cell, cat, ed, ci=ci).pack(padx=8, pady=3)
             self._add_module_hover(name, row['editions'][0]['key'],
                                    row['editions'][0]['label'], cat['category'],
                                    row['editions'][0]['family'],
@@ -5382,6 +6325,7 @@ class PICALauncherV2:
         if not self._browse_alive():
             self.log("Module list is rebuilt when Advanced Options opens.")
             return
+        self._adv_view_built = None
         self._render_cards()
         self.log("Module list refreshed.")
 
@@ -5401,7 +6345,7 @@ class PICALauncherV2:
         cached = self.__dict__.get('_adv_all')
         if cached is None:
             cached = [(cat, ed, edition_text(cat, ed)) for cat in CATALOG
-                      for row in measurement_rows(cat) for ed in row['editions']]
+                      for row in self._cat_rows(cat) for ed in row['editions']]
             self._adv_all = cached
         return cached
 
@@ -5420,9 +6364,13 @@ class PICALauncherV2:
         query = self._adv_state()['query'].strip()
         if not query:
             return None
-        cache = self.__dict__.get('_adv_rank_cache')
-        if cache and cache[0] == query:
-            return cache[1]
+        cache = self.__dict__.setdefault('_adv_rank_cache', {})
+        if not isinstance(cache, dict):
+            cache = {}
+            self._adv_rank_cache = cache
+        cached = cache.get(query)
+        if cached is not None:
+            return cached
         hits = search_modules(self._search_index, query, limit=300)
         order = {h['key']: i for i, h in enumerate(hits)}
         words = query.lower().split()
@@ -5437,7 +6385,9 @@ class PICALauncherV2:
             ranked = [h['key'] for h in hits if h['score'] >= floor]
         else:
             ranked = []
-        self._adv_rank_cache = (query, ranked)
+        if len(cache) >= 64:
+            cache.clear()
+        cache[query] = ranked
         return ranked
 
     def _adv_filtering(self):
@@ -5458,6 +6408,10 @@ class PICALauncherV2:
         args = self._adv_filter_args()
         kinds = args.pop('kinds')
         ranked = self._adv_ranked()
+        filtering = bool(ranked is not None
+                         or args['controllers'] or args['modes']
+                         or args['no_controller'] or args['hide_experimental']
+                         or kinds or args['rig_keys'] is not None)
         if ranked is not None:
             match = set(ranked)
             args['rig_keys'] = (match if args['rig_keys'] is None
@@ -5471,92 +6425,149 @@ class PICALauncherV2:
         kind_counts = {}
         for cat, ed, text in self._adv_all_editions():
             ok = edition_passes(cat, ed, text=text, **args)
-            if ok and not ed.get('setting'):
+            if ok:
                 kind = measure_kind(cat)
-                kind_counts[kind] = kind_counts.get(kind, 0) + 1
-            if ok and (not kinds or measure_kind(cat) in kinds):
-                passing.add(ed['key'])
-        for item in self._adv_items:
-            ok = item['ed']['key'] in passing
-            if item['dim'] == (not ok):
-                continue
-            item['dim'] = not ok
-            if self._alive(item['widget']):
-                item['widget'].configure(
-                    style='VarDim.TButton' if not ok else 'Var.TButton')
+                if not ed.get('setting'):
+                    kind_counts[kind] = kind_counts.get(kind, 0) + 1
+                if not kinds or kind in kinds:
+                    passing.add(ed['key'])
+        best_key = None
         self._adv_matches = ([k for k in ranked if k in passing]
                              if ranked is not None else [])
+        best_key = self._adv_best_key()
+        for item in self._adv_items:
+            key = item['ed']['key']
+            ok = key in passing
+            want_dim = not ok
+            if item['dim'] != want_dim:
+                item['dim'] = want_dim
+                if key != best_key:
+                    try:
+                        item['widget'].configure(
+                            style='VarDim.TButton' if want_dim else 'Var.TButton')
+                    except tk.TclError:
+                        pass
         self._adv_paint_best()
         for row in self._adv_rows:
             dim = not any(i['ed']['key'] in passing for i in row['items'])
-            if dim != row['dim'] and self._alive(row['name']):
+            if dim != row['dim']:
                 row['dim'] = dim
-                row['name'].configure(fg=self.CLR_DIM_TEXT if dim else self.CLR_TEXT)
+                try:
+                    row['name'].configure(
+                        fg=self.CLR_DIM_TEXT if dim else self.CLR_TEXT)
+                except tk.TclError:
+                    pass
             for tag, keys in row['tags']:
                 tdim = not any(k in passing for k in keys)
-                if getattr(tag, '_pica_dim', False) != tdim and self._alive(tag):
+                if getattr(tag, '_pica_dim', False) != tdim:
                     tag._pica_dim = tdim
                     bg, fg = self.MODE_TAG_COLOURS[tag._pica_mode][1 if tdim else 0]
-                    tag.configure(bg=bg, fg=fg)
+                    try:
+                        tag.configure(bg=bg, fg=fg)
+                    except tk.TclError:
+                        pass
 
         for (what, key), chip in self._adv_chips.items():
-            if what == 'kinds' and self._alive(chip):
-                text = chip._pica_text + (f"  ({kind_counts.get(key, 0)})")
-                if key in kinds:
-                    text = chip._pica_text + "  ✕"
-                if chip.cget('text') != text:
-                    chip.configure(text=text)
+            if what == 'kinds':
+                text = (chip._pica_text + "  ✕" if key in kinds
+                        else chip._pica_text + f"  ({kind_counts.get(key, 0)})")
+                if getattr(chip, '_pica_last_text', None) != text:
+                    chip._pica_last_text = text
+                    try:
+                        chip.configure(text=text)
+                    except tk.TclError:
+                        pass
 
         # Counts: per category, on the cards and in the sidebar.
-        filtering = self._adv_filtering()
         total_all, hits_all, cats_hit = 0, 0, 0
-        for ci, cat in enumerate(CATALOG):
-            keys = [k for _l, k, _f in cat['modules']]
+        cat_keys_list = self._adv_cat_keys
+        for ci in range(len(CATALOG)):
+            keys = cat_keys_list[ci]
             total = len(keys)
             hits = sum(1 for k in keys if k in passing) if filtering else total
-            if not filtering:
-                hits = total
             total_all += total
             hits_all += hits
             cats_hit += bool(hits)
             text = f"{hits} / {total}" if filtering else str(total)
+            fg = self.CLR_TEXT if hits else self.CLR_DIM_TEXT
             nav = self._adv_nav.get(ci)
-            if nav is not None and self._alive(nav[3]):
-                nav[3].configure(text=text)
-                nav[2].configure(fg=self.CLR_TEXT if hits else self.CLR_DIM_TEXT)
+            if nav is not None:
+                if getattr(nav[3], '_pica_last_text', None) != text:
+                    nav[3]._pica_last_text = text
+                    try:
+                        nav[3].configure(text=text)
+                    except tk.TclError:
+                        pass
+                if getattr(nav[2], '_pica_last_fg', None) != fg:
+                    nav[2]._pica_last_fg = fg
+                    try:
+                        nav[2].configure(fg=fg)
+                    except tk.TclError:
+                        pass
             card = self._adv_cards.get(ci)
-            if card is not None and self._alive(card):
-                card._pica_count.configure(text=text if filtering else "")
-                card._pica_title.configure(
-                    fg=self.CLR_TEXT if hits else self.CLR_DIM_TEXT)
+            if card is not None:
+                ctext = text if filtering else ""
+                if getattr(card._pica_count, '_pica_last_text', None) != ctext:
+                    card._pica_count._pica_last_text = ctext
+                    try:
+                        card._pica_count.configure(text=ctext)
+                    except tk.TclError:
+                        pass
+                if getattr(card._pica_title, '_pica_last_fg', None) != fg:
+                    card._pica_title._pica_last_fg = fg
+                    try:
+                        card._pica_title.configure(fg=fg)
+                    except tk.TclError:
+                        pass
         nav = self._adv_nav.get(None)
-        if nav is not None and self._alive(nav[3]):
-            nav[3].configure(text=f"{hits_all} / {total_all}" if filtering
-                             else str(total_all))
+        if nav is not None:
+            all_text = f"{hits_all} / {total_all}" if filtering else str(total_all)
+            if getattr(nav[3], '_pica_last_text', None) != all_text:
+                nav[3]._pica_last_text = all_text
+                try:
+                    nav[3].configure(text=all_text)
+                except tk.TclError:
+                    pass
+        self._adv_counts = (total_all, hits_all, cats_hit, filtering)
+        self._paint_adv_status()
+
+    def _paint_adv_status(self):
         status = getattr(self, '_adv_status', None)
-        if self._alive(status):
-            if filtering:
-                st = self._adv_state()
-                where = ""
-                if st['rig']:
-                    ctrl = st['rig_ctrl'] if st['rig_ctrl'] is not None else \
-                        default_controller_for(st['rig'])
-                    where = (f" on the {self.RIG_SHORT[st['rig']]} "
-                             f"({self.RIG_CTRL_SHORT.get(ctrl, ctrl)})")
-                text = (f"{hits_all} of {total_all} modules match{where}, "
-                        f"in {cats_hit} categor{'y' if cats_hit == 1 else 'ies'}")
-                best = self._adv_best_key()
-                if best is not None:
-                    n = len(self._adv_matches)
-                    text += (f"  ·  match {self._adv_best + 1} of {n}: "
-                             f"{self._adv_label(best)}   — Enter opens it, "
-                             f"↓ ↑ for the next")
-                else:
-                    text += "  (the rest are dimmed, not hidden)"
-                status.configure(text=text)
+        if status is None:
+            return
+        total_all, hits_all, cats_hit, filtering = self._adv_counts
+        if filtering:
+            st = self._adv_state()
+            where = ""
+            if st['rig']:
+                ctrl = st['rig_ctrl'] if st['rig_ctrl'] is not None else \
+                    default_controller_for(st['rig'])
+                where = (f" on the {self.RIG_SHORT[st['rig']]} "
+                         f"({self.RIG_CTRL_SHORT.get(ctrl, ctrl)})")
+            text = (f"{hits_all} of {total_all} modules match{where}, "
+                    f"in {cats_hit} categor{'y' if cats_hit == 1 else 'ies'}")
+            best = self._adv_best_key()
+            if best is not None:
+                n = len(self._adv_matches)
+                text += (f"  ·  match {self._adv_best + 1} of {n}: "
+                         f"{self._adv_label(best)}   — Enter opens it, "
+                         f"↓ ↑ for the next")
             else:
-                status.configure(text=f"{total_all} modules in "
-                                      f"{len(CATALOG)} categories")
+                text += "  (the rest are dimmed, not hidden)"
+        else:
+            text = f"{total_all} modules in {len(CATALOG)} categories"
+        if getattr(status, '_pica_last_text', None) != text:
+            status._pica_last_text = text
+            try:
+                status.configure(text=text)
+            except tk.TclError:
+                pass
+        clr = getattr(self, '_adv_clear_link', None)
+        if self._alive(clr):
+            if filtering:
+                clr.pack(side='left', padx=(10, 0))
+            else:
+                clr.pack_forget()
 
     # ------------------------------------------------ Quick Select (main screen)
     # Three questions, asked in plain language and in the order a person
@@ -5571,7 +6582,7 @@ class PICALauncherV2:
                         highlightbackground=self.CLR_BORDER)
         card.pack(fill='both', expand=True)
         inner = tk.Frame(card, bg=self.CLR_PANEL)
-        inner.pack(fill='both', expand=True, padx=26, pady=22)
+        inner.pack(fill='both', expand=True, padx=26, pady=14)
 
         # Centered system-first hero: shows which rig is active and opens
         # the rig switcher menu on click, narrowing the dropdowns below.
@@ -5610,16 +6621,54 @@ class PICALauncherV2:
         self.folder_btn.pack(side='left', padx=(8, 0))
 
         # Description stack: one block per level, filled in as the user
-        # narrows down and greyed out until then.
-        desc = tk.Frame(inner, bg=self.CLR_PANEL)
-        desc.pack(fill='both', expand=True, pady=(18, 16))
+        # narrows down and greyed out until then. Hosted in a scrollable
+        # viewport whose scrollbar appears only if a short window or a long
+        # protocol description actually overflows, so text is never clipped.
+        desc_wrap = tk.Frame(inner, bg=self.CLR_PANEL)
+        desc_wrap.pack(fill='both', expand=True, pady=(12, 10))
+        desc_wrap.rowconfigure(0, weight=1)
+        desc_wrap.columnconfigure(0, weight=1)
+        self._desc_vsb = ttk.Scrollbar(desc_wrap, orient='vertical')
+        self._desc_vsb_shown = False
+
+        def _sync_desc_sb(lo, hi):
+            self._desc_vsb.set(lo, hi)
+            need = (float(hi) - float(lo)) < 0.999
+            if need and not self._desc_vsb_shown:
+                self._desc_vsb.grid(row=0, column=1, sticky='ns', padx=(6, 0))
+                self._desc_vsb_shown = True
+            elif not need and self._desc_vsb_shown:
+                self._desc_vsb.grid_remove()
+                self._desc_vsb_shown = False
+
+        self._desc_vp = _ScrollViewport(
+            desc_wrap, bg=self.CLR_PANEL, step=20,
+            yscrollcommand=_sync_desc_sb)
+        self._desc_vp.grid(row=0, column=0, sticky='nsew')
+        self._desc_vsb.configure(command=self._desc_vp.yview)
+        desc = self._desc_vp.content
+        self._desc_last_wrap = None
         self._desc_blocks = {
             'category': self._desc_block(desc, "CATEGORY"),
             'module': self._desc_block(desc, "MODULE"),
             'protocol': self._desc_block(desc, "PROTOCOL"),
         }
-        # Body text wraps to whatever width the window currently gives it.
-        desc.bind("<Configure>", self._rewrap_descriptions)
+        # Body text wraps to whatever width the viewport currently gives it.
+        self._desc_vp.bind("<Configure>", self._rewrap_descriptions, add='+')
+
+        def _on_desc_wheel(event):
+            if not self._desc_vsb_shown:
+                return
+            delta = -1 if event.delta > 0 else 1 if event.delta < 0 else 0
+            if delta:
+                self._desc_vp.yview_scroll(delta * 2, 'units')
+            return "break"
+
+        def _bind_wheel_tree(w):
+            w.bind("<MouseWheel>", _on_desc_wheel, add='+')
+            for child in w.winfo_children():
+                _bind_wheel_tree(child)
+        _bind_wheel_tree(self._desc_vp)
 
         self._reset_descriptions()
 
@@ -5639,7 +6688,7 @@ class PICALauncherV2:
 
     def _build_system_bar(self, parent):
         hero = tk.Frame(parent, bg=self.CLR_PANEL)
-        hero.pack(fill='x', pady=(2, 18))
+        hero.pack(fill='x', pady=(0, 10))
         self._system_bar = hero
 
         tk.Label(hero, text="SYSTEM UNDER USE", bg=self.CLR_PANEL,
@@ -5762,26 +6811,43 @@ class PICALauncherV2:
                 command=lambda c=cid: self._select_controller(c))
 
     def _open_system_menu(self, _event=None):
+        if _OverlayPopup.is_open_for(self.system_trigger):
+            _OverlayPopup.close_active(restore_focus=True)
+            return "break"
         self.system_trigger.focus_set()
         self._populate_system_menu()
-        x = self.system_trigger.winfo_rootx()
-        y = self.system_trigger.winfo_rooty() + self.system_trigger.winfo_height()
-        try:
-            self._system_menu.tk_popup(x, y)
-        finally:
-            self._system_menu.grab_release()
+        choices = _system_menu_choices()
+        items = []
+        initial = 0
+        for idx, choice in enumerate(choices):
+            sid = choice['system']
+            if sid == self._system_id:
+                initial = idx
+            prefix = "●  " if sid == self._system_id else "    "
+            items.append((prefix + choice['label'],
+                          lambda s=sid: self._select_system(s)))
+        _OverlayPopup.show(self.system_trigger, items, self.FONT_BASE,
+                           self._popup_colours(), initial=initial)
         return "break"
 
     def _open_controller_menu(self, _event=None):
+        if _OverlayPopup.is_open_for(self.controller_trigger):
+            _OverlayPopup.close_active(restore_focus=True)
+            return "break"
         self.controller_trigger.focus_set()
         self._populate_controller_menu()
-        x = self.controller_trigger.winfo_rootx()
-        y = (self.controller_trigger.winfo_rooty()
-             + self.controller_trigger.winfo_height())
-        try:
-            self._controller_menu.tk_popup(x, y)
-        finally:
-            self._controller_menu.grab_release()
+        choices = controller_choices_for(self._system_id)
+        items = []
+        initial = 0
+        for idx, ctrl in enumerate(choices):
+            cid = ctrl['id']
+            if cid == self._controller:
+                initial = idx
+            prefix = "●  " if cid == self._controller else "    "
+            items.append((prefix + ctrl['label'],
+                          lambda c=cid: self._select_controller(c)))
+        _OverlayPopup.show(self.controller_trigger, items, self.FONT_BASE,
+                           self._popup_colours(), initial=initial)
         return "break"
 
     def _paint_system_bar(self):
@@ -5903,29 +6969,52 @@ class PICALauncherV2:
     def _desc_block(self, parent, caption):
         """A caption / title / body triple in the description stack."""
         block = tk.Frame(parent, bg=self.CLR_PANEL)
-        block.pack(fill='x', anchor='w', pady=(0, 10))
+        block.pack(fill='x', anchor='w', pady=(0, 6))
         head = tk.Frame(block, bg=self.CLR_PANEL)
         head.pack(fill='x')
         tk.Label(head, text=caption, bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
                  font=self.FONT_LABEL, width=14, anchor='w').pack(side='left')
         title = tk.Label(head, text="—", bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                         font=self.FONT_INFO_BOLD, anchor='w', justify='left')
+                         font=self.FONT_INFO_BOLD, anchor='w', justify='left',
+                         wraplength=700)
         title.pack(side='left', fill='x', expand=True)
         body = tk.Label(block, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
                         font=self.FONT_SMALL, anchor='w', justify='left',
                         wraplength=700)
         body.pack(fill='x', padx=(14 * 8, 0))
-        return {'title': title, 'body': body}
+        meta = tk.Label(block, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                        font=self.FONT_SMALL, anchor='w', justify='left',
+                        wraplength=700)
+        return {'title': title, 'body': body, 'meta': meta,
+                'meta_packed': False}
 
     def _rewrap_descriptions(self, event):
+        wrap = max(280, event.width - 130)
+        if getattr(self, '_desc_last_wrap', None) == wrap:
+            return
+        self._desc_last_wrap = wrap
         for block in self._desc_blocks.values():
-            block['body'].config(wraplength=max(280, event.width - 130))
+            block['title'].config(wraplength=wrap)
+            block['body'].config(wraplength=wrap)
+            block['meta'].config(wraplength=wrap)
 
-    def _set_desc(self, level, title, text):
+    def _set_desc(self, level, title, text, meta=""):
         block = self._desc_blocks[level]
         block['title'].config(text=title or "—",
                               fg=self.CLR_TEXT if title else self.CLR_TEXT_FAINT)
         block['body'].config(text=text or "")
+        meta_text = meta or ""
+        block['meta'].config(text=meta_text)
+        if meta_text and not block['meta_packed']:
+            block['meta'].pack(fill='x', padx=(14 * 8, 0), pady=(4, 0))
+            block['meta_packed'] = True
+        elif not meta_text and block['meta_packed']:
+            block['meta'].pack_forget()
+            block['meta_packed'] = False
+        vp = getattr(self, '_desc_vp', None)
+        if vp is not None:
+            vp.yview_moveto(0.0)
+            vp.sync()
 
     def _reset_descriptions(self):
         self._set_desc('category', None, None)
@@ -5992,9 +7081,8 @@ class PICALauncherV2:
         # have ready before pressing Launch.
         text = proto['desc']
         inputs = module_info(proto['key'])['inputs']
-        if inputs:
-            text += "\n\nYou enter: " + inputs + "."
-        self._set_desc('protocol', proto['label'] + tag, text)
+        meta = f"You enter: {inputs}." if inputs else ""
+        self._set_desc('protocol', proto['label'] + tag, text, meta=meta)
         self._update_needed_instruments(cat, module, proto)
         self._set_quick_actions(True)
 
@@ -6255,6 +7343,7 @@ class PICALauncherV2:
     # before. Quick Select is the guided route for a new user;
     # this is the one for someone who already knows the module name.
     def open_advanced(self):
+        _OverlayPopup.close_active(restore_focus=False)
         if self._adv_win is not None and self._adv_win.winfo_exists():
             self._adv_win.deiconify()
             self._adv_win.lift()
@@ -6275,52 +7364,36 @@ class PICALauncherV2:
         # expert window is a complete launcher on its own.
         self._build_menubar(win)
 
-        # Letterhead-style band, as on the main window's rail: institute logo
-        # with the institute name and the programme's full name stacked beside
-        # it, the window title and family legend on the right, and a rule
-        # under the whole band. One accent headline only -- the window title;
-        # the branding is set in the body colours so the two do not compete.
-        head = tk.Frame(win, bg=self.CLR_APP)
-        head.pack(fill='x', padx=18, pady=(12, 0))
+        # Compact single-row top bar: brand on left, Filter + Rig + Filters +
+        # View toggle in the middle, and the four toolbar icons on the right.
+        topbar = tk.Frame(win, bg=self.CLR_APP)
+        topbar.pack(fill='x', padx=12, pady=(8, 6))
 
-        brand = tk.Frame(head, bg=self.CLR_APP)
-        # Packed after the title block and the icons (below), so on a narrow
-        # window the institute name wraps instead of squeezing the title.
+        brand = tk.Frame(topbar, bg=self.CLR_APP)
+        brand.pack(side='left')
         self._adv_logo_image = self._logo_photo(self.ADV_LOGO_SIZE)
         if self._adv_logo_image is not None:
-            tk.Label(brand, image=self._adv_logo_image, bg=self.CLR_APP
-                     ).pack(side='left', padx=(0, 14))
-        words = tk.Frame(brand, bg=self.CLR_APP)
-        words.pack(side='left', fill='both', expand=True)
-        # Two-line stack centred on the logo: inner frame packed with
-        # expand=True so the lines sit in the middle of the logo's height.
-        lines = tk.Frame(words, bg=self.CLR_APP)
-        lines.pack(expand=True, anchor='w')
-        brand_lines = [
-            tk.Label(lines, text="UGC-DAE Consortium for Scientific Research",
-                     bg=self.CLR_APP, fg=self.CLR_TEXT, font=self.FONT_CARD,
-                     justify='left'),
-            tk.Label(lines, text="Mumbai Centre  |  PICA — Python Instrument "
-                                 "Control & Automation",
-                     bg=self.CLR_APP, fg=self.CLR_TEXT_DIM, font=self.FONT_BASE,
-                     justify='left')]
-        for label in brand_lines:
-            label.pack(anchor='w')
+            logo_lbl = tk.Label(brand, image=self._adv_logo_image, bg=self.CLR_APP)
+            logo_lbl.pack(side='left', padx=(0, 8))
+            self._add_tooltip(
+                logo_lbl,
+                "UGC-DAE Consortium for Scientific Research, Mumbai Centre\n"
+                "PICA — Python Instrument Control & Automation")
+        title_lbl = tk.Label(brand, text="PICA · ", bg=self.CLR_APP,
+                             fg=self.CLR_TEXT, font=self.FONT_ADV_BRAND)
+        title_lbl.pack(side='left')
+        adv_lbl = tk.Label(brand, text="Advanced", bg=self.CLR_APP,
+                           fg=self.CLR_HOVER, font=self.FONT_ADV_BRAND)
+        adv_lbl.pack(side='left')
+        self._add_tooltip(
+            adv_lbl,
+            "Every module PICA ships. Click a category on the left, or All modules\n"
+            "for the full overview. Rest the pointer on any ▶ button for inputs.")
 
-        def _wrap_brand(event):
-            for label in brand_lines:
-                if str(label.cget('wraplength')) != str(max(120, event.width)):
-                    label.configure(wraplength=max(120, event.width))
-        words.bind('<Configure>', _wrap_brand)
-
-        # The same two icon buttons the main window carries in its top-right
-        # corner, in the same order with the same tooltips: the Plotter and
-        # the standalone SCPI (VISA/GPIB) scanner are what gets reached for at
-        # the start and the end of a session, and this window is where someone
-        # who knows the rack spends their time. Packed before the title block
-        # so they sit in the far corner.
-        adv_tools = tk.Frame(head, bg=self.CLR_APP)
-        adv_tools.pack(side='right', fill='y', padx=(14, 0))
+        # The same toolbar icon buttons the main window carries in its top-right
+        # corner, in the same order with the same tooltips.
+        adv_tools = tk.Frame(topbar, bg=self.CLR_APP)
+        adv_tools.pack(side='right', padx=(10, 0))
         adv_plotter = ttk.Button(adv_tools, text=self._icon('plotter'), width=3,
                                  style='Icon.TButton',
                                  command=launch_plotter_utility)
@@ -6331,60 +7404,23 @@ class PICALauncherV2:
                                  command=self._launch_gpib_scanner)
         adv_scanner.pack(side='right', padx=(0, 2))
         self._add_tooltip(adv_scanner, "VISA/GPIB Scanner")
-        # Home: back to the main window (Quick Select). This window opens
-        # maximised over it, so without a button the way home was the View
-        # menu or the taskbar. Leftmost of the three, apart from the tools.
         adv_home = ttk.Button(adv_tools, text=self._icon('home'), width=3,
                               style='Icon.TButton', command=self._focus_main)
-        adv_home.pack(side='right', padx=(0, 10))
+        adv_home.pack(side='right', padx=(0, 6))
         self._add_tooltip(adv_home, "Home (Quick Select)")
         adv_cite = ttk.Button(adv_tools, text=self._icon('cite'), width=3,
                               style='Icon.TButton', command=self.show_cite)
-        adv_cite.pack(side='right', padx=(0, 4))
+        adv_cite.pack(side='right', padx=(0, 2))
         self._add_tooltip(adv_cite, "Cite PICA")
-        # The pressure gauge address is a row on the Vacuum Gauge Logging
-        # card (its 'settings' entry in CATALOG), not an icon up here. Also
-        # found by the search ("pressure", "tpg").
 
-        title_blk = tk.Frame(head, bg=self.CLR_APP)
-        title_blk.pack(side='right', fill='y')
-        tk.Label(title_blk, text="Advanced Options", bg=self.CLR_APP,
-                 fg=self.CLR_ACCENT, font=self.FONT_TITLE).pack(anchor='e')
-        brand.pack(side='left', fill='both', expand=True)
+        tk.Frame(win, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=12)
 
-        tk.Frame(win, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=18,
-                                                         pady=(10, 6))
-        intro = tk.Label(win,
-                         text="Every module PICA ships, one row per measurement. Its ▶ "
-                              "buttons open the program at once, with the controller they "
-                              "name; rest the pointer on one to read what it does first. "
-                              "Quick Select in the main window is the guided route.",
-                         bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
-                         font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2),
-                         anchor='w', justify='left')
-        intro.pack(fill='x', padx=18)
-        # Wraps to the window on a narrow screen instead of running off it.
-        intro.bind('<Configure>', lambda e: intro.configure(
-            wraplength=max(200, e.width)) if str(intro.cget('wraplength'))
-            != str(max(200, e.width)) else None)
-
-        # Strip first: packed to the bottom edge before the card grid claims
-        # the rest of the height. It is the compact strip -- readings and the
-        # Instrument Status button. Three rows of chips plus their caption and
-        # dot key stood nearly 80 px tall along the bottom of the one window
-        # whose whole job is showing as many cards at once as will fit, and
-        # the window they open holds the same list with more room for it.
-        # Console, always open and inside the strip: this is the expert
-        # window, and the log is what you read when a module refuses to
-        # launch. It fills the gap the strip had between its readings and its
-        # buttons, so it costs the card grid nothing.
-        # The button opens the full console window; the strip console is a
-        # three-line tail of the same log, for reading in place.
-        self._adv_strip = self._build_status_strip(win, None, console=True,
-                                                   console_button=True)
-        # The card grid is laid out once, for the width the window will have
-        # when it is shown -- not for the restore size, which would then be
-        # thrown away and rebuilt the moment the window is maximised.
+        # Compact single-line status strip along the bottom edge: T, P, latest
+        # log ticker (clicks open Console), Instrument Status and Reload.
+        self._adv_strip = self._build_status_strip(
+            win, None, console_button=True, compact=True)
+        # Width for the browser pane (used when switching to All cards).
+        self._adv_topbar = topbar
         self._browse_width = self._advanced_grid_width(win)
         self._browse_cols = self._grid_columns(self._browse_width)
         self._build_browse(win)
@@ -6426,6 +7462,12 @@ class PICALauncherV2:
         it returns to. Maximising also maps the window on Windows; where it
         is not supported (X11) the window is simply shown.
         """
+        # Flush geometry while still withdrawn so Windows maps the whole
+        # widget tree in one atomic step instead of painting 600+ HWNDs live.
+        try:
+            win.update_idletasks()
+        except tk.TclError:
+            pass
         try:
             win.state('zoomed')
         except tk.TclError:
@@ -6455,6 +7497,7 @@ class PICALauncherV2:
             # with it, and so does its search panel's record.
             self._cancel_hover()
             self._hide_hover()
+            _OverlayPopup.close_active(restore_focus=False)
             if win is not None and self._search_window is win:
                 self._close_search()
             if win is not None:
@@ -6462,13 +7505,19 @@ class PICALauncherV2:
             # The card grid lives in this window; drop the reference so a
             # stray refresh cannot reach into a destroyed widget tree.
             self.browse_frame = None
-            pending = getattr(self, '_adv_filter_after', None)
-            self._adv_filter_after = None
-            if pending is not None:
-                try:
-                    self.root.after_cancel(pending)
-                except (tk.TclError, ValueError):
-                    pass
+            self._adv_view_built = None
+            self._adv_col_frames = []
+            self._adv_wide_col = None
+            self._adv_items_by_key = {}
+            self._adv_best_item = None
+            for attr in ('_adv_filter_after', '_adv_reflow_after'):
+                pending = getattr(self, attr, None)
+                setattr(self, attr, None)
+                if pending is not None:
+                    try:
+                        self.root.after_cancel(pending)
+                    except (tk.TclError, ValueError):
+                        pass
         except Exception as e:      # noqa: BLE001 - closing must not fail
             self.log(f"WARNING: Advanced Options clean-up: {e}")
         finally:
@@ -6914,8 +7963,7 @@ class PICALauncherV2:
     def _paint_scan_progress(self, strip):
         """Paint the scan in flight into one strip: its lights and counters."""
         done, total = self._scan_done
-        known = {name for name, _ in KNOWN_INSTRUMENTS}
-        n_found = len(self._scan_found & known)
+        n_found = len(self._scan_found & _KNOWN_INSTRUMENT_NAMES)
         n_known = len(KNOWN_INSTRUMENTS)
         if total is None:
             where = "listing the VISA bus…"
@@ -6927,12 +7975,15 @@ class PICALauncherV2:
             for name, (dot, lbl, mode) in strip['chips'].items():
                 if mode == 'protected':
                     continue
-                if name in self._scan_found:
-                    dot.config(fg=self.CLR_LIVE)
-                    lbl.config(fg=self.CLR_TEXT)
-                else:
-                    dot.config(fg=self.CLR_TEXT_FAINT)
-                    lbl.config(fg=self.CLR_TEXT_DIM)
+                found = name in self._scan_found
+                if getattr(dot, '_pica_live', None) is not found:
+                    dot._pica_live = found
+                    if found:
+                        dot.config(fg=self.CLR_LIVE)
+                        lbl.config(fg=self.CLR_TEXT)
+                    else:
+                        dot.config(fg=self.CLR_TEXT_FAINT)
+                        lbl.config(fg=self.CLR_TEXT_DIM)
             if strip.get('link_value'):
                 strip['link_value'].config(
                     text=str(n_found),
@@ -6947,7 +7998,9 @@ class PICALauncherV2:
                          f"here the moment it answers or times out.",
                     fg=self.CLR_ACCENT)
             if (strip is getattr(self, '_status_strip', None)
-                    and self._status_win is not None):
+                    and self._status_win is not None
+                    and not getattr(self, '_status_title_scanning', False)):
+                self._status_title_scanning = True
                 self._status_win.title("PICA — Instrument Status  (scanning…)")
         except tk.TclError:
             pass
@@ -6979,6 +8032,7 @@ class PICALauncherV2:
                     strip['raw_note'].config(fg=self.CLR_TEXT_DIM)
                 except tk.TclError:
                     pass
+        self._status_title_scanning = False
         if self._status_win is not None:
             try:
                 self._status_win.title("PICA — Instrument Status")
@@ -7583,6 +8637,7 @@ class PICALauncherV2:
         ]
 
     def open_tools_popup(self, event=None):
+        _OverlayPopup.close_active(restore_focus=False)
         # One PICA Utils window at a time: Ctrl+U (or the menu) on an open
         # one brings it forward instead of stacking a second copy.
         old = getattr(self, '_utils_win', None)
@@ -8100,6 +9155,14 @@ class PICALauncherV2:
             except tk.TclError:
                 # Its window was closed; the line is still in the buffer.
                 self._consoles.remove(widget)
+        stripped = line.strip()
+        for strip in list(self._strips):
+            ticker = strip.get('log_ticker')
+            if ticker is not None:
+                try:
+                    ticker.configure(text=stripped)
+                except tk.TclError:
+                    pass
 
     def _make_console(self, parent, height=10):
         """Build a console view, fill it from the log, and keep it fed."""

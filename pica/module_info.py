@@ -39,8 +39,8 @@
  INSTITUTE:    UGC-DAE Consortium for Scientific Research, Mumbai Centre
 ===============================================================================
 '''
-import difflib
-import os
+import bisect
+import functools
 import re
 
 # -----------------------------------------------------------------------------
@@ -1035,6 +1035,13 @@ _SHORT_INSTRUMENT_NAMES = [
 # A thermometer as a module label writes it. Longest first, so
 # "L340 / L350" is taken whole rather than as "L340" and a stray "/ L350".
 _LABEL_THERMOMETER = r"(L340 / L350|L350|L340|Cryocon 34|Cryo-con 34)"
+_PARENS_RE = re.compile(r"\([^)]*\)")
+_COMMA_SPLIT_RE = re.compile(r"[,;]")
+_LABEL_THERMO_RE = re.compile(_LABEL_THERMOMETER)
+_LEAD_THERMO_RE = re.compile(r"^" + _LABEL_THERMOMETER + r"\s+")
+_MID_THERMO_RE = re.compile(r"\s*,\s*" + _LABEL_THERMOMETER + r"\b")
+_OPEN_THERMO_RE = re.compile(r"\(\s*" + _LABEL_THERMOMETER + r"\s*,\s*")
+_PAREN_THERMO_RE = re.compile(r"\s*\(\s*" + _LABEL_THERMOMETER + r"\s*\)")
 
 
 def instrument_names(key):
@@ -1044,10 +1051,10 @@ def instrument_names(key):
     Lakeshore 350'  ->  ['Keithley 2400 + 2182', 'Lakeshore 350'].
     Empty for a program that touches no instrument.
     """
-    text = re.sub(r"\([^)]*\)", "", MODULE_INFO.get(key, {}).get('instruments', ""))
+    text = _PARENS_RE.sub("", MODULE_INFO.get(key, {}).get('instruments', ""))
     for long_name, short_name in _SHORT_INSTRUMENT_NAMES:
         text = text.replace(long_name, short_name)
-    parts = [p.strip() for p in re.split(r"[,;]", text) if p.strip()]
+    parts = [p.strip() for p in _COMMA_SPLIT_RE.split(text) if p.strip()]
     if not parts or parts[0].lower().startswith(("none", "every", "the one")):
         return []
     names, last_maker = [], None
@@ -1067,10 +1074,10 @@ def _without_thermometer(label):
 
     Also a leading one: 'Cryocon 34 Diagnostics' -> 'Diagnostics'.
     """
-    text = re.sub(r"^" + _LABEL_THERMOMETER + r"\s+", "", label)
-    text = re.sub(r"\s*,\s*" + _LABEL_THERMOMETER + r"\b", "", text)
-    text = re.sub(r"\(\s*" + _LABEL_THERMOMETER + r"\s*,\s*", "(", text)
-    text = re.sub(r"\s*\(\s*" + _LABEL_THERMOMETER + r"\s*\)", "", text)
+    text = _LEAD_THERMO_RE.sub("", label)
+    text = _MID_THERMO_RE.sub("", text)
+    text = _OPEN_THERMO_RE.sub("(", text)
+    text = _PAREN_THERMO_RE.sub("", text)
     return text.strip()
 
 
@@ -1084,7 +1091,7 @@ def display_name(key, label, family=None):
         shown = label
         # A label that names no thermometer uses the Lakeshore 350; say so.
         if (thermometers and thermometers[0] == "Lakeshore 350"
-                and not re.search(_LABEL_THERMOMETER, shown)):
+                and not _LABEL_THERMO_RE.search(shown)):
             if "(T Control)" in shown:
                 shown = shown.replace("(T Control)", "(T Control, L350)")
             elif family in ('control', 'sensing', 'master'):
@@ -1102,78 +1109,167 @@ def display_name(key, label, family=None):
 # -----------------------------------------------------------------------------
 #  Fuzzy search
 # -----------------------------------------------------------------------------
-# A small scorer rather than a dependency: the whole corpus is a hundred
-# entries of a few hundred characters, so a word-by-word comparison is
-# instant, and a launcher that needs an extra package to find its own modules
-# would be a step backwards.
+# A fast, self-contained ranked search engine with no external dependencies:
+# an inverted word index + sorted-vocabulary prefix index + SymSpell-style
+# Damerau-Levenshtein typo matcher + word-initial acronym matcher, built once
+# per index list and cached by identity.
 #
-# Scoring, per query word, against one entry:
-#   * substring of the entry's TITLE (its display name and label)  -> 100
-#   * substring of the rest of its NAME (category, key, script)    ->  90
-#     ("pyro" ranks PyroCurrent above the Voltage Polling module that
-#     merely shares the Pyroelectric category)
-#   * substring of the name with spaces and punctuation removed     ->  80
-#     ("k2400rt" finds "K2400 R-T")
-#   * substring of the entry's full TEXT (descriptions, inputs ...) ->  60
-#   * close spelling of a name word (difflib ratio >= 0.8)         ->  55
-#     ("resistence" finds "resistance", "cryocon" finds "cryo-con")
-#   * close spelling of any other word                              ->  40
-#   * characters in order within the squashed LABEL                 ->  30
-#     ("dmrt" finds "Delta Mode R vs. T"; the label only, because a
-#     four-letter query is a subsequence of almost any whole record)
-# Every query word must score (AND), the entry's score is the sum, and the
-# name-level hits carry a small bonus for shorter labels so the specific
-# module outranks the category that merely mentions the same word.
+# Per query term, alternatives are scored across fields with exactness tiers:
+#   * whole-word / phrase in TITLE (display name & label)        -> 120
+#   * word-prefix in TITLE                                       -> 105 (75 for 2-char prefix)
+#   * whole-word / phrase in NAME (category, key, script)        ->  95
+#   * word-prefix in NAME                                        ->  88
+#   * mid-word substring in TITLE / NAME (len >= 3, e.g. 2400)   ->  85
+#   * squashed match in NAME (e.g. "k2400rt" -> "K2400 R-T")     ->  80
+#   * whole-word / prefix in INSTRUMENTS                         ->  78 / 70
+#   * whole-word / phrase in full TEXT                           ->  62
+#   * word-prefix in full TEXT                                   ->  54
+#   * fuzzy edit-distance 1 / 2 in NAME words                    ->  58 / 46
+#   * mid-word substring in TEXT (len >= 4 or numeric)           ->  42
+#   * fuzzy edit-distance 1 / 2 in TEXT words                    ->  42 / 34
+#   * word-initial acronym match in LABEL / DISPLAY NAME         ->  32
+#     ("dmrt" finds "Delta Mode R vs. T", without wild scattered-letter noise)
+#
+# Literal query words slightly outrank direct aliases (0.97x) and clearly
+# outrank broader semantic synonyms (0.85x), so "lcr" always puts Keysight
+# E4980A modules ahead of Novocontrol Alpha-AN dielectric modules. Multi-word
+# queries also earn a contiguous-phrase bonus when the words appear in order.
 
-_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
+_NORM_RE = re.compile(r"[^a-z0-9]+")
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_POPCOUNT = int.bit_count if hasattr(int, "bit_count") else (lambda x: bin(x).count("1"))
 
-# A few spellings that mean the same thing on this rack. Applied to the
-# query, so "lcr" finds the E4980A modules and "ppms" the T Sensing ones.
+# Direct aliases: equivalent rack shorthand, model numbers, and notation.
+# Broader synonyms live in _BROAD_ALIASES so literal & direct matches always
+# rank above looser conceptual matches.
 SEARCH_ALIASES = {
     'lcr': ['e4980a', 'dielectric'],
     'e4980': ['e4980a'],
     'lockin': ['lock-in', 'sr830'],
+    'sr830': ['lock-in'],
     'nanovoltmeter': ['2182'],
+    'nvm': ['2182', 'nanovoltmeter'],
     'sourcemeter': ['2400'],
+    'smu': ['2400', 'sourcemeter'],
     'electrometer': ['6517b'],
+    'multimeter': ['197a'],
+    'dmm': ['197a'],
     'k2182': ['2182'],
     'k2400': ['2400'],
     'k6221': ['6221'],
     'k6517b': ['6517b'],
+    'k6517': ['6517b'],
     'k197a': ['197a'],
-    'ls350': ['lakeshore 350'],
-    'ls340': ['lakeshore 340'],
-    'l350': ['lakeshore 350'],
-    'l340': ['lakeshore 340'],
+    'k197': ['197a'],
+    'afg': ['afg3022b'],
+    'afg3022': ['afg3022b'],
+    'tpg': ['tpg 361'],
+    'tpg361': ['tpg 361'],
+    'alpha': ['alpha-an'],
+    'alphaan': ['alpha-an'],
+    'novocontrol': ['alpha-an'],
+    'ls350': ['lakeshore 350', 'l350'],
+    'ls340': ['lakeshore 340', 'l340'],
+    'l350': ['lakeshore 350', 'ls350'],
+    'l340': ['lakeshore 340', 'ls340'],
     'cc34': ['cryocon', 'cryo-con'],
-    'rt': ['r vs. t', 'r-t'],
+    'cryocon': ['cryo-con', 'cc34'],
+    'rt': ['r vs t', 'r-t'],
     'iv': ['i-v'],
     'cv': ['c-v'],
+    'pe': ['p-e'],
+    'mt': ['m t'],
+    'mh': ['m h'],
+    'rf': ['r f'],
+    '4wire': ['four wire'],
+    '2wire': ['two wire', 'two or four wire'],
+    '4probe': ['four probe'],
+    'temp': ['temperature'],
+    'freq': ['frequency'],
+    'poling': ['polling'],
+    'polling': ['poling'],
     'resistivity': ['resistance'],
+    'resistance': ['resistivity'],
     'permittivity': ['dielectric'],
     'capacitance': ['dielectric', 'c-v'],
-    'ferroelectric': ['pyroelectric', 'c-v'],
+    'ferroelectric': ['pyroelectric', 'c-v', 'p-e'],
+    'tsdc': ['pyrocurrent', 'pyroelectric'],
+    'vacuum': ['pressure', 'tpg 361'],
+    'gauge': ['tpg 361'],
+    'switching': ['memristor'],
     'passive': ['t sensing'],
     'sensing': ['t sensing'],
+    'tsensing': ['t sensing', 'reads t only'],
     'control': ['t control'],
+    'tcontrol': ['t control', 'controls t'],
 }
+
+# Pairs (query_word, normalized_alias) that are broader conceptual expansions
+# rather than 1-to-1 shorthands; they score at 0.85x instead of 0.97x.
+_BROAD_ALIASES = frozenset({
+    ('lcr', 'dielectric'),
+    ('capacitance', 'dielectric'),
+    ('permittivity', 'dielectric'),
+    ('ferroelectric', 'pyroelectric'),
+    ('ferroelectric', 'c v'),
+    ('ferroelectric', 'p e'),
+    ('tsdc', 'pyroelectric'),
+    ('resistance', 'resistivity'),
+    ('vacuum', 'pressure'),
+    ('vacuum', 'tpg 361'),
+    ('gauge', 'tpg 361'),
+    ('switching', 'memristor'),
+})
+
+# Two-letter domain shorthands whose own letters should not prefix-expand into
+# unrelated words ("mh" -> "mhz", "pe" -> "per", "iv" -> "ivory").
+_EXACT_TWO_LETTER = frozenset({'rt', 'iv', 'cv', 'pe', 'mt', 'mh', 'rf'})
+
+# Query-level notation normalization: turns physics / lab shorthand into clean
+# searchable tokens before splitting, so "R vs T", "R(T)", "C(V)", "M(T)",
+# "4-wire", "Reads T only", "Controls T" and "Cryo-con" never lose single-char
+# letters or numbers.
+_PAIR_VS_HYPHEN_RE = re.compile(
+    r"(?<![a-z0-9])([a-z])\s*(?:vs\.?|-)\s*([a-z])(?![a-z0-9])"
+)
+_FUNC_PAIR_RE = re.compile(
+    r"(?<![a-z0-9])([a-z])\s*\(\s*([a-z])\s*\)"
+)
+_WIRE_RE = re.compile(r"(?<![a-z0-9])([234])[\s-]*(wire|probe)s?(?![a-z0-9])")
+_READS_T_RE = re.compile(r"\breads?\s+t(?:\s+only)?\b")
+_CONTROLS_T_RE = re.compile(r"\bcontrols?\s+t\b")
+_T_ROLE_RE = re.compile(r"(?<![a-z0-9])t[\s_-]+(control|sensing)\b")
+_CRYOCON_RE = re.compile(r"\bcryo[\s-]+con\b")
+
+
+def _clean_lower(text):
+    if not text:
+        return ""
+    if "µ" in text:
+        text = text.replace("µ", "u")
+    if "μ" in text:
+        text = text.replace("μ", "u")
+    return text.lower()
 
 
 def _norm(text):
-    """Lower-case, with the separators PICA's names use read as spaces."""
-    text = (text or "").lower()
-    text = text.replace("-", " ").replace("_", " ").replace("/", " ")
-    text = text.replace("·", " ").replace("–", " ")
-    return " ".join(text.split())
+    """Lower-case ASCII-folded tokens separated by single spaces."""
+    if not text:
+        return ""
+    return _NORM_RE.sub(" ", _clean_lower(text)).strip()
 
 
 def _squash(text):
     """Letters and digits only: 'K2400 R-T' -> 'k2400rt'."""
-    return _WORD_RE.sub("", (text or "").lower())
+    if not text:
+        return ""
+    return _NORM_RE.sub("", _clean_lower(text))
 
 
 def _words(text):
-    return [w for w in _WORD_RE.split((text or "").lower()) if len(w) >= 2]
+    if not text:
+        return []
+    return [w for w in _WORD_RE.findall(_clean_lower(text)) if len(w) >= 2]
 
 
 def _is_subsequence(needle, hay):
@@ -1181,31 +1277,330 @@ def _is_subsequence(needle, hay):
     return all(ch in it for ch in needle)
 
 
-def _fuzzy_set(word, vocabulary, cutoff=0.8):
-    """Every word in the vocabulary spelt close to `word` (difflib >= cutoff).
+def _matches_initials(query, tokens):
+    """True when `query` matches word-initial prefixes across `tokens`.
 
-    Run once per query word against the whole index's vocabulary, rather
-    than once per entry: the corpus has about a thousand distinct words, so
-    this is a single short pass per key press. The two cheap upper bounds
-    (real_quick_ratio, quick_ratio) throw out almost every candidate before
-    the full comparison runs. Words under four letters are left to the exact
-    and initials tiers; a one-letter slip in "rt" or "iv" is a different
-    word, not a typo.
+    Each character of `query` must either start a token (skipping at most one
+    short connector token such as 'vs' between matched words) or continue
+    consecutively within the currently matched token, and the match must span
+    at least two distinct tokens. This lets 'dmrt' match 'Delta Mode R vs T'
+    and 'lcrts' match 'LCR Temp Scan' without producing scattered-letter noise
+    like 'tpg' matching 'Polling' or 'heating' matching 'CCR Cooling'.
     """
-    if len(word) < 4 or " " in word:
-        return frozenset()
-    matcher = difflib.SequenceMatcher(None)
-    matcher.set_seq2(word)
+    qlen = len(query)
+    n = len(tokens)
+    if qlen < 3 or n < 2:
+        return False
+    first = query[0]
+    for start in range(n):
+        tok0 = tokens[start]
+        if not tok0 or tok0[0] != first:
+            continue
+        # Walk greedily with small recursion over (qi, ti, char_pos, matched_tokens).
+        stack = [(1, start, 1, 1)]
+        while stack:
+            qi, ti, pos, count = stack.pop()
+            if qi == qlen:
+                if count >= 2:
+                    return True
+                continue
+            ch = query[qi]
+            # Option 1: jump to the start of the next token (or skip 1 token).
+            for nxt in (ti + 1, ti + 2):
+                if nxt < n and tokens[nxt][0] == ch:
+                    stack.append((qi + 1, nxt, 1, count + 1))
+            # Option 2: continue inside the current token.
+            tok = tokens[ti]
+            if pos < len(tok) and tok[pos] == ch:
+                stack.append((qi + 1, ti, pos + 1, count))
+    return False
+
+
+def _char_mask(word):
+    """36-bit presence mask over a-z and 0-9 for fast edit-distance pruning."""
+    m = 0
+    for ch in word:
+        o = ord(ch)
+        if 97 <= o <= 122:
+            m |= 1 << (o - 97)
+        elif 48 <= o <= 57:
+            m |= 1 << (o - 22)
+    return m
+
+
+def _osa_distance_le(a, b, max_dist):
+    """Optimal String Alignment (Damerau-Levenshtein) distance if <= max_dist,
+    else max_dist + 1. Treats adjacent transpositions as cost 1.
+    """
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if a == b:
+        return 0
+    if max_dist == 1:
+        # Fast O(L) path without DP table.
+        i = 0
+        lim = la if la < lb else lb
+        while i < lim and a[i] == b[i]:
+            i += 1
+        if la == lb:
+            # 1 substitution or 1 adjacent transposition
+            if a[i + 1:] == b[i + 1:]:
+                return 1
+            if (i + 1 < la and a[i] == b[i + 1] and a[i + 1] == b[i]
+                    and a[i + 2:] == b[i + 2:]):
+                return 1
+            return 2
+        if la < lb:
+            return 1 if a[i:] == b[i + 1:] else 2
+        return 1 if a[i + 1:] == b[i:] else 2
+
+    # Banded DP for max_dist == 2 (width 5 around diagonal).
+    inf = max_dist + 1
+    prev2 = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        ca = a[i - 1]
+        curr = [inf] * (lb + 1)
+        lo = max(1, i - max_dist)
+        hi = min(lb, i + max_dist)
+        if i <= max_dist:
+            curr[0] = i
+        row_min = curr[0]
+        for j in range(lo, hi + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            d = prev[j] + 1
+            ins = curr[j - 1] + 1
+            sub = prev[j - 1] + cost
+            v = d if d < ins else ins
+            if sub < v:
+                v = sub
+            if (prev2 is not None and i > 1 and j > 1
+                    and ca == b[j - 2] and a[i - 2] == b[j - 1]):
+                t = prev2[j - 2] + 1
+                if t < v:
+                    v = t
+            curr[j] = v
+            if v < row_min:
+                row_min = v
+        if row_min > max_dist:
+            return inf
+        prev2 = prev
+        prev = curr
+    return prev[lb] if prev[lb] <= max_dist else inf
+
+
+def _fuzzy_candidates(word, vocab_set, del1_map, vocab_by_len):
+    """Return (dist1_words, dist2_words) from the vocabulary for `word`.
+
+    * Words shorter than 4 chars, containing spaces, or containing digits
+      (model numbers like 'l350', '2400', '2wire') are never fuzzy-matched.
+    * Words of length 4..5 allow edit distance 1 (including transpositions:
+      'rmap'->'ramp', 'setp'->'step', 'tmep'->'temp', 'ferq'->'freq').
+    * Words of length >= 6 try distance-1 via O(L) SymSpell lookups first and
+      only scan distance-2 when no distance-1 match exists, cutting cold typo
+      latency by ~10x while rejecting distant false positives like 'poling' ->
+      'profiling' (dist 3).
+    """
+    wlen = len(word)
+    if wlen < 4 or " " in word or not word.isalpha():
+        return frozenset(), frozenset()
+    d1 = set()
+    # 1. Words formed by deleting 1 char from a vocab word == word (vocab has +1 char).
+    for cand in del1_map.get(word, ()):
+        if cand != word and cand.isalpha():
+            d1.add(cand)
+    # 2. Delete 1 char from word -> hits exact vocab word (-1 char) or another
+    #    1-delete (1 substitution).
+    for i in range(wlen):
+        sub = word[:i] + word[i + 1:]
+        if sub in vocab_set and sub != word and sub.isalpha():
+            d1.add(sub)
+        for cand in del1_map.get(sub, ()):
+            if cand != word and cand not in d1 and cand.isalpha():
+                if _osa_distance_le(word, cand, 1) == 1:
+                    d1.add(cand)
+    # 3. Adjacent transpositions (cost 1).
+    for i in range(wlen - 1):
+        if word[i] != word[i + 1]:
+            swapped = word[:i] + word[i + 1] + word[i] + word[i + 2:]
+            if swapped in vocab_set and swapped.isalpha():
+                d1.add(swapped)
+
+    if d1 or wlen < 6:
+        return frozenset(d1), frozenset()
+
+    d2 = set()
+    wmask = _char_mask(word)
+    popcount = _POPCOUNT
+    for clen in range(max(4, wlen - 2), wlen + 3):
+        for cand, cmask in vocab_by_len.get(clen, ()):
+            if cand == word:
+                continue
+            if popcount(wmask & ~cmask) > 2 or popcount(cmask & ~wmask) > 2:
+                continue
+            dist = _osa_distance_le(word, cand, 2)
+            if dist == 2:
+                if wlen == 6 and clen < 6:
+                    continue
+                d2.add(cand)
+    return frozenset(), frozenset(d2)
+
+
+@functools.lru_cache(maxsize=512)
+def _fuzzy_set_cached(word, vocabulary, cutoff):
+    wlen = len(word)
+    max_d = 1 if wlen <= 5 else 2
+    wmask = _char_mask(word)
+    popcount = _POPCOUNT
     close = set()
     for cand in vocabulary:
-        if abs(len(cand) - len(word)) > 3:
+        if not cand.isalpha():
             continue
-        matcher.set_seq1(cand)
-        if (matcher.real_quick_ratio() >= cutoff
-                and matcher.quick_ratio() >= cutoff
-                and matcher.ratio() >= cutoff):
+        clen = len(cand)
+        if abs(clen - wlen) > max_d:
+            continue
+        cmask = _char_mask(cand)
+        if popcount(wmask & ~cmask) > max_d or popcount(cmask & ~wmask) > max_d:
+            continue
+        dist = _osa_distance_le(word, cand, max_d)
+        if dist <= max_d:
+            if max_d == 2 and dist == 2 and wlen == 6 and clen < 6:
+                continue
             close.add(cand)
     return frozenset(close)
+
+
+def _fuzzy_set(word, vocabulary, cutoff=0.8):
+    """Every word in `vocabulary` spelt close to `word`.
+
+    Words under four letters, containing digits, or multi-word phrases are left
+    to the exact and acronym tiers; a one-letter slip in "rt", "iv", or "l350"
+    is a different token, not a typo.
+    """
+    if len(word) < 4 or " " in word or not word.isalpha():
+        return frozenset()
+    if isinstance(vocabulary, frozenset):
+        return _fuzzy_set_cached(word, vocabulary, cutoff)
+    return _fuzzy_set_cached(word, frozenset(vocabulary), cutoff)
+
+
+class _IndexMeta:
+    """Pre-built inverted, prefix, and lazy typo-deletion indices."""
+
+    __slots__ = (
+        'length', 'public', 'word_to_title', 'word_to_name', 'word_to_inst',
+        'word_to_text', 'sorted_vocab', 'vocab_set', '_del1_map', '_vocab_by_len',
+        'title_first_char', 'query_cache', 'substr_cache', 'fuzzy_cache',
+    )
+
+    def __init__(self, index):
+        self.length = len(index)
+        self.public = [
+            {k: v for k, v in entry.items() if not k.startswith('_')}
+            for entry in index
+        ]
+        w_title = {}
+        w_name = {}
+        w_inst = {}
+        w_text = {}
+        first_char = {}
+
+        for idx, entry in enumerate(index):
+            for w in entry['_title_words']:
+                w_title.setdefault(w, set()).add(idx)
+            for w in entry['_name_words']:
+                w_name.setdefault(w, set()).add(idx)
+            for w in entry['_inst_words']:
+                w_inst.setdefault(w, set()).add(idx)
+            for w in entry['_text_words']:
+                w_text.setdefault(w, set()).add(idx)
+            seen_ch = {tok[0] for tok in entry['_label_tokens'] if tok}
+            seen_ch.update(tok[0] for tok in entry['_shown_tokens'] if tok)
+            for ch in seen_ch:
+                first_char.setdefault(ch, []).append(idx)
+
+        self.word_to_title = {w: frozenset(s) for w, s in w_title.items()}
+        self.word_to_name = {w: frozenset(s) for w, s in w_name.items()}
+        self.word_to_inst = {w: frozenset(s) for w, s in w_inst.items()}
+        self.word_to_text = {w: frozenset(s) for w, s in w_text.items()}
+        self.title_first_char = {ch: tuple(lst) for ch, lst in first_char.items()}
+
+        vocab = frozenset(w_text)
+        self.vocab_set = vocab
+        self.sorted_vocab = tuple(sorted(vocab))
+        self._del1_map = None
+        self._vocab_by_len = None
+
+        self.query_cache = {}
+        self.substr_cache = {}
+        self.fuzzy_cache = {}
+
+    def _ensure_fuzzy_tables(self):
+        if self._del1_map is not None:
+            return
+        del1 = {}
+        by_len = {}
+        for w in self.sorted_vocab:
+            wl = len(w)
+            if wl < 4 or not w.isalpha():
+                continue
+            by_len.setdefault(wl, []).append((w, _char_mask(w)))
+            for i in range(wl):
+                sub = w[:i] + w[i + 1:]
+                del1.setdefault(sub, []).append(w)
+        self._del1_map = {k: tuple(v) for k, v in del1.items()}
+        self._vocab_by_len = {k: tuple(v) for k, v in by_len.items()}
+
+    def prefix_words(self, prefix):
+        sv = self.sorted_vocab
+        i = bisect.bisect_left(sv, prefix)
+        n = len(sv)
+        out = []
+        while i < n and sv[i].startswith(prefix):
+            out.append(sv[i])
+            i += 1
+        return out
+
+    def substring_words(self, sub):
+        cached = self.substr_cache.get(sub)
+        if cached is not None:
+            return cached
+        res = tuple(w for w in self.sorted_vocab if sub in w and not w.startswith(sub))
+        if len(self.substr_cache) > 512:
+            self.substr_cache.clear()
+        self.substr_cache[sub] = res
+        return res
+
+    def fuzzy_words(self, word):
+        cached = self.fuzzy_cache.get(word)
+        if cached is not None:
+            return cached
+        self._ensure_fuzzy_tables()
+        res = _fuzzy_candidates(word, self.vocab_set, self._del1_map, self._vocab_by_len)
+        if len(self.fuzzy_cache) > 512:
+            self.fuzzy_cache.clear()
+        self.fuzzy_cache[word] = res
+        return res
+
+
+_INDEX_META_CACHE = []  # [(index_obj, _IndexMeta), ...], capped at 6
+
+
+def _meta_for_index(index):
+    n = len(index)
+    for cached_idx, meta in _INDEX_META_CACHE:
+        if cached_idx is index and meta.length == n:
+            return meta
+    meta = _IndexMeta(index)
+    _INDEX_META_CACHE.append((index, meta))
+    if len(_INDEX_META_CACHE) > 6:
+        _INDEX_META_CACHE.pop(0)
+    return meta
+
+
+def _vocab_for_index(index):
+    return _meta_for_index(index).vocab_set
 
 
 def build_search_index(catalog, quick_catalog, script_paths,
@@ -1227,11 +1622,13 @@ def build_search_index(catalog, quick_catalog, script_paths,
     # "butterfly" lands on the C-V module even though no card says it.
     quick_text = {}
     for qcat in quick_catalog:
+        qcat_name = qcat['category']
         for mod in qcat['modules']:
+            mod_name, mod_desc = mod['name'], mod['desc']
             for proto in mod['protocols']:
                 quick_text.setdefault(proto['key'], []).extend(
-                    [qcat['category'], mod['name'], mod['desc'],
-                     proto['label'], proto['desc']])
+                    (qcat_name, mod_name, mod_desc, proto['label'], proto['desc'])
+                )
 
     index = []
     seen = set()
@@ -1241,23 +1638,83 @@ def build_search_index(catalog, quick_catalog, script_paths,
         if key in seen:
             return
         seen.add(key)
-        info = module_info(key)
-        script = os.path.basename(script_paths.get(key, "") or "")
+        info = MODULE_INFO.get(key) or SETTINGS_INFO.get(key) or {
+            'what': "", 'instruments': "", 'inputs': ""
+        }
+        raw_path = script_paths.get(key, "") or ""
+        script = raw_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] if raw_path else ""
         shown = display_name(key, label, family)
-        name_parts = [shown, label, category, key, script]
-        text_parts = name_parts + [cat_instruments, group,
-                                   info['what'], info['instruments'],
-                                   info['inputs'], info.get('note', "")]
-        text_parts += quick_text.get(key, [])
+        inst_str = info['instruments'] or cat_instruments
+
+        # Edition metadata (controller shorthand & temperature role) derived
+        # without re-parsing instrument_names().
+        inames = instrument_names(key)
+        ctrl = ""
+        for n in inames:
+            if n.startswith("Lakeshore 350 + 340"):
+                ctrl = 'L350+L340'
+                break
+            if n.startswith("Lakeshore 350 / 340"):
+                ctrl = 'L350/L340'
+                break
+            if n.startswith("Lakeshore 350"):
+                ctrl = 'L350'
+                break
+            if n.startswith("Lakeshore 340"):
+                ctrl = 'L340'
+                break
+            if n.startswith(("Cryo-con 34", "Cryocon 34")):
+                ctrl = 'CC34'
+                break
+        role_tags = []
+        if key in CCR_EDITIONS:
+            role_tags.append("CCR")
+            role_tags.append("ccr " + CCR_EDITIONS[key][1])
+        elif family in ('sensing', 'control', 'master') and category != "Diagnostic Tools":
+            if ctrl or _ROLE_TAG_RE.search(label):
+                role_tags.append(MODE_TAGS[family])
+        if ctrl:
+            role_tags.append(CONTROLLER_TEXT.get(ctrl, ""))
+            if "L350" in ctrl:
+                role_tags.append("ls350 l350")
+            if "L340" in ctrl:
+                role_tags.append("ls340 l340")
+            if ctrl == "CC34":
+                role_tags.append("cc34 cryocon")
+
+        # Normalize each distinct segment once and join, avoiding repeated
+        # regex passes over overlapping strings.
+        shown_n = _norm(shown)
+        label_n = _norm(label)
+        title = f"{shown_n} {label_n}".strip()
+        extra_name_n = _norm(f"{category} {key} {script}")
+        name = f"{title} {extra_name_n}".strip()
+        inst = _norm(inst_str)
+
+        extra_text_parts = [group, info['what'], info['inputs'], info.get('note', "")]
+        if role_tags:
+            extra_text_parts.extend(role_tags)
+        q_extra = quick_text.get(key)
+        if q_extra:
+            extra_text_parts.extend(q_extra)
         if family:
-            text_parts.append({'control': "T Control",
-                               'sensing': "T Sensing",
-                               'master': "Master Sequence"}[family])
+            extra_text_parts.append({'control': "T Control",
+                                     'sensing': "T Sensing",
+                                     'master': "Master Sequence"}[family])
         if experimental:
-            text_parts.append("experimental")
-        name = _norm(" ".join(name_parts))
-        title = _norm(shown + " " + label)
-        text = _norm(" ".join(text_parts))
+            extra_text_parts.append("experimental")
+        extra_text_n = _norm(" ".join(extra_text_parts))
+        text = " ".join(p for p in (name, inst, extra_text_n) if p)
+
+        label_toks = tuple(label_n.split())
+        shown_toks = tuple(shown_n.split())
+        title_words = frozenset(w for w in title.split() if len(w) >= 2)
+        name_words = title_words | frozenset(w for w in extra_name_n.split() if len(w) >= 2)
+        inst_words = frozenset(w for w in inst.split() if len(w) >= 2)
+        text_words = name_words | inst_words | frozenset(
+            w for w in extra_text_n.split() if len(w) >= 2
+        )
+
         index.append({
             'key': key,
             'label': label,
@@ -1265,91 +1722,230 @@ def build_search_index(catalog, quick_catalog, script_paths,
             'category': category,
             'family': family,
             'group': group,
-            'instruments': info['instruments'] or cat_instruments,
+            'instruments': inst_str,
             'experimental': experimental,
             'setting': setting,
             'snippet': info['what'],
             'script': script,
-            '_name': name,
             '_title': title,
-            '_name_squashed': _squash(name),
-            '_label_squashed': _squash(label),
-            '_shown_squashed': _squash(shown),
-            '_name_words': frozenset(_words(name)),
+            '_title_padded': f" {title} ",
+            '_title_words': title_words,
+            '_name': name,
+            '_name_padded': f" {name} ",
+            '_name_squashed': name.replace(" ", ""),
+            '_name_words': name_words,
+            '_inst': inst,
+            '_inst_padded': f" {inst} ",
+            '_inst_words': inst_words,
             '_text': text,
-            '_text_words': frozenset(_words(text)),
+            '_text_padded': f" {text} ",
+            '_text_words': text_words,
+            '_label_squashed': "".join(label_toks),
+            '_shown_squashed': "".join(shown_toks),
+            '_label_tokens': label_toks,
+            '_shown_tokens': shown_toks,
         })
 
     for cat in catalog:
+        cat_name = cat['category']
+        cat_inst = cat['instruments']
+        cat_exp = bool(cat.get('experimental'))
         for label, key, family in cat['modules']:
-            add(label, key, cat['category'], family, cat['instruments'],
-                "Modules", bool(cat.get('experimental')))
+            add(label, key, cat_name, family, cat_inst, "Modules", cat_exp)
     for label, key, group in (utility_tools or []):
         add(label, key, "PICA Utils · " + group, None, "", "Utilities")
     for label, key in (settings_tools or []):
         add(label, key, "Settings", None, "", "Settings", setting=True)
+
     return index
 
 
+def _preprocess_query(query):
+    """Normalize physics & lab shorthand before splitting into search words."""
+    q = _clean_lower(query)
+    if not q.strip():
+        return ""
+    q = _PAIR_VS_HYPHEN_RE.sub(r"\1\2", q)
+    q = _FUNC_PAIR_RE.sub(r"\1\2", q)
+    q = _WIRE_RE.sub(r"\1\2", q)
+    q = _READS_T_RE.sub("tsensing", q)
+    q = _CONTROLS_T_RE.sub("tcontrol", q)
+    q = _T_ROLE_RE.sub(r"t\1", q)
+    q = _CRYOCON_RE.sub("cryocon", q)
+    return q
+
+
 def _expand_query(query):
-    """Query words plus their aliases: a list of (word, alternatives)."""
-    # "r-t", "i-v", "c-v": single letters joined by a hyphen are one word
-    # here, not two letters too short to search on.
-    query = re.sub(r"(?<![a-z0-9])([a-z])-([a-z])(?![a-z0-9])", r"\1\2",
-                   (query or "").lower())
+    """Query words plus their weighted aliases: [[(alt, weight), ...], ...]."""
+    q = _preprocess_query(query)
+    if not q:
+        return []
     terms = []
-    for word in _words(_norm(query)):
-        alts = [word]
-        for alias in SEARCH_ALIASES.get(word, []):
-            alts.append(_norm(alias))
+    for word in _words(q):
+        alts = [(word, 1.0)]
+        seen = {word}
+        for alias in SEARCH_ALIASES.get(word, ()):
+            normed = _norm(alias)
+            if normed and normed not in seen:
+                seen.add(normed)
+                weight = 0.85 if (word, normed) in _BROAD_ALIASES else 0.97
+                alts.append((normed, weight))
         terms.append(alts)
     return terms
 
 
-def _contains(word, text):
-    """Substring test, stricter for short words and phrases.
+def _score_term_candidates(alts, index, meta, allowed=None):
+    """Return {entry_idx: best_score} for one query term using inverted indices."""
+    scores = {}
+    w_title = meta.word_to_title
+    w_name = meta.word_to_name
+    w_inst = meta.word_to_inst
+    w_text = meta.word_to_text
 
-    A word of one or two letters ("iv", "rt") must start a word, so "iv"
-    does not find "drivers". A phrase ("r t", "r vs. t", from the alias
-    table) must stand as whole words at both ends, so "r t" does not find
-    "monitor t sensing". Anything else may sit anywhere ("2400" finds
-    "k2400").
-    """
-    if " " in word:
-        pattern = r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])"
-        return re.search(pattern, text) is not None
-    if len(word) <= 2:
-        return re.search(r"(?<![a-z0-9])" + re.escape(word), text) is not None
-    return word in text
+    def bump(idx, val):
+        if allowed is not None and idx not in allowed:
+            return
+        prev = scores.get(idx)
+        if prev is None or val > prev:
+            scores[idx] = val
 
+    for word, weight in alts:
+        if " " in word:
+            # Multi-word phrase (e.g. "lakeshore 350", "r vs t", "t control").
+            # Intersect posting lists for tokens of length >= 2 to prune fast.
+            parts = [p for p in word.split() if len(p) >= 2]
+            cands = None
+            for p in parts:
+                ps = w_text.get(p)
+                if not ps:
+                    cands = ()
+                    break
+                cands = ps if cands is None else (cands & ps)
+                if not cands:
+                    break
+            if cands is None:
+                cands = allowed if allowed is not None else range(len(index))
+            elif allowed is not None:
+                cands = cands & allowed
+            padded = f" {word} "
+            for idx in cands:
+                e = index[idx]
+                if padded in e['_title_padded']:
+                    bump(idx, 120.0 * weight)
+                elif padded in e['_name_padded']:
+                    bump(idx, 95.0 * weight)
+                elif padded in e['_inst_padded']:
+                    bump(idx, 78.0 * weight)
+                elif padded in e['_text_padded']:
+                    bump(idx, 62.0 * weight)
+            continue
 
-def _score_word(alts, entry, fuzzy):
-    best = 0
-    for word in alts:
-        squashed = _squash(word)
-        close = fuzzy.get(word, frozenset())
-        if _contains(word, entry['_title']):
-            score = 100
-        elif _contains(word, entry['_name']):
-            score = 90
-        # Punctuation-blind ("k2400rt" finds "K2400 R-T"), so only for words
-        # of three letters or more: "iv" squashed into "drivers" is noise.
-        elif len(squashed) >= 3 and squashed in entry['_name_squashed']:
-            score = 80
-        elif _contains(word, entry['_text']):
-            score = 60
-        elif close & entry['_name_words']:
-            score = 55
-        elif close & entry['_text_words']:
-            score = 40
-        elif len(squashed) >= 3 and (
-                _is_subsequence(squashed, entry['_label_squashed'])
-                or _is_subsequence(squashed, entry['_shown_squashed'])):
-            score = 30
-        else:
-            score = 0
-        best = max(best, score)
-    return best
+        wlen = len(word)
+
+        # 1. Exact whole-word hits via O(1) inverted-index lookups.
+        exact_hits = w_text.get(word)
+        if exact_hits:
+            t_set = w_title.get(word, ())
+            n_set = w_name.get(word, ())
+            i_set = w_inst.get(word, ())
+            for idx in exact_hits:
+                if allowed is not None and idx not in allowed:
+                    continue
+                if idx in t_set:
+                    bump(idx, 120.0 * weight)
+                elif idx in n_set:
+                    bump(idx, 95.0 * weight)
+                elif idx in i_set:
+                    bump(idx, 78.0 * weight)
+                else:
+                    bump(idx, 62.0 * weight)
+
+        # 2. Word-prefix hits via O(log V) sorted-vocab scan.
+        #    Skip prefix expansion for exact 2-letter domain shorthands
+        #    ("mh" must not match "mhz", "pe" must not match "per").
+        pref_words = () if word in _EXACT_TWO_LETTER else meta.prefix_words(word)
+        title_pref_score = (75.0 if wlen == 2 else 105.0) * weight
+        name_pref_score = (70.0 if wlen == 2 else 88.0) * weight
+        inst_pref_score = (60.0 if wlen == 2 else 70.0) * weight
+        text_pref_score = (40.0 if wlen == 2 else 54.0) * weight
+        has_prefix_match = bool(exact_hits)
+        for vw in pref_words:
+            if vw == word:
+                continue
+            has_prefix_match = True
+            t_set = w_title.get(vw, ())
+            n_set = w_name.get(vw, ())
+            i_set = w_inst.get(vw, ())
+            for idx in w_text.get(vw, ()):
+                if allowed is not None and idx not in allowed:
+                    continue
+                if idx in t_set:
+                    bump(idx, title_pref_score)
+                elif idx in n_set:
+                    bump(idx, name_pref_score)
+                elif idx in i_set:
+                    bump(idx, inst_pref_score)
+                elif wlen >= 3 or not word.isalpha():
+                    bump(idx, text_pref_score)
+
+        # 3. Mid-word substring hits (e.g. "2400" inside "k2400", "6517" in "k6517b").
+        if wlen >= 3:
+            allow_text_mid = wlen >= 4 or word.isdigit()
+            for vw in meta.substring_words(word):
+                t_set = w_title.get(vw, ())
+                n_set = w_name.get(vw, ())
+                i_set = w_inst.get(vw, ())
+                for idx in w_text.get(vw, ()):
+                    if allowed is not None and idx not in allowed:
+                        continue
+                    if idx in t_set or idx in n_set:
+                        bump(idx, 85.0 * weight)
+                    elif idx in i_set:
+                        bump(idx, 68.0 * weight)
+                    elif allow_text_mid:
+                        bump(idx, 42.0 * weight)
+
+        # 4. Squashed-name match ("k2400rt" -> "K2400 R-T").
+        if wlen >= 3:
+            scan = allowed if allowed is not None else range(len(index))
+            sq_score = 80.0 * weight
+            for idx in scan:
+                if scores.get(idx, 0.0) < sq_score and word in index[idx]['_name_squashed']:
+                    bump(idx, sq_score)
+
+        # 5. Fuzzy typo match (Damerau-Levenshtein dist 1 and dist 2).
+        #    Only run when the word is alphabetic and NOT already an exact or
+        #    prefix word in the corpus: avoids false typo noise ("step"->"stop",
+        #    "poling"->"profiling") and keeps normal typing blazingly fast.
+        if wlen >= 4 and word.isalpha() and not has_prefix_match:
+            d1_words, d2_words = meta.fuzzy_words(word)
+            for vw in d1_words:
+                n_set = w_name.get(vw, ())
+                for idx in w_text.get(vw, ()):
+                    if allowed is not None and idx not in allowed:
+                        continue
+                    bump(idx, (58.0 if idx in n_set else 42.0) * weight)
+            for vw in d2_words:
+                n_set = w_name.get(vw, ())
+                for idx in w_text.get(vw, ()):
+                    if allowed is not None and idx not in allowed:
+                        continue
+                    bump(idx, (46.0 if idx in n_set else 34.0) * weight)
+
+        # 6. Word-initial acronym match ("dmrt" -> "Delta Mode R vs. T").
+        if wlen >= 3:
+            ac_score = 32.0 * weight
+            for idx in meta.title_first_char.get(word[0], ()):
+                if allowed is not None and idx not in allowed:
+                    continue
+                if scores.get(idx, 0.0) >= ac_score:
+                    continue
+                e = index[idx]
+                if (_matches_initials(word, e['_label_tokens'])
+                        or _matches_initials(word, e['_shown_tokens'])):
+                    bump(idx, ac_score)
+
+    return scores
 
 
 def search_modules(index, query, limit=12):
@@ -1359,33 +1955,75 @@ def search_modules(index, query, limit=12):
     'score'), best first. An empty or whitespace query returns []. Every
     word of the query must match somewhere in a record for it to appear.
     """
+    if not query or not query.strip():
+        return []
+    meta = _meta_for_index(index)
+    cache_key = (query, limit)
+    cached = meta.query_cache.get(cache_key)
+    if cached is not None:
+        # Return fresh shallow copies so callers mutating a result cannot
+        # poison the cache.
+        return [dict(r) for r in cached]
+
     terms = _expand_query(query)
     if not terms:
         return []
-    vocabulary = set()
-    for entry in index:
-        vocabulary |= entry['_text_words']
-    fuzzy = {word: _fuzzy_set(word, vocabulary)
-             for alts in terms for word in alts}
-    hits = []
-    for entry in index:
-        total = 0
-        for alts in terms:
-            s = _score_word(alts, entry, fuzzy)
-            if s == 0:
-                total = 0
-                break
-            total += s
-        if total:
-            # Shorter labels first among equals: the module itself, not the
-            # longer sibling that happens to contain the same words.
-            hits.append((total, -len(entry['name']), entry))
-    hits.sort(key=lambda h: (-h[0], -h[1]))
+
+    # Score each term with progressive candidate pruning (AND semantics).
+    totals = None
+    for alts in terms:
+        allowed = set(totals) if totals is not None else None
+        term_scores = _score_term_candidates(alts, index, meta, allowed=allowed)
+        if not term_scores:
+            totals = {}
+            break
+        if totals is None:
+            totals = term_scores
+        else:
+            totals = {idx: totals[idx] + sc for idx, sc in term_scores.items()}
+
+    if not totals:
+        if len(meta.query_cache) > 256:
+            meta.query_cache.clear()
+        meta.query_cache[cache_key] = ()
+        return []
+
+    # Contiguous multi-word phrase bonus when query words appear in order.
+    norm_phrase = _norm(query)
+    if " " in norm_phrase:
+        padded_phrase = f" {norm_phrase} "
+        for idx in totals:
+            e = index[idx]
+            if padded_phrase in e['_title_padded']:
+                totals[idx] += 30.0
+            elif padded_phrase in e['_name_padded']:
+                totals[idx] += 20.0
+            elif padded_phrase in e['_text_padded']:
+                totals[idx] += 10.0
+
+    # Rank: highest score first; on exact ties prefer non-experimental
+    # (proven hardware) modules, then shorter display names, then original
+    # catalogue order (keeping primary L350 editions ahead of L340).
+    ranked = sorted(
+        totals.items(),
+        key=lambda kv: (
+            -round(kv[1], 4),
+            1 if index[kv[0]]['experimental'] else 0,
+            len(index[kv[0]]['name']),
+            kv[0],
+        ),
+    )
+
     out = []
-    for total, _neg, entry in hits[:limit]:
-        rec = {k: v for k, v in entry.items() if not k.startswith('_')}
-        rec['score'] = total
+    pub = meta.public
+    for idx, total in ranked[:limit]:
+        rec = dict(pub[idx])
+        rec['score'] = round(total, 2)
         out.append(rec)
+
+    if len(meta.query_cache) > 256:
+        meta.query_cache.clear()
+    meta.query_cache[cache_key] = tuple(dict(r) for r in out)
     return out
 
 
@@ -1452,6 +2090,13 @@ CONTROLLER_ORDER = ('L350', 'L340', 'L350+L340', 'L350/L340', 'CC34', None)
 FILTER_CONTROLLERS = ('L350', 'L340', 'CC34')
 
 _ROLE_WORDS = re.compile(r"^(T Control|T Sensing)$")
+_BRACKET_RE = re.compile(r"^(.*?)\s*\((.*)\)\s*$")
+_STRIP_THERMO_RE = re.compile(r"\s*\+?\s*" + _LABEL_THERMOMETER + r"\s*\+?\s*")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_ROLE_TAG_RE = re.compile(r"\bT (Control|Sensing)\b")
+_MODE_RANK = {m: i for i, m in enumerate(MODE_ORDER)}
+_CONTROLLER_RANK = {c: i for i, c in enumerate(CONTROLLER_ORDER)}
+_VARIANT_RANK = {v: i for i, v in enumerate(_VARIANT_ORDER)}
 
 
 def edition_controller(key):
@@ -1481,7 +2126,7 @@ def measurement_name(label):
     heater)').
     """
     label = label.rstrip("…").strip()
-    m = re.match(r"^(.*?)\s*\((.*)\)\s*$", label)
+    m = _BRACKET_RE.match(label)
     if not m:
         return label
     head, inner = m.group(1), m.group(2)
@@ -1489,8 +2134,8 @@ def measurement_name(label):
     for part in (p.strip() for p in inner.split(",")):
         if _ROLE_WORDS.match(part):
             continue
-        part = re.sub(r"\s*\+?\s*" + _LABEL_THERMOMETER + r"\s*\+?\s*", " ", part)
-        part = re.sub(r"\s+", " ", part).strip(" +,/")
+        part = _STRIP_THERMO_RE.sub(" ", part)
+        part = _MULTI_SPACE_RE.sub(" ", part).strip(" +,/")
         if part:
             keep.append(part)
     return f"{head} ({', '.join(keep)})" if keep else head
@@ -1512,7 +2157,7 @@ def edition_of(label, key, family, category=""):
         return {'label': label, 'key': key, 'family': family,
                 'measurement': measurement, 'mode': 'ccr',
                 'controller': controller, 'variant': variant}
-    has_role = bool(controller) or bool(re.search(r"\bT (Control|Sensing)\b", label))
+    has_role = bool(controller) or bool(_ROLE_TAG_RE.search(label))
     mode = family if (has_role and family in ('sensing', 'control', 'master')
                       and category != "Diagnostic Tools") else None
     return {'label': label, 'key': key, 'family': family,
@@ -1529,8 +2174,9 @@ def measurement_rows(category):
     'setting': True.
     """
     rows, by_name = [], {}
+    cat_name = category.get('category', "")
     for label, key, family in category['modules']:
-        ed = edition_of(label, key, family, category.get('category', ""))
+        ed = edition_of(label, key, family, cat_name)
         row = by_name.get(ed['measurement'])
         if row is None:
             row = {'name': ed['measurement'], 'editions': []}
@@ -1538,9 +2184,9 @@ def measurement_rows(category):
             rows.append(row)
         row['editions'].append(ed)
     for row in rows:
-        row['editions'].sort(key=lambda e: (MODE_ORDER.index(e['mode']),
-                                            CONTROLLER_ORDER.index(e['controller']),
-                                            _VARIANT_ORDER.index(e['variant'])))
+        row['editions'].sort(key=lambda e: (_MODE_RANK[e['mode']],
+                                            _CONTROLLER_RANK[e['controller']],
+                                            _VARIANT_RANK[e['variant']]))
     for label, key in category.get('settings', []):
         rows.append({'name': label, 'editions': [
             {'label': label, 'key': key, 'family': None, 'measurement': label,

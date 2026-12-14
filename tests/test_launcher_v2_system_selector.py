@@ -274,6 +274,24 @@ def test_ccr_defaults_to_ls350_and_ls340_both_and_excludes_ppms_and_cc34():
     assert "K2400 R-T" not in _keys(_view("ccr", "ls340"))
 
 
+def test_ccr_places_ccr_protocols_right_below_fixed_t_iv():
+    view = _view("ccr")
+    for mod_name in ("Ultra Low Resistance (~10 nΩ – 1 µΩ)",
+                     "Low Resistance (above ~1 µΩ)"):
+        labels = [p["label"] for p in _module(view, "DC Resistance", mod_name)["protocols"]]
+        assert labels[:3] == [
+            "Delta Mode I-V Sweep",
+            "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+            "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+        ], (mod_name, labels)
+        assert labels[3:] == [
+            "R vs. T (T Control, Lakeshore 350)",
+            "R vs. T (T Sensing, Lakeshore 350)",
+            "R vs. T (T Control, Lakeshore 340)",
+            "R vs. T (T Sensing, Lakeshore 340)",
+        ], (mod_name, labels)
+
+
 def test_mfp_defaults_to_cc34_and_supports_all_three_controllers():
     # Default: Cryo-con 34
     cc34 = _keys(_view("mfp"))
