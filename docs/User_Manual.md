@@ -556,8 +556,9 @@ and a **Controls T** tag (the program drives the heater) with its own
 buttons; **Master** marks the PPMS master sequences, and **CCR** the
 closed-cycle programs that drive the Lakeshore 350 and 340 together — they
 sit in the row of their measurement with **▶ Heating ↑** / **▶ Cooling ↓**
-buttons (Delta Mode R vs. T; CCR Heating under Temperature Ramp, the CCR
-cooling monitor under Temperature Monitor). Every button opens its
+buttons (Delta Mode R vs. T; the K2400, K2400 + 2182 and K6517B R vs. T
+rows; Dielectric Temp. Scan for the E4980A and Alpha-AN; CCR Heating under
+Temperature Ramp, the CCR cooling monitor under Temperature Monitor). Every button opens its
 program on **one click** — its text names the controller it opens with, or
 says **▶ Open** when there is none to choose. Above the grid:
 
@@ -977,7 +978,12 @@ PICA also includes standalone utilities for monitoring and controlling temperatu
   * **Temperature Monitor:** A simple interface for logging temperature from multiple types of sensors.
   * **Temperature Control:** A dedicated module for setting temperature ramps, controlling heater outputs, and managing control loops.
   * **Range Control (L350 / L340):** Zone-based PID control with CCR PID support and a dual-heater option on the Lakeshore 350.
-  * **CCR (L350 + L340):** Temp Control, Temp Monitor and Delta Mode R-T heating / cooling editions; both LS350 heaters with a 6 K handover, LS340 A and B logged. Zone values are untested starting points.
+  * **CCR (L350 + L340):** Temp Control and Temp Monitor, plus heating / cooling editions of Delta Mode R-T, K2400 R-T, K2400 + 2182 R-T, K6517B R-T, E4980A Temp. Scan and Alpha-AN Temp. Scan, all on one Lakeshore 350 + 340 backend.
+    * **Heating** drives both LS350 heaters (Output 2 below 6 K, handover to Output 1); **cooling** logs a passive cooldown and never turns a heater on.
+    * The LS340 A and B readings go to a separate `_LS340.csv` file; an LS340 fault is only flagged there and never stops the run.
+    * The K2400 editions keep Rear (default) / Front terminals and, on the K2400-only pair, 2-wire / 4-wire sensing (default 4-wire), set before the output is turned on and written to the data-file header.
+    * The dielectric editions write the same per-frequency files as the other T-scans (PICA `.dat` and/or WinDETA for the Alpha-AN). Their heater logic runs between points, so long low-frequency points delay it; tick **LS350 TLIMIT** for a hardware limit.
+    * None has run on the CCR yet; zone values are untested starting points.
   * **Step-wise Control (Basic):** A step-sequence controller that ramps to each setpoint, waits for stabilization, and hands off to an external measurement.
   * **Step-wise Control (Advanced)** *(new in v1.0.6)*: A self-contained advanced version of the step-sequence controller. It adds an **adaptive ramp rate** (computed per step and hard-capped by an editable low-temperature rate table, taming overshoot on LN2-dewar probes below 100 K), an optional **approach-from-one-side** mode for hysteresis-sensitive measurements, configurable **stability criteria** (tolerance band, rolling window, drift limit, timeout), and per-setpoint summary logging alongside safety features such as a hard kill-switch temperature and a soft Max-Temp limit with graceful abort.
   * **Lakeshore 340 versions** *(v1.0.6, experimental)*: sensing, direct control, range control and step control (standard and advanced) in `pica/lakeshore/`, as separate `*_L340_*` programs.

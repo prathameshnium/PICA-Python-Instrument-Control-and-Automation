@@ -5,7 +5,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
-- **CCR modules (Lakeshore 350 + 340)**: Delta Mode R-T (CCR heating, T control), Delta Mode R-T (T_Sensing, CCR cooling), Lakeshore CCR Temp Control (both LS350 heaters, Output 2 below 6 K, matched-power handover to Output 1) and Lakeshore CCR Temp Monitor (passive cooldown, live K/min). LS340 sensors A and B logged. Zone values are untested starting points.
+- **CCR modules (Lakeshore 350 + 340)** (#53, Sections E and F): Lakeshore CCR Temp Control (both LS350 heaters, Output 2 below 6 K, matched-power handover to Output 1) and Lakeshore CCR Temp Monitor (passive cooldown, live K/min), plus CCR heating (T control) and CCR cooling (T_Sensing) editions of Delta Mode R-T, K2400 R-T, K2400 + 2182 R-T, K6517B R-T, E4980A Temp. Scan and Alpha-AN Temp. Scan. LS340 sensors A and B go to a separate `_LS340.csv` side log. The K2400 editions keep Rear/Front terminals (and 2/4-wire sensing on the K2400-only pair). None has run on the CCR yet; zone values are untested starting points.
 - **E4980A frequency scan**: "Custom bands" in Advanced Options (up to 10 From-To, Step bands; shared points measured once).
 - **Launcher v2 Advanced Options**: one row per measurement with a ▶ button per controller; typo-tolerant Filter box; Measure / Rig / Controller / Temperature chips; All at once / By category / Grid views; Recently used rail.
 - **Dielectric Time Scan (continuous)**: E4980A-only module that sweeps the frequency list until Stop, time-stamping every point; temperature is matched later from the PPMS log.
