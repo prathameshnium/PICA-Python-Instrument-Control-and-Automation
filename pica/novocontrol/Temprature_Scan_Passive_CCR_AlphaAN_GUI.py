@@ -4215,7 +4215,8 @@ class DielectricCCRBase(AnalyzerPanel):
         out_dir = self.save_dir or os.path.join(os.getcwd(), "data")
         os.makedirs(out_dir, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_sample = "".join(c if c.isalnum() or c in "-_" else "_" for c in sample)
+        safe_sample = "".join(c if (c.isascii() and c.isalnum()) or c in "-_" else "_" for c in sample)
+        check_save_target(out_dir, safe_sample, params.get('save_windeta', False))
         base = f"{safe_sample}_{stamp}_{self.FILE_TAG}"
         params.update({'sample_name': safe_sample, 'lcr_visa': a_visa})
         return {
@@ -4481,11 +4482,14 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
             return
         try:
             cfg = self._common_start_config()
-            win_s = max(5.0, float(self.entries["dT/dt Window (s)"].get()))
+            raw_win = float(self.entries["dT/dt Window (s)"].get())
+            if not math.isfinite(raw_win):
+                raise ValueError("dT/dt Window must be a finite number.")
+            win_s = max(5.0, raw_win)
             stop_txt = self.entries["Stop at T <= K (opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            if stop_temp is not None and stop_temp <= 0:
-                raise ValueError("Stop temperature must be > 0 K.")
+            if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
+                raise ValueError("Stop temperature must be a finite number > 0 K.")
             cfg.update({'window_s': win_s, 'stop_temp': stop_temp, 'guard': self.guard_var.get()})
             cfg['params']['temp_program'] = (
                 f"Passive CCR cooldown: Lakeshore 350 input {cfg['input']} read only "
@@ -4609,6 +4613,8 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
             a_idn = analyzer.open(cfg['params'])
             self._put("log", f"{self.ANALYZER_NAME} connected and configured: {a_idn}")
             self._put("log", self._analyzer_summary(cfg['params']))
+            if self.stop_event.is_set():
+                return
 
             fh, writer = self._open_run_files(
                 cfg, analyzer, ls340, log340,

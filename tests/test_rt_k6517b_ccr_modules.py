@@ -164,7 +164,8 @@ def test_shutdown_ramps_to_zero_then_off_even_on_errors():
     assert M.shutdown_6517b(k, 30.0, sleep_fn=lambda s: None) == []
     levels = [float(c.split()[-1]) for c in k.writes if c.startswith(":SOUR:VOLT:LEV")]
     assert levels[0] < 30.0 and levels[-1] == 0.0 and levels == sorted(levels, reverse=True)
-    assert k.writes[-1] == "OUTP OFF" and k.closed
+    assert "OUTP OFF" in k.writes and k.writes[-1] == ":SYST:ZCH ON"
+    assert k.writes.index("OUTP OFF") < k.writes.index(":SYST:ZCH ON") and k.closed
 
     k = Fake6517B(fail_writes={":SOUR:VOLT:LEV 29"})
     probs = M.shutdown_6517b(k, 30.0, sleep_fn=lambda s: None)

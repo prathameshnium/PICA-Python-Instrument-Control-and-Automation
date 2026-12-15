@@ -2677,12 +2677,16 @@ class CCRTempMonitorGUI:
             if not self.ls350.is_connected:
                 self._connect()
             self._cancel_poll()
-            delay = max(0.2, float(self.delay_entry.get()))
-            win_s = max(5.0, float(self.window_entry.get()))
+            raw_delay = float(self.delay_entry.get())
+            raw_win = float(self.window_entry.get())
+            if not all(math.isfinite(v) for v in (raw_delay, raw_win)):
+                raise ValueError("Delay and dT/dt window must be finite numbers.")
+            delay = max(0.2, raw_delay)
+            win_s = max(5.0, raw_win)
             stop_txt = self.stop_temp_entry.get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            if stop_temp is not None and stop_temp <= 0:
-                raise ValueError("Auto-stop temperature must be > 0 K.")
+            if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
+                raise ValueError("Auto-stop temperature must be a finite number > 0 K.")
 
             self.rate_tracker = RateTracker(window_s=win_s)
             self.params = {

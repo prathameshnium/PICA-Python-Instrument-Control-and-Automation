@@ -1831,12 +1831,18 @@ class LCR_Backend:
         inst.timeout = 15000
         inst.read_termination = "\n"
         inst.write_termination = "\n"
-        self.instrument = inst
 
-        idn = inst.query("*IDN?").strip()
-        if "E4980" not in idn:
-            inst.close()
-            raise ConnectionError(f"Not an E4980A: {idn}")
+        try:
+            idn = inst.query("*IDN?").strip()
+            if "E4980" not in idn:
+                raise ConnectionError(f"Not an E4980A: {idn}")
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        self.instrument = inst
 
         self.has_opt001 = "001" in inst.query("*OPT?")
 
@@ -3501,11 +3507,14 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
             return
         try:
             cfg = self._common_start_config()
-            win_s = max(5.0, float(self.entries["dT/dt Window (s)"].get()))
+            raw_win = float(self.entries["dT/dt Window (s)"].get())
+            if not math.isfinite(raw_win):
+                raise ValueError("dT/dt Window must be a finite number.")
+            win_s = max(5.0, raw_win)
             stop_txt = self.entries["Stop at T <= K (opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            if stop_temp is not None and stop_temp <= 0:
-                raise ValueError("Stop temperature must be > 0 K.")
+            if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
+                raise ValueError("Stop temperature must be a finite number > 0 K.")
             cfg.update({'window_s': win_s, 'stop_temp': stop_temp, 'guard': self.guard_var.get()})
             cfg['params']['temp_program'] = (
                 f"Passive CCR cooldown: Lakeshore 350 input {cfg['input']} read only "

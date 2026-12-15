@@ -43,9 +43,10 @@ def test_k2182_read_sequence_is_the_sibling_code():
     gui = S.gui_part(REL)
     for line in ('write("status:measurement:enable 512; *sre 1")',
                  'write("sample:count 2")', 'write("trigger:delay 0.1")',
-                 "wait_for_srq(timeout=10)", 'query_ascii_values("trace:data?")',
+                 'query_ascii_values("trace:data?")',
                  'write("*rst; status:preset; *cls")'):
         assert line in sib and line in gui, line
+    assert "wait_for_srq(timeout=10000)" in gui
 
 
 def test_setup_is_terminals_only_and_output_last():

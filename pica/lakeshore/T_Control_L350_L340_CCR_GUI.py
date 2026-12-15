@@ -2278,10 +2278,14 @@ class CCRTempControlGUI:
         r2.grid(row=2, column=0, columnspan=4, sticky='w', padx=8, pady=2)
         ttk.Label(r2, text="When done:").pack(side='left')
         self.hold_var = tk.BooleanVar(value=False)
-        ttk.Radiobutton(r2, text="turn heaters off", variable=self.hold_var,
-                        value=False).pack(side='left', padx=6)
-        ttk.Radiobutton(r2, text="hold at target", variable=self.hold_var,
-                        value=True).pack(side='left', padx=6)
+        self.hold_stop_rb = ttk.Radiobutton(
+            r2, text="turn heaters off", variable=self.hold_var, value=False,
+        )
+        self.hold_stop_rb.pack(side='left', padx=6)
+        self.hold_keep_rb = ttk.Radiobutton(
+            r2, text="hold at target", variable=self.hold_var, value=True,
+        )
+        self.hold_keep_rb.pack(side='left', padx=6)
 
         r2b = ttk.Frame(frame, style='Card.TFrame')
         r2b.grid(row=3, column=0, columnspan=4, sticky='w', padx=8, pady=2)
@@ -2880,6 +2884,8 @@ class CCRTempControlGUI:
         self._set_state(self.tlimit_cb, idle)
         self._set_state(self.lag_guard_cb, idle)
         self._set_state(self.ls340_off_cb, idle)
+        self._set_state(self.hold_stop_rb, idle)
+        self._set_state(self.hold_keep_rb, idle)
         self._set_state(self.browse_btn, idle)
         self._set_state(self.start_button, idle and not self._idn_busy)
         self._set_state(self.stop_button, running)
@@ -3186,6 +3192,8 @@ class CCRTempControlGUI:
         zones = []
         for row in self.zone_rows:
             ub = float(row['ub'].get())
+            if not math.isfinite(ub) or ub <= 0:
+                raise ValueError("Zone 'Up to K' bound must be a finite number > 0.")
             heater = self._zone_heater_code(row)
             outs = {}
             for n in (1, 2):
@@ -3249,6 +3257,8 @@ class CCRTempControlGUI:
                 float(w['p'].get()), float(w['i'].get()), float(w['d'].get()),
                 float(w['mout'].get()), parse_range(w['range_var'].get()),
             )
+            if not all(math.isfinite(v) for v in vals[:4]):
+                raise ValueError(f"Output {n}: PID and MOUT values must be finite numbers.")
             validate_pid(*vals[:3])
             validate_mout(vals[3])
             if vals[4] == 0:
@@ -3294,6 +3304,9 @@ class CCRTempControlGUI:
                 if n not in settings:
                     self.ls350.set_heater_range(n, 0)
                     self.ls350.set_mout(n, 0.0)
+                    self.handover_state.active_range[n] = 0
+                    self.handover_state.active_mout[n] = 0.0
+                    stop_mout_bleed(self.handover_state, n)
             for n, vals in settings.items():
                 self.ls350.send_output_settings(n, *vals)
                 self.handover_state.active_range[n] = int(vals[4])
@@ -3301,6 +3314,8 @@ class CCRTempControlGUI:
                 stop_mout_bleed(self.handover_state, n)
                 self.log(f"Applied Out {n}: P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} MOUT={vals[3]:g}% R{vals[4]}")
                 self._csv_note(f"manual out{n} P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} M{vals[3]:g} R{vals[4]}")
+            active_outs = sorted(settings.keys())
+            self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
             self._update_pid_tile()
         except Exception as e:
             self.log(f"ERROR applying fixed PID: {e}")
@@ -3695,8 +3710,11 @@ class CCRTempControlGUI:
             rate = float(self.entries['rate'].get())
             tol = float(self.entries['tol'].get())
             dwell = float(self.entries['dwell'].get())
-            delay = max(0.2, float(self.entries['delay'].get()))
+            raw_delay = float(self.entries['delay'].get())
             max_temp = float(self.entries['max_temp'].get())
+            if not all(math.isfinite(v) for v in (target, rate, tol, dwell, raw_delay, max_temp)):
+                raise ValueError("All numeric ramp parameters must be finite numbers.")
+            delay = max(0.2, raw_delay)
             inp = self.input_var.get()
 
             if not (0.001 <= rate <= 100):
@@ -3843,8 +3861,10 @@ class CCRTempControlGUI:
                     self.ls350.send_output_settings(n, *vals)
                     self.handover_state.active_range[n] = int(vals[4])
                     self.handover_state.active_mout[n] = float(vals[3])
+                active_outs = sorted(fixed_cfg.keys())
                 t_fresh = self.ls350.get_temperature(inp)
-                self.ls350.start_ramp(list(fixed_cfg.keys()), target, rate, t_fresh)
+                self.ls350.start_ramp(active_outs, target, rate, t_fresh)
+                self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
                 self.lbl_zone_status.config(text="Active zone: -- (fixed setting)")
 
             self._update_pid_tile()

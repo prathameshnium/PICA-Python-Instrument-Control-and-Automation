@@ -1897,6 +1897,10 @@ def shutdown_6517b(keithley, source_v=0.0, steps=30, pause_s=0.02, sleep_fn=time
     except Exception as e:
         problems.append(f"6517B OUTP OFF failed: {e}")
     try:
+        keithley.write(":SYST:ZCH ON")
+    except Exception as e:
+        problems.append(f"6517B ZCH ON failed: {e}")
+    try:
         keithley.close()
     except Exception as e:
         problems.append(f"6517B close failed: {e}")
@@ -2126,7 +2130,7 @@ class K6517BCCRSensingGUI:
         )
         self.lbl_heater_pill.pack(side='right', padx=4, pady=6)
         tk.Label(
-            header, text="LOW-R COOLING", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
+            header, text="HIGH-R COOLING", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
             font=('Segoe UI', 10, 'bold'), padx=8, pady=3,
         ).pack(side='right', padx=4, pady=6)
 
@@ -3050,7 +3054,15 @@ class K6517BCCRSensingGUI:
             self.data_queue.put(("error", str(exc)))
         finally:
             set_keep_awake(False)
-            k_probs = shutdown_6517b(keithley, cfg['source_v'] if k_sourcing else 0.0)
+            if k_sourcing:
+                k_probs = shutdown_6517b(keithley, cfg['source_v'])
+            else:
+                k_probs = []
+                if keithley is not None:
+                    try:
+                        keithley.close()
+                    except Exception as e:
+                        k_probs.append(f"6517B close failed: {e}")
             keithley = None
             enforce = cfg['guard'].startswith("Enforce")
             probs = safe_shutdown(

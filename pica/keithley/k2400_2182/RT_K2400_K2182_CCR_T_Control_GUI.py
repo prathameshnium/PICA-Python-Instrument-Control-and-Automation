@@ -1924,6 +1924,7 @@ def validate_k2182_idn(idn: str) -> None:
 def connect_k2182(rm, address: str):
     """Open the 2182A and check *IDN? before anything is written to it."""
     dev = rm.open_resource(address)
+    dev.timeout = 5000
     try:
         idn = dev.query("*IDN?").strip()
         validate_k2182_idn(idn)
@@ -1952,7 +1953,7 @@ def read_k2182_voltage(k2182) -> float:
     k2182.write("trace:feed sense1; feed:control next")
     k2182.write("initiate")
     k2182.assert_trigger()
-    k2182.wait_for_srq(timeout=10)
+    k2182.wait_for_srq(timeout=10000)  # 10 s (PyVISA takes milliseconds)
     voltages = k2182.query_ascii_values("trace:data?")
     k2182.query("status:measurement?")
     k2182.write("trace:clear; feed:control next")

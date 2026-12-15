@@ -1944,6 +1944,7 @@ class DeltaCCRTControlGUI:
         self._plot_dirty = False
         self._closing_pending = False
         self._close_deadline = 0.0
+        self._terminal_status = None
 
         self.stop_event = threading.Event()
         self.cmd_queue = queue.Queue()
@@ -2256,10 +2257,14 @@ class DeltaCCRTControlGUI:
         r5.grid(row=5, column=0, columnspan=2, sticky='w', padx=8, pady=2)
         ttk.Label(r5, text="When done:").pack(side='left')
         self.hold_var = tk.BooleanVar(value=False)
-        ttk.Radiobutton(r5, text="heaters off & stop", variable=self.hold_var,
-                        value=False).pack(side='left', padx=6)
-        ttk.Radiobutton(r5, text="hold at target", variable=self.hold_var,
-                        value=True).pack(side='left', padx=6)
+        self.hold_stop_rb = ttk.Radiobutton(
+            r5, text="heaters off & stop", variable=self.hold_var, value=False,
+        )
+        self.hold_stop_rb.pack(side='left', padx=6)
+        self.hold_keep_rb = ttk.Radiobutton(
+            r5, text="hold at target", variable=self.hold_var, value=True,
+        )
+        self.hold_keep_rb.pack(side='left', padx=6)
 
         r6 = ttk.Frame(frame, style='Card.TFrame')
         r6.grid(row=6, column=0, columnspan=2, sticky='ew', padx=8, pady=2)
@@ -2439,6 +2444,8 @@ class DeltaCCRTControlGUI:
         zones = []
         for row in self.zone_rows:
             ub = float(row['ub'].get())
+            if not math.isfinite(ub) or ub <= 0:
+                raise ValueError("Zone 'Up to K' bound must be a finite number > 0.")
             heater = 2 if row['htr_var'].get() == "Out 2" else 1
             p = float(row['cells']['p'].get())
             i = float(row['cells']['i'].get())
@@ -2665,6 +2672,8 @@ class DeltaCCRTControlGUI:
         self._set_state(self.tlimit_cb, idle)
         self._set_state(self.lag_guard_cb, idle)
         self._set_state(self.ls340_off_cb, idle)
+        self._set_state(self.hold_stop_rb, idle)
+        self._set_state(self.hold_keep_rb, idle)
         self._set_state(self.browse_btn, idle)
         self._set_state(self.preset_cb, idle, readonly_when_on=True)
         for b in (self.zone_add_btn, self.zone_del_btn, self.zone_reset_btn):
@@ -2898,7 +2907,12 @@ class DeltaCCRTControlGUI:
             tol = float(self.entries["Tolerance (K)"].get())
             dwell = float(self.entries["Dwell at Target (s)"].get())
             cutoff = float(self.entries["Safety Cutoff (K)"].get())
-            delay = max(0.2, float(self.entries["Read Delay (s)"].get()))
+            raw_delay = float(self.entries["Read Delay (s)"].get())
+            if not all(math.isfinite(v) for v in (
+                current, compliance, target_t, rate, tol, dwell, cutoff, raw_delay
+            )):
+                raise ValueError("All numeric run parameters must be finite numbers.")
+            delay = max(0.2, raw_delay)
             rate_table = self.rate_table_entry.get().strip() or RATE_TABLE_CCR_SLOW
             if self.rate_cap_var.get():
                 parse_rate_table(rate_table)
@@ -2955,6 +2969,7 @@ class DeltaCCRTControlGUI:
                 self.data_queue.get_nowait()
 
             self.is_running = True
+            self._terminal_status = None
             self.lbl_status.config(text=f"RUNNING DELTA R-T -> {target_t:g} K @ {rate:g} K/min",
                                    bg=self.CLR_OK_GREEN)
             self._refresh_states()
@@ -3027,10 +3042,18 @@ class DeltaCCRTControlGUI:
                     except Exception as e:
                         self.data_queue.put(("log", f"WARN: LS340 heater check failed ({e}); continuing."))
 
-            keithley = ls350.rm.open_resource(cfg['k_visa'])
-            keithley.timeout = max(25000, int(cfg['delay'] * 3000))
-            k_idn = keithley.query("*IDN?").strip()
-            validate_keithley_idn(k_idn)
+            k_inst = ls350.rm.open_resource(cfg['k_visa'])
+            try:
+                k_inst.timeout = max(25000, int(cfg['delay'] * 3000))
+                k_idn = k_inst.query("*IDN?").strip()
+                validate_keithley_idn(k_idn)
+            except Exception:
+                try:
+                    k_inst.close()
+                except Exception:
+                    pass
+                raise
+            keithley = k_inst
             self.data_queue.put(("log", f"K6221 connected: {k_idn}"))
             setup_keithley_delta(
                 keithley, cfg['current'], cfg['compliance'],
@@ -3223,7 +3246,8 @@ class DeltaCCRTControlGUI:
                     except Exception:
                         pass
 
-                if not rdgst350:
+                cutoff_hit = (not rdgst350 and t_after >= cfg['cutoff'])
+                if not rdgst350 and not cutoff_hit:
                     # Pin idle output
                     if hstate.active_output in (1, 2):
                         idle_out = 2 if hstate.active_output == 1 else 1
@@ -3394,7 +3418,7 @@ class DeltaCCRTControlGUI:
                     'out1_full_w': out1_full_w, 'out2_full_w': out2_full_w,
                 }))
 
-                if not rdgst350 and t_after >= cfg['cutoff']:
+                if cutoff_hit:
                     self.data_queue.put(("log", f"SAFETY CUTOFF REACHED at {t_after:.3f} K!"))
                     self.data_queue.put(("status", (f"SAFETY CUTOFF AT {t_after:.2f} K", self.CLR_ACCENT_RED)))
                     break
@@ -3463,7 +3487,6 @@ class DeltaCCRTControlGUI:
 
     def _process_data_queue(self):
         done = False
-        final_status = None
         try:
             while not self.data_queue.empty():
                 kind, payload = self.data_queue.get_nowait()
@@ -3472,12 +3495,14 @@ class DeltaCCRTControlGUI:
                 elif kind == "error":
                     self.log(f"RUNTIME ERROR: {payload}")
                     self._beep()
-                    final_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self._terminal_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
                 elif kind == "zone":
                     self.lbl_zone_status.config(text=payload)
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    final_status = payload
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                        self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
                 elif kind == "done":
@@ -3489,7 +3514,9 @@ class DeltaCCRTControlGUI:
             self.is_running = False
             self._redraw_plots()
             self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
-            if final_status is None:
+            if self._terminal_status is not None:
+                self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
+            else:
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:

@@ -25,6 +25,13 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Docs**: README, User Manual and docs home page note that PICA has been submitted to conda-forge ([staged-recipes #35555](https://github.com/conda-forge/staged-recipes/pull/35555)); pip stays the install route until it is accepted.
 
 ### Fixed
+- **CCR modules, swapped VISA address** (pre-lab checks): a CCR module that finds the wrong instrument at an address now closes it without sending any shutdown, ramp-down or output-off commands. Covers the Delta Mode pair (K6221 `*IDN?` check, no `SOUR:SWE:ABOR` / `SOUR:CLE:IMM`), the K6517B pair (no ramp-down or `OUTP OFF`) and the E4980A pair (the instrument is only kept after `*IDN?` passes, so no bias or display writes).
+- **CCR K2400 + 2182 editions**: the K2182 SRQ wait was given `10`, which PyVISA reads as milliseconds, so it timed out on hardware; it is now `10000`, with an explicit 5 s I/O timeout on connect.
+- **CCR K6517B editions**: Zero Check (`:SYST:ZCH ON`) is switched back on after `OUTP OFF` at shutdown, protecting the electrometer input between runs; the header pill now reads `HIGH-R` instead of `LOW-R`.
+- **CCR Delta Mode editions**: the safety cut-off is checked before the idle, lag-watchdog, MOUT-bleed and handover logic, and the `ERROR`, `COMPLETE` and `SAFETY CUTOFF` banners are no longer overwritten by the next status update.
+- **CCR Lakeshore Temp Control**: in fixed mode with only Output 2 on, the setpoint query, lag watchdog and saturation checks now follow Output 2 instead of falling back to Output 1; switching an output off in a live fixed-mode edit clears its range / MOUT state and stops the MOUT bleed.
+- **CCR Alpha-AN editions**: sample names are restricted to ASCII and the save location is checked before connecting, so a non-ASCII name can no longer crash the WinDETA (`cp1252`) export after `*RST`; Stop no longer reports `COMPLETE` or opens run files (passive edition).
+- **CCR modules, run controls**: the **When done** options are disabled while a run is active (T-control editions), Stop no longer ends as `COMPLETE` (E4980A, Alpha-AN) and ramp, zone, window and stop-temperature entries reject `nan` / `inf`.
 - **Frequency scan modules (E4980A, Alpha-AN)**: UI layout and colours.
 - **Launcher v2 dropdowns**: a Quick Select (or any launcher) dropdown that opened under a resting mouse pointer moved the highlight to the row under the pointer, so the arrow keys started from the wrong item. Rows now highlight only when the mouse actually moves.
 - **Source distribution**: Python bytecode caches (`*.pyc`, `__pycache__`) are excluded; 1.0.8's sdist shipped one by accident.

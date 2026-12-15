@@ -1845,12 +1845,18 @@ class LCR_Backend:
         inst.timeout = 15000
         inst.read_termination = "\n"
         inst.write_termination = "\n"
-        self.instrument = inst
 
-        idn = inst.query("*IDN?").strip()
-        if "E4980" not in idn:
-            inst.close()
-            raise ConnectionError(f"Not an E4980A: {idn}")
+        try:
+            idn = inst.query("*IDN?").strip()
+            if "E4980" not in idn:
+                raise ConnectionError(f"Not an E4980A: {idn}")
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        self.instrument = inst
 
         self.has_opt001 = "001" in inst.query("*OPT?")
 
@@ -3463,10 +3469,12 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
         r3.grid(row=3, column=0, columnspan=2, sticky='w', padx=8, pady=2)
         ttk.Label(r3, text="When done:").pack(side='left')
         self.hold_var = tk.BooleanVar(value=False)
-        ttk.Radiobutton(r3, text="heaters off & stop", variable=self.hold_var,
-                        value=False).pack(side='left', padx=6)
-        ttk.Radiobutton(r3, text="hold at target", variable=self.hold_var,
-                        value=True).pack(side='left', padx=6)
+        self.hold_stop_rb = ttk.Radiobutton(r3, text="heaters off & stop", variable=self.hold_var,
+                                            value=False)
+        self.hold_stop_rb.pack(side='left', padx=6)
+        self.hold_keep_rb = ttk.Radiobutton(r3, text="hold at target", variable=self.hold_var,
+                                            value=True)
+        self.hold_keep_rb.pack(side='left', padx=6)
 
         r4 = ttk.Frame(frame, style='Card.TFrame')
         r4.grid(row=4, column=0, columnspan=2, sticky='ew', padx=8, pady=2)
@@ -3626,6 +3634,8 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
         zones = []
         for row in self.zone_rows:
             ub = float(row['ub'].get())
+            if not math.isfinite(ub) or ub <= 0:
+                raise ValueError("Zone 'Up to K' bound must be a finite number > 0.")
             heater = 2 if row['htr_var'].get() == "Out 2" else 1
             p = float(row['cells']['p'].get())
             i = float(row['cells']['i'].get())
@@ -3662,7 +3672,8 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
         idle = not self.is_running
         self._set_state(self.rate_cap_cb, idle)
         self._set_state(self.rate_table_entry, idle and self.rate_cap_var.get())
-        for w in (self.tlimit_cb, self.lag_guard_cb, self.ls340_off_cb):
+        for w in (self.tlimit_cb, self.lag_guard_cb, self.ls340_off_cb,
+                  self.hold_stop_rb, self.hold_keep_rb):
             self._set_state(w, idle)
         self._set_state(self.preset_cb, idle, readonly_when_on=True)
         for b in (self.zone_add_btn, self.zone_del_btn, self.zone_reset_btn):
@@ -3685,6 +3696,8 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
             tol = float(self.entries["Tolerance (K)"].get())
             dwell = float(self.entries["Dwell at Target (s)"].get())
             cutoff = float(self.entries["Safety Cutoff (K)"].get())
+            if not all(math.isfinite(v) for v in (target_t, rate, tol, dwell, cutoff)):
+                raise ValueError("All numeric ramp parameters must be finite numbers.")
             rate_table = self.rate_table_entry.get().strip() or RATE_TABLE_CCR_SLOW
             if self.rate_cap_var.get():
                 parse_rate_table(rate_table)
@@ -4132,7 +4145,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                             stable_since = None
                 else:
                     self._put("sweep", sweep)
-            if finish_after_sweep and not end_now:
+            if finish_after_sweep and not end_now and not self.stop_event.is_set():
                 self._put("log", f"Run complete after sweep {sweep}.")
                 self._put("status", (f"COMPLETE: {cfg['target_t']:g} K REACHED (HEATERS OFF)", self.CLR_OK_GREEN))
 

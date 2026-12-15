@@ -1946,6 +1946,7 @@ class DeltaCCRSensingGUI:
         self._plot_dirty = False
         self._closing_pending = False
         self._close_deadline = 0.0
+        self._terminal_status = None
 
         self.stop_event = threading.Event()
         self.data_queue = queue.Queue()
@@ -2695,12 +2696,16 @@ class DeltaCCRSensingGUI:
             sample = self.entries["Sample Name"].get().strip() or "CCR_Sample_Cool"
             current = float(self.entries["Apply Current (A)"].get())
             compliance = float(self.entries["Compliance (V)"].get())
-            delay = max(0.2, float(self.entries["Read Delay (s)"].get()))
-            win_s = max(5.0, float(self.entries["dT/dt Window (s)"].get()))
+            raw_delay = float(self.entries["Read Delay (s)"].get())
+            raw_win = float(self.entries["dT/dt Window (s)"].get())
+            if not all(math.isfinite(v) for v in (current, compliance, raw_delay, raw_win)):
+                raise ValueError("All numeric run parameters must be finite numbers.")
+            delay = max(0.2, raw_delay)
+            win_s = max(5.0, raw_win)
             stop_txt = self.entries["Stop at T <= K (opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            if stop_temp is not None and stop_temp <= 0:
-                raise ValueError("Stop temperature must be > 0 K.")
+            if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
+                raise ValueError("Stop temperature must be a finite number > 0 K.")
 
             validate_delta_params(current, compliance)
 
@@ -2737,6 +2742,7 @@ class DeltaCCRSensingGUI:
                 self.data_queue.get_nowait()
 
             self.is_running = True
+            self._terminal_status = None
             self.lbl_status.config(text="PASSIVE COOLING DELTA R-T — ACQUIRING", bg=self.CLR_COOL_BANNER)
             self._refresh_states()
 
@@ -2839,10 +2845,18 @@ class DeltaCCRSensingGUI:
 
             self._run_guard(ls350, ls340, cfg['guard'], at_start=True)
 
-            keithley = ls350.rm.open_resource(cfg['k_visa'])
-            keithley.timeout = max(25000, int(cfg['delay'] * 3000))
-            k_idn = keithley.query("*IDN?").strip()
-            validate_keithley_idn(k_idn)
+            k_inst = ls350.rm.open_resource(cfg['k_visa'])
+            try:
+                k_inst.timeout = max(25000, int(cfg['delay'] * 3000))
+                k_idn = k_inst.query("*IDN?").strip()
+                validate_keithley_idn(k_idn)
+            except Exception:
+                try:
+                    k_inst.close()
+                except Exception:
+                    pass
+                raise
+            keithley = k_inst
             self.data_queue.put(("log", f"K6221 connected: {k_idn}"))
             setup_keithley_delta(
                 keithley, cfg['current'], cfg['compliance'],
@@ -3004,7 +3018,6 @@ class DeltaCCRSensingGUI:
 
     def _process_data_queue(self):
         done = False
-        final_status = None
         try:
             while not self.data_queue.empty():
                 kind, payload = self.data_queue.get_nowait()
@@ -3013,12 +3026,14 @@ class DeltaCCRSensingGUI:
                 elif kind == "error":
                     self.log(f"RUNTIME ERROR: {payload}")
                     self._beep()
-                    final_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self._terminal_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
                 elif kind == "heaters":
                     self._update_heater_indicator(payload[0], payload[1])
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    final_status = payload
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                        self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
                 elif kind == "done":
@@ -3029,7 +3044,9 @@ class DeltaCCRSensingGUI:
         if done:
             self.is_running = False
             self._redraw_plots()
-            if final_status is None:
+            if self._terminal_status is not None:
+                self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
+            else:
                 self.lbl_status.config(text="COOLING DELTA R-T STOPPED", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
