@@ -334,6 +334,59 @@ _add("Delta Mode R-T (T_Sensing, CCR)",
      "sample name; apply current (A); compliance (V); read delay (s); " +
      _VISA + "; Lakeshore 340 channel labels; heater-off at start")
 
+_add("K6517B R-T (CCR)",
+     "Resistance against temperature for high-resistance samples on a CCR "
+     "warming ramp: a fixed voltage is applied and the resistance read by "
+     "the electrometer. " + _CCR_HANDOVER,
+     _K6517B + ", " + _CCR_PAIR_SHORT,
+     "sample name; source voltage (V); target temperature (K); ramp rate "
+     "(K/min); safety cutoff (K); read delay (s); zone preset; " + _VISA +
+     "; Lakeshore 340 channel labels")
+
+_add("K6517B R-T (T_Sensing, CCR)",
+     "Resistance against temperature for high-resistance samples during a "
+     "CCR cooldown: a fixed voltage is applied and the resistance read by "
+     "the electrometer. " + _CCR_PASSIVE,
+     _K6517B + ", " + _CCR_PAIR_SHORT,
+     "sample name; source voltage (V); read delay (s); " + _VISA +
+     "; Lakeshore 340 channel labels; heater-off at start")
+
+_add("K2400 R-T (CCR)",
+     "Resistance against temperature on a CCR warming ramp, with a single "
+     "Keithley 2400 sourcing the current and reading the voltage. " +
+     _CCR_HANDOVER,
+     _K2400 + ", " + _CCR_PAIR_SHORT,
+     "sample name; source current (mA); compliance (V); 2400 terminals "
+     "(Rear or Front); 2-wire or 4-wire sensing; target temperature (K); "
+     "ramp rate (K/min); safety cutoff (K); read delay (s); zone preset; " +
+     _VISA + "; Lakeshore 340 channel labels")
+
+_add("K2400 R-T (T_Sensing, CCR)",
+     "Resistance against temperature during a CCR cooldown, with a single "
+     "Keithley 2400 sourcing the current and reading the voltage. " +
+     _CCR_PASSIVE,
+     _K2400 + ", " + _CCR_PAIR_SHORT,
+     "sample name; source current (mA); compliance (V); 2400 terminals "
+     "(Rear or Front); 2-wire or 4-wire sensing; read delay (s); " + _VISA +
+     "; Lakeshore 340 channel labels; heater-off at start")
+
+_add("K2400_2182 R-T (CCR)",
+     "Resistance against temperature on a CCR warming ramp, four-wire, with "
+     "the Keithley 2182 reading the voltage. " + _CCR_HANDOVER,
+     _K2400_2182 + ", " + _CCR_PAIR_SHORT,
+     "sample name; source current (mA); compliance (V); 2400 terminals "
+     "(Rear or Front); target temperature (K); ramp rate (K/min); safety "
+     "cutoff (K); read delay (s); zone preset; " + _VISA +
+     "; Lakeshore 340 channel labels")
+
+_add("K2400_2182 R-T (T_Sensing, CCR)",
+     "Resistance against temperature during a CCR cooldown, four-wire, with "
+     "the Keithley 2182 reading the voltage. " + _CCR_PASSIVE,
+     _K2400_2182 + ", " + _CCR_PAIR_SHORT,
+     "sample name; source current (mA); compliance (V); 2400 terminals "
+     "(Rear or Front); read delay (s); " + _VISA +
+     "; Lakeshore 340 channel labels; heater-off at start")
+
 _add("AFG3022B Function Generator",
      "Direct control of the Tektronix AFG 3022B waveform generator: set each "
      "channel's waveform, frequency, amplitude and offset and switch the "
@@ -717,6 +770,38 @@ for _key, _t in (("Alpha-AN Temp. Scan (T_Sensing)", _L350),
          _ALPHA_OUTPUTS,
          _ALPHA_NOTE + " Reconnects by itself and writes every point to "
          "disk as it goes.")
+
+# ---- CCR dielectric T-scans (Lakeshore 350 dual heater + Lakeshore 340) -----
+_CCR_DIEL_FILES = ("Writes one file per frequency (the usual T-scan layout), "
+                   "a run log with every point, and the Lakeshore 340 A/B "
+                   "readings in a separate _LS340.csv file.")
+for _key, _an, _common in (("LCR Temp. Scan (CCR)", _LCR, _LCR_COMMON),
+                           ("Alpha-AN Temp. Scan (CCR)", _ALPHA, _ALPHA_COMMON)):
+    _add(_key,
+         "Dielectric response against temperature at a list of fixed "
+         "frequencies, swept over and over along a CCR warming ramp. " +
+         _CCR_HANDOVER,
+         _an + ", " + _CCR_PAIR_SHORT,
+         "sample name; frequencies (Hz, comma-separated); delay per "
+         "frequency (s); " + _common + "; target temperature (K); ramp rate "
+         "(K/min); safety cutoff (K); zone preset; " + _VISA +
+         "; Lakeshore 340 channel labels" +
+         ("; " + _ALPHA_OUTPUTS if _an == _ALPHA else ""),
+         _CCR_DIEL_FILES + (" " + _ALPHA_NOTE if _an == _ALPHA else
+                            " Not yet run on the hardware."))
+for _key, _an, _common in (("LCR Temp. Scan (T_Sensing, CCR)", _LCR, _LCR_COMMON),
+                           ("Alpha-AN Temp. Scan (T_Sensing, CCR)", _ALPHA, _ALPHA_COMMON)):
+    _add(_key,
+         "Dielectric response against temperature at a list of fixed "
+         "frequencies, swept over and over during a CCR cooldown. " +
+         _CCR_PASSIVE,
+         _an + ", " + _CCR_PAIR_SHORT,
+         "sample name; frequencies (Hz, comma-separated); delay per "
+         "frequency (s); " + _common + "; stop temperature (K, optional); " +
+         _VISA + "; Lakeshore 340 channel labels; heater-off at start" +
+         ("; " + _ALPHA_OUTPUTS if _an == _ALPHA else ""),
+         _CCR_DIEL_FILES + " Reconnects to the analyzer by itself." +
+         (" " + _ALPHA_NOTE if _an == _ALPHA else " Not yet run on the hardware."))
 
 for _key, _t in (("Alpha-AN Temp. Step Freq. Scan (T_Control)", _L350),
                  ("Alpha-AN Temp. Step Freq. Scan (T_Control, L340)", _L340)):
@@ -2062,6 +2147,16 @@ MODE_ORDER = ('sensing', 'control', 'master', 'ccr', None)
 CCR_EDITIONS = {
     "Delta Mode R-T (CCR)": ("Delta Mode R vs. T", 'heating'),
     "Delta Mode R-T (T_Sensing, CCR)": ("Delta Mode R vs. T", 'cooling'),
+    "K6517B R-T (CCR)": ("R vs. T", 'heating'),
+    "K6517B R-T (T_Sensing, CCR)": ("R vs. T", 'cooling'),
+    "K2400 R-T (CCR)": ("R vs. T", 'heating'),
+    "K2400 R-T (T_Sensing, CCR)": ("R vs. T", 'cooling'),
+    "K2400_2182 R-T (CCR)": ("R vs. T", 'heating'),
+    "K2400_2182 R-T (T_Sensing, CCR)": ("R vs. T", 'cooling'),
+    "LCR Temp. Scan (CCR)": ("Dielectric Temp. Scan", 'heating'),
+    "LCR Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'cooling'),
+    "Alpha-AN Temp. Scan (CCR)": ("Dielectric Temp. Scan", 'heating'),
+    "Alpha-AN Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'cooling'),
     "Lakeshore CCR Temp Control": ("Temperature Ramp", 'heating'),
     "Lakeshore CCR Temp Monitor": ("Temperature Monitor", 'cooling'),
 }

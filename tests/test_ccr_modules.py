@@ -1,13 +1,25 @@
 """
-Tests for the four CCR-only dual-controller modules (Issue #53 E & F):
+Tests for the CCR-only dual-controller modules (Issue #53 E & F):
 
   pica/lakeshore/T_Control_L350_L340_CCR_GUI.py          (CCR heating)
   pica/lakeshore/T_Sensing_CCR_GUI.py                    (CCR cooling log)
   pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py
   pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py
+  pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py
+  pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Sensing_GUI.py
+  pica/keysight/Temprature_Scan_CCR_E4980A_GUI.py        (dielectric, heating)
+  pica/keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py
+  pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py
+  pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py
+  pica/keithley/k2400/RT_K2400_CCR_T_Control_GUI.py
+  pica/keithley/k2400/RT_K2400_CCR_T_Sensing_GUI.py
+  pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py
+  pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py
+  (the dielectric workers are tested in tests/test_temprature_scan_*ccr_*.py, the
+  Keithley 2400 workers in tests/test_rt_k2400*_ccr_t_*.py)
 
 PICA scripts are self-contained, so the LS350 + LS340 backend is a CCR
-COMMON BLOCK copied into all four files. The first test keeps the copies
+COMMON BLOCK copied into every file listed. The first test keeps the copies
 identical; the rest exercise the block (loaded from the heating module)
 against fake VISA sessions. No Tk window is created.
 
@@ -28,7 +40,24 @@ CCR_FILES = (
     "pica/lakeshore/T_Sensing_CCR_GUI.py",
     "pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py",
     "pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py",
+    "pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py",
+    "pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Sensing_GUI.py",
+    "pica/keysight/Temprature_Scan_CCR_E4980A_GUI.py",
+    "pica/keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py",
+    "pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py",
+    "pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py",
+    "pica/keithley/k2400/RT_K2400_CCR_T_Control_GUI.py",
+    "pica/keithley/k2400/RT_K2400_CCR_T_Sensing_GUI.py",
+    "pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py",
+    "pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py",
 )
+# Dielectric modules reset their ANALYZER (E4980A "*RST; *CLS", Alpha-AN
+# "*RST") exactly as the other T-scans do; only their Lake Shore block is
+# held to the no-*RST rule.
+ANALYZER_RST_FILES = tuple(rel for rel in CCR_FILES
+                           if rel.endswith(("_E4980A_GUI.py", "_AlphaAN_GUI.py")))
+HEATING_FILES = CCR_FILES[0::2]
+PASSIVE_FILES = CCR_FILES[1::2]
 START = "# CCR COMMON BLOCK"
 END = "# END OF CCR COMMON BLOCK"
 
@@ -124,6 +153,8 @@ def test_no_shared_import_and_no_rst():
     for rel in CCR_FILES:
         text = _read(rel)
         assert "ccr_dual_controller" not in text, rel
+        if rel in ANALYZER_RST_FILES:
+            text = _block(rel)
         assert "'*RST'" not in text and '"*RST"' not in text, rel
     assert not os.path.exists(
         os.path.join(ROOT, "pica", "lakeshore", "ccr_dual_controller.py"))
@@ -137,7 +168,12 @@ def test_registered_in_launchers():
         assert dotted in cli.ALL_GUI_MODULES, dotted
         assert rel.split("pica/", 1)[1] in main_text, rel
     for key in ("Lakeshore CCR Temp Control", "Lakeshore CCR Temp Monitor",
-                "Delta Mode R-T (CCR)", "Delta Mode R-T (T_Sensing, CCR)"):
+                "Delta Mode R-T (CCR)", "Delta Mode R-T (T_Sensing, CCR)",
+                "K6517B R-T (CCR)", "K6517B R-T (T_Sensing, CCR)",
+                "LCR Temp. Scan (CCR)", "LCR Temp. Scan (T_Sensing, CCR)",
+                "Alpha-AN Temp. Scan (CCR)", "Alpha-AN Temp. Scan (T_Sensing, CCR)",
+                "K2400 R-T (CCR)", "K2400 R-T (T_Sensing, CCR)",
+                "K2400_2182 R-T (CCR)", "K2400_2182 R-T (T_Sensing, CCR)"):
         assert key in module_info.MODULE_INFO, key
 
 
@@ -206,7 +242,7 @@ def test_dual_zones_use_lab_tested_out1_pid():
 def test_heater_resistance_fixed_25_ohm():
     # Both CCR heaters are fixed 25 ohm loads: no resistance field in the GUIs.
     assert M.OUT2_DEFAULT_RESISTANCE == 25.0
-    for rel in (CCR_FILES[0], CCR_FILES[2]):
+    for rel in HEATING_FILES:
         src = _read(rel)
         assert "out2_res_entry" not in src and "htr_res_cb" not in src, rel
 
@@ -239,7 +275,7 @@ def test_mout_bleed_ignores_zero_seed():
 
 
 def test_heating_modules_run_the_mout_ramp_down():
-    for rel in (CCR_FILES[0], CCR_FILES[2]):
+    for rel in HEATING_FILES:
         src = _read(rel)
         assert "mout_bleed_due(" in src and "start_mout_bleed(" in src, rel
 
@@ -516,7 +552,7 @@ def test_ls340_log_buffers_transient_disk_errors(tmp_path=None):
 
 
 def test_passive_modules_never_enable_heaters():
-    for rel in (CCR_FILES[1], CCR_FILES[3]):
+    for rel in PASSIVE_FILES:
         gui_part = _read(rel).split(END, 1)[1]
         for forbidden in ("start_ramp(", "start_ramp_single(", ".handover(", ".set_pid(", ".send_output_settings("):
             assert forbidden not in gui_part, f"{rel} calls {forbidden}"

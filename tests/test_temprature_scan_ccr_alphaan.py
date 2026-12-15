@@ -1,0 +1,112 @@
+"""
+Tests for pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py (Issue #53 E & F):
+Alpha-AN dielectric T-scan on a CCR warming ramp, LS350 dual heater, LS340
+A/B side log. The worker runs against fake instruments; no Tk window.
+
+Runs under pytest or as plain python:
+    python tests/test_temprature_scan_ccr_alphaan.py
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_test_support as S  # noqa: E402
+
+REL = "pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py"
+M = S.load(REL)
+FREQS = (0.5, 1000.0, 100000.0)
+
+
+def _run(script=None):
+    ls350 = S.FakeLS350(t0=4.0, goal=12.0, step=0.25)
+    ls340 = S.FakeLS340()
+    fake = S.fake_adapter_class(M, script)
+    g = S.make_gui(M, "DielectricCCRHeatingGUI", ls350, ls340, fake)
+    try:
+        cfg = S.heating_cfg(M, FREQS, target=12.0)
+        msgs = S.run_worker(g, cfg)
+    finally:
+        g._restore()
+    return msgs, cfg, ls350, ls340, fake
+
+
+def test_full_heating_run_and_both_file_formats():
+    msgs, cfg, ls350, ls340, fake = _run()
+    assert not [p for k, p in msgs if k == "error"], S.logs(msgs)
+    assert any("Run complete" in p for p in S.logs(msgs))
+    assert "RANGE 1,0" in ls350.writes[-6:] and "RANGE 2,0" in ls350.writes[-6:]
+    for f in FREQS:
+        tag = M.freq_tag(f)
+        dat = S.read_lines(os.path.join(cfg['out_dir'], f"{cfg['base']}-{tag}Hz_pica_format.dat"))
+        meta = [ln for ln in dat if ln.startswith("#")]
+        assert meta and all(ln.isascii() for ln in meta)
+        assert dat[len(meta)] == M.DATA_HEADER
+        assert all(len(r.split("\t")) == 19 for r in dat[len(meta) + 1:])
+        win_path = os.path.join(cfg['out_dir'], f"{cfg['base']}-{tag}Hz_windeta_format.txt")
+        with open(win_path, "rb") as fh:
+            raw = fh.read()
+        assert b"\r\n" in raw and b"\xb0" in raw               # CRLF, cp1252 deg sign
+        rows = raw.decode("cp1252").split("\r\n")
+        assert rows[3] == M.WINDETA_TSCAN_HEADER
+        data = [r for r in rows[4:] if r]
+        assert data and float(data[0].split("\t")[0]) < -260   # deg C at ~4 K
+
+
+def test_freq_tag_keeps_sub_hz_files_apart():
+    assert M.freq_tag(0.5) == "0.5" and M.freq_tag(1000.0) == "1000"
+
+
+def test_invalid_status_point_is_logged_not_written():
+    msgs, cfg, *_ = _run(script=[3])
+    assert any("status 3" in p for p in S.logs(msgs))
+    dat = S.read_lines(os.path.join(cfg['out_dir'], f"{cfg['base']}-0.5Hz_pica_format.dat"))
+    rows = [r for r in dat if not r.startswith("#")][1:]
+    run_rows = [r.split(",") for r in S.read_lines(cfg['filepath'])[4:]]
+    n_sweeps_at_05 = sum(1 for r in run_rows if r[3] == "0.5")
+    assert len(rows) == n_sweeps_at_05 - 1
+
+
+def test_status_6_ends_the_run_with_heaters_off():
+    msgs, cfg, ls350, _, fake = _run(script=[None, 6])
+    errors = [p for k, p in msgs if k == "error"]
+    assert errors and "status 6" in errors[0]
+    assert "RANGE 1,0" in ls350.writes[-6:] and "RANGE 2,0" in ls350.writes[-6:]
+    assert fake.CALLS["close"] == 1
+
+
+def test_identify_uses_eoi_only_framing():
+    seen = []
+
+    class Dev:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def query(self, cmd):
+            seen.append((self.write_termination, self.read_termination, self.send_end))
+            return "ALPHA Analyzer, Novocontrol Technologies,FAKE\x10"
+
+    class RM:
+        def open_resource(self, addr):
+            return Dev()
+
+    out = M.AlphaDielectric.identify(RM(), ["GPIB0::10::INSTR", "ASRL3::INSTR"])
+    assert list(out) == ["GPIB0::10::INSTR"]
+    assert seen == [("", "", True)]
+    assert M.AlphaDielectric.is_mine(out["GPIB0::10::INSTR"])
+
+
+def test_alpha_settings_checked_before_any_bus_traffic():
+    try:
+        M.validate_alpha_parameters([1000.0], 5.0, 0.5, "2")       # 5 Vrms > ZG4 ceiling
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ACV above the ZG4 ceiling accepted")
+
+
+if __name__ == "__main__":
+    sys.exit(S.run_tests(dict(globals())))

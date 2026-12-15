@@ -1,0 +1,85 @@
+"""
+Tests for pica/keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py (Issue #53 F):
+E4980A dielectric T-scan during a passive CCR cooldown, LS350 read only,
+LS340 A/B side log. The worker runs against fake instruments; no Tk window.
+
+Runs under pytest or as plain python:
+    python tests/test_temprature_scan_passive_ccr_e4980a.py
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_test_support as S  # noqa: E402
+
+REL = "pica/keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py"
+M = S.load(REL)
+FREQS = (1000.0, 100000.0)
+
+
+def _run(script=None, guard=None, stop_temp=295.0):
+    ls350 = S.FakeLS350(t0=300.0, goal=290.0, step=0.25)
+    ls350.state["RANGE? 1"] = "3"                      # left ON by someone
+    ls340 = S.FakeLS340()
+    fake = S.fake_adapter_class(M, script)
+    g = S.make_gui(M, "DielectricCCRSensingGUI", ls350, ls340, fake)
+    old_backoff = M.RECONNECT_BACKOFF_S
+    M.RECONNECT_BACKOFF_S = (0,)
+    try:
+        cfg = S.cooling_cfg(M, FREQS, stop_temp=stop_temp, guard=guard)
+        msgs = S.run_worker(g, cfg)
+    finally:
+        M.RECONNECT_BACKOFF_S = old_backoff
+        g._restore()
+    return msgs, cfg, ls350, ls340, fake
+
+
+def test_cooldown_runs_to_stop_temperature():
+    msgs, cfg, ls350, ls340, fake = _run()
+    text = "\n".join(S.logs(msgs))
+    assert not [p for k, p in msgs if k == "error"], text
+    assert "Reached stop temperature" in text
+    pts = [p for k, p in msgs if k == "point"]
+    assert pts and pts[-1]['temp'] <= 295.5
+    assert fake.CALLS["close"] == 1
+
+
+def test_enforce_guard_only_ever_turns_heaters_off():
+    msgs, cfg, ls350, ls340, _ = _run()
+    assert ls350.heater_enabling_writes() == []
+    assert "RANGE 1,0" in ls350.writes and "RANGE 2,0" in ls350.writes
+    assert any("forced OFF (was R3)" in p for p in S.logs(msgs))
+    assert all("*RST" not in c for c in ls350.writes + ls340.writes)
+
+
+def test_off_guard_is_strictly_read_only():
+    msgs, cfg, ls350, ls340, _ = _run(guard=M.GUARD_MODES[2])
+    assert [c for c in ls350.writes if c != "*CLS"] == []
+    assert [c for c in ls340.writes if c != "*CLS"] == []
+
+
+def test_comm_error_reconnects_and_keeps_measuring():
+    msgs, cfg, ls350, ls340, fake = _run(script=[None, RuntimeError("VI_ERROR_TMO")])
+    assert fake.CALLS["reconnect"] == 1
+    text = "\n".join(S.logs(msgs))
+    assert "communications recovered" in text
+    assert not [p for k, p in msgs if k == "error"]
+    assert len([p for k, p in msgs if k == "point"]) > 3
+
+
+def test_files_and_run_log():
+    msgs, cfg, *_ = _run()
+    for f in FREQS:
+        lines = S.read_lines(os.path.join(cfg['out_dir'], f"{cfg['base']}-{M.freq_tag(f)}Hz.txt"))
+        assert lines[0] == M.DATA_HEADER and len(lines) > 1
+        assert all(len(r.split("\t")) == 19 for r in lines[1:])
+    lines = S.read_lines(cfg['filepath'])
+    header = lines[3].split(",")
+    assert "dT_dt_K_min" in header and "Setpoint_K" not in header
+    assert all(len(r.split(",")) == len(header) for r in lines[4:])
+    assert os.path.exists(M.LS340LogFile.path_for(cfg['filepath']))
+
+
+if __name__ == "__main__":
+    sys.exit(S.run_tests(dict(globals())))

@@ -1,0 +1,361 @@
+"""
+Shared fakes for the four Keithley 2400 CCR module tests (Issue #53 E & F):
+
+  tests/test_rt_k2400_ccr_t_control.py
+  tests/test_rt_k2400_ccr_t_sensing.py
+  tests/test_rt_k2400_k2182_ccr_t_control.py
+  tests/test_rt_k2400_k2182_ccr_t_sensing.py
+
+The worker of each GUI class is run on the test thread against fake VISA
+sessions (LS350, LS340, K2400 via a fake PyMeasure class, K2182A). The GUI
+object is made with __new__, so no Tk window is ever created.
+
+This file is not collected by pytest (no test_ prefix).
+"""
+
+import csv
+import importlib.util
+import os
+import queue
+import sys
+import tempfile
+import threading
+import types
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import matplotlib  # noqa: E402
+matplotlib.use("Agg")
+
+END = "# END OF CCR COMMON BLOCK"
+
+K2400_IDN = "KEITHLEY INSTRUMENTS INC.,MODEL 2400,1234567,C32"
+K2182_IDN = "KEITHLEY INSTRUMENTS INC.,MODEL 2182A,1234567,C02"
+LS350_IDN = "LSCI,MODEL350,LSA0000,1.0"
+LS340_IDN = "LSCI,MODEL340,000000,061407"
+
+ADDR_K2400 = "GPIB0::24::INSTR"
+ADDR_K2182 = "GPIB0::7::INSTR"
+ADDR_LS350 = "GPIB0::12::INSTR"
+ADDR_LS340 = "GPIB0::19::INSTR"
+
+DATA_COLUMNS_CTRL = [
+    "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350", "Setpoint_K",
+    "Voltage_V", "Resistance_Ohm", "Current_A",
+    "Heater1_pct", "Range1", "Heater2_pct", "Range2", "Zone", "Event",
+]
+DATA_COLUMNS_SENS = [
+    "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350",
+    "dT_dt_K_min", "Voltage_V", "Resistance_Ohm", "Current_A", "Note",
+]
+
+
+def read_text(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def gui_part(rel):
+    return read_text(rel).split(END, 1)[1]
+
+
+def load(rel):
+    name = "k2400_ccr_under_test_" + os.path.basename(rel)[:-3]
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, rel))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ------------------------------------------------------------------ fakes
+
+class FakeAdapter:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeK2400:
+    """Stands in for pymeasure's Keithley2400 and records the call order."""
+
+    TRACKED = ("wires", "source_current_range", "compliance_voltage", "source_current")
+
+    def __init__(self, address="", idn=K2400_IDN, voltage_value=1.0e-3,
+                 fail_shutdown=False, compliance_tripped=False, on_read=None):
+        object.__setattr__(self, "address", address)
+        object.__setattr__(self, "events", [])
+        object.__setattr__(self, "id", idn)
+        object.__setattr__(self, "voltage_value", voltage_value)
+        object.__setattr__(self, "fail_shutdown", fail_shutdown)
+        object.__setattr__(self, "compliance_tripped", compliance_tripped)
+        object.__setattr__(self, "on_read", on_read)
+        object.__setattr__(self, "adapter", FakeAdapter())
+        object.__setattr__(self, "reads", 0)
+
+    def __setattr__(self, name, value):
+        if name in self.TRACKED:
+            self.events.append(("set", name, value))
+        object.__setattr__(self, name, value)
+
+    def _call(self, name):
+        self.events.append(("call", name))
+
+    def reset(self):
+        self._call("reset")
+
+    def use_rear_terminals(self):
+        self._call("use_rear_terminals")
+
+    def use_front_terminals(self):
+        self._call("use_front_terminals")
+
+    def apply_current(self):
+        self._call("apply_current")
+
+    def measure_voltage(self, *args, **kwargs):
+        self._call("measure_voltage")
+
+    def enable_source(self):
+        self._call("enable_source")
+
+    def write(self, cmd):
+        self.events.append(("write", cmd))
+
+    def ask(self, cmd):
+        self.events.append(("ask", cmd))
+        if "PROT:TRIP?" in cmd.upper():
+            return "1" if self.compliance_tripped else "0"
+        return "0"
+
+    def shutdown(self):
+        self._call("shutdown")
+        if self.fail_shutdown:
+            raise RuntimeError("VISA bus error")
+
+    @property
+    def voltage(self):
+        object.__setattr__(self, "reads", self.reads + 1)
+        if self.on_read:
+            self.on_read(self.reads)
+        return self.voltage_value
+
+    def names(self):
+        return [e[1] for e in self.events if e[0] in ("call", "set")]
+
+
+class FakeInst:
+    """Generic VISA session: records writes, answers queries from a dict."""
+
+    def __init__(self, idn, state=None):
+        self.idn = idn
+        self.writes = []
+        self.queries = []
+        self.state = dict(state or {})
+        self.closed = False
+        self.timeout = 2000
+        self.read_termination = "\n"
+        self.write_termination = "\n"
+
+    def write(self, cmd):
+        self.writes.append(cmd)
+        head, _, args = cmd.partition(" ")
+        parts = args.split(",")
+        if head == "RANGE" and len(parts) == 2:
+            self.state[f"RANGE? {parts[0]}"] = parts[1]
+        elif head == "RANGE" and len(parts) == 1 and parts[0]:
+            self.state["RANGE?"] = parts[0]
+        elif head == "OUTMODE":
+            self.state[f"OUTMODE? {parts[0]}"] = ",".join(parts[1:])
+        elif head == "SETP" and len(parts) == 2:
+            self.state[f"SETP? {parts[0]}"] = parts[1]
+
+    def query(self, cmd):
+        self.queries.append(cmd)
+        if cmd == "*IDN?":
+            return self.idn
+        return self.state.get(cmd, "0")
+
+    def clear(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class FakeK2182(FakeInst):
+    def __init__(self, idn=K2182_IDN, volts=(2.0e-3, 2.0e-3), on_read=None):
+        super().__init__(idn)
+        self.volts = list(volts)
+        self.on_read = on_read
+        self.reads = 0
+
+    def assert_trigger(self):
+        self.writes.append("<GET>")
+
+    def wait_for_srq(self, timeout=None):
+        self.writes.append("<SRQ>")
+
+    def query_ascii_values(self, cmd):
+        self.queries.append(cmd)
+        self.reads += 1
+        if self.on_read:
+            self.on_read(self.reads)
+        return list(self.volts)
+
+
+def ls350_fake(t_k=10.0):
+    return FakeInst(LS350_IDN, {
+        "INTYPE? A": "3,1,0,0,1,1",
+        "RDGST? A": "0",
+        "KRDG? A": f"{t_k}",
+        "HTRSET? 1": "1,4,0,1",
+        "HTRSET? 2": "1,4,0,1",
+        "HTRST? 1": "0",
+        "HTRST? 2": "0",
+        "PID? 1": "1.6,4,0",
+        "PID? 2": "10,2,0",
+        "TLIMIT? A": "0",
+    })
+
+
+def ls340_fake():
+    return FakeInst(LS340_IDN, {
+        "KRDG? A": "45.5", "KRDG? B": "47.25",
+        "RDGST? A": "0", "RDGST? B": "0",
+        "RANGE?": "0",
+    })
+
+
+class FakeRM:
+    def __init__(self, sessions):
+        self.sessions = dict(sessions)
+        self.opened = []
+
+    def open_resource(self, addr):
+        self.opened.append(addr)
+        if addr not in self.sessions:
+            raise RuntimeError(f"VI_ERROR_RSRC_NFOUND: {addr}")
+        return self.sessions[addr]
+
+    def list_resources(self):
+        return tuple(self.sessions)
+
+
+class Rig:
+    """Wires fakes into a loaded module and runs its worker synchronously."""
+
+    def __init__(self, mod, gui_cls_name, k2182=False, points=3,
+                 k2400_kwargs=None, k2182_kwargs=None, ls340=True):
+        self.mod = mod
+        self.gui = object.__new__(getattr(mod, gui_cls_name))
+        self.gui.stop_event = threading.Event()
+        self.gui.cmd_queue = queue.Queue()
+        self.gui.data_queue = queue.Queue()
+        self.gui.worker_done = threading.Event()
+
+        def stop_after(n):
+            if n >= points:
+                self.gui.stop_event.set()
+
+        self.ls350 = ls350_fake()
+        self.ls340 = ls340_fake()
+        sessions = {ADDR_LS350: self.ls350}
+        if ls340:
+            sessions[ADDR_LS340] = self.ls340
+        self.k2182 = None
+        kw = dict(k2400_kwargs or {})
+        if k2182:
+            k2kw = dict(k2182_kwargs or {})
+            k2kw.setdefault("on_read", stop_after)
+            self.k2182 = FakeK2182(**k2kw)
+            sessions[ADDR_K2182] = self.k2182
+        else:
+            kw.setdefault("on_read", stop_after)
+        self.rm = FakeRM(sessions)
+        self.k2400_instances = []
+
+        def factory(address):
+            dev = FakeK2400(address=address, **kw)
+            self.k2400_instances.append(dev)
+            return dev
+
+        self._saved = (mod._pyvisa, mod.Keithley2400)
+        mod._pyvisa = types.SimpleNamespace(ResourceManager=lambda: self.rm)
+        mod.Keithley2400 = factory
+        self.folder = tempfile.mkdtemp(prefix="k2400_ccr_")
+
+    @property
+    def k2400(self):
+        return self.k2400_instances[-1] if self.k2400_instances else None
+
+    def restore(self):
+        self.mod._pyvisa, self.mod.Keithley2400 = self._saved
+
+    def run(self, cfg):
+        try:
+            self.gui._run_worker(cfg)
+        finally:
+            self.restore()
+        msgs = []
+        while not self.gui.data_queue.empty():
+            msgs.append(self.gui.data_queue.get_nowait())
+        return msgs
+
+    def base_cfg(self, name, **extra):
+        cfg = {
+            'sample': "TestSample", 'current_ma': 1.0, 'current': 1.0e-3,
+            'compliance': 10.0, 'terminals': "Rear", 'delay': 0.0,
+            'input': "A", 'k_visa': ADDR_K2400, 'ls350_visa': ADDR_LS350,
+            'ls340_visa': ADDR_LS340,
+            'label_a': "Cold Head", 'label_b': "Sample Stage",
+            'filepath': os.path.join(self.folder, name),
+        }
+        cfg.update(extra)
+        return cfg
+
+
+def ctrl_cfg(rig, mod, name, **extra):
+    zones = mod.CCR_ZONE_PRESETS[mod.DEFAULT_CCR_PRESET]["zones"]
+    cfg = rig.base_cfg(name, target_t=300.0, rate=1.0, tol=0.5, dwell=60.0,
+                       hold=False, cutoff=355.0, ls340_off_start=True,
+                       tlimit=False, lag_guard=False, rate_cap=False,
+                       rate_table=mod.RATE_TABLE_CCR_SLOW, zones=zones,
+                       preset_name=mod.DEFAULT_CCR_PRESET)
+    cfg.update(extra)
+    return cfg
+
+
+def sens_cfg(rig, mod, name, **extra):
+    cfg = rig.base_cfg(name, window_s=30.0, stop_temp=None, guard=mod.GUARD_MODES[0])
+    cfg.update(extra)
+    return cfg
+
+
+def read_csv(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(csv.reader(f))
+
+
+def errors(msgs):
+    return [p for k, p in msgs if k == "error"]
+
+
+def run_main(namespace):
+    """Plain-python runner shared by the four test files."""
+    failures = 0
+    for name, fn in sorted(namespace.items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("PASS", name)
+            except Exception as exc:  # noqa: BLE001
+                failures += 1
+                print("FAIL", name, "-", exc)
+    return 1 if failures else 0

@@ -232,6 +232,12 @@ class PICALauncherApp:
         "Lakeshore CCR Temp Monitor": resource_path("lakeshore/T_Sensing_CCR_GUI.py"),
         "Delta Mode R-T (CCR)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py"),
         "Delta Mode R-T (T_Sensing, CCR)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py"),
+        "K6517B R-T (CCR)": resource_path("keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py"),
+        "K6517B R-T (T_Sensing, CCR)": resource_path("keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Sensing_GUI.py"),
+        "K2400 R-T (CCR)": resource_path("keithley/k2400/RT_K2400_CCR_T_Control_GUI.py"),
+        "K2400 R-T (T_Sensing, CCR)": resource_path("keithley/k2400/RT_K2400_CCR_T_Sensing_GUI.py"),
+        "K2400_2182 R-T (CCR)": resource_path("keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py"),
+        "K2400_2182 R-T (T_Sensing, CCR)": resource_path("keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py"),
         "K2400 R-T (L340)": resource_path("keithley/k2400/RT_K2400_L340_T_Control_GUI.py"),
         "K2400 R-T (T_Sensing, L340)": resource_path("keithley/k2400/RT_K2400_L340_T_Sensing_GUI.py"),
         "K2400_2182 R-T (L340)": resource_path("keithley/k2400_2182/RT_K2400_K2182_L340_T_Control_GUI.py"),
@@ -295,6 +301,9 @@ class PICALauncherApp:
         "LCR Temp. Scan (T_Control)": resource_path("keysight/Temprature_Scan_E4980A_GUI.py"), # Already present
         "LCR Temp. Scan (T_Sensing)": resource_path("keysight/Temprature_Scan_Passive_E4980A_GUI.py"), # Already present
         "LCR Temp. Scan (T_Sensing, CC34)": resource_path("keysight/Temprature_Scan_Passive_CC34_E4980A_GUI.py"),
+        # CCR-only: LS350 dual-heater ramp / passive cooldown + LS340 A/B log.
+        "LCR Temp. Scan (CCR)": resource_path("keysight/Temprature_Scan_CCR_E4980A_GUI.py"),
+        "LCR Temp. Scan (T_Sensing, CCR)": resource_path("keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py"),
         # Continuous time-stamped sweeps, E4980A only; T from the PPMS log.
         "LCR Time Scan (Continuous)": resource_path("keysight/Time_Scan_Dielectric_E4980A_GUI.py"),
         "PPMS Sync Freq. Scan": resource_path("keysight/PPMS_Sync_Freq_Scan_E4980A_GUI.py"),
@@ -322,6 +331,8 @@ class PICALauncherApp:
         "Alpha-AN Temp. Scan (T_Sensing)": resource_path("novocontrol/Temprature_Scan_Passive_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Scan (T_Sensing, L340)": resource_path("novocontrol/Temprature_Scan_Passive_L340_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Scan (T_Sensing, CC34)": resource_path("novocontrol/Temprature_Scan_Passive_CC34_AlphaAN_GUI.py"),
+        "Alpha-AN Temp. Scan (CCR)": resource_path("novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py"),
+        "Alpha-AN Temp. Scan (T_Sensing, CCR)": resource_path("novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Step Freq. Scan (T_Control)": resource_path("novocontrol/Step_Frequency_Scan_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Step Freq. Scan (T_Control, L340)": resource_path("novocontrol/Step_Frequency_Scan_L340_AlphaAN_GUI.py"),
         "Alpha-AN C-V Measurement": resource_path("novocontrol/CV_AlphaAN_GUI.py"),
@@ -851,6 +862,10 @@ class PICALauncherApp:
                                       "K2400 R-T (T_Sensing, L340)", "sensing"),
                                      ("R vs. T (T_Sensing, Cryocon 34)",
                                       "K2400 R-T (T_Sensing, CC34)", "sensing"),
+                                     ("R vs. T (CCR Heating, L350 + L340)",
+                                      "K2400 R-T (CCR)", "control"),
+                                     ("R vs. T (CCR Cooling, L350 + L340)",
+                                      "K2400 R-T (T_Sensing, CCR)", "sensing"),
                                   ])
         self._create_suite_frame(left_col,
                                  'Mid Resistance (Precision) (1 µΩ to 100 MΩ)',
@@ -868,6 +883,10 @@ class PICALauncherApp:
                                       "K2400_2182 R-T (T_Sensing, L340)", "sensing"),
                                      ("R vs. T (T_Sensing, Cryocon 34)",
                                       "K2400_2182 R-T (T_Sensing, CC34)", "sensing"),
+                                     ("R vs. T (CCR Heating, L350 + L340)",
+                                      "K2400_2182 R-T (CCR)", "control"),
+                                     ("R vs. T (CCR Cooling, L350 + L340)",
+                                      "K2400_2182 R-T (T_Sensing, CCR)", "sensing"),
                                   ])
 
         # --- Right Column Suites ---
@@ -887,6 +906,10 @@ class PICALauncherApp:
                                       "K6517B R-T (T_Sensing, L340)", "sensing"),
                                      ("R vs. T (T_Sensing, Cryocon 34)",
                                       "K6517B R-T (T_Sensing, CC34)", "sensing"),
+                                     ("R vs. T (CCR Heating, L350 + L340)",
+                                      "K6517B R-T (CCR)", "control"),
+                                     ("R vs. T (CCR Cooling, L350 + L340)",
+                                      "K6517B R-T (T_Sensing, CCR)", "sensing"),
                                   ])
         self._create_suite_frame(
             right_col, 'Pyroelectric Measurement (Keithley 6517B)', "Current Sensing", None, [
@@ -972,6 +995,8 @@ class PICALauncherApp:
                                   ("Dielectric Temp. Scan (T_Sensing, L350)", "LCR Temp. Scan (T_Sensing)", "sensing"), # Already present
                                   ("Dielectric Temp. Scan (T_Sensing, L340)", "LCR Temp. Scan (T_Sensing, L340)", "sensing"),
                                   ("Dielectric Temp. Scan (T_Sensing, Cryocon 34)", "LCR Temp. Scan (T_Sensing, CC34)", "sensing"),
+                                  ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "LCR Temp. Scan (CCR)", "control"),
+                                  ("Dielectric Temp. Scan (CCR Cooling, L350 + L340)", "LCR Temp. Scan (T_Sensing, CCR)", "sensing"),
                                   ("Dielectric Time Scan (continuous, T from PPMS log)", "LCR Time Scan (Continuous)"),
                                   ])
         self._create_suite_frame(right_col,
@@ -999,7 +1024,11 @@ class PICALauncherApp:
                                   ("Dielectric Temp. Scan (T_Sensing, L340)",
                                    "Alpha-AN Temp. Scan (T_Sensing, L340)"),
                                   ("Dielectric Temp. Scan (T_Sensing, Cryocon 34)",
-                                   "Alpha-AN Temp. Scan (T_Sensing, CC34)")],
+                                   "Alpha-AN Temp. Scan (T_Sensing, CC34)"),
+                                  ("Dielectric Temp. Scan (CCR Heating, L350 + L340)",
+                                   "Alpha-AN Temp. Scan (CCR)", "control"),
+                                  ("Dielectric Temp. Scan (CCR Cooling, L350 + L340)",
+                                   "Alpha-AN Temp. Scan (T_Sensing, CCR)", "sensing")],
                                  experimental=True)
         self._create_suite_frame(right_col,
                                  'Lock-in Amplifier',

@@ -1140,6 +1140,8 @@ CATALOG = [
             ("R vs. T (T Control, L340)", "K2400 R-T (L340)", "control"),
             ("R vs. T (T Sensing, L340)", "K2400 R-T (T_Sensing, L340)", "sensing"),
             ("R vs. T (T Sensing, Cryocon 34)", "K2400 R-T (T_Sensing, CC34)", "sensing"),
+            ("R vs. T (CCR Heating, L350 + L340)", "K2400 R-T (CCR)", "control"),
+            ("R vs. T (CCR Cooling, L350 + L340)", "K2400 R-T (T_Sensing, CCR)", "sensing"),
             # Memristor (resistive switching) modules: same single 2400, but
             # voltage sourced. Advanced-only; not on the Quick Select screen.
             ("Memristor Switching I-V Sweep", "K2400 Memristor Sweep", None),
@@ -1158,6 +1160,8 @@ CATALOG = [
             ("R vs. T (T Control, L340)", "K2400_2182 R-T (L340)", "control"),
             ("R vs. T (T Sensing, L340)", "K2400_2182 R-T (T_Sensing, L340)", "sensing"),
             ("R vs. T (T Sensing, Cryocon 34)", "K2400_2182 R-T (T_Sensing, CC34)", "sensing"),
+            ("R vs. T (CCR Heating, L350 + L340)", "K2400_2182 R-T (CCR)", "control"),
+            ("R vs. T (CCR Cooling, L350 + L340)", "K2400_2182 R-T (T_Sensing, CCR)", "sensing"),
         ],
     },
     {
@@ -1171,6 +1175,8 @@ CATALOG = [
             ("R vs. T (T Control, L340)", "K6517B R-T (L340)", "control"),
             ("R vs. T (T Sensing, L340)", "K6517B R-T (T_Sensing, L340)", "sensing"),
             ("R vs. T (T Sensing, Cryocon 34)", "K6517B R-T (T_Sensing, CC34)", "sensing"),
+            ("R vs. T (CCR Heating, L350 + L340)", "K6517B R-T (CCR)", "control"),
+            ("R vs. T (CCR Cooling, L350 + L340)", "K6517B R-T (T_Sensing, CCR)", "sensing"),
         ],
     },
     {
@@ -1273,6 +1279,8 @@ CATALOG = [
             ("Dielectric Temp. Scan (T Sensing, L350)", "LCR Temp. Scan (T_Sensing)", "sensing"),
             ("Dielectric Temp. Scan (T Sensing, L340)", "LCR Temp. Scan (T_Sensing, L340)", "sensing"),
             ("Dielectric Temp. Scan (T Sensing, Cryocon 34)", "LCR Temp. Scan (T_Sensing, CC34)", "sensing"),
+            ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "LCR Temp. Scan (CCR)", "control"),
+            ("Dielectric Temp. Scan (CCR Cooling, L350 + L340)", "LCR Temp. Scan (T_Sensing, CCR)", "sensing"),
             ("Dielectric Time Scan (continuous, T from PPMS log)", "LCR Time Scan (Continuous)", None),
         ],
     },
@@ -1295,6 +1303,8 @@ CATALOG = [
             ("Dielectric Temp. Scan (T Sensing, L350)", "Alpha-AN Temp. Scan (T_Sensing)", "sensing"),
             ("Dielectric Temp. Scan (T Sensing, L340)", "Alpha-AN Temp. Scan (T_Sensing, L340)", "sensing"),
             ("Dielectric Temp. Scan (T Sensing, Cryocon 34)", "Alpha-AN Temp. Scan (T_Sensing, CC34)", "sensing"),
+            ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "Alpha-AN Temp. Scan (CCR)", "control"),
+            ("Dielectric Temp. Scan (CCR Cooling, L350 + L340)", "Alpha-AN Temp. Scan (T_Sensing, CCR)", "sensing"),
         ],
     },
     {
@@ -1583,6 +1593,22 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while the PPMS "
                              "or a manual warm-up drives the temperature, "
                              "with the Cryo-con 34 as the thermometer."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K2400_2182 R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "K2400_2182 R-T (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Resistance during a passive CCR cooldown. No "
+                             "heater is used; the Lakeshore 350 reads the "
+                             "sample and the Lakeshore 340 logs sensors A "
+                             "and B."},
                 ],
             },
             {
@@ -1632,6 +1658,22 @@ QUICK_CATALOG = [
                      'desc': "Resistance against temperature while the PPMS "
                              "or a manual warm-up drives the temperature, "
                              "with the Cryo-con 34 as the thermometer."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K2400 R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "K2400 R-T (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Resistance during a passive CCR cooldown. No "
+                             "heater is used; the Lakeshore 350 reads the "
+                             "sample and the Lakeshore 340 logs sensors A "
+                             "and B."},
                 ],
             },
             {
@@ -1676,6 +1718,22 @@ QUICK_CATALOG = [
                      'systems': ('mfp', 'ln2'),
                      'desc': "The same passive scan, with the Cryo-con 34 as "
                              "the thermometer."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K6517B R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR with a fixed "
+                             "bias voltage. The Lakeshore 350 heats with "
+                             "Output 2 at the lowest temperatures and hands "
+                             "over to Output 1; the Lakeshore 340 logs its "
+                             "sensors A and B alongside."},
+                    {'label': "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "K6517B R-T (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Resistance during a passive CCR cooldown. No "
+                             "heater is used; the Lakeshore 350 reads the "
+                             "sample and the Lakeshore 340 logs sensors A "
+                             "and B."},
                 ],
             },
         ],
@@ -1872,6 +1930,22 @@ QUICK_CATALOG = [
                      'family': 'sensing', 'systems': ('mfp', 'ln2'),
                      'desc': "The same passive scan with the Cryo-con 34 as "
                              "the thermometer."},
+                    {'label': "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "Alpha-AN Temp. Scan (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Alpha frequency sweeps along a slow CCR warming "
+                             "ramp. The Lakeshore 350 heats with Output 2 at "
+                             "the lowest temperatures and hands over to "
+                             "Output 1; the Lakeshore 340 logs its sensors A "
+                             "and B alongside."},
+                    {'label': "Dielectric Temp. Scan (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "Alpha-AN Temp. Scan (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Alpha frequency sweeps during a passive CCR "
+                             "cooldown. No heater is used; the Lakeshore 350 "
+                             "reads the sample and the Lakeshore 340 logs "
+                             "sensors A and B."},
                     {'label': "Temp. Step Freq. Scan (T Control)",
                      'key': "Alpha-AN Temp. Step Freq. Scan (T_Control)",
                      'family': 'control',
@@ -1936,6 +2010,22 @@ QUICK_CATALOG = [
                      'desc': "Permittivity against temperature while the "
                              "PPMS or another external ramp warms or cools "
                              "the sample. The Lakeshore 350 is only read."},
+                    {'label': "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "LCR Temp. Scan (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "E4980A frequency sweeps along a slow CCR "
+                             "warming ramp. The Lakeshore 350 heats with "
+                             "Output 2 at the lowest temperatures and hands "
+                             "over to Output 1; the Lakeshore 340 logs its "
+                             "sensors A and B alongside."},
+                    {'label': "Dielectric Temp. Scan (CCR Cooling, Lakeshore 350 + 340)",
+                     'key': "LCR Temp. Scan (T_Sensing, CCR)",
+                     'family': 'sensing',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "E4980A frequency sweeps during a passive CCR "
+                             "cooldown. No heater is used; the Lakeshore 350 "
+                             "reads the sample and the Lakeshore 340 logs "
+                             "sensors A and B."},
                     {'label': "Dielectric Temp. Scan (T Sensing, CC34)",
                      'key': "LCR Temp. Scan (T_Sensing, CC34)",
                      'family': 'sensing', 'systems': ('mfp', 'ln2'),

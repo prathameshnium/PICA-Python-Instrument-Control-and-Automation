@@ -46,8 +46,10 @@ def test_the_five_r_vs_t_editions_fold_into_one_row():
     row = _row(_cat("Mid Resistance (100"), "R vs. T")
     groups = [(mode, [mi.edition_button_text(e) for e in eds])
               for mode, eds in mi.edition_groups(row['editions'])]
+    # ... plus the two CCR editions (LS350 + LS340 together) under a CCR tag.
     assert groups == [('sensing', ["LS350", "LS340", "CC34"]),
-                      ('control', ["LS350", "LS340"])]
+                      ('control', ["LS350", "LS340"]),
+                      ('ccr', ["Heating ↑", "Cooling ↓"])]
 
 
 def test_the_controller_comes_from_the_instruments_not_the_label():
@@ -217,7 +219,10 @@ def test_the_filter_box_forgives_typos_and_squashed_names():
 
 def test_the_filter_box_takes_lab_words_literally():
     assert sorted(_ranked("ccr cooling")) == sorted(
-        ["Delta Mode R-T (T_Sensing, CCR)", "Lakeshore CCR Temp Monitor"])
+        ["Delta Mode R-T (T_Sensing, CCR)", "Lakeshore CCR Temp Monitor",
+         "K6517B R-T (T_Sensing, CCR)",
+         "K2400 R-T (T_Sensing, CCR)", "K2400_2182 R-T (T_Sensing, CCR)",
+         "LCR Temp. Scan (T_Sensing, CCR)", "Alpha-AN Temp. Scan (T_Sensing, CCR)"])
     ls340 = _ranked("ls340")
     assert "K2400 R-T (L340)" in ls340 and "K2400 R-T" not in ls340
 

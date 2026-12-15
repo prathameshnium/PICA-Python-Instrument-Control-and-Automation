@@ -1,0 +1,69 @@
+"""
+Tests for pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py
+(Issue #53 F): Alpha-AN dielectric T-scan during a passive CCR cooldown,
+LS350 read only, LS340 A/B side log. Fake instruments; no Tk window.
+
+Runs under pytest or as plain python:
+    python tests/test_temprature_scan_passive_ccr_alphaan.py
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_test_support as S  # noqa: E402
+
+REL = "pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py"
+M = S.load(REL)
+FREQS = (1000.0, 100000.0)
+
+
+def _run(script=None, guard=None):
+    ls350 = S.FakeLS350(t0=300.0, goal=290.0, step=0.25)
+    ls340 = S.FakeLS340()
+    fake = S.fake_adapter_class(M, script)
+    g = S.make_gui(M, "DielectricCCRSensingGUI", ls350, ls340, fake)
+    old_backoff = M.RECONNECT_BACKOFF_S
+    M.RECONNECT_BACKOFF_S = (0,)
+    try:
+        msgs = S.run_worker(g, S.cooling_cfg(M, FREQS, stop_temp=295.0, guard=guard))
+    finally:
+        M.RECONNECT_BACKOFF_S = old_backoff
+        g._restore()
+    return msgs, ls350, ls340, fake
+
+
+def test_cooldown_runs_and_never_enables_a_heater():
+    msgs, ls350, ls340, fake = _run()
+    assert not [p for k, p in msgs if k == "error"], S.logs(msgs)
+    assert any("Reached stop temperature" in p for p in S.logs(msgs))
+    assert ls350.heater_enabling_writes() == []
+    assert all("*RST" not in c for c in ls350.writes + ls340.writes)
+
+
+def test_comm_error_is_retried_but_status_6_is_not():
+    msgs, _, _, fake = _run(script=[RuntimeError("VI_ERROR_TMO")])
+    assert fake.CALLS["reconnect"] == 1
+    assert not [p for k, p in msgs if k == "error"]
+
+    msgs, _, _, fake = _run(script=[None, 6])
+    assert fake.CALLS["reconnect"] == 0
+    errors = [p for k, p in msgs if k == "error"]
+    assert errors and "status 6" in errors[0]
+
+
+def test_warn_guard_reports_a_heater_left_on():
+    ls350 = S.FakeLS350(t0=300.0, goal=290.0, step=0.25)
+    ls350.state["RANGE? 2"] = "2"
+    fake = S.fake_adapter_class(M)
+    g = S.make_gui(M, "DielectricCCRSensingGUI", ls350, S.FakeLS340(), fake)
+    try:
+        msgs = S.run_worker(g, S.cooling_cfg(M, FREQS, guard=M.GUARD_MODES[1]))
+    finally:
+        g._restore()
+    assert any("WARN LS350 Out2 ON (R2)" in p for p in S.logs(msgs))
+    assert [c for c in ls350.writes if c.startswith("RANGE")] == []
+
+
+if __name__ == "__main__":
+    sys.exit(S.run_tests(dict(globals())))
