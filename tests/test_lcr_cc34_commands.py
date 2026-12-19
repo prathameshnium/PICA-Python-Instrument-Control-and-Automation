@@ -727,8 +727,8 @@ def test_the_module_line_names_the_file():
 
 
 def test_the_version_line_marks_the_cc34_sibling():
-    assert "1.8-PPMS-Sync-CC34" in CC_SOURCES["sync"]
-    assert '"1.5-CC34"' in CC_SOURCES["master"]
+    assert "1.9-PPMS-Sync-CC34" in CC_SOURCES["sync"]
+    assert '"1.6-CC34"' in CC_SOURCES["master"]
     assert "V: 1.8" in CC_SOURCES["passive"]
     assert '"1.8-CC34"' in CC_SOURCES["passive"]
 

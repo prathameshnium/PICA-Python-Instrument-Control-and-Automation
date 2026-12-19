@@ -325,6 +325,11 @@ forced by the instrument (Lake Shore 340 User's Manual, chapter 9):
           MODEL340 answers; identity still decides. Read/write
           terminations stay "\n" (the 340 answers <CR><LF> + EOI).
   L340-6  Inputs A-D selectable (C, D need the 3462 card); default A.
+  ISSUE53-AB  Issue #53 A defaults (v1.6-L340), defaults only, no
+           logic change: Setpoint-agnostic mode (AGNOS-1) is now
+           ON by default.
+           Cool rate (initial cooldown) default was already
+           3 K/min and is unchanged.
 """
 
 import tkinter as tk
@@ -1308,7 +1313,7 @@ class LCR_Backend:
 # FRONTEND: PPMS Dielectric Master GUI
 # ============================================================
 class PPMSMasterGUI:
-    PROGRAM_VERSION = "1.5-L340"   # Lake Shore 340 sibling of v1.5
+    PROGRAM_VERSION = "1.6-L340"   # Lake Shore 340 sibling of v1.5 + ISSUE53-AB
     LEFT_PANEL_WIDTH = 500
 
     # SetThreadExecutionState flags (Windows keep-awake during a run)
@@ -2114,12 +2119,13 @@ class PPMSMasterGUI:
                              sticky="w", padx=10, pady=(4, 0))
         self._prerun_simple.append(self.chk_resync)
 
-        # AGNOS-1 (from Sync v1.8): setpoint-agnostic Fscan phase (OFF
-        # by default). The generated .seq still steps the schedule; the
+        # AGNOS-1 (from Sync v1.8): setpoint-agnostic Fscan phase (ON
+        # by default since ISSUE53-AB, was OFF). The generated .seq
+        # still steps the schedule; the
         # SCANNER stops trusting labels — it scans each detected plateau
         # and labels it with the measured median. Completes after as
         # many plateaus as schedule entries.
-        self.var_agnostic = tk.BooleanVar(value=False)
+        self.var_agnostic = tk.BooleanVar(value=True)
         self.chk_agnostic = ttk.Checkbutton(
             frame, text="Setpoint-agnostic Fscan: scan every plateau the "
                         "PPMS makes (label = measured median; ends after "

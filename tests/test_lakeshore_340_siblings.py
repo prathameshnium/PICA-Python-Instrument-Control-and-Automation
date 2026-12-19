@@ -263,6 +263,8 @@ APPROVED_EDITS = {
 #     RT_K2400_K2182_{L350_T_Sensing,T_Control}_GUI.py (K2400-TERM-SENSE-1:
 #     issue #53 Section C propagation of Rear/Front terminals, 2/4-wire sensing
 #     for K2400-only R-T, and K2400 configuration/compliance fixes).
+#   19 Dec 2026: PPMS_Sync_Freq_Scan_E4980A_GUI.py v1.8 -> v1.9 (issue #53 A/B
+#     defaults: agnostic mode ON, 3 K/min first ramp).
 APPROVED_REWRITES = {
     "lakeshore/T_Control_L350_RangeControl_GUI.py":
         "REWRITTEN on 27 Nov 2026 at the user's request",
@@ -276,6 +278,9 @@ APPROVED_REWRITES = {
         "K2400-TERM-SENSE-1",
     "keithley/k2400_2182/RT_K2400_K2182_T_Control_GUI.py":
         "K2400-TERM-SENSE-1",
+    # issue #53 A/B defaults
+    "keysight/PPMS_Sync_Freq_Scan_E4980A_GUI.py":
+        "ISSUE53-AB",
 }
 
 

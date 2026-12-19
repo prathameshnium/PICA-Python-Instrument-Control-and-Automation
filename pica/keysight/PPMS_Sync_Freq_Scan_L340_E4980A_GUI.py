@@ -395,6 +395,9 @@ the instrument (Lake Shore 340 User's Manual, chapter 9):
           MODEL340 answers; identity still decides. Read/write
           terminations are "\n" (the 340 answers <CR><LF> + EOI).
   L340-6  Inputs A-D selectable (C, D need the 3462 card); default A.
+  ISSUE53-AB  Issue #53 A defaults (v1.9-L340), defaults only, no
+           logic change: Setpoint-agnostic mode (AGNOS-1) is now
+           ON by default.
 """
 
 import tkinter as tk
@@ -1237,7 +1240,7 @@ class LCR_Backend:
 # FRONTEND: PPMS-synchronized GUI
 # ============================================================
 class PPMSSyncGUI:
-    PROGRAM_VERSION = "1.8-PPMS-Sync-L340"  # Lake Shore 340 sibling of v1.8
+    PROGRAM_VERSION = "1.9-PPMS-Sync-L340"  # Lake Shore 340 sibling of v1.9 (ISSUE53-AB)
     LEFT_PANEL_WIDTH = 480
 
     # HARD-3: SetThreadExecutionState flags (Windows keep-awake during a run)
@@ -1774,8 +1777,9 @@ class PPMSSyncGUI:
         self.chk_resync.grid(row=9, column=0, columnspan=6,
                              sticky="w", padx=10, pady=(4, 0))
 
-        # AGNOSTIC-1: setpoint-free plateau follower (OFF by default).
-        self.var_agnostic = tk.BooleanVar(value=False)
+        # AGNOSTIC-1: setpoint-free plateau follower. ON by default
+        # since ISSUE53-AB (issue #53 A); was OFF.
+        self.var_agnostic = tk.BooleanVar(value=True)
         self.chk_agnostic = ttk.Checkbutton(
             frame, text="Setpoint-agnostic: scan EVERY plateau the PPMS "
                         "makes (schedule optional; label = measured "

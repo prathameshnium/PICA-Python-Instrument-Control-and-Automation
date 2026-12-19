@@ -310,6 +310,9 @@ always PPMS-controlled; only the labels were wrong.
            separation and drift checks all use |differences|; the
            smart-sleep warming detector cannot false-fire on a warm
            start (it must first dip below the arm temperature).
+  ISSUE53-AB  Issue #53 A defaults (v1.9), defaults only, no
+           logic change: Setpoint-agnostic mode (AGNOS-1) is now
+           ON by default.
 """
 
 import tkinter as tk
@@ -1030,7 +1033,7 @@ class LCR_Backend:
 # FRONTEND: PPMS-synchronized GUI
 # ============================================================
 class PPMSSyncGUI:
-    PROGRAM_VERSION = "1.8-PPMS-Sync"  # desync recovery (Ref-A forensic)
+    PROGRAM_VERSION = "1.9-PPMS-Sync"  # ISSUE53-AB defaults (was 1.8: desync recovery)
     LEFT_PANEL_WIDTH = 480
 
     # HARD-3: SetThreadExecutionState flags (Windows keep-awake during a run)
@@ -1565,8 +1568,9 @@ class PPMSSyncGUI:
         self.chk_resync.grid(row=9, column=0, columnspan=6,
                              sticky="w", padx=10, pady=(4, 0))
 
-        # AGNOSTIC-1: setpoint-free plateau follower (OFF by default).
-        self.var_agnostic = tk.BooleanVar(value=False)
+        # AGNOSTIC-1: setpoint-free plateau follower. ON by default
+        # since ISSUE53-AB (issue #53 A); was OFF.
+        self.var_agnostic = tk.BooleanVar(value=True)
         self.chk_agnostic = ttk.Checkbutton(
             frame, text="Setpoint-agnostic: scan EVERY plateau the PPMS "
                         "makes (schedule optional; label = measured "
