@@ -5,6 +5,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
+- **Launcher double-launch prompt** (#53 S): clicking Launch for a module this launcher started that is still running asks "<module> is already running. Launch another?"; Yes always launches.
 - **CCR modules (Lakeshore 350 + 340)** (#53, Sections E and F): Lakeshore CCR Temp Control (both LS350 heaters, Output 2 below 6 K, matched-power handover to Output 1) and Lakeshore CCR Temp Monitor (passive cooldown, live K/min), plus CCR heating (T control) and CCR cooling (T_Sensing) editions of Delta Mode R-T, K2400 R-T, K2400 + 2182 R-T, K6517B R-T, E4980A Temp. Scan and Alpha-AN Temp. Scan. LS340 sensors A and B go to a separate `_LS340.csv` side log. The K2400 editions keep Rear/Front terminals (and 2/4-wire sensing on the K2400-only pair). None has run on the CCR yet; zone values are untested starting points.
 - **E4980A frequency scan**: "Custom bands" in Advanced Options (up to 10 From-To, Step bands; shared points measured once).
 - **Launcher v2 Advanced Options**: one row per measurement with a ▶ button per controller; typo-tolerant Filter box; Measure / Rig / Controller / Temperature chips; All at once / By category / Grid views; Recently used rail.
@@ -16,6 +17,9 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Launcher v2 – System Under Use** (#53, Section G): a borderless centered system-first hero (`CCR — Closed-Cycle Refrigerator`, `Multifunctional Probe (MFP / PPMS)`, `LN2 Probe`, `All Systems`) with a quiet inline Temperature Controller picker in the subtitle (CCR defaults to Lake Shore 350 & 340; MFP / PPMS defaults to Cryo-con 34 with all three controllers available; LN2 Probe defaults to Lake Shore 340 with all three controllers available; All Systems starts with an empty controller filter). Narrows the Quick Select dropdowns and needed-instrument chips, preserves still-valid selections on switch, and persists the choice per PC in `pica/launcher_system.json` (git-ignored). Quick Select now also lists the Lakeshore 340, Cryo-con 34, and PPMS L340 temperature variants; Advanced Options stays unfiltered.
 
 ### Changed
+- **Renamed** (#53 P, O): "Delta Mode I-V Sweep" is now **K6221 + 2182A DC Sweep I-V** (it is a single-polarity DC sweep, not Delta mode; the old key still works as an alias), and the CCR "Cooling" editions are now **CCR Passive** (launcher labels, module window titles and the `# Sample:` data-file header line).
+- **PPMS Sync Freq Scan (T-step) and Dielectric Master** (#53 A, B): Setpoint-agnostic mode is on by default; the T-step modules start the first `.seq` ramp (initial cooldown) at 3 K/min.
+- **Launcher v2** (#53 Q): the selected system and controller are shown as accent-coloured text, with no box behind them.
 - **Faster module launch**: a pre-imported spare process; launched modules no longer import Tk or the launcher.
 - **CI**: docs-only changes skip lint, tests and CodeQL; uv caching and job timeouts.
 - **GitHub release zip** excludes screenshots and logos, like the PyPI package.
@@ -33,6 +37,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **CCR Alpha-AN editions**: sample names are restricted to ASCII and the save location is checked before connecting, so a non-ASCII name can no longer crash the WinDETA (`cp1252`) export after `*RST`; Stop no longer reports `COMPLETE` or opens run files (passive edition).
 - **CCR modules, run controls**: the **When done** options are disabled while a run is active (T-control editions), Stop no longer ends as `COMPLETE` (E4980A, Alpha-AN) and ramp, zone, window and stop-temperature entries reject `nan` / `inf`.
 - **Frequency scan modules (E4980A, Alpha-AN)**: UI layout and colours.
+- **Frequency scan Y-axis picker** (#53 J): its text was drawn white on white while it had focus, so it looked blank until the first point; it now stays readable, and R, X, Cp, G, D are listed first.
 - **Launcher v2 dropdowns**: a Quick Select (or any launcher) dropdown that opened under a resting mouse pointer moved the highlight to the row under the pointer, so the arrow keys started from the wrong item. Rows now highlight only when the mouse actually moves.
 - **Source distribution**: Python bytecode caches (`*.pyc`, `__pycache__`) are excluded; 1.0.8's sdist shipped one by accident.
 - **Docs**: broken and outdated links fixed (project web page moved to GitHub Pages; PEP 8, Zenodo and Codecov links updated).

@@ -539,6 +539,12 @@ list is kept in `pica/local_data/recent_modules.json` — a per-PC folder that
 is never committed. Deleting the file (or the folder) only empties the list;
 a missing, corrupt or read-only file never stops the launcher or a launch.
 
+**Launching a module twice.** If a module this launcher started is still
+running and its Launch button is clicked again, the launcher asks
+*"<module> is already running. Launch another?"*; **Yes** always launches.
+There is no prompt once the earlier window is closed, for a different module,
+or for a copy started outside the launcher.
+
 > **Two shortcuts find any program.** **`Ctrl+Shift+A`** opens **Advanced
 > Options**: every module PICA ships, nothing filtered. **`Ctrl+F`** opens
 > **Search**: a fuzzy search over every program PICA can start, by name,
@@ -555,10 +561,10 @@ read; the heater is left alone) with **▶ LS350 / ▶ LS340 / ▶ CC34** button
 and a **Controls T** tag (the program drives the heater) with its own
 buttons; **Master** marks the PPMS master sequences, and **CCR** the
 closed-cycle programs that drive the Lakeshore 350 and 340 together — they
-sit in the row of their measurement with **▶ Heating ↑** / **▶ Cooling ↓**
+sit in the row of their measurement with **▶ Heating ↑** / **▶ Passive**
 buttons (Delta Mode R vs. T; the K2400, K2400 + 2182 and K6517B R vs. T
 rows; Dielectric Temp. Scan for the E4980A and Alpha-AN; CCR Heating under
-Temperature Ramp, the CCR cooling monitor under Temperature Monitor). Every button opens its
+Temperature Ramp, the CCR passive monitor under Temperature Monitor; *Passive* means no heater, so it logs a cooldown or a natural warm-up). Every button opens its
 program on **one click** — its text names the controller it opens with, or
 says **▶ Open** when there is none to choose. Above the grid:
 
@@ -948,9 +954,9 @@ Capacitance-Voltage (C-V) characterization of a device or a sample using a Keysi
 
 **Dielectric Time Scan (continuous)** (`Time_Scan_Dielectric_E4980A_GUI.py`, launcher key "LCR Time Scan (Continuous)"). E4980A only, no thermometer: Start sweeps the frequency list over and over until Stop, and every point is time-stamped (date-time, epoch seconds, elapsed seconds) right after it is read. Temperature comes from the PPMS log and is matched afterwards by time stamp. The default list is 100 Hz to 2 kHz in 100 Hz steps (20 points); a custom or List Maker list is used exactly as typed. Files: one per frequency (`<sample>-<f>Hz.txt`), `<sample>_Master.txt` (every point in measurement order) and `<sample>_RunInfo.txt`, all written to disk after every point. VISA errors never end the run; the meter is reconnected and the same point repeated.
 
-**E4980A frequency scan** (`Frequency_Scan_E4980A_GUI.py`): Advanced Options also accepts up to 10 custom bands (From-To, Step); shared points are measured once.
+**E4980A frequency scan** (`Frequency_Scan_E4980A_GUI.py`): Advanced Options also accepts up to 10 custom bands (From-To, Step); shared points are measured once. In the E4980A and Alpha-AN frequency scans the plot's Y-axis picker lists **R, X, Cp, G, D** first, then the other saved columns.
 
-**PPMS Dielectric Master** (`PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py`) combines passive temperature scans and temperature-stepped frequency scans across both warming and cooling branches.
+**PPMS Dielectric Master** (`PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py`) combines passive temperature scans and temperature-stepped frequency scans across both warming and cooling branches. In the Master and PPMS Sync Freq Scan (T-step) modules, **Setpoint-agnostic** mode is on by default; in the T-step modules the first ramp of a generated `.seq` (the initial cooldown) defaults to 3 K/min.
 
 ### 6.8 Broadband Dielectric Spectroscopy
 
