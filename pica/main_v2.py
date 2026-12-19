@@ -6849,6 +6849,11 @@ class PICALauncherV2:
     # popup menu (CCR, MFP / PPMS, LN2 Probe, All Systems), and a quiet
     # inline Temperature Controller picker inside the subtitle line below.
     FONT_SUB_PICK = ('Segoe UI', FONT_SIZE_BASE - 2, 'bold')
+    # Resting look of the selected rig title and controller (#53 Q): accent
+    # text on the plain panel, no tinted box. Both fonts are already bold.
+    # Hover still lights a box; the label padding is unchanged, so nothing
+    # moves when the selection or the hover state changes.
+    SELECTED_PICK_STYLE = {'bg': CLR_PANEL, 'fg': CLR_ACCENT}
 
     def _quick_categories(self):
         """The Quick Select catalogue as filtered for the rig in use."""
@@ -6874,7 +6879,7 @@ class PICALauncherV2:
         self._system_trigger_var = tk.StringVar()
         title_lbl = tk.Label(
             trigger, textvariable=self._system_trigger_var,
-            bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+            **self.SELECTED_PICK_STYLE,
             font=self.FONT_TITLE, padx=10, pady=3, cursor='hand2')
         title_lbl.pack(side='left')
         chevron = tk.Label(
@@ -6904,7 +6909,9 @@ class PICALauncherV2:
             font=self.FONT_SMALL)
         self._system_range_lbl.pack(side='left')
 
-        ctrl_trigger = tk.Frame(sub_row, bg=self.CLR_ACCENT_SOFT,
+        # Selected controller: accent text, no pill at rest (#53 Q). The
+        # label padding stays, so the line does not shift on hover/change.
+        ctrl_trigger = tk.Frame(sub_row, bg=self.SELECTED_PICK_STYLE['bg'],
                                 cursor='hand2', takefocus=1,
                                 highlightthickness=0)
         ctrl_trigger.pack(side='left', padx=6)
@@ -6912,11 +6919,11 @@ class PICALauncherV2:
         self._controller_var = tk.StringVar()
         ctrl_lbl = tk.Label(
             ctrl_trigger, textvariable=self._controller_var,
-            bg=self.CLR_ACCENT_SOFT, fg=self.CLR_HOVER,
+            **self.SELECTED_PICK_STYLE,
             font=self.FONT_SUB_PICK, padx=7, pady=1, cursor='hand2')
         ctrl_lbl.pack(side='left')
         ctrl_chev = tk.Label(
-            ctrl_trigger, text="▾", bg=self.CLR_ACCENT_SOFT,
+            ctrl_trigger, text="▾", bg=self.SELECTED_PICK_STYLE['bg'],
             fg=self.CLR_ACCENT, font=self.FONT_SMALL, padx=3, pady=1,
             cursor='hand2')
         ctrl_chev.pack(side='left')
@@ -6944,15 +6951,17 @@ class PICALauncherV2:
 
     def _hover_system_trigger(self, inside):
         trigger, title_lbl, chevron = self._system_trigger_parts
-        bg = self.CLR_ACCENT_SOFT if inside else self.CLR_PANEL
+        rest = self.SELECTED_PICK_STYLE
+        bg = self.CLR_ACCENT_SOFT if inside else rest['bg']
         trigger.config(bg=bg)
-        title_lbl.config(bg=bg, fg=self.CLR_HOVER if inside else self.CLR_TEXT)
+        title_lbl.config(bg=bg, fg=self.CLR_HOVER if inside else rest['fg'])
         chevron.config(bg=bg, fg=self.CLR_HOVER if inside else self.CLR_ACCENT)
 
     def _hover_controller_trigger(self, inside):
         trigger, lbl, chev = self._controller_trigger_parts
-        bg = self.CLR_ACCENT if inside else self.CLR_ACCENT_SOFT
-        fg = self.CLR_TEXT_LIGHT if inside else self.CLR_HOVER
+        rest = self.SELECTED_PICK_STYLE
+        bg = self.CLR_ACCENT if inside else rest['bg']
+        fg = self.CLR_TEXT_LIGHT if inside else rest['fg']
         trigger.config(bg=bg)
         lbl.config(bg=bg, fg=fg)
         chev.config(bg=bg, fg=self.CLR_TEXT_LIGHT if inside else self.CLR_ACCENT)
@@ -7020,7 +7029,7 @@ class PICALauncherV2:
         return "break"
 
     def _paint_system_bar(self):
-        """Update the hero rig title, inline controller pill and count."""
+        """Update the hero rig title, inline controller picker and count."""
         profile = _SYSTEM_BY_ID.get(self._system_id, _SYSTEM_BY_ID['ccr'])
         self._system_trigger_var.set(_system_trigger_label(self._system_id))
         self._system_range_lbl.config(text=f"{profile['range']}  ·")

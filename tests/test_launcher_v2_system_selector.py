@@ -555,6 +555,64 @@ def test_init_reads_the_choice_but_never_writes_it():
     assert "save_system_selection" not in build
 
 
+# ------------------------------------------- selected-item style (#53 Q)
+
+class _FakeWidget:
+    """Records config() calls; stands in for a Tk widget, no window."""
+
+    def __init__(self):
+        self.cfg = {}
+
+    def config(self, **kw):
+        self.cfg.update(kw)
+
+
+def _bare_launcher(parts_attr):
+    app = object.__new__(launcher.PICALauncherV2)
+    parts = (_FakeWidget(), _FakeWidget(), _FakeWidget())
+    setattr(app, parts_attr, parts)
+    return app, parts
+
+
+def test_selected_style_is_accent_text_with_no_box():
+    cls = launcher.PICALauncherV2
+    style = cls.SELECTED_PICK_STYLE
+    assert style["fg"] == cls.CLR_ACCENT
+    assert style["bg"] == cls.CLR_PANEL           # same as the hero panel
+    assert style["bg"] != cls.CLR_ACCENT_SOFT
+    assert "bold" in cls.FONT_SUB_PICK and "bold" in cls.FONT_TITLE
+
+
+def test_build_no_longer_paints_a_soft_pill_at_rest():
+    import inspect
+    build = inspect.getsource(launcher.PICALauncherV2._build_system_bar)
+    assert "CLR_ACCENT_SOFT" not in build
+    assert "SELECTED_PICK_STYLE" in build
+    # Padding kept, so the layout does not jump.
+    assert "padx=7, pady=1" in build and "padx=10, pady=3" in build
+
+
+def test_controller_hover_out_returns_to_plain_accent_text():
+    cls = launcher.PICALauncherV2
+    app, (frame, lbl, chev) = _bare_launcher("_controller_trigger_parts")
+    app._hover_controller_trigger(True)            # hover unchanged
+    assert lbl.cfg == {"bg": cls.CLR_ACCENT, "fg": cls.CLR_TEXT_LIGHT}
+    app._hover_controller_trigger(False)
+    assert frame.cfg["bg"] == cls.CLR_PANEL
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
+    assert chev.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
+
+
+def test_system_hover_out_returns_to_plain_accent_text():
+    cls = launcher.PICALauncherV2
+    app, (frame, lbl, chev) = _bare_launcher("_system_trigger_parts")
+    app._hover_system_trigger(True)                # hover unchanged
+    assert lbl.cfg == {"bg": cls.CLR_ACCENT_SOFT, "fg": cls.CLR_HOVER}
+    app._hover_system_trigger(False)
+    assert frame.cfg["bg"] == cls.CLR_PANEL
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
