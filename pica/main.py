@@ -868,7 +868,7 @@ class PICALauncherApp:
                                       "Delta Mode R-T (T_Sensing, CC34)", "sensing"),
                                      ("Delta Mode R vs. T (CCR Heating, L350 + L340)",
                                       "Delta Mode R-T (CCR)", "control"),
-                                     ("Delta Mode R vs. T (CCR Cooling, L350 + L340)",
+                                     ("Delta Mode R vs. T (CCR Passive, L350 + L340)",
                                       "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
                                   ])
         self._create_suite_frame(left_col,
@@ -889,7 +889,7 @@ class PICALauncherApp:
                                       "K2400 R-T (T_Sensing, CC34)", "sensing"),
                                      ("R vs. T (CCR Heating, L350 + L340)",
                                       "K2400 R-T (CCR)", "control"),
-                                     ("R vs. T (CCR Cooling, L350 + L340)",
+                                     ("R vs. T (CCR Passive, L350 + L340)",
                                       "K2400 R-T (T_Sensing, CCR)", "sensing"),
                                   ])
         self._create_suite_frame(left_col,
@@ -910,7 +910,7 @@ class PICALauncherApp:
                                       "K2400_2182 R-T (T_Sensing, CC34)", "sensing"),
                                      ("R vs. T (CCR Heating, L350 + L340)",
                                       "K2400_2182 R-T (CCR)", "control"),
-                                     ("R vs. T (CCR Cooling, L350 + L340)",
+                                     ("R vs. T (CCR Passive, L350 + L340)",
                                       "K2400_2182 R-T (T_Sensing, CCR)", "sensing"),
                                   ])
 
@@ -933,7 +933,7 @@ class PICALauncherApp:
                                       "K6517B R-T (T_Sensing, CC34)", "sensing"),
                                      ("R vs. T (CCR Heating, L350 + L340)",
                                       "K6517B R-T (CCR)", "control"),
-                                     ("R vs. T (CCR Cooling, L350 + L340)",
+                                     ("R vs. T (CCR Passive, L350 + L340)",
                                       "K6517B R-T (T_Sensing, CCR)", "sensing"),
                                   ])
         self._create_suite_frame(
@@ -966,7 +966,7 @@ class PICALauncherApp:
                                    "Lakeshore 340 Temp Control", "control"),
                                   ("CCR Heating (L350 dual heater + L340)",
                                    "Lakeshore CCR Temp Control", "control"),
-                                  ("CCR Cooling Monitor (L350 + L340)",
+                                  ("CCR Passive Monitor (L350 + L340)",
                                    "Lakeshore CCR Temp Monitor", "sensing"),
                                   ("Step-wise Control (Basic, L350)",
                                    "Lakeshore Step Control", "control"),
@@ -1021,7 +1021,7 @@ class PICALauncherApp:
                                   ("Dielectric Temp. Scan (T_Sensing, L340)", "LCR Temp. Scan (T_Sensing, L340)", "sensing"),
                                   ("Dielectric Temp. Scan (T_Sensing, Cryocon 34)", "LCR Temp. Scan (T_Sensing, CC34)", "sensing"),
                                   ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "LCR Temp. Scan (CCR)", "control"),
-                                  ("Dielectric Temp. Scan (CCR Cooling, L350 + L340)", "LCR Temp. Scan (T_Sensing, CCR)", "sensing"),
+                                  ("Dielectric Temp. Scan (CCR Passive, L350 + L340)", "LCR Temp. Scan (T_Sensing, CCR)", "sensing"),
                                   ("Dielectric Time Scan (continuous, T from PPMS log)", "LCR Time Scan (Continuous)"),
                                   ])
         self._create_suite_frame(right_col,
@@ -1052,7 +1052,7 @@ class PICALauncherApp:
                                    "Alpha-AN Temp. Scan (T_Sensing, CC34)"),
                                   ("Dielectric Temp. Scan (CCR Heating, L350 + L340)",
                                    "Alpha-AN Temp. Scan (CCR)", "control"),
-                                  ("Dielectric Temp. Scan (CCR Cooling, L350 + L340)",
+                                  ("Dielectric Temp. Scan (CCR Passive, L350 + L340)",
                                    "Alpha-AN Temp. Scan (T_Sensing, CCR)", "sensing")],
                                  experimental=True)
         self._create_suite_frame(right_col,

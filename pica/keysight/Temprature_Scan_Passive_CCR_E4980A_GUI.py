@@ -3422,14 +3422,14 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
 
     def __init__(self, root):
         self.ACCENT = self.CLR_COOL_BLUE
-        self.WINDOW_TITLE = (f"Dielectric T-Scan — CCR Cooling, Passive ({self.ANALYZER_NAME} + "
+        self.WINDOW_TITLE = (f"Dielectric T-Scan — CCR Passive ({self.ANALYZER_NAME} + "
                              f"LS350 + LS340) v{self.PROGRAM_VERSION}")
-        self.HEADER_TEXT = f"Dielectric T-Scan — CCR Cooling, Passive ({self.ANALYZER_NAME} + LS350 + LS340)"
+        self.HEADER_TEXT = f"Dielectric T-Scan — CCR Passive ({self.ANALYZER_NAME} + LS350 + LS340)"
         self.INFO_LINES = (
             f"Dielectric vs. T ({ANALYZER_LONG}) | Passive CCR Cooldown",
             f"{self.ANALYZER_NAME} + LS350 (read only) + LS340 A/B side log | no heater ever turned ON",
         )
-        self.WELCOME_TEXT = "Passive Dielectric T-Scan CCR Cooling ready (no heater is ever turned ON)."
+        self.WELCOME_TEXT = "Dielectric T-Scan CCR Passive ready (no heater is ever turned ON)."
         self._init_common(root)
         self.setup_styles()
         self.create_widgets()
@@ -3641,7 +3641,7 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
 
             fh, writer = self._open_run_files(
                 cfg, analyzer, ls340, log340,
-                [f"# Sample: {cfg['sample']} | Passive CCR cooling | Guard={cfg['guard']}",
+                [f"# Sample: {cfg['sample']} | Passive CCR | Guard={cfg['guard']}",
                  f"# LS350: {idn350} (In {inp}) | {self.ANALYZER_NAME}: {a_idn} | "
                  + self._analyzer_summary(cfg['params'])],
                 ["Timestamp", "Elapsed_s", "Sweep", "Freq_Hz", "T_Sample_LS350_K", "dT_Read_K",

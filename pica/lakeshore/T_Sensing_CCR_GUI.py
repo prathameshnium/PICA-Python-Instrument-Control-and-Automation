@@ -1,6 +1,6 @@
 """
 Module: T_Sensing_CCR_GUI.py
-Purpose: Passive CCR Cooling / Multi-Sensor Temperature Monitor combining
+Purpose: Passive CCR / Multi-Sensor Temperature Monitor combining
          Lake Shore Model 350 (sample temperature, read-only) and Lake Shore
          Model 340 (Sensor A & Sensor B logged to a separate flagged CSV).
          GitHub Issue #53 Section F.
@@ -1859,7 +1859,7 @@ class _ToolTip:
 
 
 class CCRTempMonitorGUI:
-    """CCR Passive Cooling / Multi-Sensor Temperature Monitor GUI."""
+    """CCR Passive / Multi-Sensor Temperature Monitor GUI."""
 
     PROGRAM_VERSION = "2.0"
     LEFT_PANEL_WIDTH = 570
@@ -1897,7 +1897,7 @@ class CCRTempMonitorGUI:
     def __init__(self, root):
         self.root = root
         self.root.title(
-            f"CCR Cooling / Passive Temperature Monitor (LS350 + LS340) v{self.PROGRAM_VERSION}"
+            f"CCR Passive Temperature Monitor (LS350 + LS340) v{self.PROGRAM_VERSION}"
         )
         self.root.geometry("1500x900")
         self.root.minsize(1140, 700)
@@ -2008,7 +2008,7 @@ class CCRTempMonitorGUI:
         header.pack(side='top', fill='x')
         ttk.Label(
             header,
-            text="CCR Cooling / Passive Temperature Monitor — LS350 + LS340 A/B",
+            text="CCR Passive Temperature Monitor — LS350 + LS340 A/B",
             style='Header.TLabel', font=('Segoe UI', 14, 'bold'),
             foreground=self.CLR_ACCENT_GOLD,
         ).pack(side='left', padx=14, pady=7)
@@ -2362,7 +2362,7 @@ class CCRTempMonitorGUI:
         self.console.tag_config('ok', foreground='#2D6A4F')
         ttk.Button(cframe, text="Clear", style='Small.TButton',
                    command=self._clear_console).grid(row=0, column=1, sticky='ne', padx=(0, 5), pady=4)
-        self.log("CCR Cooling Monitor ready. Purely passive (no heaters ever turned ON).")
+        self.log("CCR Passive Monitor ready. Purely passive (no heaters ever turned ON).")
 
     @staticmethod
     def _set_state(widget, enabled, readonly_when_on=False):

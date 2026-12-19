@@ -1387,7 +1387,7 @@ def _matches_initials(query, tokens):
     consecutively within the currently matched token, and the match must span
     at least two distinct tokens. This lets 'dmrt' match 'Delta Mode R vs T'
     and 'lcrts' match 'LCR Temp Scan' without producing scattered-letter noise
-    like 'tpg' matching 'Polling' or 'heating' matching 'CCR Cooling'.
+    like 'tpg' matching 'Polling' or 'heating' matching 'CCR Passive'.
     """
     qlen = len(query)
     n = len(tokens)
@@ -2163,22 +2163,26 @@ MODE_ORDER = ('sensing', 'control', 'master', 'ccr', None)
 # program is added here (a test fails until it is).
 CCR_EDITIONS = {
     "Delta Mode R-T (CCR)": ("Delta Mode R vs. T", 'heating'),
-    "Delta Mode R-T (T_Sensing, CCR)": ("Delta Mode R vs. T", 'cooling'),
+    "Delta Mode R-T (T_Sensing, CCR)": ("Delta Mode R vs. T", 'passive'),
     "K6517B R-T (CCR)": ("R vs. T", 'heating'),
-    "K6517B R-T (T_Sensing, CCR)": ("R vs. T", 'cooling'),
+    "K6517B R-T (T_Sensing, CCR)": ("R vs. T", 'passive'),
     "K2400 R-T (CCR)": ("R vs. T", 'heating'),
-    "K2400 R-T (T_Sensing, CCR)": ("R vs. T", 'cooling'),
+    "K2400 R-T (T_Sensing, CCR)": ("R vs. T", 'passive'),
     "K2400_2182 R-T (CCR)": ("R vs. T", 'heating'),
-    "K2400_2182 R-T (T_Sensing, CCR)": ("R vs. T", 'cooling'),
+    "K2400_2182 R-T (T_Sensing, CCR)": ("R vs. T", 'passive'),
     "LCR Temp. Scan (CCR)": ("Dielectric Temp. Scan", 'heating'),
-    "LCR Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'cooling'),
+    "LCR Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'passive'),
     "Alpha-AN Temp. Scan (CCR)": ("Dielectric Temp. Scan", 'heating'),
-    "Alpha-AN Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'cooling'),
+    "Alpha-AN Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'passive'),
     "Lakeshore CCR Temp Control": ("Temperature Ramp", 'heating'),
-    "Lakeshore CCR Temp Monitor": ("Temperature Monitor", 'cooling'),
+    "Lakeshore CCR Temp Monitor": ("Temperature Monitor", 'passive'),
 }
-CCR_BUTTON_TEXT = {'heating': "Heating ↑", 'cooling': "Cooling ↓"}
-_VARIANT_ORDER = (None, 'heating', 'cooling')
+# 'passive' = no heater: the same program logs a CCR cooldown or a natural
+# warm-up, so it is not called "Cooling" (issue #53). The filter box still
+# finds it under "cooling" and "warming" (CCR_VARIANT_WORDS).
+CCR_BUTTON_TEXT = {'heating': "Heating ↑", 'passive': "Passive"}
+CCR_VARIANT_WORDS = {'heating': "heating", 'passive': "passive cooling warming"}
+_VARIANT_ORDER = (None, 'heating', 'passive')
 
 # Controller id -> button text. Two controllers at once (the CCR pair) and
 # either-of-two (the curve loader) are editions of their own.
@@ -2389,7 +2393,8 @@ def edition_text(category, edition):
              ("ls350 l350 lakeshore" if "L350" in ctrl else ""),
              ("ls340 l340 lakeshore" if "L340" in ctrl else ""),
              ("cc34 cryocon cryo-con" if ctrl == "CC34" else ""),
-             ("ccr closed cycle " + (edition.get('variant') or "")
+             ("ccr closed cycle "
+              + CCR_VARIANT_WORDS.get(edition.get('variant'), "")
               if edition['mode'] == 'ccr' else ""),
              ("experimental" if category.get('experimental') else "")]
     return " ".join(words).lower()

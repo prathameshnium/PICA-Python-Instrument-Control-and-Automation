@@ -1,6 +1,6 @@
 """
 Module: Delta_RT_K6221_K2182_CCR_Sensing_GUI.py
-Purpose: Low-Resistance Delta Mode R-T (CCR Cooling / Passive Sensing):
+Purpose: Low-Resistance Delta Mode R-T (CCR Passive Sensing):
          * Keithley 6221 + 2182A (Delta Mode, 10 nOhm - 100 MOhm)
          * Lake Shore Model 350 (passive sample T read-only; optional
            Heater-Off Guard enforces RANGE 1,0 / RANGE 2,0 at start)
@@ -1891,7 +1891,7 @@ class _ToolTip:
 
 
 class DeltaCCRSensingGUI:
-    """Low-Resistance Delta Mode R-T (CCR Cooling / Passive Sensing)."""
+    """Low-Resistance Delta Mode R-T (CCR Passive Sensing)."""
 
     PROGRAM_VERSION = "2.0"
     LEFT_PANEL_WIDTH = 570
@@ -1928,7 +1928,7 @@ class DeltaCCRSensingGUI:
     def __init__(self, root):
         self.root = root
         self.root.title(
-            f"Delta Mode R-T — CCR Cooling / Sensing (K6221/2182 + LS350 + LS340) v{self.PROGRAM_VERSION}"
+            f"Delta Mode R-T — CCR Passive Sensing (K6221/2182 + LS350 + LS340) v{self.PROGRAM_VERSION}"
         )
         self.root.geometry("1560x930")
         self.root.minsize(1200, 720)
@@ -2038,7 +2038,7 @@ class DeltaCCRSensingGUI:
         header.pack(side='top', fill='x')
         ttk.Label(
             header,
-            text="Low-Resistance Delta R-T — CCR Cooling / Sensing (K6221/2182 + LS350 + LS340)",
+            text="Low-Resistance Delta R-T — CCR Passive Sensing (K6221/2182 + LS350 + LS340)",
             style='Header.TLabel', font=('Segoe UI', 14, 'bold'),
             foreground=self.CLR_ACCENT_GOLD,
         ).pack(side='left', padx=14, pady=7)
@@ -2147,7 +2147,7 @@ class DeltaCCRSensingGUI:
             pass
         ttk.Label(frame, text="UGC-DAE CSR — Mumbai Centre",
                   style='Bold.TLabel').grid(row=0, column=1, padx=6, pady=(6, 0), sticky='w')
-        ttk.Label(frame, text="Passive Delta R-T (10 nOhm - 100 MOhm) | CCR Cooling",
+        ttk.Label(frame, text="Delta R-T (10 nOhm - 100 MOhm) | CCR Passive",
                   style='Muted.TLabel').grid(row=1, column=1, padx=6, sticky='w')
         ttk.Label(frame, text="100% passive: never turns heaters ON, *IDN? verified, LS340 side log.",
                   style='Muted.TLabel').grid(row=2, column=1, padx=6, pady=(0, 5), sticky='w')
@@ -2398,7 +2398,7 @@ class DeltaCCRSensingGUI:
         self.console.tag_config('ok', foreground='#2D6A4F')
         ttk.Button(cframe, text="Clear", style='Small.TButton',
                    command=self._clear_console).grid(row=0, column=1, sticky='ne', padx=(0, 4), pady=4)
-        self.log("Passive Delta R-T CCR Cooling ready (no heaters ever turned ON).")
+        self.log("Delta R-T CCR Passive ready (no heaters ever turned ON).")
 
     @staticmethod
     def _set_state(widget, enabled, readonly_when_on=False):
@@ -2867,7 +2867,7 @@ class DeltaCCRSensingGUI:
             fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
             writer = csv.writer(fh)
             writer.writerow([ascii_label(
-                f"# Sample: {cfg['sample']} | Passive CCR Cooling | I={cfg['current']:.4e} A | "
+                f"# Sample: {cfg['sample']} | Passive CCR | I={cfg['current']:.4e} A | "
                 f"Vcomp={cfg['compliance']} V | Guard={cfg['guard']}"
             )])
             writer.writerow([ascii_label(

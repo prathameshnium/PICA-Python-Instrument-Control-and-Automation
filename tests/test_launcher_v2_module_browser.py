@@ -49,7 +49,7 @@ def test_the_five_r_vs_t_editions_fold_into_one_row():
     # ... plus the two CCR editions (LS350 + LS340 together) under a CCR tag.
     assert groups == [('sensing', ["LS350", "LS340", "CC34"]),
                       ('control', ["LS350", "LS340"]),
-                      ('ccr', ["Heating ↑", "Cooling ↓"])]
+                      ('ccr', ["Heating ↑", "Passive"])]
 
 
 def test_the_controller_comes_from_the_instruments_not_the_label():
@@ -68,7 +68,7 @@ def test_ccr_programs_join_their_measurement_under_a_ccr_tag():
     row = _row(_cat("Low Resistance"), "Delta Mode R vs. T")
     groups = [(mode, [mi.edition_button_text(e) for e in eds])
               for mode, eds in mi.edition_groups(row['editions'])]
-    assert groups[-1] == ('ccr', ["Heating ↑", "Cooling ↓"])
+    assert groups[-1] == ('ccr', ["Heating ↑", "Passive"])
     assert mi.MODE_TAGS['ccr'] == "CCR"
     temp = _cat("Temperature Utilities")
     assert "Lakeshore CCR Temp Control" in [
@@ -86,10 +86,10 @@ def test_every_two_controller_ccr_program_is_listed_as_ccr():
                 assert key in mi.CCR_EDITIONS, key
 
 
-def test_ccr_grid_columns_keep_heating_and_cooling_apart():
+def test_ccr_grid_columns_keep_heating_and_passive_apart():
     cols = mi.grid_columns(mi.measurement_rows(_cat("Low Resistance")))
     assert ('ccr', 'L350+L340', 'heating') in cols
-    assert ('ccr', 'L350+L340', 'cooling') in cols
+    assert ('ccr', 'L350+L340', 'passive') in cols
 
 
 def test_programs_without_a_temperature_role_carry_no_tag():

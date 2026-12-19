@@ -68,7 +68,7 @@ def test_worker_run_enforce_guard():
     assert w.index("RANGE 1,0") < len(w) - 6      # guard at start, not only at shutdown
 
     rows = S.read_csv(cfg['filepath'])
-    assert "Passive CCR Cooling" in rows[0][0]
+    assert "Passive CCR |" in rows[0][0]
     assert "K2400: Rear terminals, 4-Wire sensing" in rows[0][0]
     assert S.K2400_IDN in rows[1][0]
     assert rows[2] == S.DATA_COLUMNS_SENS

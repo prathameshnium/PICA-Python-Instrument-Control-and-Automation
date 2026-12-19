@@ -1,6 +1,6 @@
 """
 Module: RT_K2400_K2182_CCR_T_Sensing_GUI.py
-Purpose: R-T (CCR Cooling / Passive Sensing) with a Keithley 2400 current
+Purpose: R-T (CCR Passive Sensing) with a Keithley 2400 current
          source and a Keithley 2182A nanovoltmeter:
          * Keithley 2400 (sources a DC current; Rear/Front terminals as in
            RT_K2400_K2182_L350_T_Sensing_GUI.py v1.4) + 2182A (reads the
@@ -2085,7 +2085,7 @@ class _ToolTip:
 
 
 class K2400K2182CCRSensingGUI:
-    """K2400 + K2182A R-T (CCR Cooling / Passive Sensing)."""
+    """K2400 + K2182A R-T (CCR Passive Sensing)."""
 
     PROGRAM_VERSION = "1.0"
     LEFT_PANEL_WIDTH = 570
@@ -2122,7 +2122,7 @@ class K2400K2182CCRSensingGUI:
     def __init__(self, root):
         self.root = root
         self.root.title(
-            f"K2400 + K2182A R-T — CCR Cooling / Sensing (K2400/2182A + LS350 + LS340) v{self.PROGRAM_VERSION}"
+            f"K2400 + K2182A R-T — CCR Passive Sensing (K2400/2182A + LS350 + LS340) v{self.PROGRAM_VERSION}"
         )
         self.root.geometry("1560x930")
         self.root.minsize(1200, 720)
@@ -2231,7 +2231,7 @@ class K2400K2182CCRSensingGUI:
         header.pack(side='top', fill='x')
         ttk.Label(
             header,
-            text="K2400 + K2182A R-T — CCR Cooling / Sensing (K2400/2182A + LS350 + LS340)",
+            text="K2400 + K2182A R-T — CCR Passive Sensing (K2400/2182A + LS350 + LS340)",
             style='Header.TLabel', font=('Segoe UI', 14, 'bold'),
             foreground=self.CLR_ACCENT_GOLD,
         ).pack(side='left', padx=14, pady=7)
@@ -2340,7 +2340,7 @@ class K2400K2182CCRSensingGUI:
             pass
         ttk.Label(frame, text="UGC-DAE CSR — Mumbai Centre",
                   style='Bold.TLabel').grid(row=0, column=1, padx=6, pady=(6, 0), sticky='w')
-        ttk.Label(frame, text="Passive K2400 + K2182A R-T | CCR Cooling",
+        ttk.Label(frame, text="K2400 + K2182A R-T | CCR Passive",
                   style='Muted.TLabel').grid(row=1, column=1, padx=6, sticky='w')
         ttk.Label(frame, text="100% passive: never turns heaters ON, *IDN? verified, LS340 side log.",
                   style='Muted.TLabel').grid(row=2, column=1, padx=6, pady=(0, 5), sticky='w')
@@ -2610,7 +2610,7 @@ class K2400K2182CCRSensingGUI:
         self.console.tag_config('ok', foreground='#2D6A4F')
         ttk.Button(cframe, text="Clear", style='Small.TButton',
                    command=self._clear_console).grid(row=0, column=1, sticky='ne', padx=(0, 4), pady=4)
-        self.log("Passive K2400 + K2182A R-T CCR Cooling ready (no heaters ever turned ON).")
+        self.log("K2400 + K2182A R-T CCR Passive ready (no heaters ever turned ON).")
 
     @staticmethod
     def _set_state(widget, enabled, readonly_when_on=False):
@@ -3100,7 +3100,7 @@ class K2400K2182CCRSensingGUI:
             fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
             writer = csv.writer(fh)
             writer.writerow([ascii_label(
-                f"# Sample: {cfg['sample']} | Passive CCR Cooling | I={cfg['current']:.4e} A | "
+                f"# Sample: {cfg['sample']} | Passive CCR | I={cfg['current']:.4e} A | "
                 f"Vcomp={cfg['compliance']} V | "
                 f"K2400: {cfg['terminals']} terminals (voltage from K2182A) | Guard={cfg['guard']}"
             )])

@@ -282,7 +282,7 @@ def test_ccr_places_ccr_protocols_right_below_fixed_t_iv():
         assert labels[:3] == [
             "K6221 + 2182A DC Sweep I-V",
             "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-            "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
+            "R vs. T (CCR Passive, Lakeshore 350 + 340)",
         ], (mod_name, labels)
         assert labels[3:] == [
             "R vs. T (T Control, Lakeshore 350)",
