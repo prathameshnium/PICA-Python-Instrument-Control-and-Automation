@@ -253,7 +253,7 @@ def test_fixed_t_frequency_scans_are_on_every_rig_and_controller():
                         "LCR C-V Measurement", "K2400 I-V",
                         "K2400 Direct Control", "Alpha-AN Calibration",
                         "SR830 AC Freq. Scan", "K197A AC I-V",
-                        "K6517B Polling (Bias)", "Delta Mode I-V Sweep"):
+                        "K6517B Polling (Bias)", "K6221 + 2182A DC Sweep I-V"):
                 assert key in keys, (profile["id"], cid, key)
 
 
@@ -280,7 +280,7 @@ def test_ccr_places_ccr_protocols_right_below_fixed_t_iv():
                      "Low Resistance (above ~1 µΩ)"):
         labels = [p["label"] for p in _module(view, "DC Resistance", mod_name)["protocols"]]
         assert labels[:3] == [
-            "Delta Mode I-V Sweep",
+            "K6221 + 2182A DC Sweep I-V",
             "R vs. T (CCR Heating, Lakeshore 350 + 340)",
             "R vs. T (CCR Cooling, Lakeshore 350 + 340)",
         ], (mod_name, labels)

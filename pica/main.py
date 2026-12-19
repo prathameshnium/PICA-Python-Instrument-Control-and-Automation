@@ -146,6 +146,30 @@ def resource_path(relative_path):
         return installed_path
 
 
+class _ScriptPaths(dict):
+    """SCRIPT_PATHS: a plain dict whose look-ups also accept the old key of
+    a renamed module (pica.module_info.LEGACY_KEYS).
+
+    Only [] and .get() resolve the old name; iteration, len() and `in` see
+    the current keys alone, so no module is listed twice.
+    """
+
+    def __missing__(self, key):
+        # Imported on a miss only: every spawned module process re-imports
+        # this file and never needs the module catalogue.
+        from pica.module_info import canonical_key
+        new = canonical_key(key)
+        if new != key and dict.__contains__(self, new):
+            return dict.__getitem__(self, new)
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
 class PICALauncherApp:
 
     PROGRAM_VERSION = PICA_VERSION
@@ -185,7 +209,7 @@ class PICALauncherApp:
 
     SCRIPT_PATHS = {
         # Based on CHANGELOG.md, using the latest versions of scripts.
-        "Delta Mode I-V Sweep": resource_path("keithley/delta_mode/IV_K6221_DC_Sweep_GUI.py"),
+        "K6221 + 2182A DC Sweep I-V": resource_path("keithley/delta_mode/IV_K6221_DC_Sweep_GUI.py"),
         "Delta Mode R-T": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_L350_T_Control_GUI.py"),
         "Delta Mode R-T (T_Sensing)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py"),
         "Delta Mode R-T (T_Sensing, CC34)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CC34_Sensing_GUI.py"),
@@ -353,6 +377,7 @@ class PICALauncherApp:
         "PPMS Time Estimator": resource_path("PPMS/PPMS_TimeEstimator_GUI.py"),
         "MD Ratio Calculator": resource_path("utils/MD_Ratio_Calculator_GUI.py"),
     }
+    SCRIPT_PATHS = _ScriptPaths(SCRIPT_PATHS)
 
     def __init__(self, root):
         """Constructor to initialize the main application window."""
@@ -830,7 +855,7 @@ class PICALauncherApp:
                                  "Current Driven",
                                  "Instruments: Keithley 6221/2182, Lakeshore 350 / 340 or Cryocon 34",
                                  [("Sweep Mode I-V ",
-                                   "Delta Mode I-V Sweep"),
+                                   "K6221 + 2182A DC Sweep I-V"),
                                   ("Delta Mode R vs. T (T_Control, L350)",
                                    "Delta Mode R-T", "control"),
                                      ("Delta Mode R vs. T (T_Sensing, L350)",
@@ -1239,6 +1264,10 @@ class PICALauncherApp:
 
     def open_script_folder(self, script_key):
         """Opens the directory containing the script associated with the given key."""
+        # Imported here, not at the top: every spawned module process
+        # re-imports this file and never needs the module catalogue.
+        from pica.module_info import canonical_key
+        script_key = canonical_key(script_key)
         script_path = self.SCRIPT_PATHS.get(script_key)
         if not script_path:
             self.log(

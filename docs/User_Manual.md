@@ -1273,7 +1273,7 @@ from multiprocessing import Process
 from pica.main import PICALauncherApp, run_script_process
 
 if __name__ == "__main__":  # required on Windows, where child processes re-import this file
-    path = PICALauncherApp.SCRIPT_PATHS["Delta Mode I-V Sweep"]
+    path = PICALauncherApp.SCRIPT_PATHS["K6221 + 2182A DC Sweep I-V"]
     Process(target=run_script_process, args=(path, [])).start()
 ```
 

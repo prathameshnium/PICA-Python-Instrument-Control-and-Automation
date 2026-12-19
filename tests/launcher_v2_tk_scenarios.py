@@ -461,7 +461,7 @@ def test_every_row_card_describes_that_row(app):
 def test_the_hover_card_is_a_child_of_the_window_not_of_the_row(app):
     win = _open_advanced(app)
     row = _rows(win)[0]
-    app._show_hover(row, "Delta Mode I-V Sweep", "Sweep Mode I-V", "Low")
+    app._show_hover(row, "K6221 + 2182A DC Sweep I-V", "Sweep Mode I-V", "Low")
     assert app._hover_win.master is win
     app._hide_hover()
 
@@ -949,7 +949,7 @@ def test_recently_used_has_its_own_scrollbar_and_scrolls(app):
     from datetime import datetime
     now = datetime.now()
     sample_keys = [
-        "K2400 I-V", "K2400 R-T", "Delta Mode I-V Sweep",
+        "K2400 I-V", "K2400 R-T", "K6221 + 2182A DC Sweep I-V",
         "LCR Frequency Scan", "LCR C-V Measurement", "Pyroelectric Current",
     ]
     app._render_recent([{"key": k, "time": now} for k in sample_keys])

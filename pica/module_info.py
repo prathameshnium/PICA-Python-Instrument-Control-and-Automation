@@ -88,6 +88,20 @@ def _entry(what, instruments, inputs, note=None):
 # -----------------------------------------------------------------------------
 MODULE_INFO = {}
 
+# Old SCRIPT_PATHS keys of renamed modules -> their current key. A saved
+# recent-modules list, a hover look-up or a launch call that still carries
+# the old name resolves through canonical_key(), so a rename never strands
+# an entry. The old keys are NOT in SCRIPT_PATHS, so nothing is listed twice.
+LEGACY_KEYS = {
+    # Dec 2026 (issue #53): a K6221 DC current sweep, not a Delta-mode sweep.
+    "Delta Mode I-V Sweep": "K6221 + 2182A DC Sweep I-V",
+}
+
+
+def canonical_key(key):
+    """The current SCRIPT_PATHS key for `key` (old names map to new ones)."""
+    return LEGACY_KEYS.get(key, key)
+
 
 def _add(keys, what, instruments, inputs, note=None):
     """Register one entry under one or several SCRIPT_PATHS keys."""
@@ -104,8 +118,10 @@ _DELTA_WHAT = ("Delta mode: the current is reversed at every point and the "
                "two voltage readings are averaged, which cancels thermal "
                "EMFs in the leads and contacts. ")
 
-_add("Delta Mode I-V Sweep",
-     "I-V sweep at a fixed temperature. " + _DELTA_WHAT +
+_add("K6221 + 2182A DC Sweep I-V",
+     "I-V sweep at a fixed temperature: the 6221 steps a DC current and the "
+     "2182A reads the voltage at each point (single polarity, not Delta "
+     "mode; formerly listed as Delta Mode I-V Sweep). "
      "Run it first to check that the contacts are ohmic.",
      _DELTA,
      "sample name; 6221 GPIB address; sweep type (linear, log or custom "
@@ -1071,6 +1087,7 @@ def module_info(key, quick_catalog=None):
     so the two screens never contradict each other and nothing has to be
     written twice before a new module is at least described.
     """
+    key = canonical_key(key)
     info = MODULE_INFO.get(key) or SETTINGS_INFO.get(key)
     if info is not None:
         return dict(info)

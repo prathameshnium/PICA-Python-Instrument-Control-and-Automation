@@ -168,7 +168,7 @@ def test_a_measurement_name_leads_with_its_instruments():
     assert by_key["K2400 I-V"] == "Keithley 2400 — I-V Sweep"
     assert by_key["K6517B I-V"] == "Keithley 6517B — I-V Sweep"
     assert by_key["K2400_2182 I-V"] == "Keithley 2400 + 2182 — I-V Sweep"
-    assert by_key["Delta Mode I-V Sweep"] == "Keithley 6221 + 2182 — Sweep Mode I-V"
+    assert by_key["K6221 + 2182A DC Sweep I-V"] == "Keithley 6221 + 2182 — Sweep Mode I-V"
     assert by_key["SR830 AC R-T (T_Sensing, CC34)"] == \
         "Keithley 6221 + SR830 lock-in — AC R vs. T (T Sensing, Cryocon 34)"
 
@@ -537,3 +537,35 @@ def test_tk_advanced_rows_open_a_hover_card(tk_launcher):
     app._close_advanced()
     root.update()
     assert isinstance(root, tk.Tk)
+
+
+# ---- Renamed modules keep their old key as an alias (issue #53) ------------
+def test_old_keys_of_renamed_modules_still_resolve():
+    for old, new in mi.LEGACY_KEYS.items():
+        assert new in SCRIPT_PATHS, new
+        assert old not in SCRIPT_PATHS          # never listed twice
+        assert old not in {e["key"] for e in INDEX}
+        assert mi.canonical_key(old) == new
+        assert SCRIPT_PATHS[old] == SCRIPT_PATHS[new]
+        assert SCRIPT_PATHS.get(old) == SCRIPT_PATHS[new]
+        assert mi.module_info(old) == mi.module_info(new)
+    assert SCRIPT_PATHS.get("No Such Module") is None
+    with pytest.raises(KeyError):
+        SCRIPT_PATHS["No Such Module"]
+
+
+def test_a_saved_recent_list_with_an_old_key_maps_to_the_new_key(tmp_path):
+    import json
+    path = tmp_path / "recent_modules.json"
+    path.write_text(json.dumps({"recent": [
+        {"key": "Delta Mode I-V Sweep", "time": "2026-12-01T10:00:00"},
+        {"key": "K6221 + 2182A DC Sweep I-V", "time": "2026-11-30T10:00:00"},
+    ]}), encoding="utf-8")
+    entries = launcher.load_recent(str(path), valid_keys=set(SCRIPT_PATHS))
+    assert [e["key"] for e in entries] == ["K6221 + 2182A DC Sweep I-V"]
+
+
+def test_the_dc_sweep_is_still_found_by_its_old_delta_name():
+    for query in ("delta", "delta mode i-v sweep", "dc sweep"):
+        keys = [r["key"] for r in mi.search_modules(INDEX, query, limit=12)]
+        assert "K6221 + 2182A DC Sweep I-V" in keys, (query, keys)

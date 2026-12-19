@@ -179,6 +179,7 @@ from pica.module_info import (
     SETTINGS_TOOLS,
     display_name,
     module_info,
+    canonical_key,
     build_search_index,
     search_modules,
 )
@@ -1118,7 +1119,7 @@ CATALOG = [
         'type': "Current Driven",
         'instruments': "K6221 · K2182 · Lakeshore 350 / 340 or Cryocon 34",
         'modules': [
-            ("Sweep Mode I-V", "Delta Mode I-V Sweep", None),
+            ("Sweep Mode I-V", "K6221 + 2182A DC Sweep I-V", None),
             ("Delta Mode R vs. T (T Control)", "Delta Mode R-T", "control"),
             ("Delta Mode R vs. T (T Sensing, L350)", "Delta Mode R-T (T_Sensing)", "sensing"),
             ("Delta Mode R vs. T (T Control, L340)", "Delta Mode R-T (L340)", "control"),
@@ -1436,8 +1437,8 @@ QUICK_CATALOG = [
                                 "Lakeshore 350", "Lakeshore 340",
                                 "Cryocon 34"],
                 'protocols': [
-                    {'label': "Delta Mode I-V Sweep",
-                     'key': "Delta Mode I-V Sweep", 'family': None,
+                    {'label': "K6221 + 2182A DC Sweep I-V",
+                     'key': "K6221 + 2182A DC Sweep I-V", 'family': None,
                      'desc': "Current sweep at a fixed temperature, recording "
                              "V against I. Run this first to check that the "
                              "contacts are ohmic."},
@@ -1499,8 +1500,8 @@ QUICK_CATALOG = [
                                 "Lakeshore 350", "Lakeshore 340",
                                 "Cryocon 34"],
                 'protocols': [
-                    {'label': "Delta Mode I-V Sweep",
-                     'key': "Delta Mode I-V Sweep", 'family': None,
+                    {'label': "K6221 + 2182A DC Sweep I-V",
+                     'key': "K6221 + 2182A DC Sweep I-V", 'family': None,
                      'desc': "Current sweep at a fixed temperature, recording "
                              "V against I."},
                     {'label': "R vs. T (T Control, Lakeshore 350)",
@@ -2360,7 +2361,10 @@ def load_recent(path=None, valid_keys=None):
         if not isinstance(item, dict):
             continue
         key, stamp = item.get('key'), item.get('time')
-        if not isinstance(key, str) or key in seen:
+        if not isinstance(key, str):
+            continue
+        key = canonical_key(key)    # a module renamed since it was launched
+        if key in seen:
             continue
         if valid_keys is not None and key not in valid_keys:
             continue
@@ -4893,7 +4897,8 @@ class PICALauncherV2:
                 ("INPUT FIELDS", info['inputs'])]
         if info.get('note'):
             rows.append(("NOTE", info['note']))
-        script = os.path.basename(self.SCRIPT_PATHS.get(key, "") or "")
+        script = os.path.basename(
+            self.SCRIPT_PATHS.get(canonical_key(key), "") or "")
         if script:
             rows.append(("SCRIPT", script))
         active = [(c, t) for c, t in rows if t]
@@ -8273,6 +8278,7 @@ class PICALauncherV2:
 
     # ----------------------------------------------------------- launching
     def launch_script(self, script_key, argv=None):
+        script_key = canonical_key(script_key)   # old names of renamed modules
         script_path = self.SCRIPT_PATHS.get(script_key)
         if not script_path:
             self.log(f"ERROR: Unknown module key '{script_key}'.")
@@ -8639,6 +8645,7 @@ class PICALauncherV2:
         self._open_path(os.path.dirname(os.path.abspath(self.README_FILE)))
 
     def open_script_folder(self, script_key):
+        script_key = canonical_key(script_key)
         script_path = self.SCRIPT_PATHS.get(script_key)
         if not script_path:
             return
