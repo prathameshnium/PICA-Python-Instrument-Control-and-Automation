@@ -13,6 +13,13 @@ authors:
 title: "PICA: Advanced High-Precision Transport Measurement Automation with Python"
 version: 1.0.8
 doi: 10.5281/zenodo.18377216
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.18377216
+    description: "Zenodo software archive"
+  - type: doi
+    value: 10.17605/OSF.IO/7QK2S
+    description: "OSF preprint"
 date-released: 2026-10-27
 url: "https://github.com/prathameshnium/PICA-Python-Instrument-Control-and-Automation"
 repository-code: "https://github.com/prathameshnium/PICA-Python-Instrument-Control-and-Automation"
