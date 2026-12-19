@@ -1391,6 +1391,35 @@ class PICALauncherApp:
         import webbrowser
         webbrowser.open(self.REPO_URL)
 
+    def _confirm_second_copy(self, abs_path):
+        """Double-click guard: True if the launch should go ahead.
+
+        Only processes this launcher started are considered, and exited ones
+        are pruned first, so a closed window, a different module or a copy
+        started elsewhere never prompts. Checked on every click, so a click
+        queued behind an open prompt is asked about again.
+        """
+        alive = []
+        for p in getattr(self, 'launched_processes', []):
+            try:
+                if p.is_alive():
+                    alive.append(p)
+            except Exception:
+                pass
+        self.launched_processes = alive
+        if not any(getattr(p, 'pica_script_path', None) == abs_path for p in alive):
+            return True
+        name = next((k for k, v in self.SCRIPT_PATHS.items()
+                     if os.path.abspath(v) == abs_path),
+                    os.path.basename(abs_path))
+        if messagebox.askyesno(
+                "Already running",
+                f"{name} is already running. Launch another?",
+                parent=self.root):
+            return True
+        self.log(f"Launch of '{name}' skipped: a copy is already running.")
+        return False
+
     def launch_script(self, script_path):
         self.log(f"Launching: {os.path.basename(script_path)}")
         abs_path = os.path.abspath(script_path)
@@ -1400,9 +1429,14 @@ class PICALauncherApp:
                 "File Not Found",
                 f"Script not found:\n\n{abs_path}")
             return
+        if not self._confirm_second_copy(abs_path):
+            return
         try:
             proc = Process(target=run_script_process, args=(abs_path,))
             proc.start()
+            proc.pica_script_path = abs_path     # for the double-click guard
+            self.launched_processes = getattr(self, 'launched_processes', [])
+            self.launched_processes.append(proc)
             self.log(
                 f"Successfully launched '{os.path.basename(script_path)}' in a new process.")
         except Exception as e:

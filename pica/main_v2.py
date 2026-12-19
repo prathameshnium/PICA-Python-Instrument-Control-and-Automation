@@ -8286,6 +8286,33 @@ class PICALauncherV2:
                 self._strips.remove(strip)
 
     # ----------------------------------------------------------- launching
+    def _confirm_second_copy(self, script_key):
+        """Double-click guard: True if the launch should go ahead.
+
+        Only processes this launcher started (and tagged with their key) are
+        considered, and exited ones are pruned first, so a closed window, a
+        different module or a copy started elsewhere never prompts. Checked at
+        click time on every click, so a click queued behind an open prompt is
+        asked about again rather than launching silently.
+        """
+        alive = []
+        for p in getattr(self, 'launched_processes', []):
+            try:
+                if p.is_alive():
+                    alive.append(p)
+            except Exception:
+                pass
+        self.launched_processes = alive
+        if not any(getattr(p, 'pica_script_key', None) == script_key for p in alive):
+            return True
+        if messagebox.askyesno(
+                "Already running",
+                f"{script_key} is already running. Launch another?",
+                parent=self.root):
+            return True
+        self.log(f"Launch of '{script_key}' skipped: a copy is already running.")
+        return False
+
     def launch_script(self, script_key, argv=None):
         script_key = canonical_key(script_key)   # old names of renamed modules
         script_path = self.SCRIPT_PATHS.get(script_key)
@@ -8298,8 +8325,14 @@ class PICALauncherV2:
             self.log(f"ERROR: Script not found: {abs_path}")
             messagebox.showerror("File Not Found", f"Script not found:\n\n{abs_path}")
             return
+        if not self._confirm_second_copy(script_key):
+            return
         try:
             proc = _spawn_module(abs_path, argv)
+            try:
+                proc.pica_script_key = script_key   # for the double-click guard
+            except AttributeError:
+                pass
             self.launched_processes.append(proc)
             self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
             self._remember_launch(script_key)
