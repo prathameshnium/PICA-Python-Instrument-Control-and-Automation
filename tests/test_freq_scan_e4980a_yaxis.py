@@ -313,7 +313,8 @@ def test_create_graph_frame_builds_always_enabled_selectors(tmp_path,
 
     assert len(combos) == 2
     top, bottom = combos
-    labels = [label for _, _, label in m.PLOT_COLUMNS]
+    # Drop-down order (issue #53 J): R, X, Cp, G, D, then the rest.
+    labels = [m.PLOT_COLUMN_LABELS[n] for n in m.PLOT_MENU_ORDER]
     for cb in combos:
         assert cb.kwargs["values"] == labels
         assert cb.kwargs["state"] == "readonly"  # never disabled

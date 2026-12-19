@@ -569,6 +569,15 @@ PLOT_COLUMN_LABELS = dict(WINDETA_PLOT_COLUMNS + PICA_PLOT_COLUMNS)
 PLOT_COLUMNS = tuple(PLOT_COLUMN_LABELS)
 DEFAULT_TOP_Y = "Eps'"
 DEFAULT_BOTTOM_Y = "Tan(Delta)"
+# Order of the Top Y / Bottom Y drop-down lists only: R, X, Cp, G, D
+# first (PICA .dat R(Rs), chi, Cp, G(1/Rp), D), then every other column
+# in PLOT_COLUMNS order. Display order only; PLOT_COLUMNS still maps the
+# saved columns.
+PLOT_MENU_FIRST = ("R(Rs)", "chi", "Cp", "G(1/Rp)", "D")
+PLOT_MENU_ORDER = (
+    tuple(n for n in PLOT_MENU_FIRST if n in PLOT_COLUMN_LABELS)
+    + tuple(n for n in PLOT_COLUMNS if n not in PLOT_MENU_FIRST)
+)
 # Older code and tests read data_storage["eps1"] / ["tand"]: the same
 # list objects as the Eps' / Tan(Delta) columns.
 LEGACY_PLOT_KEYS = {"eps1": DEFAULT_TOP_Y, "tand": DEFAULT_BOTTOM_Y}
@@ -1519,9 +1528,14 @@ class AlphaAN_FreqScan_GUI:
             foreground=self.CLR_TEXT_DARK,
             postoffset=(0, 0, 130, 0),
         )
+        # foreground must be mapped too: clam maps TCombobox foreground
+        # to white for {readonly focus}, which on this white field made
+        # the chosen quantity invisible once the picker had focus (i.e.
+        # right after picking from it) until focus moved elsewhere.
         style.map(
             "PlotY.TCombobox",
             fieldbackground=[("readonly", "#FFFFFF")],
+            foreground=[("readonly", self.CLR_TEXT_DARK)],
             selectbackground=[("readonly", "#FFFFFF")],
             selectforeground=[("readonly", self.CLR_TEXT_DARK)],
         )
@@ -2107,7 +2121,7 @@ class AlphaAN_FreqScan_GUI:
             style="PlotBar.TCheckbutton",
         ).grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Style().configure("PlotY.TCombobox", postoffset=(0, 0, 130, 0))
-        labels = [PLOT_COLUMN_LABELS[name] for name in PLOT_COLUMNS]
+        labels = [PLOT_COLUMN_LABELS[name] for name in PLOT_MENU_ORDER]
         ttk.Label(plot_bar, text="Top Y:", style="PlotBar.TLabel").grid(
             row=1, column=0, sticky="w", pady=(4, 0))
         self.top_y_combobox = ttk.Combobox(

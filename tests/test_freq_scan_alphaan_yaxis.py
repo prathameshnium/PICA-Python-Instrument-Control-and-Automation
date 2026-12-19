@@ -605,7 +605,8 @@ def test_create_graph_frame_builds_the_plot_bar(bits):
     assert all(c.kwargs["style"] == "PlotBar.TLabel"
                for c in fake_ttk.Label.call_args_list)
 
-    labels = [mod.PLOT_COLUMN_LABELS[n] for n in mod.PLOT_COLUMNS]
+    # Drop-down order (issue #53 J): R, X, Cp, G, D, then the rest.
+    labels = [mod.PLOT_COLUMN_LABELS[n] for n in mod.PLOT_MENU_ORDER]
     assert gui.top_y_combobox is combos[0]
     assert gui.bottom_y_combobox is combos[1]
     for call, var, combo in zip(fake_ttk.Combobox.call_args_list,

@@ -324,6 +324,14 @@ PLOT_COLUMN_LABELS = {name: label for name, _, label in PLOT_COLUMNS}
 PLOT_COLUMN_BY_LABEL = {label: name for name, _, label in PLOT_COLUMNS}
 DEFAULT_TOP_Y = "Cp"
 DEFAULT_BOTTOM_Y = "G(1/Rp)"
+# Order of the Top Y / Bottom Y drop-down lists only: R, X, Cp, G, D
+# first, then every other column in DATA_HEADER order. Display order
+# only; PLOT_COLUMNS (above) still maps the saved columns.
+PLOT_MENU_FIRST = ("R(Rs)", "chi", "Cp", "G(1/Rp)", "D")
+PLOT_MENU_ORDER = (
+    tuple(n for n in PLOT_MENU_FIRST if n in PLOT_COLUMN_INDEX)
+    + tuple(n for n in PLOT_COLUMN_NAMES if n not in PLOT_MENU_FIRST)
+)
 
 # Pre-v2 data_storage keys, kept as aliases of the per-column lists so
 # older code paths keep working ("freq" and "status" are their own lists).
@@ -850,9 +858,14 @@ class LCR_Freq_GUI:
             foreground=self.CLR_TEXT_DARK,
             postoffset=(0, 0, 130, 0),
         )
+        # foreground must be mapped too: clam maps TCombobox foreground
+        # to white for {readonly focus}, which on this white field made
+        # the chosen quantity invisible once the picker had focus (i.e.
+        # right after picking from it) until focus moved elsewhere.
         style.map(
             "PlotY.TCombobox",
             fieldbackground=[("readonly", "#FFFFFF")],
+            foreground=[("readonly", self.CLR_TEXT_DARK)],
             selectbackground=[("readonly", "#FFFFFF")],
             selectforeground=[("readonly", self.CLR_TEXT_DARK)],
         )
@@ -1337,7 +1350,7 @@ class LCR_Freq_GUI:
         # enabled (before, during and after a sweep). postoffset widens
         # only the drop-down list so the longest labels are not cut.
         ttk.Style().configure("PlotY.TCombobox", postoffset=(0, 0, 130, 0))
-        labels = [label for _, _, label in PLOT_COLUMNS]
+        labels = [PLOT_COLUMN_LABELS[name] for name in PLOT_MENU_ORDER]
         column_row = ttk.Frame(scale_bar, style="PlotBar.TFrame")
         column_row.pack(anchor="w", pady=(4, 0))
         self._y_combos = {}
