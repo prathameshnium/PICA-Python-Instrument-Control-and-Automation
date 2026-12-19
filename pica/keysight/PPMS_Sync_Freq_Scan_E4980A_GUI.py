@@ -310,9 +310,13 @@ always PPMS-controlled; only the labels were wrong.
            separation and drift checks all use |differences|; the
            smart-sleep warming detector cannot false-fire on a warm
            start (it must first dip below the arm temperature).
-  ISSUE53-AB  Issue #53 A defaults (v1.9), defaults only, no
+  ISSUE53-AB  Issue #53 A/B defaults (v1.9), defaults only, no
            logic change: Setpoint-agnostic mode (AGNOS-1) is now
            ON by default.
+           The first .seq ramp (initial cooldown to the first
+           setpoint, which has no Rate cell) now defaults to
+           INITIAL_COOL_RATE_DEFAULT = 3 K/min, still clamped to
+           Max rate (was the RATE-2 tier, 0.3/0.5/0.8 K/min).
 """
 
 import tkinter as tk
@@ -722,6 +726,10 @@ GLITCH_CONFIRM_K = 2.0   # two consecutive "jumped" reads this close = real
 # below what was explicitly entered)
 # ============================================================
 DWELL_TABLE_DEFAULT = "200:30, 210:40, 310:45"
+
+# ISSUE53-AB (issue #53 B): rate (K/min) of the first .seq ramp, the
+# initial cooldown to the first setpoint. Clamped to Max rate.
+INITIAL_COOL_RATE_DEFAULT = 3.0
 
 
 def fmt_temp_p(T):
@@ -2925,8 +2933,9 @@ class PPMSSyncGUI:
             rate = r.get("rate")
             if not rate:
                 # First setpoint has no ramp row in the table; MultiVu
-                # still needs a rate — use the temperature-aware default.
-                rate = self._seq_default_rate(target, target) or 1.0
+                # still needs a rate. This is the initial cooldown:
+                # ISSUE53-AB default 3 K/min, clamped to Max rate.
+                rate = self._seq_clamp_rate(INITIAL_COOL_RATE_DEFAULT)
             wait_min = r.get("wait") or 0.0
             steps.append((target, float(rate), wait_min * 60.0))
 
