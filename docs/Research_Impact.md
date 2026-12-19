@@ -32,11 +32,11 @@ UGC-DAE CSR headquarters in Indore (Dec 2026), also mentions PICA as the ITMS co
 
 | Category                                            | Count |
 |-----------------------------------------------------|-------|
-| Direct use: PICA data presented in the paper        | 0     |
+| Direct use: PICA data presented in the paper        | 1     |
 | Measurement support: PICA used, data not published  | 0     |
-| Papers citing PICA                                  | 0     |
+| Papers citing PICA                                  | 1     |
 
-*Last updated: 2026-12-13*
+*Last updated: 2026-12-19*
 
 <!--
 Entry template, newest first:
@@ -50,7 +50,10 @@ Entry template, newest first:
 
 Papers whose figures or tables contain data acquired with PICA.
 
-*None listed yet.*
+- Swastika Mukherjee, Prathamesh Deshmukh, Srishti Kashyap, Soumen Samanta,
+  Sudip Mukherjee (2026). Emergence of Memristor and Negative Capacitive
+  Behavior in a Quasi-One-Dimensional System. *Journal of the American Ceramic
+  Society* 109(12), e71537. [DOI](https://doi.org/10.1111/jace.71537)
 
 ---
 
@@ -68,7 +71,11 @@ publication.
 
 Papers that cite PICA (software, preprint or Zenodo DOI).
 
-*None listed yet.*
+- Swastika Mukherjee, Prathamesh Deshmukh, Srishti Kashyap, Soumen Samanta,
+  Sudip Mukherjee (2026). Emergence of Memristor and Negative Capacitive
+  Behavior in a Quasi-One-Dimensional System. *Journal of the American Ceramic
+  Society* 109(12), e71537. [DOI](https://doi.org/10.1111/jace.71537) (cites PICA as ref. 27,
+  via the OSF preprint [10.17605/OSF.IO/7QK2S](https://doi.org/10.17605/OSF.IO/7QK2S))
 
 ---
 
