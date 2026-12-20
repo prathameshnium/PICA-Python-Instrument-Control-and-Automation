@@ -70,9 +70,10 @@ def test_worker_run_enforce_guard():
     rows = S.read_csv(cfg['filepath'])
     assert "Passive CCR |" in rows[0][0]
     assert "K2400: Rear terminals, 4-Wire sensing" in rows[0][0]
-    assert S.K2400_IDN in rows[1][0]
-    assert rows[2] == S.DATA_COLUMNS_SENS
-    data = rows[3:]
+    assert rows[1][0] == "# Passive mode: Cooling"
+    assert S.K2400_IDN in rows[2][0]
+    assert rows[3] == S.DATA_COLUMNS_SENS
+    data = rows[4:]
     assert len(data) == 3
     for r in data:
         assert math.isclose(float(r[7]), 1.0) and float(r[8]) == 1.0e-3
@@ -88,14 +89,27 @@ def test_worker_strict_read_only_guard_leaves_ls350_alone():
 
 def test_worker_compliance_goes_to_note():
     rig, cfg, msgs = _run(compliance_tripped=True)
-    data = S.read_csv(cfg['filepath'])[3:]
+    data = S.read_csv(cfg['filepath'])[4:]
     assert all("k2400_compliance" in r[-1] for r in data)
 
 
 def test_overflow_row_is_nan_not_dropped():
     rig, cfg, msgs = _run(voltage_value=9.9e37)
-    data = S.read_csv(cfg['filepath'])[3:]
+    data = S.read_csv(cfg['filepath'])[4:]
     assert len(data) == 3 and all(r[6] == "NaN" and r[7] == "NaN" for r in data)
+
+
+def test_passive_mode_choice_reaches_the_header():
+    assert M.PASSIVE_MODES == ("Cooling", "Natural warming")
+    for mode in M.PASSIVE_MODES:
+        rig = S.Rig(M, GUI)
+        cfg = S.sens_cfg(rig, M, "run_mode.csv", sense_mode="4-Wire", wires=4,
+                         passive_mode=mode)
+        msgs = rig.run(cfg)
+        assert S.errors(msgs) == [], msgs
+        rows = S.read_csv(cfg['filepath'])
+        assert "# Sample:" in rows[0][0]
+        assert rows[1] == [f"# Passive mode: {mode}"]
 
 
 def test_swapped_address_is_never_written():

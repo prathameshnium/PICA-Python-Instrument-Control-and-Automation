@@ -9,6 +9,7 @@ Purpose: R-T (CCR Heating) with a Keithley 2400 SourceMeter, combining:
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <data>_LS340.csv file)
          GitHub Issue #53 Sections E & F.
+Version: 1.1 (20 Dec 2026): Start clears the plot; bigger live T readouts.
 
 Built as a 100% standalone PICA module with zero shared-backend imports.
 The temperature side is the CCR COMMON BLOCK of
@@ -2051,7 +2052,7 @@ class _ToolTip:
 class K2400CCRTControlGUI:
     """K2400 R-T (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
-    PROGRAM_VERSION = "1.0"
+    PROGRAM_VERSION = "1.1"
     LEFT_PANEL_WIDTH = 590
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
@@ -2083,6 +2084,8 @@ class K2400CCRTControlGUI:
     FONT_TABLE = ('Segoe UI', 10)
     FONT_TITLE = ('Segoe UI', 12, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_T_LIVE = ('Segoe UI', 34, 'bold')   # live LS350 T readout (was 26 pt)
+    FONT_T_CARD = ('Segoe UI', 15, 'bold')   # LS340 A/B card readouts (was 11 pt)
 
     def __init__(self, root):
         self.root = root
@@ -2658,7 +2661,9 @@ class K2400CCRTControlGUI:
                       font=self.FONT_CAPTION, anchor='w')
         tl.pack(fill='x', padx=6, pady=(2, 0))
         vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
-                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+                      font=(self.FONT_T_CARD if title in ("LS340 A", "LS340 B")
+                            else ('Segoe UI', 11, 'bold')),
+                      justify='left', anchor='w')
         vl.pack(fill='x', padx=6, pady=(0, 3))
         return tl, vl
 
@@ -2677,7 +2682,7 @@ class K2400CCRTControlGUI:
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            status_frame, text="--- K", font=self.FONT_T_LIVE,
             bg=self.CLR_FRAME_BG, fg=self.CLR_OUT1_TERRA, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
@@ -3143,6 +3148,7 @@ class K2400CCRTControlGUI:
 
             for lst in self.data_storage.values():
                 lst.clear()
+            self._clear_plot_for_new_run()
             self.stop_event.clear()
             self.worker_done.clear()
             while not self.cmd_queue.empty():
@@ -3789,6 +3795,20 @@ class K2400CCRTControlGUI:
         self.ax_sub2.relim()
         self.ax_sub2.autoscale_view()
         self.canvas.draw_idle()
+
+    def _clear_plot_for_new_run(self):
+        """Blank every plot line on Start so the last run's curve does not
+        stay on screen until the first new point arrives."""
+        try:
+            for name, ln in list(vars(self).items()):
+                if name.startswith('line_') and hasattr(ln, 'set_data'):
+                    ln.set_data([], [])
+            for ax in self.figure.axes:
+                ax.relim()
+                ax.autoscale_view()
+            self.canvas.draw_idle()
+        except Exception as e:
+            self.log(f"WARN: could not clear the plot ({e}); the run goes on.")
 
     def _refresh_plot(self):
         if self._plot_dirty:

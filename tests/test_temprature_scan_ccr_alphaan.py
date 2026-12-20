@@ -140,5 +140,10 @@ def test_identify_picks_by_idn_and_keeps_user_choice():
     assert g._selected_addr(g.ls350_cb) == "GPIB0::12::INSTR"
 
 
+def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():
+    S.check_stale_address_cleared(M, "DielectricCCRHeatingGUI",
+                                  f"GPIB0::{M.DEFAULT_ALPHA_PAD}::INSTR", "NOVOCONTROL ALPHA-AN 1.0")
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

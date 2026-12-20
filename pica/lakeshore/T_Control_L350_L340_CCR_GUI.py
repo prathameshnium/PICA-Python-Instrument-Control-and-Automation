@@ -5,6 +5,7 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B to a separate flagged CSV).
          GitHub Issue #53 Sections E & F.
+Version: 2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts.
 
 Built as a 100% standalone PICA module on the proven architecture of
 T_Control_L350_RangeControl_GUI.py (v9.1), leaving all older modules intact.
@@ -1871,7 +1872,7 @@ class _ToolTip:
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.0"
+    PROGRAM_VERSION = "2.1"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -1904,6 +1905,8 @@ class CCRTempControlGUI:
     FONT_TABLE = ('Segoe UI', 10)
     FONT_TITLE = ('Segoe UI', 12, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_T_LIVE = ('Segoe UI', 34, 'bold')   # live LS350 T readout (was 26 pt)
+    FONT_T_CARD = ('Segoe UI', 15, 'bold')   # LS340 A/B card readouts (was 11 pt)
 
     def __init__(self, root):
         self.root = root
@@ -2658,7 +2661,9 @@ class CCRTempControlGUI:
                       font=self.FONT_CAPTION, anchor='w')
         tl.pack(fill='x', padx=6, pady=(2, 0))
         vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
-                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+                      font=(self.FONT_T_CARD if title in ("LS340 A", "LS340 B")
+                            else ('Segoe UI', 11, 'bold')),
+                      justify='left', anchor='w')
         vl.pack(fill='x', padx=6, pady=(0, 3))
         return tl, vl
 
@@ -2677,7 +2682,7 @@ class CCRTempControlGUI:
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            status_frame, text="--- K", font=self.FONT_T_LIVE,
             bg=self.CLR_FRAME_BG, fg=self.CLR_OUT1_TERRA, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
@@ -3806,6 +3811,7 @@ class CCRTempControlGUI:
             for lst in self.data_storage.values():
                 lst.clear()
             self._clear_event_markers()
+            self._clear_plot_for_new_run()
             self.handover_state = HandoverState()
             self.lag_watchdog = LagWatchdog(enabled=self.lag_guard_var.get())
             self.stable_since = None
@@ -4331,6 +4337,20 @@ class CCRTempControlGUI:
         self.present["LS340 B"].config(
             text=f"{tb:.2f} K\n{sb}" if math.isfinite(tb) else f"NaN\n{sb}"
         )
+
+    def _clear_plot_for_new_run(self):
+        """Blank every plot line on Start so the last run's curve does not
+        stay on screen until the first new point arrives."""
+        try:
+            for name, ln in list(vars(self).items()):
+                if name.startswith('line_') and hasattr(ln, 'set_data'):
+                    ln.set_data([], [])
+            for ax in self.figure.axes:
+                ax.relim()
+                ax.autoscale_view()
+            self.canvas.draw_idle()
+        except Exception as e:
+            self.log(f"WARN: could not clear the plot ({e}); the run goes on.")
 
     def _update_plot(self):
         t = self.data_storage['time']

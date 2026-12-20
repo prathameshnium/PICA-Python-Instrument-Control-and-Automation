@@ -6,7 +6,9 @@ Purpose: Dielectric T-Scan on a CCR warming ramp (GitHub Issue #53 E & F):
            Output 2 -> Output 1, zone table, rate caps)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <run log>_LS340.csv file)
-Version: 1.1 (20 Dec 2026): Scan VISA / Identify never overwrite an
+Version: 1.2 (20 Dec 2026): Start clears the plot; bigger live T readouts; a
+         stale address is cleared after Scan/Identify.
+         1.1 (20 Dec 2026): Scan VISA / Identify never overwrite an
          address picked by hand (Lakeshores and Alpha-AN still auto-selected).
          1.0 (15 Dec 2026). Experimental, like every Alpha-AN port: not yet
          run on the hardware; the zone presets are untested starting points.
@@ -3414,6 +3416,8 @@ class DielectricCCRBase(AnalyzerPanel):
     FONT_TABLE = ('Segoe UI', 10)
     FONT_TITLE = ('Segoe UI', 12, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_T_LIVE = ('Segoe UI', 34, 'bold')   # live LS350 T readout (was 26 pt)
+    FONT_T_CARD = ('Segoe UI', 15, 'bold')   # LS340 A/B card readouts (was 11 pt)
 
     # Filled in by the subclass
     WINDOW_TITLE = ""
@@ -3740,7 +3744,9 @@ class DielectricCCRBase(AnalyzerPanel):
                       font=self.FONT_CAPTION, anchor='w')
         tl.pack(fill='x', padx=6, pady=(2, 0))
         vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
-                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+                      font=(self.FONT_T_CARD if title in ("LS340 A", "LS340 B")
+                            else ('Segoe UI', 11, 'bold')),
+                      justify='left', anchor='w')
         vl.pack(fill='x', padx=6, pady=(0, 3))
         return tl, vl
 
@@ -3759,7 +3765,7 @@ class DielectricCCRBase(AnalyzerPanel):
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            status_frame, text="--- K", font=self.FONT_T_LIVE,
             bg=self.CLR_FRAME_BG, fg=self.ACCENT, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
@@ -3950,6 +3956,8 @@ class DielectricCCRBase(AnalyzerPanel):
             self._user_picked.discard(cb)      # hand-picked device is gone
         if label:
             cb.set(label)
+        elif cb.get() not in self.resource_labels:
+            cb.set("")                         # stale value, no longer on the bus
 
     def _update_y_scale(self):
         if not hasattr(self, 'ax_main'):
@@ -4013,6 +4021,20 @@ class DielectricCCRBase(AnalyzerPanel):
                                    fontweight='bold')
         self._autoscale(self.ax_main, pf['T'], pf['cp'], log_y=self.log_scale_var.get())
         self._autoscale(self.ax_sub1, pf['T'], pf['d'])
+
+    def _clear_plot_for_new_run(self):
+        """Blank every plot line on Start so the last run's curve does not
+        stay on screen until the first new point arrives."""
+        try:
+            for name, ln in list(vars(self).items()):
+                if name.startswith('line_') and hasattr(ln, 'set_data'):
+                    ln.set_data([], [])
+            for ax in self.figure.axes:
+                ax.relim()
+                ax.autoscale_view()
+            self.canvas.draw_idle()
+        except Exception as e:
+            self.log(f"WARN: could not clear the plot ({e}); the run goes on.")
 
     def _refresh_plot(self):
         if self._plot_dirty:
@@ -4281,6 +4303,7 @@ class DielectricCCRBase(AnalyzerPanel):
 
     def _launch_worker(self, cfg, series_keys, status_text, status_bg):
         self._prepare_run_storage(cfg['freqs'], series_keys)
+        self._clear_plot_for_new_run()
         self.stop_event.clear()
         self.worker_done.clear()
         for q in (self.cmd_queue, self.data_queue):
@@ -4412,7 +4435,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
     Out 1 bumpless handover), LS340 A/B side log, frequency sweeps on the
     analyzer for the whole ramp."""
 
-    PROGRAM_VERSION = "1.1"
+    PROGRAM_VERSION = "1.2"
     FILE_TAG = "CCR_Heat"
     DEFAULT_SAMPLE = "CCR_Sample"
     ACCENT = '#B85A4A'

@@ -7,6 +7,8 @@ Purpose: High-Resistance R-T (CCR Passive Sensing):
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <data>_LS340.csv file)
          GitHub Issue #53 Section F.
+Version: 1.1 (20 Dec 2026): Start clears the plot; bigger live T readouts;
+         Cooling / Natural warming toggle, written to the data-file header.
 
 Built as a 100% standalone PICA module with zero shared-backend imports.
 
@@ -1806,6 +1808,10 @@ GUARD_MODES = (
     "Off (strict read-only)",
 )
 
+# Passive run direction, chosen before Start and only recorded in the
+# data-file header (the measurement itself is the same either way).
+PASSIVE_MODES = ("Cooling", "Natural warming")
+
 
 # -----------------------------------------------------------------------------
 # Keithley 6517B (V-source / resistance) helpers. Same instrument sequence as
@@ -1964,7 +1970,7 @@ class _ToolTip:
 class K6517BCCRSensingGUI:
     """High-Resistance R-T, K6517B (CCR Passive Sensing)."""
 
-    PROGRAM_VERSION = "1.0"
+    PROGRAM_VERSION = "1.1"
     LEFT_PANEL_WIDTH = 570
     GUARD_CHECK_EVERY = 5
     CONSOLE_MAX_LINES = 2000
@@ -1995,6 +2001,8 @@ class K6517BCCRSensingGUI:
     FONT_CAPTION = ('Segoe UI', 9, 'bold')
     FONT_TITLE = ('Segoe UI', 12, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_T_LIVE = ('Segoe UI', 34, 'bold')   # live LS350 T readout (was 26 pt)
+    FONT_T_CARD = ('Segoe UI', 15, 'bold')   # LS340 A/B card readouts (was 11 pt)
 
     def __init__(self, root):
         self.root = root
@@ -2055,6 +2063,9 @@ class K6517BCCRSensingGUI:
         style.configure('Bold.TLabel', background=self.CLR_FRAME_BG, font=('Segoe UI', 11, 'bold'))
         style.configure('TCheckbutton', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
         style.map('TCheckbutton', background=[('active', self.CLR_FRAME_BG)],
+                  foreground=[('disabled', '#9A8E84')])
+        style.configure('TRadiobutton', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
+        style.map('TRadiobutton', background=[('active', self.CLR_FRAME_BG)],
                   foreground=[('disabled', '#9A8E84')])
         style.configure('Plot.TCheckbutton', background=self.CLR_GRAPH_BG,
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_SMALL)
@@ -2322,8 +2333,20 @@ class K6517BCCRSensingGUI:
         self.guard_cb.pack(side='left', fill='x', expand=True, padx=4)
         _ToolTip(self.guard_cb, "Enforce: turns LS350/LS340 heaters OFF (RANGE 0) at Start. Warn: read-only alert. Off: strict read-only.")
 
+        rmode = ttk.Frame(frame, style='Card.TFrame')
+        rmode.grid(row=5, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
+        ttk.Label(rmode, text="Passive mode:").pack(side='left')
+        self.passive_mode_var = tk.StringVar(value=PASSIVE_MODES[0])
+        self.passive_mode_rbs = []
+        for mode in PASSIVE_MODES:
+            rb = ttk.Radiobutton(rmode, text=mode, value=mode, variable=self.passive_mode_var)
+            rb.pack(side='left', padx=6)
+            self.passive_mode_rbs.append(rb)
+            _ToolTip(rb, "Is the sample cooling down or warming up on its own? "
+                         "Only written to the data-file header; locked while a run is going.")
+
         r5 = ttk.Frame(frame, style='Card.TFrame')
-        r5.grid(row=5, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
+        r5.grid(row=6, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
         ttk.Label(r5, text="Save to:", style='Muted.TLabel').pack(side='left')
         self.lbl_save_dir = ttk.Label(r5, text="(default: ./data) [LS340 -> *_LS340.csv]", style='Muted.TLabel')
         self.lbl_save_dir.pack(side='left', fill='x', expand=True, padx=6)
@@ -2335,7 +2358,7 @@ class K6517BCCRSensingGUI:
         _ToolTip(self.browse_btn, "Choose where passive R-T CSV and companion *_LS340.csv files are saved.")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
-        btns.grid(row=6, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
+        btns.grid(row=7, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
         btns.grid_columnconfigure((0, 1), weight=1)
         self.start_button = ttk.Button(btns, text="Start Cooling High-R R-T",
                                        style='Start.TButton', command=self.start_measurement)
@@ -2352,7 +2375,9 @@ class K6517BCCRSensingGUI:
                       font=self.FONT_CAPTION, anchor='w')
         tl.pack(fill='x', padx=6, pady=(2, 0))
         vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
-                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+                      font=(self.FONT_T_CARD if title in ("LS340 A", "LS340 B")
+                            else ('Segoe UI', 11, 'bold')),
+                      justify='left', anchor='w')
         vl.pack(fill='x', padx=6, pady=(0, 3))
         return tl, vl
 
@@ -2371,7 +2396,7 @@ class K6517BCCRSensingGUI:
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            status_frame, text="--- K", font=self.FONT_T_LIVE,
             bg=self.CLR_FRAME_BG, fg=self.CLR_COOL_BLUE, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
@@ -2542,6 +2567,8 @@ class K6517BCCRSensingGUI:
         for e in self.entries.values():
             self._set_state(e, idle)
         self._set_state(self.guard_cb, idle, readonly_when_on=True)
+        for rb in self.passive_mode_rbs:
+            self._set_state(rb, idle)
         self._set_state(self.browse_btn, idle)
         self._set_state(self.start_button, idle and not self._visa_busy)
         self._set_state(self.stop_button, self.is_running)
@@ -2796,10 +2823,12 @@ class K6517BCCRSensingGUI:
                 'label_a': self.ls340_label_a.get().strip() or DEFAULT_LS340_LABEL_A,
                 'label_b': self.ls340_label_b.get().strip() or DEFAULT_LS340_LABEL_B,
                 'guard': self.guard_var.get(), 'filepath': filepath,
+                'passive_mode': self.passive_mode_var.get(),
             }
 
             for lst in self.data_storage.values():
                 lst.clear()
+            self._clear_plot_for_new_run()
             self.stop_event.clear()
             self.worker_done.clear()
             while not self.data_queue.empty():
@@ -2928,6 +2957,8 @@ class K6517BCCRSensingGUI:
                 f"# Sample: {cfg['sample']} | Passive CCR | K6517B source V={cfg['source_v']:g} V | "
                 f"Guard={cfg['guard']}"
             )])
+            writer.writerow([ascii_label(
+                f"# Passive mode: {cfg.get('passive_mode', PASSIVE_MODES[0])}")])
             writer.writerow([ascii_label(
                 f"# LS350: {idn350} (In {inp}) | K6517B: {k_idn} | LS340 sensors A/B: "
                 + (f"see {os.path.basename(LS340LogFile.path_for(cfg['filepath']))}"
@@ -3175,6 +3206,20 @@ class K6517BCCRSensingGUI:
         self.ax_sub2.relim()
         self.ax_sub2.autoscale_view()
         self.canvas.draw_idle()
+
+    def _clear_plot_for_new_run(self):
+        """Blank every plot line on Start so the last run's curve does not
+        stay on screen until the first new point arrives."""
+        try:
+            for name, ln in list(vars(self).items()):
+                if name.startswith('line_') and hasattr(ln, 'set_data'):
+                    ln.set_data([], [])
+            for ax in self.figure.axes:
+                ax.relim()
+                ax.autoscale_view()
+            self.canvas.draw_idle()
+        except Exception as e:
+            self.log(f"WARN: could not clear the plot ({e}); the run goes on.")
 
     def _refresh_plot(self):
         if self._plot_dirty:

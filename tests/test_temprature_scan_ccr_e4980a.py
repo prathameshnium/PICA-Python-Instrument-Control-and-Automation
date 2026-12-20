@@ -188,5 +188,10 @@ def test_scan_visa_replaces_a_user_pick_that_left_the_bus():
     assert g.lcr_cb not in g._user_picked
 
 
+def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():
+    S.check_stale_address_cleared(M, "DielectricCCRHeatingGUI",
+                                  "GPIB0::17::INSTR", "Keysight Technologies,E4980A,MY1,A.02")
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

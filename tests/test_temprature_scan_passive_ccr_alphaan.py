@@ -79,7 +79,24 @@ def test_identify_picks_by_idn_and_keeps_user_choice():
     S.user_picks(g, g.lcr_cb, next(v for v in g.lcr_cb['values'] if v.startswith("GPIB0::7::")))
     S.run_scan(M, g, bus)
     assert g.lcr_cb.get() == "GPIB0::7::INSTR"         # user's pick survives the relabel
-    assert g.ls350_cb.get() != ""
+    # The LS350 was auto-picked (not by hand) under its Identify label; the
+    # plain Scan has no such label and nothing at the LS350 hint address, so
+    # the stale text is cleared instead of being passed on as an address.
+    assert g.ls350_cb.get() == ""
+
+
+def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():
+    S.check_stale_address_cleared(M, "DielectricCCRSensingGUI",
+                                  f"GPIB0::{M.DEFAULT_ALPHA_PAD}::INSTR", "NOVOCONTROL ALPHA-AN 1.0")
+
+
+def test_passive_mode_choice_reaches_the_run_log_header():
+    assert M.PASSIVE_MODES == ("Cooling", "Natural warming")
+    for mode in M.PASSIVE_MODES:
+        cfg = S.run_passive_mode(M, mode)
+        lines = S.read_lines(cfg['filepath'])
+        assert lines[0].startswith("# Sample:")
+        assert lines[1] == f"# Passive mode: {mode}"
 
 
 if __name__ == "__main__":

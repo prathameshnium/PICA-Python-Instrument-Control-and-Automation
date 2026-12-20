@@ -584,6 +584,178 @@ def test_heating_csv_note_matches_header_width():
     assert len(rows[4]) == 11 and rows[4][-1] == "test note"
 
 
+# ------------------------------------------- GUI fixes (20 Dec 2026)
+# Start clears the plot, Cooling / Natural warming toggle, larger T fonts.
+# The GUI classes are made with __new__: no Tk window is ever created.
+
+START_FUNCS = ("start_measurement", "start_ramp", "start_monitoring", "_launch_worker")
+
+
+def _gui_class(mod):
+    for obj in vars(mod).values():
+        if isinstance(obj, type) and "_clear_plot_for_new_run" in vars(obj):
+            return obj
+    raise AssertionError(f"{mod.__name__}: no class defines _clear_plot_for_new_run")
+
+
+def _method_source(rel, name):
+    gui = _read(rel).split(END, 1)[1]
+    head = f"\n    def {name}(self"
+    if head not in gui:
+        return ""
+    body = gui[gui.index(head) + 1:]
+    nxt = body.find("\n    def ", 1)
+    return body if nxt < 0 else body[:nxt]
+
+
+class _FakeCanvas:
+    def __init__(self):
+        self.draws = 0
+
+    def draw_idle(self):
+        self.draws += 1
+
+
+def test_start_clears_every_plot_line():
+    from matplotlib.figure import Figure
+    for rel in CCR_FILES:
+        g = object.__new__(_gui_class(_load(rel)))
+        g.figure = Figure()
+        ax1, ax2 = g.figure.add_subplot(211), g.figure.add_subplot(212)
+        g.line_main, = ax1.plot([280.0, 290.0, 300.0], [1.0, 2.0, 3.0])
+        g.line_sub2_340a, = ax2.plot([0.0, 10.0], [300.0, 290.0])
+        zero = ax2.axhline(0.0)                    # reference line, not run data
+        g.canvas = _FakeCanvas()
+        g.logged = []
+        g.log = g.logged.append
+        g._clear_plot_for_new_run()
+        for ln in (g.line_main, g.line_sub2_340a):
+            assert len(ln.get_xdata()) == 0 and len(ln.get_ydata()) == 0, rel
+        assert len(zero.get_xdata()) == 2, rel
+        assert g.canvas.draws == 1 and g.logged == [], rel
+
+        # ... and Start calls it once the run buffers have been reset
+        src = [s for s in (_method_source(rel, n) for n in START_FUNCS)
+               if "self._clear_plot_for_new_run()" in s]
+        assert len(src) == 1, rel
+        s = src[0]
+        reset = s.find("lst.clear()") if "lst.clear()" in s else s.find("_prepare_run_storage(")
+        assert 0 <= reset < s.index("self._clear_plot_for_new_run()"), rel
+        assert s.index("self._clear_plot_for_new_run()") < max(
+            s.find("threading.Thread("), s.find("self._schedule_poll("), s.find("self.ls350.set_heater_range")), rel
+
+
+def test_clear_plot_failure_never_blocks_start():
+    g = object.__new__(_gui_class(_load(CCR_FILES[1])))
+    g.logged = []
+    g.log = g.logged.append                        # no figure/canvas at all
+    g._clear_plot_for_new_run()
+    assert g.logged and "could not clear the plot" in g.logged[0]
+
+
+def test_live_temperature_fonts_are_larger():
+    for rel in CCR_FILES:
+        cls = _gui_class(_load(rel))
+        assert 1.3 <= cls.FONT_T_LIVE[1] / 26 <= 1.5, rel        # was ('Segoe UI', 26, 'bold')
+        assert 1.3 <= cls.FONT_T_CARD[1] / 11 <= 1.5, rel        # was ('Segoe UI', 11, 'bold')
+        gui = _read(rel).split(END, 1)[1]
+        assert "font=self.FONT_T_LIVE" in gui and "('Segoe UI', 26, 'bold')" not in gui, rel
+        card = _method_source(rel, "_make_metric_card")
+        assert 'self.FONT_T_CARD if title in ("LS340 A", "LS340 B")' in card, rel
+
+
+def test_passive_mode_toggle_is_locked_while_running():
+    for rel in PASSIVE_FILES:
+        mod = _load(rel)
+        assert mod.PASSIVE_MODES == ("Cooling", "Natural warming"), rel
+        assert "tk.StringVar(value=PASSIVE_MODES[0])" in _read(rel), rel     # default Cooling
+        states = _method_source(rel, "_refresh_states")
+        assert "for rb in self.passive_mode_rbs:" in states, rel
+
+
+class _DictRM:
+    def __init__(self, sessions):
+        self.sessions = sessions
+
+    def open_resource(self, addr):
+        return self.sessions[addr]
+
+
+def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode):
+    """Run a Keithley passive worker up to its file header (Stop is already
+    set, so no point is taken) and return the CSV rows."""
+    import queue
+    import tempfile
+    import threading
+    import types
+    mod = _load(rel)
+    g = object.__new__(_gui_class(mod))
+    g.stop_event = threading.Event()
+    g.stop_event.set()
+    g.data_queue = queue.Queue()
+    g.cmd_queue = queue.Queue()
+    g.worker_done = threading.Event()
+    ls350 = FakeInst("LSCI,MODEL350,1234,1.0", {"RANGE? 1": "0", "RANGE? 2": "0"})
+    rm = _DictRM({"GPIB0::12::INSTR": ls350, "GPIB0::24::INSTR": FakeInst(k_idn)})
+    saved = (mod._pyvisa, getattr(mod, setup_name))
+    mod._pyvisa = types.SimpleNamespace(ResourceManager=lambda: rm)
+    setattr(mod, setup_name, lambda *a, **k: None)
+    path = os.path.join(tempfile.mkdtemp(), "run.csv")
+    cfg = {'sample': "TestSample", 'delay': 0.2, 'window_s': 30.0, 'stop_temp': None,
+           'input': "A", 'k_visa': "GPIB0::24::INSTR", 'ls350_visa': "GPIB0::12::INSTR",
+           'ls340_visa': "", 'label_a': "Cold Head", 'label_b': "Sample Stage",
+           'guard': mod.GUARD_MODES[0], 'filepath': path, 'passive_mode': mode}
+    cfg.update(extra_cfg)
+    try:
+        g._run_worker(cfg)
+    finally:
+        mod._pyvisa = saved[0]
+        setattr(mod, setup_name, saved[1])
+    msgs = []
+    while not g.data_queue.empty():
+        msgs.append(g.data_queue.get_nowait())
+    assert not [p for k, p in msgs if k == "error"], msgs
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(M.csv.reader(f))
+
+
+def test_passive_mode_reaches_the_delta_and_k6517b_headers():
+    cases = (
+        (CCR_FILES[3], "setup_keithley_delta", "KEITHLEY INSTRUMENTS INC.,MODEL 6221,1,A01",
+         {'current': 1.0e-6, 'compliance': 10.0}),
+        (CCR_FILES[5], "setup_keithley_6517b", "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A01",
+         {'source_v': 10.0}),
+    )
+    for rel, setup_name, k_idn, extra in cases:
+        for mode in ("Cooling", "Natural warming"):
+            rows = _passive_keithley_header(rel, setup_name, k_idn, extra, mode)
+            assert rows[0][0].startswith("# Sample:") and "Passive CCR" in rows[0][0], rel
+            assert rows[1] == [f"# Passive mode: {mode}"], rel
+            assert rows[2][0].startswith("# LS350:"), rel
+
+
+def test_passive_mode_reaches_the_t_sensing_header():
+    import tempfile
+    mod = _load(CCR_FILES[1])
+    for mode in ("Cooling", "Natural warming"):
+        dummy = object.__new__(_gui_class(mod))
+        dummy.save_dir = tempfile.mkdtemp()
+        dummy.ls350 = type("S", (), {"idn": "LSCI,MODEL350,1,1"})()
+        dummy.ls340 = type("R", (), {"is_requested": False, "idn": ""})()
+        dummy.ls340_log = mod.LS340LogFile()
+        dummy.params = {"name": "TestRun", "input": "A", "guard": mod.GUARD_MODES[0],
+                        "label_a": "Cold Head", "label_b": "Sample Stage",
+                        "passive_mode": mode}
+        dummy.log = lambda msg: None
+        dummy._open_data_file()
+        dummy.data_file.close()
+        with open(dummy.data_filepath, encoding="utf-8", newline="") as f:
+            rows = list(M.csv.reader(f))
+        assert rows[0][0].startswith("# LS350:")
+        assert rows[1] == [f"# Passive mode: {mode}"]
+        assert rows[3][0] == "Timestamp"
+
+
 if __name__ == "__main__":
     failures = 0
     for _name, _fn in sorted(globals().items()):

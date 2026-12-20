@@ -6,7 +6,10 @@ Purpose: Dielectric T-Scan during a passive CCR cooldown (Issue #53 F):
            Guard enforces RANGE 1,0 / RANGE 2,0 at start)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <run log>_LS340.csv file)
-Version: 1.1 (20 Dec 2026): Scan VISA also queries *IDN? and auto-selects
+Version: 1.2 (20 Dec 2026): Start clears the plot; bigger live T readouts; a
+         stale address is cleared after Scan/Identify; Cooling / Natural
+         warming toggle, written to the data-file header.
+         1.1 (20 Dec 2026): Scan VISA also queries *IDN? and auto-selects
          the E4980A, LS350 and LS340; addresses picked by hand are kept.
          1.0 (15 Dec 2026). Not yet run on the hardware.
 
@@ -2429,6 +2432,8 @@ class DielectricCCRBase(AnalyzerPanel):
     FONT_TABLE = ('Segoe UI', 10)
     FONT_TITLE = ('Segoe UI', 12, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_T_LIVE = ('Segoe UI', 34, 'bold')   # live LS350 T readout (was 26 pt)
+    FONT_T_CARD = ('Segoe UI', 15, 'bold')   # LS340 A/B card readouts (was 11 pt)
 
     # Filled in by the subclass
     WINDOW_TITLE = ""
@@ -2755,7 +2760,9 @@ class DielectricCCRBase(AnalyzerPanel):
                       font=self.FONT_CAPTION, anchor='w')
         tl.pack(fill='x', padx=6, pady=(2, 0))
         vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
-                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+                      font=(self.FONT_T_CARD if title in ("LS340 A", "LS340 B")
+                            else ('Segoe UI', 11, 'bold')),
+                      justify='left', anchor='w')
         vl.pack(fill='x', padx=6, pady=(0, 3))
         return tl, vl
 
@@ -2774,7 +2781,7 @@ class DielectricCCRBase(AnalyzerPanel):
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            status_frame, text="--- K", font=self.FONT_T_LIVE,
             bg=self.CLR_FRAME_BG, fg=self.ACCENT, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
@@ -2965,6 +2972,8 @@ class DielectricCCRBase(AnalyzerPanel):
             self._user_picked.discard(cb)      # hand-picked device is gone
         if label:
             cb.set(label)
+        elif cb.get() not in self.resource_labels:
+            cb.set("")                         # stale value, no longer on the bus
 
     def _update_y_scale(self):
         if not hasattr(self, 'ax_main'):
@@ -3028,6 +3037,20 @@ class DielectricCCRBase(AnalyzerPanel):
                                    fontweight='bold')
         self._autoscale(self.ax_main, pf['T'], pf['cp'], log_y=self.log_scale_var.get())
         self._autoscale(self.ax_sub1, pf['T'], pf['d'])
+
+    def _clear_plot_for_new_run(self):
+        """Blank every plot line on Start so the last run's curve does not
+        stay on screen until the first new point arrives."""
+        try:
+            for name, ln in list(vars(self).items()):
+                if name.startswith('line_') and hasattr(ln, 'set_data'):
+                    ln.set_data([], [])
+            for ax in self.figure.axes:
+                ax.relim()
+                ax.autoscale_view()
+            self.canvas.draw_idle()
+        except Exception as e:
+            self.log(f"WARN: could not clear the plot ({e}); the run goes on.")
 
     def _refresh_plot(self):
         if self._plot_dirty:
@@ -3295,6 +3318,7 @@ class DielectricCCRBase(AnalyzerPanel):
 
     def _launch_worker(self, cfg, series_keys, status_text, status_bg):
         self._prepare_run_storage(cfg['freqs'], series_keys)
+        self._clear_plot_for_new_run()
         self.stop_event.clear()
         self.worker_done.clear()
         for q in (self.cmd_queue, self.data_queue):
@@ -3427,6 +3451,10 @@ GUARD_MODES = (
     "Off (strict read-only)",
 )
 
+# Passive run direction, chosen before Start and only recorded in the
+# data-file header (the measurement itself is the same either way).
+PASSIVE_MODES = ("Cooling", "Natural warming")
+
 # Analyzer reconnect back-off for the passive run (retry forever: a passive
 # cooldown has no heater to protect, so a lost point costs nothing else).
 RECONNECT_BACKOFF_S = (5, 10, 30, 60)
@@ -3437,7 +3465,7 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
     only (optional heater-off guard), the LS340 A/B go to a side log and
     the analyzer sweeps the frequency list until Stop (or a stop T)."""
 
-    PROGRAM_VERSION = "1.1"
+    PROGRAM_VERSION = "1.2"
     FILE_TAG = "CCR_Cool"
     DEFAULT_SAMPLE = "CCR_Sample_Cool"
     GUARD_CHECK_EVERY = 5
@@ -3505,10 +3533,22 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
         _ToolTip(self.guard_cb, "Enforce: turns LS350/LS340 heaters OFF (RANGE 0) at Start. "
                                 "Warn: read-only alert. Off: strict read-only.")
 
-        self._add_save_row(frame, 2)
+        rmode = ttk.Frame(frame, style='Card.TFrame')
+        rmode.grid(row=2, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
+        ttk.Label(rmode, text="Passive mode:").pack(side='left')
+        self.passive_mode_var = tk.StringVar(value=PASSIVE_MODES[0])
+        self.passive_mode_rbs = []
+        for mode in PASSIVE_MODES:
+            rb = ttk.Radiobutton(rmode, text=mode, value=mode, variable=self.passive_mode_var)
+            rb.pack(side='left', padx=6)
+            self.passive_mode_rbs.append(rb)
+            _ToolTip(rb, "Is the sample cooling down or warming up on its own? "
+                         "Only written to the data-file header; locked while a run is going.")
+
+        self._add_save_row(frame, 3)
 
         btns = ttk.Frame(frame, style='Card.TFrame')
-        btns.grid(row=3, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
+        btns.grid(row=4, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
         btns.grid_columnconfigure((0, 1), weight=1)
         self.start_button = ttk.Button(btns, text="Start Cooling Dielectric Scan",
                                        style='Start.TButton', command=self.start_measurement)
@@ -3524,6 +3564,8 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
         if not self._ui_ready:
             return
         self._set_state(self.guard_cb, not self.is_running, readonly_when_on=True)
+        for rb in self.passive_mode_rbs:
+            self._set_state(rb, not self.is_running)
         self._refresh_common_states()
 
     def _update_heater_indicator(self, r1, r2):
@@ -3552,10 +3594,12 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
             stop_temp = float(stop_txt) if stop_txt else None
             if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
                 raise ValueError("Stop temperature must be a finite number > 0 K.")
-            cfg.update({'window_s': win_s, 'stop_temp': stop_temp, 'guard': self.guard_var.get()})
+            cfg.update({'window_s': win_s, 'stop_temp': stop_temp, 'guard': self.guard_var.get(),
+                        'passive_mode': self.passive_mode_var.get()})
             cfg['params']['temp_program'] = (
                 f"Passive CCR cooldown: Lakeshore 350 input {cfg['input']} read only "
-                f"(guard: {cfg['guard']}); Lakeshore 340 A/B side log; PICA never controls T")
+                f"(guard: {cfg['guard']}); Lakeshore 340 A/B side log; PICA never controls T; "
+                f"passive mode: {cfg['passive_mode']}")
             self._launch_worker(cfg, self.SERIES_KEYS,
                                 "PASSIVE COOLING DIELECTRIC SCAN — ACQUIRING", self.CLR_COOL_BANNER)
         except Exception as e:
@@ -3679,6 +3723,7 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
             fh, writer = self._open_run_files(
                 cfg, analyzer, ls340, log340,
                 [f"# Sample: {cfg['sample']} | Passive CCR | Guard={cfg['guard']}",
+                 f"# Passive mode: {cfg.get('passive_mode', PASSIVE_MODES[0])}",
                  f"# LS350: {idn350} (In {inp}) | {self.ANALYZER_NAME}: {a_idn} | "
                  + self._analyzer_summary(cfg['params'])],
                 ["Timestamp", "Elapsed_s", "Sweep", "Freq_Hz", "T_Sample_LS350_K", "dT_Read_K",

@@ -75,9 +75,10 @@ def test_files_and_run_log():
         assert lines[0] == M.DATA_HEADER and len(lines) > 1
         assert all(len(r.split("\t")) == 19 for r in lines[1:])
     lines = S.read_lines(cfg['filepath'])
-    header = lines[3].split(",")
+    assert lines[1] == "# Passive mode: Cooling"
+    header = lines[4].split(",")
     assert "dT_dt_K_min" in header and "Setpoint_K" not in header
-    assert all(len(r.split(",")) == len(header) for r in lines[4:])
+    assert all(len(r.split(",")) == len(header) for r in lines[5:])
     assert os.path.exists(M.LS340LogFile.path_for(cfg['filepath']))
 
 
@@ -105,6 +106,20 @@ def test_scan_visa_keeps_an_address_the_user_picked():
     S.run_scan(M, g, BUS)
     assert g._selected_addr(g.ls340_cb) == "GPIB0::5::INSTR"
     assert g._selected_addr(g.lcr_cb) == "GPIB0::17::INSTR"
+
+
+def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():
+    S.check_stale_address_cleared(M, "DielectricCCRSensingGUI",
+                                  "GPIB0::17::INSTR", "Keysight Technologies,E4980A,MY1,A.02")
+
+
+def test_passive_mode_choice_reaches_the_run_log_header():
+    assert M.PASSIVE_MODES == ("Cooling", "Natural warming")
+    for mode in M.PASSIVE_MODES:
+        cfg = S.run_passive_mode(M, mode)
+        lines = S.read_lines(cfg['filepath'])
+        assert lines[0].startswith("# Sample:")
+        assert lines[1] == f"# Passive mode: {mode}"
 
 
 if __name__ == "__main__":

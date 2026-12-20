@@ -400,6 +400,43 @@ def run_identify(mod, g, idn_by_addr):
         mod.pyvisa = real
 
 
+def check_stale_address_cleared(mod, cls_name, analyzer_addr, analyzer_idn):
+    """After Scan/Identify no combobox may keep text that is no longer in its
+    list: a hand-pick still on the bus stays, anything stale is cleared."""
+    full = {analyzer_addr: analyzer_idn,
+            "GPIB0::5::INSTR": "LSCI,MODEL350,LSA1,1.0",
+            "GPIB0::7::INSTR": "LSCI,MODEL340,340A,1.0"}
+    g = visa_gui(mod, cls_name)
+    run_identify(mod, g, full)
+    assert g._selected_addr(g.ls340_cb) == "GPIB0::7::INSTR"
+    pick = next(v for v in g.ls350_cb['values'] if v.startswith("GPIB0::5::"))
+    user_picks(g, g.ls350_cb, pick)
+
+    run_identify(mod, g, {a: i for a, i in full.items() if a != "GPIB0::7::INSTR"})
+    assert g.ls340_cb.get() == ""                               # LS340 unplugged
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"    # hand-pick kept
+    assert g._selected_addr(g.lcr_cb) == analyzer_addr
+
+    run_identify(mod, g, {analyzer_addr: analyzer_idn})         # hand-picked LS350 gone too
+    assert g.ls350_cb.get() == "" and g.ls340_cb.get() == ""
+    assert g._selected_addr(g.lcr_cb) == analyzer_addr
+
+
+def run_passive_mode(mod, mode):
+    """Passive worker with the Cooling / Natural warming choice -> cfg."""
+    fake = fake_adapter_class(mod)
+    g = make_gui(mod, "DielectricCCRSensingGUI",
+                 FakeLS350(t0=300.0, goal=290.0, step=0.25), FakeLS340(), fake)
+    try:
+        cfg = cooling_cfg(mod, (1000.0,), stop_temp=299.0)
+        cfg['passive_mode'] = mode
+        msgs = run_worker(g, cfg)
+    finally:
+        g._restore()
+    assert not [p for k, p in msgs if k == "error"], logs(msgs)
+    return cfg
+
+
 def read_lines(path, encoding="utf-8"):
     with open(path, encoding=encoding, newline="") as f:
         return f.read().splitlines()

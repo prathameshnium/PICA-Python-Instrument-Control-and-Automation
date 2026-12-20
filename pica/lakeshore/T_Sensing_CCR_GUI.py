@@ -4,6 +4,8 @@ Purpose: Passive CCR / Multi-Sensor Temperature Monitor combining
          Lake Shore Model 350 (sample temperature, read-only) and Lake Shore
          Model 340 (Sensor A & Sensor B logged to a separate flagged CSV).
          GitHub Issue #53 Section F.
+Version: 2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts;
+         Cooling / Natural warming toggle, written to the data-file header.
 
 Built as a 100% standalone PICA module with zero shared-backend imports.
 
@@ -1803,6 +1805,10 @@ GUARD_MODES = (
     "Off (strict read-only)",
 )
 
+# Passive run direction, chosen before Start and only recorded in the
+# data-file header (the measurement itself is the same either way).
+PASSIVE_MODES = ("Cooling", "Natural warming")
+
 
 class _ToolTip:
     """Lightweight hover tooltip for Tkinter/ttk widgets."""
@@ -1861,7 +1867,7 @@ class _ToolTip:
 class CCRTempMonitorGUI:
     """CCR Passive / Multi-Sensor Temperature Monitor GUI."""
 
-    PROGRAM_VERSION = "2.0"
+    PROGRAM_VERSION = "2.1"
     LEFT_PANEL_WIDTH = 570
     IDLE_POLL_MS = 2000
     GUARD_CHECK_EVERY = 5
@@ -1893,6 +1899,8 @@ class CCRTempMonitorGUI:
     FONT_CAPTION = ('Segoe UI', 9, 'bold')
     FONT_TITLE = ('Segoe UI', 12, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_T_LIVE = ('Segoe UI', 34, 'bold')   # live LS350 T readout (was 26 pt)
+    FONT_T_CARD = ('Segoe UI', 15, 'bold')   # LS340 A/B card readouts (was 11 pt)
 
     def __init__(self, root):
         self.root = root
@@ -1955,6 +1963,9 @@ class CCRTempMonitorGUI:
         style.configure('Bold.TLabel', background=self.CLR_FRAME_BG, font=('Segoe UI', 11, 'bold'))
         style.configure('TCheckbutton', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
         style.map('TCheckbutton', background=[('active', self.CLR_FRAME_BG)],
+                  foreground=[('disabled', '#9A8E84')])
+        style.configure('TRadiobutton', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
+        style.map('TRadiobutton', background=[('active', self.CLR_FRAME_BG)],
                   foreground=[('disabled', '#9A8E84')])
         style.configure('Plot.TCheckbutton', background=self.CLR_GRAPH_BG,
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_SMALL)
@@ -2223,8 +2234,20 @@ class CCRTempMonitorGUI:
         self.guard_cb.pack(side='left', fill='x', expand=True, padx=4)
         _ToolTip(self.guard_cb, "Enforce: ensures LS350/LS340 heaters are OFF (RANGE 0) at Start. Warn: read-only alert. Off: strict read-only.")
 
+        rmode = ttk.Frame(frame, style='Card.TFrame')
+        rmode.grid(row=4, column=0, sticky='ew', padx=8, pady=3)
+        ttk.Label(rmode, text="Passive mode:").pack(side='left')
+        self.passive_mode_var = tk.StringVar(value=PASSIVE_MODES[0])
+        self.passive_mode_rbs = []
+        for mode in PASSIVE_MODES:
+            rb = ttk.Radiobutton(rmode, text=mode, value=mode, variable=self.passive_mode_var)
+            rb.pack(side='left', padx=6)
+            self.passive_mode_rbs.append(rb)
+            _ToolTip(rb, "Is the sample cooling down or warming up on its own? "
+                         "Only written to the data-file header; locked while a run is going.")
+
         r3 = ttk.Frame(frame, style='Card.TFrame')
-        r3.grid(row=4, column=0, sticky='ew', padx=8, pady=3)
+        r3.grid(row=5, column=0, sticky='ew', padx=8, pady=3)
         ttk.Label(r3, text="Save to:", style='Muted.TLabel').pack(side='left')
         self.lbl_save_dir = ttk.Label(r3, text="(default: ./data) [LS340 -> *_LS340.csv]", style='Muted.TLabel')
         self.lbl_save_dir.pack(side='left', fill='x', expand=True, padx=6)
@@ -2236,7 +2259,7 @@ class CCRTempMonitorGUI:
         _ToolTip(self.browse_btn, "Choose where cooldown CSV and companion *_LS340.csv files are saved.")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
-        btns.grid(row=5, column=0, sticky='ew', padx=6, pady=(6, 8))
+        btns.grid(row=6, column=0, sticky='ew', padx=6, pady=(6, 8))
         btns.grid_columnconfigure((0, 1), weight=1)
         self.start_button = ttk.Button(btns, text="Start Cooling Log", style='Start.TButton',
                                        command=self.start_monitoring)
@@ -2253,7 +2276,9 @@ class CCRTempMonitorGUI:
                       font=self.FONT_CAPTION, anchor='w')
         tl.pack(fill='x', padx=6, pady=(2, 0))
         vl = tk.Label(card, text="--", bg=self.CLR_CARD_BG, fg=fg or self.CLR_TEXT_DARK,
-                      font=('Segoe UI', 11, 'bold'), justify='left', anchor='w')
+                      font=(self.FONT_T_CARD if title in ("LS340 A", "LS340 B")
+                            else ('Segoe UI', 11, 'bold')),
+                      justify='left', anchor='w')
         vl.pack(fill='x', padx=6, pady=(0, 3))
         return tl, vl
 
@@ -2272,7 +2297,7 @@ class CCRTempMonitorGUI:
         )
         self.lbl_status.grid(row=0, column=0, sticky='ew')
         self.lbl_current_temp = tk.Label(
-            status_frame, text="--- K", font=('Segoe UI', 26, 'bold'),
+            status_frame, text="--- K", font=self.FONT_T_LIVE,
             bg=self.CLR_FRAME_BG, fg=self.CLR_COOL_BLUE, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
@@ -2442,6 +2467,8 @@ class CCRTempMonitorGUI:
         for w in (self.name_entry, self.delay_entry, self.window_entry, self.stop_temp_entry, self.browse_btn):
             self._set_state(w, idle)
         self._set_state(self.guard_cb, idle, readonly_when_on=True)
+        for rb in self.passive_mode_rbs:
+            self._set_state(rb, idle)
         self._set_state(self.start_button, idle and not self._idn_busy)
         self._set_state(self.stop_button, self.is_running)
         self._refresh_channel_titles()
@@ -2695,6 +2722,7 @@ class CCRTempMonitorGUI:
                 'stop_temp': stop_temp,
                 'input': self.input_var.get(),
                 'guard': self.guard_var.get(),
+                'passive_mode': self.passive_mode_var.get(),
                 'label_a': self.ls340_label_a.get().strip() or DEFAULT_LS340_LABEL_A,
                 'label_b': self.ls340_label_b.get().strip() or DEFAULT_LS340_LABEL_B,
             }
@@ -2702,6 +2730,7 @@ class CCRTempMonitorGUI:
 
             for lst in self.data_storage.values():
                 lst.clear()
+            self._clear_plot_for_new_run()
             self._pending_csv_rows.clear()
             self.poll_count = 0
             self.ls350_misses = 0
@@ -2860,6 +2889,20 @@ class CCRTempMonitorGUI:
         self.present["dT/dt"].config(text=f"{dtdt:+.2f} K/min" if math.isfinite(dtdt) else "--")
         self.present["Points"].config(text=str(len(self.data_storage['time'])))
 
+    def _clear_plot_for_new_run(self):
+        """Blank every plot line on Start so the last run's curve does not
+        stay on screen until the first new point arrives."""
+        try:
+            for name, ln in list(vars(self).items()):
+                if name.startswith('line_') and hasattr(ln, 'set_data'):
+                    ln.set_data([], [])
+            for ax in self.figure.axes:
+                ax.relim()
+                ax.autoscale_view()
+            self.canvas.draw_idle()
+        except Exception as e:
+            self.log(f"WARN: could not clear the plot ({e}); the run goes on.")
+
     def _update_plot(self):
         t_raw = self.data_storage['time']
         if not t_raw:
@@ -2891,6 +2934,8 @@ class CCRTempMonitorGUI:
         self.data_file = open(self.data_filepath, 'w', newline='', encoding='utf-8')
         self.csv_writer = csv.writer(self.data_file)
         self.csv_writer.writerow([ascii_label(f"# LS350: {self.ls350.idn} (Input {self.params['input']})")])
+        self.csv_writer.writerow([ascii_label(
+            f"# Passive mode: {self.params.get('passive_mode', PASSIVE_MODES[0])}")])
         self.csv_writer.writerow([ascii_label(
             "# LS340 sensors A/B: "
             + (f"see {os.path.basename(LS340LogFile.path_for(self.data_filepath))}"
