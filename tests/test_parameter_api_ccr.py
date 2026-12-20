@@ -184,6 +184,19 @@ def test_every_module_check_opens_no_visa_and_starts_nothing():
         json.dumps(report['fields'])                  # the console reads it as JSON
 
 
+def test_every_module_uses_clear_ls350_and_ls340_field_names():
+    required = {"LS350 Input", "Use LS340", "LS340 Address", "LS340 A", "LS340 B"}
+    old_names = {"In", "LS340", "LS340 value", "LS340 Log A&B",
+                 "LS340 Log A&B value", "B", "Ch A", "Ch B", "LS340 Ch A"}
+    for rel, cls_name in sup.CCR_MODULES:
+        mod, app, root = sup.build_gui(rel, cls_name)
+        names = set(_fields_by_name(mod, root, app))
+        missing = sorted(required - names)
+        assert not missing, f"{rel}: missing clear LS350/LS340 field names: {missing}"
+        stale = sorted(old_names & names)
+        assert not stale, f"{rel}: still has old cryptic field names: {stale}"
+
+
 # ------------------------------------------------------------ validation (K2400 heating)
 
 def test_unknown_field_fills_nothing_and_does_not_start():

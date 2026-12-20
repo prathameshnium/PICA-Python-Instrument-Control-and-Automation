@@ -2497,7 +2497,7 @@ class DeltaCCRSensingGUI:
         ttk.Label(r1, text="LS350:", width=9).pack(side='left')
         self.ls350_cb = ttk.Combobox(r1, font=self.FONT_BASE, state='readonly', width=22)
         self.ls350_cb.pack(side='left', fill='x', expand=True, padx=4)
-        ttk.Label(r1, text="In:").pack(side='left')
+        ttk.Label(r1, text="LS350 Input:").pack(side='left')
         self.input_var = tk.StringVar(value='A')
         self.input_cb = ttk.Combobox(r1, textvariable=self.input_var, font=self.FONT_BASE,
                                      values=['A', 'B', 'C', 'D'], state='readonly', width=3)
@@ -2506,18 +2506,19 @@ class DeltaCCRSensingGUI:
         r2 = ttk.Frame(frame, style='Card.TFrame')
         r2.grid(row=2, column=0, sticky='ew', padx=8, pady=2)
         self.use_ls340_var = tk.BooleanVar(value=True)
-        self.use_ls340_cb = ttk.Checkbutton(r2, text="LS340:", variable=self.use_ls340_var,
+        self.use_ls340_cb = ttk.Checkbutton(r2, text="Use LS340", variable=self.use_ls340_var,
                                             command=self._refresh_states)
         self.use_ls340_cb.pack(side='left')
+        ttk.Label(r2, text="LS340 Address:").pack(side='left', padx=(4, 0))
         self.ls340_cb = ttk.Combobox(r2, font=self.FONT_BASE, state='readonly', width=26)
         self.ls340_cb.pack(side='left', fill='x', expand=True, padx=4)
 
         r3 = ttk.Frame(frame, style='Card.TFrame')
         r3.grid(row=3, column=0, sticky='w', padx=8, pady=2)
         ttk.Label(r3, text="LS340 A:").pack(side='left')
-        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 12)
-        ttk.Label(r3, text="B:").pack(side='left', padx=(4, 0))
-        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 12)
+        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 11)
+        ttk.Label(r3, text="LS340 B:").pack(side='left', padx=(4, 0))
+        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 11)
         self.ls340_label_a.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         btn_swap = ttk.Button(r3, text="Swap A/B", command=self._swap_ls340_labels)
