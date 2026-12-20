@@ -395,7 +395,7 @@ the instrument (Lake Shore 340 User's Manual, chapter 9):
           MODEL340 answers; identity still decides. Read/write
           terminations are "\n" (the 340 answers <CR><LF> + EOI).
   L340-6  Inputs A-D selectable (C, D need the 3462 card); default A.
-  ISSUE53-AB  Issue #53 A/B defaults (v1.9-L340), defaults only, no
+  ISSUE53-AB  Issue #53 A defaults (v1.9-L340), defaults only, no
            logic change: Setpoint-agnostic mode (AGNOS-1) is now
            ON by default.
            The first .seq ramp (initial cooldown to the first
@@ -2875,9 +2875,11 @@ class PPMSSyncGUI:
     def _suggest_ramp_rate(self):
         """Back-solve the PPMS ramp rate from the start / estimated-end
         clock times: rate = sum|dT| between setpoints over whatever time
-        is left after the initial sleep and N per-setpoint waits
-        (window + scan estimate + Margin — same formula as the pre-run
-        suggestions). Advisory only; nothing is sent anywhere."""
+        is left after the initial sleep and the per-setpoint waits
+        (from the matching sequence table — preserving dwell-table floors
+        and manual/measured edits — or seeded from window + scan + Margin
+        with the Wait-vs-T dwell table floor). Advisory only; nothing is
+        sent anywhere."""
         if self.is_running:
             return
         try:
@@ -2936,17 +2938,37 @@ class PPMSSyncGUI:
 
         self._update_scan_estimate()
         n = len(targets)
-        per_wait_s = window_min * 60.0 + self._scan_est_s + margin_min * 60.0
-        stab_s = n * per_wait_s
+        targets_f = [float(t) for t in targets]
+        base_wait_s = window_min * 60.0 + self._scan_est_s + margin_min * 60.0
+        # Keep the left planner and right sequence table on the exact same
+        # per-setpoint waits: reuse existing matching rows (preserving
+        # dwell-table floors and manual/measured per-row edits), otherwise
+        # seed the table from base_wait_s + the Wait-vs-T dwell table.
+        if (self.seq_rows
+                and [float(r["target"]) for r in self.seq_rows] == targets_f):
+            waits_from_table = True
+        else:
+            self._fill_timing_tab(targets_f, base_wait_s, keep_edits=False)
+            waits_from_table = False
+        per_waits_s = [max(0.0, float(r.get("wait") or 0.0)) * 60.0
+                       for r in self.seq_rows]
+        stab_s = sum(per_waits_s)
         dT = float(sum(abs(b - a) for a, b in zip(targets, targets[1:])))
         ramp_budget_s = avail_s - sleep_s - stab_s
 
         # Shared breakdown text; the rate line + color depend on the case.
+        min_w, max_w = min(per_waits_s), max(per_waits_s)
+        if max_w - min_w < 1e-6:
+            wait_detail = f"{n} × {fmt_hms(per_waits_s[0])}"
+        else:
+            src = "table waits" if waits_from_table else "dwell table"
+            wait_detail = (f"{n} steps, {fmt_hms(min_w)}–{fmt_hms(max_w)}, "
+                           f"{src}")
+
         def breakdown(ramp_s):
             parts = [f"Ramping {fmt_hms(ramp_s)} ({dT:.1f} K over "
                      f"{n - 1} ramps)",
-                     f"Stabilizing {fmt_hms(stab_s)} "
-                     f"({n} × {fmt_hms(per_wait_s)})"]
+                     f"Stabilizing {fmt_hms(stab_s)} ({wait_detail})"]
             if sleep_s > 0:
                 parts.append(f"Initial delay {fmt_hms(sleep_s)}")
             return "  +  ".join(parts)
@@ -3001,11 +3023,17 @@ class PPMSSyncGUI:
                 color = self.CLR_ACCENT_GOLD
             text = f"{head}\n{breakdown(ramp_s)}\n{tail}"
 
-        # FIX-1: write the solved rate into every ramp row of the
-        # sequence table, so the left planner and the right table show
-        # the SAME rates, the same Total and the same projected finish.
+        # FIX-1: keep the right sequence table fully synchronized with
+        # the left planner (initial delay + solved rate on ramp rows), so
+        # both show the SAME Total and projected finish clock time.
         # (Infeasible window -> max rate, matching the 'earliest
         # possible end' the label reports.)
+        if (not self.is_running
+                and getattr(self, "seq_init_entry", None) is not None):
+            self.seq_init_entry.delete(0, tk.END)
+            self.seq_init_entry.insert(
+                0, (self.sleep_entry.get() or "0")
+                if self.var_sleep_enabled.get() else "0")
         if dT > 0:
             applied = max_rate if ramp_budget_s <= 0 else rate
             for i, r in enumerate(self.seq_rows):
@@ -3014,6 +3042,8 @@ class PPMSSyncGUI:
             self._seq_render()
             self.log(f"Sequence table: applied {applied:g} K/min to all "
                      "ramp rows (matches the planner above).")
+        else:
+            self._seq_render()
 
         self.ramp_sug_lbl.config(text=text, foreground=color)
         self.log("PPMS ramp planner ["
