@@ -310,9 +310,10 @@ always PPMS-controlled; only the labels were wrong.
            separation and drift checks all use |differences|; the
            smart-sleep warming detector cannot false-fire on a warm
            start (it must first dip below the arm temperature).
-  ISSUE53-AB  Issue #53 A defaults (v1.9), defaults only, no
+  ISSUE53-AB  Issue #53 A/B defaults (v1.9), defaults only, no
            logic change: Setpoint-agnostic mode (AGNOS-1) is now
-           ON by default.
+           ON by default; the Wait-vs-T dwell table default is
+           "200:10, 310:20" (was "200:30, 210:40, 310:45").
            The first .seq ramp (initial cooldown to the first
            setpoint, which has no Rate cell) now defaults to
            INITIAL_COOL_RATE_DEFAULT = 3 K/min, still clamped to
@@ -725,7 +726,8 @@ GLITCH_CONFIRM_K = 2.0   # two consecutive "jumped" reads this close = real
 # hold above the last — no extrapolation, a dwell must never shrink
 # below what was explicitly entered)
 # ============================================================
-DWELL_TABLE_DEFAULT = "200:30, 210:40, 310:45"
+# ISSUE53-AB (issue #53 B): shortened from "200:30, 210:40, 310:45".
+DWELL_TABLE_DEFAULT = "200:10, 310:20"
 
 # ISSUE53-AB (issue #53 B): rate (K/min) of the first .seq ramp, the
 # initial cooldown to the first setpoint. Clamped to Max rate.

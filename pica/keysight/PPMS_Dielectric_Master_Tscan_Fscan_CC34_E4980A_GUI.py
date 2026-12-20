@@ -327,9 +327,10 @@ forced by the instrument:
            detection, or protocol timing; plots, Measuring flag,
            Pause, Skip, and all generated .seq / Tscan / Fscan
            outputs are unchanged.
-  ISSUE53-AB  Issue #53 A defaults (v1.6-CC34), defaults only, no
+  ISSUE53-AB  Issue #53 A/B defaults (v1.6-CC34), defaults only, no
            logic change: Setpoint-agnostic mode (AGNOS-1) is now
-           ON by default.
+           ON by default; the Wait-vs-T dwell table default is
+           "200:10, 310:20" (was "200:30, 210:40, 310:45").
            Cool rate (initial cooldown) default was already
            3 K/min and is unchanged.
 """
@@ -612,7 +613,8 @@ def fmt_temp_p(T):
 # hold above the last — no extrapolation, a dwell must never shrink
 # below what was explicitly entered)
 # ============================================================
-DWELL_TABLE_DEFAULT = "200:30, 210:40, 310:45"
+# ISSUE53-AB (issue #53 B): shortened from "200:30, 210:40, 310:45".
+DWELL_TABLE_DEFAULT = "200:10, 310:20"
 
 
 def dwell_from_table(table, target):
