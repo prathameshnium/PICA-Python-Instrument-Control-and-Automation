@@ -4,7 +4,9 @@ Clicking Launch for a module this launcher started, which is still running,
 asks "<module> is already running. Launch another?". It must never block a
 real launch: no prompt once the earlier window has closed, for a different
 module, or for a copy started outside this launcher. Yes always launches.
-Runs headless: the process spawn and the dialog are faked.
+Runs headless: the process spawn and the dialogs are faked. showerror is
+replaced by an AssertionError, so a launch failure fails the test instead of
+opening a real dialog that hangs CI (PICA_REAL_WINDOWS=1).
 """
 import importlib.util
 import os
@@ -29,6 +31,8 @@ v1 = _load("pica_main_v1_double_launch", "main.py")
 
 
 class FakeProc:
+    pid = None          # _start_in_front() passes proc.pid to allow_foreground()
+
     def __init__(self, alive=True):
         self.alive = alive
 
@@ -67,7 +71,9 @@ def _v2_launch(app, key, answer=True):
 
     with mock.patch.object(v2, "_spawn_module", side_effect=spawn), \
             mock.patch.object(v2.messagebox, "askyesno",
-                              return_value=answer) as ask:
+                              return_value=answer) as ask, \
+            mock.patch.object(v2.messagebox, "showerror",
+                              side_effect=AssertionError("launch error dialog")):
         app.launch_script(key)
     return spawned, ask
 
@@ -166,7 +172,9 @@ def _v1_launch(app, path, answer=True):
 
     with mock.patch.object(v1, "Process", side_effect=make), \
             mock.patch.object(v1.messagebox, "askyesno",
-                              return_value=answer) as ask:
+                              return_value=answer) as ask, \
+            mock.patch.object(v1.messagebox, "showerror",
+                              side_effect=AssertionError("launch error dialog")):
         app.launch_script(path)
     return spawned, ask
 
