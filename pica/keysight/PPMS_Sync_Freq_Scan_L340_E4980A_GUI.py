@@ -677,6 +677,58 @@ PPMS_MAX_TRATE = 20.0          # PPMS max temperature rate (K/min)
 PPMS_MAX_FIELD_OE = 160000.0   # generous: covers any PPMS magnet
 
 
+# ============================================================
+# SEQ-LOG-1 (21 Dec 2026): MultiVu "Log PPMS Data" start line at the top
+# of every exported .seq. The exact form was saved from the lab
+# DynaCool's Sequence Editor:
+#   LOG 0 1 13.00 1022 4194303 0 "<path>.dat" "Title" "Comment" ""
+# The numbers are the logging settings chosen in the MultiVu dialog and
+# are copied as saved (not interpreted). Only the file path, Title and
+# Comment change: <sample>_PPMS_Log.dat next to the .seq, Title = sample
+# name, Comment = program + AC/DC bias as entered. MultiVu needs no stop
+# line. Opt-out: the "Start PPMS data log" checkbox (on by default).
+# ============================================================
+SEQ_LOG_PREFIX = "LOG 0 1 13.00 1022 4194303 0"
+SEQ_LOG_RE = re.compile(
+    r'^LOG 0 1 13\.00 1022 4194303 0 '
+    r'"((?:[A-Za-z]:\\|\\\\)[^"]*\.dat)" "([^"]*)" "([^"]*)" ""$')
+
+
+def _seq_ascii(text):
+    """ASCII-only, quote-free, single-spaced text for a .seq field."""
+    s = str(text).encode("ascii", "ignore").decode("ascii")
+    return " ".join(s.replace('"', "'").split())
+
+
+def ppms_log_path(seq_path, sample):
+    """<folder of the .seq>\\<sample>_PPMS_Log.dat, Windows separators."""
+    p = str(seq_path).replace("/", "\\")
+    folder = p.rsplit("\\", 1)[0] if "\\" in p else ""
+    stem = re.sub(r'[<>:"/\\|?*]', "_", _seq_ascii(sample)).strip(" .")
+    name = f"{stem or 'Sample'}_PPMS_Log.dat"
+    return f"{folder}\\{name}" if folder else name
+
+
+def ppms_log_comment(program, ac_bias, dc_bias):
+    """Comment field from the values entered in the GUI."""
+    return f"PICA {program} | AC {ac_bias} V, DC {dc_bias} V"
+
+
+def render_ppms_log_line(log_path, title, comment):
+    return (f'{SEQ_LOG_PREFIX} "{_seq_ascii(log_path)}" '
+            f'"{_seq_ascii(title)}" "{_seq_ascii(comment)}" ""')
+
+
+def apply_ppms_log_line(text, log_line):
+    """Put log_line right after the leading REM header (first line),
+    replacing any LOG line already in the sequence."""
+    lines = [ln for ln in text.splitlines()
+             if not ln.strip().startswith("LOG ")]
+    at = 1 if lines and lines[0].lstrip().startswith("REM") else 0
+    lines.insert(at, log_line)
+    return "\n".join(lines) + "\n"
+
+
 def validate_ppms_seq(text):
     """Check every line of a MultiVu sequence against the exact grammar
     of the reference sequences. Returns a list of error strings (empty
@@ -719,8 +771,16 @@ def validate_ppms_seq(text):
             continue
         if SEQ_WAI_RE.match(s):
             continue
+        if s.startswith("LOG "):
+            # SEQ-LOG-1: only the exact saved MultiVu form is accepted.
+            if not SEQ_LOG_RE.match(s):
+                errors.append(f"line {lineno}: LOG line does not match "
+                              f"the saved MultiVu 'Log PPMS Data' form "
+                              f"({SEQ_LOG_PREFIX} \"<X:\\path.dat>\" "
+                              f"\"<title>\" \"<comment>\" \"\"): {s!r}")
+            continue
         errors.append(f"line {lineno}: does not match any known MultiVu "
-                      f"command (TMP TEMP / FLD FIELD / WAI WAITFOR / "
+                      f"command (TMP TEMP / FLD FIELD / WAI WAITFOR / LOG / "
                       f"REM / MES / !): {s!r}")
     return errors
 
@@ -2223,6 +2283,11 @@ class PPMSSyncGUI:
         self.seq_export_btn = ttk.Button(exp, text="Export .seq…",
                                          command=self._export_seq)
         self.seq_export_btn.pack(side="left")
+        # SEQ-LOG-1: MultiVu LOG line at the top of the exported .seq.
+        self.var_seq_log = tk.BooleanVar(value=True)
+        ttk.Checkbutton(exp, text="Start PPMS data log",
+                        variable=self.var_seq_log).pack(side="left",
+                                                        padx=(8, 0))
         ttk.Label(exp,
                   text="(validated line-by-line before saving — a faulty "
                        "sequence ruins an unattended run)",
@@ -3238,6 +3303,24 @@ class PPMSSyncGUI:
                        ("All files", "*.*")])
         if not path:
             return
+        if self.var_seq_log.get():
+            # SEQ-LOG-1: the log file sits next to the saved .seq.
+            log_path = ppms_log_path(path, sample)
+            text = apply_ppms_log_line(text, render_ppms_log_line(
+                log_path, sample, ppms_log_comment(
+                    "PPMS Sync Fscan",
+                    self.lcr_entries["ac_bias"].get().strip(),
+                    self.lcr_entries["dc_bias"].get().strip())))
+            errors = validate_ppms_seq(text)
+            if errors:
+                messagebox.showerror(
+                    "Invalid Sequence — NOT saved",
+                    "The PPMS data log line has errors:\n\n"
+                    + "\n".join(errors[:8]))
+                self.log(f"Sequence export blocked: {len(errors)} "
+                         "validation error(s) in the LOG line.")
+                return
+            self.log(f"PPMS data log (MultiVu LOG): {log_path}")
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
