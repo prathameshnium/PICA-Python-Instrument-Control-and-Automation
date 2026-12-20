@@ -289,7 +289,7 @@ def launch_gpib_scanner():
 # A Cryo-con replies to *IDN? with something like
 # "Cryocon Model 34, Rev 3.03A". Both spellings of the maker name are in
 # circulation, so both are accepted.
-CRYOCON_IDN_MARKERS = ("CRYOCON", "CRYO-CON")
+CRYOCON_IDN_MARKERS = ("CRYOCON", "CRYO-CON", "CRYO CON")
 
 # Input channels on a Model 34.
 CRYOCON_INPUT_CHANNELS = ('A', 'B', 'C', 'D')
