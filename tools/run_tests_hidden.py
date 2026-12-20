@@ -137,7 +137,7 @@ def _run_on_hidden_desktop(cmd, cwd, log_path, env):
 # "58 passed in 11.70s", "= 2 failed, 5155 passed, 6 warnings in 1215.77s =",
 # "no tests ran in 0.12s"
 _RESULT_LINE = re.compile(
-    r"(\d+ (passed|failed|errors?)|no tests ran)\b.* in \d+(\.\d+)?s")
+    r"(\d+ (passed|failed|errors?|skipped|xfailed|xpassed)|no tests ran)\b.* in \d+(\.\d+)?s")
 
 
 def _print_summary(log_path, lines=25):
