@@ -29,6 +29,7 @@
 import argparse
 import ctypes
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -132,13 +133,28 @@ def _run_on_hidden_desktop(cmd, cwd, log_path, env):
         user32.CloseDesktop(hdesk)
 
 
+# pytest's last line, with or without the ===== borders (-q drops them):
+# "58 passed in 11.70s", "= 2 failed, 5155 passed, 6 warnings in 1215.77s =",
+# "no tests ran in 0.12s"
+_RESULT_LINE = re.compile(
+    r"(\d+ (passed|failed|errors?)|no tests ran)\b.* in \d+(\.\d+)?s")
+
+
 def _print_summary(log_path, lines=25):
+    """Print the end of the log, then pytest's result line.
+
+    Modules print their shutdown messages (atexit) after pytest finishes,
+    so the "N passed" line is often not among the last lines of the log;
+    it is searched for and printed again at the very end.
+    """
     try:
         with open(log_path, encoding="utf-8", errors="replace") as f:
-            tail = f.read().splitlines()[-lines:]
+            log = f.read().splitlines()
     except OSError:
         return
-    print("\n".join(tail))
+    print("\n".join(log[-lines:]))
+    result = next((ln for ln in reversed(log) if _RESULT_LINE.search(ln)), None)
+    print(f"RESULT: {result.strip(' =') if result else 'no pytest result line found in the log'}")
 
 
 def main(argv=None):
