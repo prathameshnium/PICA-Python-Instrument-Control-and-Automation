@@ -151,6 +151,76 @@ def test_a_resized_figure_is_laid_out_again():
     assert len(calls) == 2
 
 
+def test_synced_ppms_e4980a_defaults_and_helpers():
+    assert timeest.DWELL_TABLE_DEFAULT == "200:10, 310:20"
+    assert timeest.WINDOW_MIN_DEFAULT == 7.0
+    assert timeest.MARGIN_MIN_DEFAULT == 10.0
+    assert timeest.INITIAL_COOL_RATE_DEFAULT == 3.0
+
+    table = timeest.parse_dwell_table(timeest.DWELL_TABLE_DEFAULT)
+    assert table == [(200.0, 10.0), (310.0, 20.0)]
+    assert timeest.dwell_from_table(table, 50.0) == 10.0
+    assert timeest.dwell_from_table(table, 200.0) == 10.0
+    assert abs(timeest.dwell_from_table(table, 255.0) - 15.0) < 1e-9
+    assert timeest.dwell_from_table(table, 350.0) == 20.0
+
+    assert timeest.fscan_step_rate(10.0, 100.0) == 0.8
+    assert timeest.fscan_step_rate(100.0, 120.0) == 0.5
+    assert timeest.fscan_step_rate(150.0, 100.0) == 0.5
+    assert timeest.fscan_step_rate(150.0, 200.0) == 0.3
+
+
+def test_dielectric_fscan_plan_uses_synced_waits_and_step_tiers():
+    class _V:
+        def __init__(self, v):
+            self._v = v
+
+        def get(self):
+            return self._v
+
+    app = object.__new__(timeest.TimeEstimatorGUI)
+    app.init_temp_var = _V("300")
+    app.final_temp_var = _V("")
+    app.fast_rate_var = _V("8")
+    app.slow_rate_var = _V("2")
+    app.slow_below_var = _V("30")
+    app.field_rate_var = _V("50")
+    app.settle_var = _V("300")
+    app.mt_on_var = _V(False)
+    app.mh_on_var = _V(False)
+    app.di_on_var = _V(True)
+    app.di_fields_var = _V("0")
+    app.di_base_var = _V("10")
+    app.di_top_var = _V("310")
+    app.di_warm_var = _V("1")
+    app.di_cool_var = _V("3")
+    app.di_hold_var = _V("0")
+    app.di_soak_var = _V("0")
+    app.di_fscan_var = _V(True)
+    app.di_fscan_temps_var = _V("100, 150, 310")
+    app.di_stab_var = _V("7")
+    app.di_margin_var = _V("10")
+    app.di_dwell_var = _V("200:10, 310:40")
+    app.di_slope_tiers_var = _V(True)
+    app.di_pts_var = _V("10")
+    app.di_delay_var = _V("0.0")
+    app.di_aper_cb = _V("MED")
+
+    app._build_plan()
+    sweep_s = timeest.estimate_fscan_sweep_seconds(10, "MED", 0.0)
+    descs = [sg["desc"] for sg in app.segments]
+    assert any("Step to 100 K @ 0.8 K/min" in d for d in descs)
+    assert any("Step to 150 K @ 0.5 K/min" in d for d in descs)
+    assert any("Step to 310 K @ 0.3 K/min" in d for d in descs)
+
+    # 100 K uses window+sweep+margin (dwell 10 min < base_wait_s).
+    # 310 K uses dwell floor 40 min > base_wait_s.
+    w100 = [sg for sg in app.segments if "Stabilize/margin at 100 K" in sg["desc"]][0]
+    w310 = [sg for sg in app.segments if "Stabilize/margin at 310 K" in sg["desc"]][0]
+    assert abs((w100["t1"] - w100["t0"]) - (7 + 10) * 60.0) < 1e-6
+    assert abs((w310["t1"] - w310["t0"]) - (40 * 60.0 - sweep_s)) < 1e-6
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

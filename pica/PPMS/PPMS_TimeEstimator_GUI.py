@@ -15,6 +15,11 @@ field set at base, continuous warming measurement, top hold; the
 optional "Full Master" Fscan adds, per setpoint: step ramp +
 stabilization wait + a frequency sweep estimated from the E4980A
 per-point timing model).
+
+v2.2: synced dielectric defaults with the E4980A/PPMS GUIs —
+DWELL_TABLE_DEFAULT = "200:10, 310:20", window_min = 7 min,
+margin_min = 10 min, INITIAL_COOL_RATE_DEFAULT = 3 K/min, and
+optional slope-matched Fscan step tiers (0.8 / 0.5 / 0.3 K/min).
 """
 
 import tkinter as tk
@@ -41,6 +46,65 @@ APER_MEAS_MODEL = {          # aperture -> (base_s, cycles)
 VISA_OVERHEAD_S = 0.25       # :FREQ + :TRIG:IMM + *OPC? + :FETC? round trips
 TEMP_LOG_S = 0.10            # one interleaved KRDG? per frequency point
 
+# Synced PPMS / E4980A dielectric defaults (embedded copies — PICA
+# programs never import from each other).
+DWELL_TABLE_DEFAULT = "200:10, 310:20"   # K:min WAITFOR floor table
+INITIAL_COOL_RATE_DEFAULT = 3.0          # K/min initial cooldown rate
+WINDOW_MIN_DEFAULT = 7.0                 # min stability window
+MARGIN_MIN_DEFAULT = 10.0                # min post-scan margin
+
+
+def parse_dwell_table(text):
+    """Parse 'T:min, ...' into a sorted list of (T_K, wait_min) pairs.
+    Raises ValueError on malformed entries or negative waits."""
+    pairs = {}
+    for raw in text.replace(";", ",").split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(
+                f"Bad dwell entry {tok!r} — use T:min (e.g. 200:10).")
+        t_str, w_str = tok.split(":", 1)
+        t_val = float(t_str.strip())
+        w_val = float(w_str.strip())
+        if w_val < 0:
+            raise ValueError(
+                f"Dwell wait must be >= 0 min (got {w_val:g} at {t_val:g} K).")
+        pairs[t_val] = w_val
+    if not pairs:
+        raise ValueError("Dwell table is empty.")
+    return sorted(pairs.items())
+
+
+def dwell_from_table(table, target):
+    """Suggested PPMS wait (minutes) at target K: hold below the first
+    entry, linear interpolate between entries, hold above the last."""
+    temps = [t for t, _ in table]
+    waits = [v for _, v in table]
+    if target <= temps[0]:
+        return float(waits[0])
+    if target >= temps[-1]:
+        return float(waits[-1])
+    for i in range(len(temps) - 1):
+        if temps[i] <= target <= temps[i + 1]:
+            frac = (target - temps[i]) / (temps[i + 1] - temps[i])
+            return float(waits[i] + frac * (waits[i + 1] - waits[i]))
+    return float(waits[-1])
+
+
+def fscan_step_rate(t_from, t_to):
+    """Slope-matched Fscan step ramp rate (K/min, RATE-2): chosen by
+    the warmer end of the ramp (direction-neutral).
+      < 120 K: 0.8 K/min  |  120-150 K: 0.5 K/min  |  > 150 K: 0.3 K/min
+    """
+    hi = max(float(t_from), float(t_to))
+    if hi < 120.0:
+        return 0.8
+    if hi <= 150.0:
+        return 0.5
+    return 0.3
+
 
 def estimate_fscan_sweep_seconds(n_points, aper, freq_delay,
                                  f_lo=40.0, f_hi=2e6):
@@ -61,7 +125,7 @@ def estimate_fscan_sweep_seconds(n_points, aper, freq_delay,
 
 
 class TimeEstimatorGUI:
-    PROGRAM_VERSION = "2.1"   # + dielectric ε(T)/Fscan estimator
+    PROGRAM_VERSION = "2.2"   # synced with E4980A/PPMS defaults
     CLR_BG = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG = '#2C2825'
@@ -261,7 +325,8 @@ class TimeEstimatorGUI:
         self.di_base_var = tk.StringVar(value="10")
         self.di_top_var = tk.StringVar(value="310")
         self.di_warm_var = tk.StringVar(value="1")
-        self.di_cool_var = tk.StringVar(value="3")
+        self.di_cool_var = tk.StringVar(
+            value=f"{INITIAL_COOL_RATE_DEFAULT:g}")
         self._sentence(what, ["from base", (self.di_base_var, 5),
                               "K  to top", (self.di_top_var, 5),
                               "K  —  warm at", (self.di_warm_var, 4),
@@ -281,11 +346,19 @@ class TimeEstimatorGUI:
         self._sentence(what, ["step scans at:",
                               (self.di_fscan_temps_var, 16), "K"],
                        padx=48)
-        self.di_stab_var = tk.StringVar(value="30")
+        self.di_stab_var = tk.StringVar(value=f"{WINDOW_MIN_DEFAULT:g}")
+        self.di_margin_var = tk.StringVar(value=f"{MARGIN_MIN_DEFAULT:g}")
+        self.di_dwell_var = tk.StringVar(value=DWELL_TABLE_DEFAULT)
+        self.di_slope_tiers_var = tk.BooleanVar(value=True)
         self.di_pts_var = tk.StringVar(value="377")
         self.di_delay_var = tk.StringVar(value="0.2")
-        row = self._sentence(what, ["stabilize", (self.di_stab_var, 4),
-                                    "min  +  sweep", (self.di_pts_var, 5),
+        self._sentence(what, ["window", (self.di_stab_var, 4),
+                              "min  +  margin", (self.di_margin_var, 4),
+                              "min"], padx=48)
+        self._sentence(what, ["dwell floor table:",
+                              (self.di_dwell_var, 14), "K:min (blank=off)"],
+                       padx=48)
+        row = self._sentence(what, ["sweep", (self.di_pts_var, 5),
                                     "points at"], padx=48)
         self.di_aper_cb = ttk.Combobox(row, values=["SHOR", "MED", "LONG"],
                                        state='readonly', width=6)
@@ -296,11 +369,17 @@ class TimeEstimatorGUI:
         ttk.Entry(row, textvariable=self.di_delay_var, width=5,
                   justify='center').pack(side='left', padx=3)
         ttk.Label(row, text="s delay").pack(side='left')
+        ttk.Checkbutton(
+            what,
+            text="slope-matched Fscan step rates (0.8 / 0.5 / 0.3 K/min)",
+            variable=self.di_slope_tiers_var).pack(
+            anchor='w', padx=48, pady=(0, 2))
         ttk.Label(what,
-                  text="Mirrors the PPMS Dielectric Master: per field — "
-                       "cooldown at the cool rate + probe soak, field set "
-                       "at base, continuous warming measurement, top "
-                       "hold. Untick the Fscan for a Tscan-only protocol.",
+                  text="Mirrors the PPMS Dielectric Master & Sync GUIs: per "
+                       "field — cooldown at cool rate (3 K/min default) + "
+                       "probe soak, field set at base, warming scan, top "
+                       "hold. Fscan waits use max(window + sweep + margin, "
+                       "dwell table). Untick Fscan for Tscan-only.",
                   style='Hint.TLabel', wraplength=430,
                   justify='left').pack(anchor='w', padx=30, pady=(0, 8))
         ttk.Frame(what, height=6).pack()
@@ -454,6 +533,8 @@ class TimeEstimatorGUI:
                     self.di_top_var, self.di_warm_var, self.di_cool_var,
                     self.di_hold_var, self.di_soak_var, self.di_fscan_var,
                     self.di_fscan_temps_var, self.di_stab_var,
+                    self.di_margin_var, self.di_dwell_var,
+                    self.di_slope_tiers_var,
                     self.di_pts_var, self.di_delay_var,
                     self.start_time_var, self.init_temp_var,
                     self.final_temp_var, self.fast_rate_var,
@@ -699,26 +780,38 @@ class TimeEstimatorGUI:
                 if not temps:
                     raise ValueError("Dielectric Fscan is ticked but no "
                                      "setpoints are given.")
-                stab_s = float(self.di_stab_var.get() or 0) * 60.0
+                window_s = float(self.di_stab_var.get() or 0) * 60.0
+                margin_s = float(self.di_margin_var.get() or 0) * 60.0
+                dwell_txt = self.di_dwell_var.get().strip()
+                dwell_table = parse_dwell_table(dwell_txt) if dwell_txt else None
+                use_tiers = bool(self.di_slope_tiers_var.get())
                 npts = int(float(self.di_pts_var.get() or 377))
                 fdelay = float(self.di_delay_var.get() or 0)
-                if stab_s < 0 or npts <= 0 or fdelay < 0:
-                    raise ValueError("Dielectric Fscan: check stabilize / "
-                                     "points / delay.")
+                if window_s < 0 or margin_s < 0 or npts <= 0 or fdelay < 0:
+                    raise ValueError("Dielectric Fscan: check window / "
+                                     "margin / points / delay.")
                 sweep_s = estimate_fscan_sweep_seconds(
                     npts, self.di_aper_cb.get(), fdelay)
+                base_wait_s = window_s + sweep_s + margin_s
                 add(0, T, H,
                     f"ε(f) step Fscan ({len(temps)} setpoints)",
                     kind='blk')
                 di_cooldown("final cooldown before the Fscan")
                 for Ti in temps:
                     if abs(T - Ti) > 0.5:
-                        add(abs(Ti - T) / warm * 60.0, Ti, H,
-                            f"Step to {Ti:g} K @ {warm:g} K/min")
-                    if stab_s > 0:
-                        add(stab_s, T, H,
-                            f"Stabilize at {Ti:g} K "
-                            f"({stab_s / 60:g} min)", kind='wait')
+                        step_rate = fscan_step_rate(T, Ti) if use_tiers else warm
+                        add(abs(Ti - T) / step_rate * 60.0, Ti, H,
+                            f"Step to {Ti:g} K @ {step_rate:g} K/min")
+                    step_wait_s = base_wait_s
+                    if dwell_table is not None:
+                        step_wait_s = max(
+                            base_wait_s,
+                            dwell_from_table(dwell_table, Ti) * 60.0)
+                    pre_sweep_s = max(0.0, step_wait_s - sweep_s)
+                    if pre_sweep_s > 0:
+                        add(pre_sweep_s, T, H,
+                            f"Stabilize/margin at {Ti:g} K "
+                            f"({pre_sweep_s / 60:g} min)", kind='wait')
                     add(sweep_s, T, H,
                         f"Frequency sweep at {Ti:g} K ({npts} pts, "
                         f"{self.di_aper_cb.get()})", kind='meas')
