@@ -273,6 +273,29 @@ APPROVED_EDITS = {
             '        self.log(f"RUNTIME ERROR: {type(exception).__name__}: {exception}")',
         ],
     },
+    # 20 Dec 2026: guard end-of-ramp check with RDGST? == 0 to match L340.
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L350_T_Control_GUI.py": {
+        "removed": [
+            "            elif temp >= self.params['end_temp']:",
+        ],
+        "added": [
+            "    def get_reading_status(self):",
+            '        """RDGST? A -> bit-weighted reading status (0 = good)."""',
+            "        if not self.lakeshore:",
+            "            return 0",
+            "        return int(float(self.lakeshore.query('RDGST? A').strip()))",
+            "",
+            "            status = self.backend.get_reading_status()",
+            "            if status:",
+            "                self.log(",
+            '                    f"Lakeshore 350 RDGST? A = {status} at {temp:.4f} K; "',
+            '                    "sample not used for the end-of-ramp test.")',
+            "            # The safety cutoff acts on every sample (stopping is the safe",
+            "            # direction); the end-of-ramp test only on a valid one",
+            "            # (RDGST? = 0).",
+            "            elif status == 0 and temp >= self.params['end_temp']:",
+        ],
+    },
 }
 
 

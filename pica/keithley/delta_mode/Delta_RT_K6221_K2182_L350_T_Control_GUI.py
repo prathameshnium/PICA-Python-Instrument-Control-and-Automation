@@ -174,6 +174,12 @@ class Active_Delta_Backend:
             return 0.0
         return float(self.lakeshore.query('KRDG? A').strip())
 
+    def get_reading_status(self):
+        """RDGST? A -> bit-weighted reading status (0 = good)."""
+        if not self.lakeshore:
+            return 0
+        return int(float(self.lakeshore.query('RDGST? A').strip()))
+
     def get_delta_measurement(self):
         if not self.keithley:
             return 0.0
@@ -937,6 +943,11 @@ class Advanced_Delta_GUI:
             return
         try:
             temp = self.backend.get_temperature()
+            status = self.backend.get_reading_status()
+            if status:
+                self.log(
+                    f"Lakeshore 350 RDGST? A = {status} at {temp:.4f} K; "
+                    "sample not used for the end-of-ramp test.")
             htr = self.backend.get_heater_output(1)
             voltage = self.backend.get_delta_measurement()
             res = voltage / \
@@ -957,10 +968,13 @@ class Advanced_Delta_GUI:
 
             self._plot_dirty = True
 
+            # The safety cutoff acts on every sample (stopping is the safe
+            # direction); the end-of-ramp test only on a valid one
+            # (RDGST? = 0).
             if temp >= self.params['cutoff']:
                 self.log(f"!!! SAFETY CUTOFF REACHED at {temp:.4f} K !!!")
                 self.stop_measurement()
-            elif temp >= self.params['end_temp']:
+            elif status == 0 and temp >= self.params['end_temp']:
                 self.log("Target temperature reached. Measurement complete.")
                 self.stop_measurement()
             else:
