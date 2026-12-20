@@ -2287,7 +2287,7 @@ class PPMSMasterGUI:
         # TOL-2: base default 0.4 = the table's high-T floor, so table
         # ON/OFF agree above 100 K.
         self._create_grid_entry(frame, "Tolerance (±K):", "tol", "0.4", 2, 0)
-        self._create_grid_entry(frame, "Window (min):", "window_min", "10", 2, 3)
+        self._create_grid_entry(frame, "Window (min):", "window_min", "7", 2, 3)
         self._create_grid_entry(frame, "Drift Lim (K/min):", "drift", "0.05", 3, 0)
         self._create_grid_entry(frame, "Target guard (±K, 0=off):",
                                 "guard", "2.0", 3, 3)

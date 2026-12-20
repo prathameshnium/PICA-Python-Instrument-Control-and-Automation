@@ -1717,7 +1717,7 @@ class PPMSSyncGUI:
         # TOL-2: base default 0.4 = the table's high-T floor, so table
         # ON/OFF agree above 100 K.
         self._create_grid_entry(frame, "Tolerance (±K):", "tol", "0.4", 2, 0)
-        self._create_grid_entry(frame, "Window (min):", "window_min", "10", 2, 3)
+        self._create_grid_entry(frame, "Window (min):", "window_min", "7", 2, 3)
         self._create_grid_entry(frame, "Drift Lim (K/min):", "drift", "0.05", 3, 0)
         self._create_grid_entry(frame, "Target guard (±K, 0=off):",
                                 "guard", "2.0", 3, 3)
@@ -3172,7 +3172,7 @@ class PPMSSyncGUI:
             window_min = float(self.entries["window_min"]["entry"].get())
             margin_min = float(self.entries["margin_min"]["entry"].get())
         except (ValueError, tk.TclError):
-            window_min, margin_min = 10.0, 10.0
+            window_min, margin_min = 7.0, 10.0
         sug_s = window_min * 60.0 + self._scan_est_s + margin_min * 60.0
         self._fill_timing_tab(targets, sug_s, keep_edits=False)
         self.log(f"PPMS sequence loaded ({len(targets)} setpoints): default "
