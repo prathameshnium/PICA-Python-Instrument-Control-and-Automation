@@ -600,5 +600,138 @@ def test_dropped_rows_stay_on_the_same_data_rows_as_the_file_grows():
         app.append_file_data()
         assert list(app._plot_lines[path].get_xdata()) == [1, 3, 5, 7]
 
+
+def test_drop_row_spec_rejects_non_ascii_digits():
+    parse = _plotter_reader()._parse_row_spec
+    for bad in ("²", "1-²", "²-5", "٢", "１", "5, ²"):
+        rows, err = parse(bad, 100)
+        assert rows is None and err, bad
+
+
+def test_dropped_rows_report_filters_rows_past_truncated_file():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "p.csv")
+        with open(path, "w", newline="") as fh:
+            fh.write("T,R\n" + "".join(f"{i},{i}\n" for i in range(1, 21)))
+        app = _drop_app(path)
+        app.figure.savefig = app._savefig_with_dropped_rows
+        app.drop_entry_var.set("3, 10-12, 18")
+        assert app.drop_rows_handler()
+        # Externally truncate to 10 rows and reload
+        with open(path, "w", newline="") as fh:
+            fh.write("T,R\n" + "".join(f"{i},{i}\n" for i in range(1, 11)))
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+        app.load_file_data(path)
+        report = app._dropped_rows_report([path], "fig.png")
+        assert report is not None
+        dropped_lines = [ln for ln in report.splitlines()
+                         if ln.startswith("# Dropped rows:")]
+        assert dropped_lines == ["# Dropped rows: 3, 10"]
+        # Truncate further so no dropped rows remain in range -> no report / sidecar
+        with open(path, "w", newline="") as fh:
+            fh.write("T,R\n1,1\n2,2\n")
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 20_000_000))
+        app.load_file_data(path)
+        assert app._dropped_rows_report([path], "fig.png") is None
+        out = os.path.join(d, "trunc.png")
+        app.figure.savefig(out)
+        assert os.path.exists(out) and not os.path.exists(os.path.join(d, "trunc_dropped_rows.txt"))
+
+
+def test_drop_and_restore_update_line_in_place_and_handle_empty_plot():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "p.csv")
+        with open(path, "w", newline="") as fh:
+            fh.write("T,R\n" + "".join(f"{i},{10 ** (i % 4)}\n" for i in range(1, 11)))
+        app = _drop_app(path)
+        app.y_log_var.set(True)
+        app.plot_data()
+        line = app._plot_lines[path]
+        legend = app.ax_main.get_legend()
+
+        # Drop & restore update the Line2D in place, keeping legend and exact log limits
+        app.drop_entry_var.set("2, 5-7")
+        assert app.drop_rows_handler()
+        assert app._plot_lines[path] is line and app.ax_main.get_legend() is legend
+        assert list(line.get_xdata()) == [1, 3, 4, 8, 9, 10]
+        ylim_inplace = app.ax_main.get_ylim()
+        xlim_inplace = app.ax_main.get_xlim()
+
+        # Compare against a fresh full plot_data()
+        app.plot_data()
+        assert np.allclose(app.ax_main.get_xlim(), xlim_inplace)
+        assert np.allclose(app.ax_main.get_ylim(), ylim_inplace)
+
+        # Dropping every row falls back to plot_data(); restoring brings it back
+        app.drop_entry_var.set("1-10")
+        assert app.drop_rows_handler()
+        assert path not in app._plot_lines
+        app.clear_dropped_handler()
+        assert path in app._plot_lines and len(app._plot_lines[path].get_xdata()) == 10
+
+
+def test_fast_byte_parser_matches_genfromtxt_and_stores_contiguous_columns():
+    reader = _plotter_reader()
+    with tempfile.TemporaryDirectory() as d:
+        # 1. Text column + late empty cell + trailing delimiter
+        p_messy = os.path.join(d, "messy.csv")
+        rows_txt = ["Timestamp,T_K,R_ohm,V_V"]
+        for i in range(100):
+            r_val = "" if i == 37 else f"{100.0 + i:.2f}"
+            rows_txt.append(f"12:00:{i % 60:02d},{300 + i},{r_val},0.5,")
+        with open(p_messy, "w", newline="\r\n") as fh:
+            fh.write("# header note\n" + "\n".join(rows_txt) + "\n")
+        headers, delim, data, n_comments, _ = reader._read_data_snapshot(p_messy)
+        expected = np.genfromtxt(rows_txt, delimiter=",", comments="#",
+                                 autostrip=True, invalid_raise=False, skip_header=1)[:, :4]
+        assert headers == ["Timestamp", "T_K", "R_ohm", "V_V"] and delim == "," and n_comments == 1
+        assert np.array_equal(data, expected, equal_nan=True)
+
+        # 2. Ragged row must be dropped (matching genfromtxt), not silently truncated
+        p_rag = os.path.join(d, "ragged.csv")
+        with open(p_rag, "w", newline="") as fh:
+            fh.write("a,b\n1,\n3,4\n5,6,7\n")
+        _, _, rag_data = reader._read_data_from_file(p_rag)
+        expected_rag = np.genfromtxt(["a,b", "1,", "3,4", "5,6,7"], delimiter=",",
+                                     comments="#", autostrip=True, invalid_raise=False, skip_header=1)
+        assert np.array_equal(rag_data, expected_rag, equal_nan=True)
+
+        # 3. Header-only file (0 data rows)
+        p_empty = os.path.join(d, "header_only.csv")
+        with open(p_empty, "w", newline="") as fh:
+            fh.write("# note\nT,R\n")
+        h_e, _, d_e = reader._read_data_from_file(p_empty)
+        assert h_e == ["T", "R"] and d_e.shape == (0, 2)
+
+        # 4. Stored column arrays are C-contiguous
+        app = _live_app(p_messy, "T_K", "R_ohm")
+        app.load_file_data(p_messy)
+        for col in app.file_data_cache[p_messy]["data"].values():
+            assert col.flags["C_CONTIGUOUS"]
+
+
+def test_run_tests_hidden_result_line_matches_skipped_xfailed_xpassed():
+    path = os.path.join(REPO_ROOT, "tools", "run_tests_hidden.py")
+    spec = importlib.util.spec_from_file_location("run_tests_hidden_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    pat = mod._RESULT_LINE
+    for line in (
+        "58 passed in 11.70s",
+        "= 2 failed, 5155 passed, 6 warnings in 1215.77s =",
+        "1 error in 0.50s",
+        "2 errors in 1.23s",
+        "3 skipped in 0.12s",
+        "2 xfailed in 0.45s",
+        "1 xpassed in 0.30s",
+        "=== 1 skipped, 2 xfailed, 1 xpassed in 0.99s ===",
+        "no tests ran in 0.01s",
+    ):
+        assert pat.search(line), line
+    assert not pat.search("--- finished in 12 s, exit code 0 ---")
+
+
 if __name__ == "__main__":
     run_module_tests(globals())

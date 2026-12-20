@@ -17,6 +17,7 @@ Legacy tag: v3 (old file-series number; current version is PROGRAM_VERSION)
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, Canvas
+import io
 import os
 import traceback
 from datetime import datetime
@@ -402,7 +403,8 @@ class PlotterAppGUI:
         comment_frame.grid(row=3, column=0, columnspan=2, sticky='ew', padx=10, pady=(0, 5))
         ttk.Label(comment_frame, text="Comment lines at top:").pack(side='left')
         self.comment_lines_var = tk.StringVar(value="")
-        digits_only = (self.root.register(lambda p: p == "" or p.isdigit()), '%P')
+        digits_only = (self.root.register(
+            lambda p: p == "" or (p.isascii() and p.isdigit())), '%P')
         self.comment_lines_sb = ttk.Spinbox(
             comment_frame, from_=0, to=500, width=5,
             textvariable=self.comment_lines_var,
@@ -756,6 +758,7 @@ class PlotterAppGUI:
             if path in self.file_data_cache:
                 del self.file_data_cache[path]
             self._dropped().pop(path, None)
+            self._invalidate_dropped_idx_cache(path)
             self.log(f"Removed file: {os.path.basename(path)}")
 
             # If the active file was removed, find a new one or reset
@@ -887,7 +890,10 @@ class PlotterAppGUI:
         file_info['comment_lines'] = n_comments
         file_info['headers'] = headers
         file_info['delimiter'] = delim
-        file_info['data'] = {h: data_array[:, j] for j, h in enumerate(headers)}
+        # Store each column as a contiguous 1-D array so masking, log checks
+        # and plotting avoid striding across all columns on every point.
+        cols = np.ascontiguousarray(data_array.T)
+        file_info['data'] = {h: cols[j] for j, h in enumerate(headers)}
         file_info['loaded_override'] = override
         file_info['_grow'] = None  # live-update append buffer, built on first append
         file_info.update(snap)
@@ -904,8 +910,9 @@ class PlotterAppGUI:
         if file_info.get('loaded_override') != file_info.get('comment_override'):
             return False
         try:
-            return (os.path.getmtime(filepath) == file_info.get('mod_time')
-                    and os.path.getsize(filepath) == file_info['file_size'])
+            st = os.stat(filepath)
+            return (st.st_mtime == file_info.get('mod_time')
+                    and st.st_size == file_info['file_size'])
         except OSError:
             return False
 
@@ -923,6 +930,17 @@ class PlotterAppGUI:
         lines in Novocontrol WinDETA exports) are skipped this way, since the
         delimiter is taken from the data row rather than the first line.
         """
+        lines = []
+        encoding = encoding or self._sniff_encoding(filepath)
+        with open(filepath, 'r', encoding=encoding, errors='ignore') as f:
+            for i, line in enumerate(f):
+                lines.append(line.strip())
+                if i >= 500:  # header must appear near the top
+                    break
+        return self._find_header_in_lines(lines, comment_lines)
+
+    def _find_header_in_lines(self, lines, comment_lines=None):
+        """Core header detection on up to the first 501 stripped lines."""
         def is_num(tok):
             if tok == "":
                 return True  # empty cell = missing value (loads as NaN)
@@ -939,14 +957,6 @@ class PlotterAppGUI:
             if delim:
                 return [t.strip() for t in s.split(delim)]
             return [t for t in s.split() if t]
-
-        lines = []
-        encoding = encoding or self._sniff_encoding(filepath)
-        with open(filepath, 'r', encoding=encoding, errors='ignore') as f:
-            for i, line in enumerate(f):
-                lines.append(line.strip())
-                if i >= 500:  # header must appear near the top
-                    break
 
         if comment_lines is not None:
             if comment_lines >= len(lines) or not lines[comment_lines]:
@@ -1022,6 +1032,24 @@ class PlotterAppGUI:
         """Returns (headers, delimiter, data, comment_lines); see _find_header_row."""
         return self._read_data_snapshot(filepath, comment_lines)[:4]
 
+    _FLOAT_START_BYTES = frozenset(b'0123456789+-.nNiI')
+    _FLOAT_START_STR = frozenset('0123456789+-.nNiI')
+
+    @classmethod
+    def _to_float_or_nan(cls, tok):
+        t = tok.strip()
+        if not t:
+            return np.nan
+        if isinstance(t, (bytes, bytearray)):
+            if t[0] not in cls._FLOAT_START_BYTES or b':' in t:
+                return np.nan
+        elif t[0] not in cls._FLOAT_START_STR or ':' in t:
+            return np.nan
+        try:
+            return float(t)
+        except ValueError:
+            return np.nan
+
     @staticmethod
     def _parse_table_lines(lines, delim, skip):
         """Parses the data block. np.loadtxt is the fast path (~3.5x quicker);
@@ -1036,6 +1064,98 @@ class PlotterAppGUI:
                                  autostrip=True, invalid_raise=False,
                                  skip_header=skip)
 
+    @classmethod
+    def _parse_table_bytes(cls, body, delim, n_headers):
+        """Fast byte-level parser for the data block (non-UTF-16 files).
+
+        Feeds raw bytes directly to np.loadtxt without decoding the whole file
+        into a Python list of strings. When loadtxt fails because of trailing
+        delimiters, text columns (e.g. timestamps/phase), or empty cells,
+        verifies uniform delimiter counts per row in NumPy before applying
+        single-pass usecols/converters (3-6x faster than np.genfromtxt while
+        preserving exact genfromtxt behavior, including dropping ragged rows).
+        """
+        if not body or not body.strip():
+            return np.empty((0, n_headers))
+        if b'\r' in body and (b'\n' not in body
+                              or body.count(b'\r') != body.count(b'\r\n')):
+            body = body.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+        try:
+            return np.loadtxt(io.BytesIO(body), delimiter=delim, comments='#',
+                              dtype=float)
+        except ValueError:
+            pass
+
+        if delim and len(delim) == 1 and ord(delim) < 128 and b'#' not in body:
+            b_raw = (body.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+                     if b'\r' in body else body)
+            if not b_raw.endswith(b'\n'):
+                b_raw = b_raw + b'\n'
+            arr_u8 = np.frombuffer(b_raw, dtype=np.uint8)
+            nl_idx = np.flatnonzero(arr_u8 == 10)
+            starts = np.empty_like(nl_idx)
+            starts[0] = 0
+            starts[1:] = nl_idx[:-1] + 1
+            non_empty = nl_idx > starts
+            if non_empty.any():
+                d_idx = np.flatnonzero(arr_u8 == ord(delim))
+                counts = (np.searchsorted(d_idx, nl_idx)
+                          - np.searchsorted(d_idx, starts))
+                ne_counts = counts[non_empty]
+                if len(ne_counts) > 0 and np.all(ne_counts == ne_counts[0]):
+                    n_cols = int(ne_counts[0]) + 1
+                    use_n = min(n_cols, n_headers)
+                    cols = range(use_n)
+                    if use_n < n_cols:
+                        try:
+                            return np.loadtxt(
+                                io.BytesIO(b_raw), delimiter=delim,
+                                usecols=cols, dtype=float, ndmin=2)
+                        except ValueError:
+                            pass
+                    # Sample up to 8 evenly-spaced rows to identify columns
+                    # containing text or empty cells so numeric columns stay
+                    # on NumPy's native C parser.
+                    ne_indices = np.flatnonzero(non_empty)
+                    n_samp = min(8, len(ne_indices))
+                    samp_pos = np.linspace(0, len(ne_indices) - 1, n_samp, dtype=int)
+                    delim_b = delim.encode('ascii')
+                    messy = {}
+                    for p in samp_pos:
+                        idx = int(ne_indices[p])
+                        toks = b_raw[starts[idx]:nl_idx[idx]].split(delim_b)
+                        for j in range(use_n):
+                            if j in messy:
+                                continue
+                            tok = toks[j].strip()
+                            if not tok:
+                                messy[j] = cls._to_float_or_nan
+                            else:
+                                try:
+                                    float(tok)
+                                except ValueError:
+                                    messy[j] = cls._to_float_or_nan
+                    if messy:
+                        try:
+                            return np.loadtxt(
+                                io.BytesIO(b_raw), delimiter=delim,
+                                usecols=cols, converters=messy, dtype=float,
+                                ndmin=2)
+                        except ValueError:
+                            pass
+                    all_conv = {j: cls._to_float_or_nan for j in cols}
+                    try:
+                        return np.loadtxt(
+                            io.BytesIO(b_raw), delimiter=delim,
+                            usecols=cols, converters=all_conv, dtype=float,
+                            ndmin=2)
+                    except ValueError:
+                        pass
+
+        return np.genfromtxt(io.BytesIO(body), delimiter=delim, comments='#',
+                             autostrip=True, invalid_raise=False,
+                             encoding='latin1')
+
     def _read_data_snapshot(self, filepath, comment_lines=None):
         """_read_data_table plus a snapshot dict for the cache and live update.
 
@@ -1049,12 +1169,57 @@ class PlotterAppGUI:
         with open(filepath, 'rb') as f:
             raw = f.read()
         encoding = self._sniff_encoding_bytes(raw)
-        header_idx, delim, headers, n_comments = self._find_header_row(
-            filepath, comment_lines, encoding)
-        # Universal newlines, as when numpy opened the file itself
-        text = raw.decode(encoding, errors='ignore')
-        lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
-        data_array = self._parse_table_lines(lines, delim, header_idx + 1)
+        if encoding == 'utf-16':
+            # Universal newlines, as when numpy opened the file itself
+            text = raw.decode(encoding, errors='ignore')
+            lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+            head_lines = [ln.strip() for ln in lines[:501]]
+            header_idx, delim, headers, n_comments = self._find_header_in_lines(
+                head_lines, comment_lines)
+            data_array = self._parse_table_lines(lines, delim, header_idx + 1)
+        else:
+            raw_no_bom = raw[3:] if raw.startswith(b'\xef\xbb\xbf') else raw
+            pos = 0
+            n_raw = len(raw_no_bom)
+            has_nl = b'\n' in raw_no_bom
+            has_cr = b'\r' in raw_no_bom
+            head_lines = []
+            line_ends = []
+            for _ in range(501):
+                if pos >= n_raw:
+                    break
+                nl = raw_no_bom.find(b'\n', pos) if has_nl else -1
+                if nl == -1:
+                    has_nl = False
+                cr = (raw_no_bom.find(b'\r', pos, nl if nl != -1 else n_raw)
+                      if has_cr else -1)
+                if cr == -1 and nl == -1:
+                    has_cr = False
+                if cr != -1:
+                    end = cr
+                    nxt = (cr + 2
+                           if (cr + 1 < n_raw and raw_no_bom[cr + 1] == 10)
+                           else cr + 1)
+                elif nl != -1:
+                    end = nl
+                    nxt = nl + 1
+                else:
+                    end = n_raw
+                    nxt = n_raw
+                head_lines.append(
+                    raw_no_bom[pos:end].decode(encoding, errors='ignore').strip())
+                line_ends.append(nxt)
+                pos = nxt
+            header_idx, delim, headers, n_comments = self._find_header_in_lines(
+                head_lines, comment_lines)
+            skip = header_idx + 1
+            if skip <= 0:
+                body = raw_no_bom
+            elif skip <= len(line_ends):
+                body = raw_no_bom[line_ends[skip - 1]:]
+            else:
+                body = b''
+            data_array = self._parse_table_bytes(body, delim, len(headers))
 
         data_array = np.atleast_2d(np.asarray(data_array, dtype=float))
         if data_array.size == 0:
@@ -1233,34 +1398,41 @@ class PlotterAppGUI:
         rows = []
         n = len(headers)
         for line in lines:
-            line = line.split('#', 1)[0].strip()
+            if '#' in line:
+                line = line.split('#', 1)[0]
+            line = line.strip()
             if not line:
                 continue
             if delim:
-                tokens = [t.strip() for t in line.split(delim)]
-                while len(tokens) > n and tokens[-1] == "":
+                tokens = line.split(delim)
+                while len(tokens) > n and not tokens[-1].strip():
                     tokens.pop()  # trailing-delimiter ghost column
             else:
                 tokens = line.split()
             if len(tokens) != n:
                 continue
-            row = []
-            for tok in tokens:
-                try:
-                    row.append(float(tok))
-                except ValueError:
-                    row.append(np.nan)
-            rows.append(row)
+            try:
+                rows.append(list(map(float, tokens)))
+            except ValueError:
+                row = []
+                for tok in tokens:
+                    try:
+                        row.append(float(tok))
+                    except ValueError:
+                        row.append(np.nan)
+                rows.append(row)
         return rows
 
-    def _plot_signature(self):
+    def _plot_signature(self, params=None):
         """Everything that shapes the plot apart from the data itself."""
-        x_col, y_col, selected_filepaths = self._get_plot_parameters()
+        x_col, y_col, selected_filepaths = (
+            params if params is not None else self._get_plot_parameters())
         return (x_col, y_col, tuple(selected_filepaths), bool(self.x_log_var.get()),
                 bool(self.y_log_var.get()), len(self.file_ui_elements))
 
     def _refresh_plot(self, n_new=None):
-        """Redraws the active file's line in place after a live-update append.
+        """Redraws the active file's line in place after a live-update append
+        or drop-rows edit.
 
         Same files, columns and scales as the last full plot: only the line
         data changes, so the legend, labels and title are kept and the axes
@@ -1269,24 +1441,34 @@ class PlotterAppGUI:
         grow by those rows alone. None rescales over all the data.
         """
         fp = self.active_filepath
-        if not self._plot_lines or self._plot_signature() != self._plot_sig:
+        params = self._get_plot_parameters()
+        if not self._plot_lines or self._plot_signature(params) != self._plot_sig:
             self.plot_data()
             return
-        x_col, y_col, selected_filepaths = self._get_plot_parameters()
+        x_col, y_col, selected_filepaths = params
         if fp not in selected_filepaths:
             return  # the active file is unticked: nothing on screen changed
         line = self._plot_lines.get(fp)
-        data = self.file_data_cache.get(fp, {}).get('data', {})
-        if line is None or x_col not in data or y_col not in data:
+        file_info = self.file_data_cache.get(fp) or {}
+        data = file_info.get('data', {})
+        headers = file_info.get('headers', [])
+        file_x = self._match_column(x_col, headers) if headers else None
+        file_y = self._match_column(y_col, headers) if headers else None
+        if line is None or file_x not in data or file_y not in data:
             self.plot_data()
             return
-        raw_x, raw_y = data[x_col], data[y_col]
+        raw_x, raw_y = data[file_x], data[file_y]
         finite_mask = self._visible_mask(fp, raw_x, raw_y)
-        if not finite_mask.any():
+        if finite_mask.all():
+            plot_x, plot_y = raw_x, raw_y
+        else:
+            plot_x = raw_x[finite_mask]
+            plot_y = raw_y[finite_mask]
+        if plot_x.size == 0:
             self.plot_data()
             return
-        line.set_data(raw_x[finite_mask], raw_y[finite_mask])
-        line.set_markevery(self._markevery(int(finite_mask.sum())))
+        line.set_data(plot_x, plot_y)
+        line.set_markevery(self._markevery(plot_x.size))
         if n_new is None:
             self.ax_main.relim()
         else:
@@ -1424,8 +1606,11 @@ class PlotterAppGUI:
             self.log(f"Warning: Y log-scale active for '{os.path.basename(filepath)}', but non-positive data exists.")
 
         finite_mask = self._visible_mask(filepath, raw_x, raw_y)
-        plot_x = raw_x[finite_mask]
-        plot_y = raw_y[finite_mask]
+        if finite_mask.all():
+            plot_x, plot_y = raw_x, raw_y
+        else:
+            plot_x = raw_x[finite_mask]
+            plot_y = raw_y[finite_mask]
 
         if plot_x.size > 0:
             label_text = (self._shorten_label(filename)
@@ -1504,6 +1689,22 @@ class PlotterAppGUI:
         """{filepath: set of dropped 1-based row numbers}."""
         return self.__dict__.setdefault('dropped_rows', {})
 
+    def _invalidate_dropped_idx_cache(self, filepath):
+        cache = self.__dict__.get('_dropped_idx_cache')
+        if cache is not None:
+            cache.pop(filepath, None)
+
+    def _dropped_indices(self, filepath, dropped):
+        """Cached sorted 0-based np.intp array for a file's dropped rows."""
+        cache = self.__dict__.setdefault('_dropped_idx_cache', {})
+        entry = cache.get(filepath)
+        if entry is not None and entry[0] is dropped and entry[1] == len(dropped):
+            return entry[2]
+        arr = np.fromiter((r - 1 for r in dropped), dtype=np.intp, count=len(dropped))
+        arr.sort()
+        cache[filepath] = (dropped, len(dropped), arr)
+        return arr
+
     @staticmethod
     def _parse_row_spec(text, n_rows):
         """'5, 12, 40-45' -> (set of rows, None) or (None, error message).
@@ -1520,7 +1721,8 @@ class PlotterAppGUI:
         rows = set()
         for item in items:
             lo_txt, sep, hi_txt = item.partition('-')
-            if not lo_txt.isdigit() or (sep and not hi_txt.isdigit()):
+            if not (lo_txt.isascii() and lo_txt.isdigit()) or (
+                    sep and not (hi_txt.isascii() and hi_txt.isdigit())):
                 return None, f"'{item}' is not a row number or a range like 40-45."
             lo = int(lo_txt)
             hi = int(hi_txt) if sep else lo
@@ -1551,12 +1753,16 @@ class PlotterAppGUI:
 
     def _visible_mask(self, filepath, raw_x, raw_y):
         """Rows that are plotted: finite in X and Y and not dropped."""
-        mask = np.isfinite(raw_x) & np.isfinite(raw_y)
+        mask = np.isfinite(raw_x)
+        mask &= np.isfinite(raw_y)
         dropped = self._dropped().get(filepath)
         if dropped:
+            idx = self._dropped_indices(filepath, dropped)
             n = len(mask)
-            idx = [r - 1 for r in dropped if r <= n]  # rows not read yet: nothing to hide
-            mask[idx] = False
+            if idx.size:
+                end = int(np.searchsorted(idx, n)) if idx[-1] >= n else idx.size
+                if end:
+                    mask[idx[:end]] = False
         return mask
 
     def _set_drop_message(self, text):
@@ -1575,10 +1781,13 @@ class PlotterAppGUI:
         else:
             self.drop_list_var.set("Dropped rows: none")
 
-    def _active_row_count(self):
-        info = self.file_data_cache.get(self.active_filepath) or {}
+    def _file_row_count(self, fp):
+        info = getattr(self, 'file_data_cache', {}).get(fp) or {}
         headers = info.get('headers')
         return len(info['data'][headers[0]]) if headers and info.get('data') else 0
+
+    def _active_row_count(self):
+        return self._file_row_count(self.active_filepath)
 
     def _edit_dropped_rows(self, drop):
         """Drop (drop=True) or restore the rows typed in the box."""
@@ -1601,12 +1810,13 @@ class PlotterAppGUI:
         else:
             current -= rows
             self.log(f"'{name}': restored row(s) {self._format_rows(rows)}.")
+        self._invalidate_dropped_idx_cache(fp)
         if not current:
             self._dropped().pop(fp, None)
         if self.drop_entry_var is not None:
             self.drop_entry_var.set("")
         self._show_dropped_rows()
-        self.plot_data()
+        self._refresh_plot(None)
         return True
 
     def drop_rows_handler(self):
@@ -1620,13 +1830,15 @@ class PlotterAppGUI:
         fp = self.active_filepath
         self._set_drop_message("")
         if fp and self._dropped().pop(fp, None):
+            self._invalidate_dropped_idx_cache(fp)
             self.log(f"'{os.path.basename(fp)}': all dropped rows restored.")
             self._show_dropped_rows()
-            self.plot_data()
+            self._refresh_plot(None)
 
     def _forget_dropped_rows(self, fp, reason):
         """Clears a file's drops when its row numbering changes."""
         rows = self._dropped().pop(fp, None)
+        self._invalidate_dropped_idx_cache(fp)
         if rows:
             msg = (f"Dropped rows {self._format_rows(rows)} of '{os.path.basename(fp)}' "
                    f"cleared: {reason}, so the row numbers no longer match.")
@@ -1640,7 +1852,11 @@ class PlotterAppGUI:
         for fp in filepaths:
             rows = self._dropped().get(fp)
             if rows:
-                lines += [f"# File: {fp}", f"# Dropped rows: {self._format_rows(rows)}"]
+                n_rows = self._file_row_count(fp)
+                active_rows = {r for r in rows if r <= n_rows}
+                if active_rows:
+                    lines += [f"# File: {fp}",
+                              f"# Dropped rows: {self._format_rows(active_rows)}"]
         if not lines:
             return None
         head = [f"# PICA Plotter Utility v{self.PROGRAM_VERSION}: points left out of {export_name}",
@@ -1692,39 +1908,43 @@ class PlotterAppGUI:
                 self.log("Live update disabled.")
 
     def check_for_updates(self):
-        if not self.active_filepath or not self.live_update_var.get(
-        ) or not os.path.exists(self.active_filepath):
+        if not self.active_filepath or not self.live_update_var.get():
             self.file_watcher_job = None  # Stop watching if file is gone or disabled
             return
 
         try:
-            file_info = self.file_data_cache[self.active_filepath]
-            mod_time = os.path.getmtime(self.active_filepath)
-            current_size = os.path.getsize(self.active_filepath)
-
-            if mod_time != file_info.get('mod_time'):
-                # Compare with the bytes last seen, not the resume point: a
-                # file overwritten by a shorter one can still be longer than
-                # the end of its last complete line
-                if current_size > file_info.get('file_size',
-                                                file_info.get('size', 0)):
-                    # File has grown, append new data
-                    self.append_file_data()
-                else:
-                    # File was overwritten or shrunk, do a full reload
-                    self.log(
-                        "File has been overwritten. Performing full reload...")
-                    self.load_file_data(self.active_filepath)
-            else:
-                # If no changes, schedule the next check
-                self.file_watcher_job = self.root.after(
-                    1000, self.check_for_updates)
-
+            st = os.stat(self.active_filepath)
+        except FileNotFoundError:
+            self.file_watcher_job = None  # Stop watching if file is gone
+            return
         except OSError:
-            # File might have been deleted or is temporarily inaccessible
+            # File might be temporarily inaccessible
             self.log(
                 "File watcher stopped: file is inaccessible or has been deleted.")
             self.stop_file_watcher()
+            return
+
+        file_info = self.file_data_cache[self.active_filepath]
+        mod_time = st.st_mtime
+        current_size = st.st_size
+
+        if mod_time != file_info.get('mod_time'):
+            # Compare with the bytes last seen, not the resume point: a
+            # file overwritten by a shorter one can still be longer than
+            # the end of its last complete line
+            if current_size > file_info.get('file_size',
+                                            file_info.get('size', 0)):
+                # File has grown, append new data
+                self.append_file_data()
+            else:
+                # File was overwritten or shrunk, do a full reload
+                self.log(
+                    "File has been overwritten. Performing full reload...")
+                self.load_file_data(self.active_filepath)
+        else:
+            # If no changes, schedule the next check
+            self.file_watcher_job = self.root.after(
+                1000, self.check_for_updates)
 if __name__ == '__main__':
     # This is ESSENTIAL for multiprocessing to work in a bundled executable
     # and to prevent pickling errors with 'spawn' start method on Windows.
