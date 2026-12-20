@@ -147,5 +147,46 @@ def test_identify_skips_serial_ports_and_uses_newline_framing():
     assert M.E4980ADielectric.is_mine(out["GPIB0::17::INSTR"])
 
 
+# Issue #53 K: Scan VISA must auto-select the E4980A (no fixed lab address)
+BUS = {
+    "ASRL1::INSTR": "never probed",
+    "GPIB0::5::INSTR": "LSCI,MODEL350,LSA1,1.0",
+    "GPIB0::7::INSTR": "LSCI,MODEL340,340A,1.0",
+    "GPIB0::17::INSTR": "Keysight Technologies,E4980A,MY1,A.02",
+    "GPIB0::22::INSTR": "Keysight Technologies,34401A,MY2,1.0",
+}
+
+
+def test_scan_visa_auto_selects_e4980a_ls350_and_ls340_by_idn():
+    g = S.visa_gui(M, "DielectricCCRHeatingGUI")
+    S.run_scan(M, g, BUS)
+    assert g._selected_addr(g.lcr_cb) == "GPIB0::17::INSTR"
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"
+    assert g._selected_addr(g.ls340_cb) == "GPIB0::7::INSTR"
+    assert "E4980A" in g.lcr_cb.get()                 # 'address  [IDN]' label
+    assert all("ASRL" not in v for v in g.lcr_cb['values'])
+    assert "E4980A=OK" in g.lbl_conn.text and "LS340=OK" in g.lbl_conn.text
+
+
+def test_scan_visa_keeps_an_address_the_user_picked():
+    g = S.visa_gui(M, "DielectricCCRHeatingGUI")
+    S.run_scan(M, g, BUS)
+    lbl22 = next(v for v in g.lcr_cb['values'] if v.startswith("GPIB0::22::"))
+    S.user_picks(g, g.lcr_cb, lbl22)
+    S.run_scan(M, g, BUS)                              # second scan
+    assert g._selected_addr(g.lcr_cb) == "GPIB0::22::INSTR"
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"
+    S.run_identify(M, g, BUS)                          # Identify button too
+    assert g._selected_addr(g.lcr_cb) == "GPIB0::22::INSTR"
+
+
+def test_scan_visa_replaces_a_user_pick_that_left_the_bus():
+    g = S.visa_gui(M, "DielectricCCRHeatingGUI")
+    S.user_picks(g, g.lcr_cb, "GPIB0::30::INSTR")
+    S.run_scan(M, g, BUS)
+    assert g._selected_addr(g.lcr_cb) == "GPIB0::17::INSTR"
+    assert g.lcr_cb not in g._user_picked
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

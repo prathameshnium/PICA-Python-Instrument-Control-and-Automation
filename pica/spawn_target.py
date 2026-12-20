@@ -94,6 +94,105 @@ def _sharp_icon(event):
         pass
 
 
+# ------------------------------------------------------ come to the front
+# Windows will not let a background process take the foreground, so a module
+# started from the launcher used to open behind it. Two halves fix that: the
+# launcher (the foreground process at click time) grants the child the right
+# with allow_foreground(pid), and the child raises its first window once with
+# bring_to_front_once(). Both are no-ops off Windows and never raise.
+
+# How long the first window stays topmost before going back to normal.
+FRONT_TOPMOST_MS = 400
+ASFW_ANY = -1
+
+
+def allow_foreground(pid=None):
+    """Launcher side: let the launched process (or, with no pid, any process)
+    bring its window to the foreground. Windows only; failures are ignored."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        target = int(pid) if pid else ASFW_ANY
+        ctypes.windll.user32.AllowSetForegroundWindow(target)
+    except Exception:
+        pass
+
+
+def _raise_window(widget):
+    """Lift a window above the others and give it focus, once.
+
+    -topmost is what actually puts it over the launcher; it is always taken
+    off again after FRONT_TOPMOST_MS, even if lifting or focusing failed.
+    """
+    try:
+        widget.lift()
+        widget.attributes('-topmost', True)
+        widget.focus_force()
+    except Exception:
+        pass
+    finally:
+        def _clear():
+            try:
+                widget.attributes('-topmost', False)
+            except Exception:
+                pass
+        try:
+            widget.after(FRONT_TOPMOST_MS, _clear)
+        except Exception:
+            _clear()
+
+
+def bring_to_front_once():
+    """Child side: raise the first window this process shows, one time.
+
+    Hooks tkinter.Tk.__init__ (as use_pica_icon does) so no module has to
+    change. The first Tk root gets a class binding on <Map> for 'Tk' and
+    'Toplevel' windows; the first one to appear is raised and the binding
+    does nothing after that, so a later dialog or a restored window is left
+    alone. Called from run_script_process only, never in the launcher; on a
+    warm spare that is at hand-over time, not when the spare was made.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import tkinter
+        if getattr(tkinter.Tk, "_pica_front", False):
+            return
+        original_init = tkinter.Tk.__init__
+        state = {"hooked": False, "done": False}
+
+        def on_map(event):
+            if state["done"]:
+                return
+            widget = event.widget
+            try:
+                if widget.winfo_toplevel() is not widget:
+                    return      # a child widget mapping, not a window
+            except Exception:
+                return
+            state["done"] = True
+            try:
+                widget.after_idle(_raise_window, widget)
+            except Exception:
+                pass
+
+        def init_then_front(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            if state["hooked"]:
+                return
+            state["hooked"] = True
+            try:
+                for cls in ('Tk', 'Toplevel'):
+                    self.bind_class(cls, '<Map>', on_map, add='+')
+            except Exception:
+                pass
+        tkinter.Tk.__init__ = init_then_front
+        tkinter.Tk._pica_front = True
+    except Exception:
+        pass
+
+
 def run_script_process(script_path, argv=None):
     """
     Execute a script with runpy, from its own directory, as __main__.
@@ -104,6 +203,7 @@ def run_script_process(script_path, argv=None):
     pre-load); it is placed in sys.argv exactly as a shell invocation would.
     """
     use_pica_icon()
+    bring_to_front_once()
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])

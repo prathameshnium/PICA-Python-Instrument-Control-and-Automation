@@ -104,7 +104,8 @@ from pica.main import (
 # The spawn target comes from a Tk-free module so a launched program does not
 # import tkinter, PIL and pica.main just to unpickle it (pica/spawn_target.py).
 from pica.spawn_target import (run_script_process, use_pica_icon,
-                                WarmSpare, warm_spare_enabled)
+                                WarmSpare, warm_spare_enabled,
+                                allow_foreground)
 
 # The pre-imported spare process modules are handed to (see WarmSpare in
 # pica/spawn_target.py). main() makes it; a launcher built any other way (the
@@ -129,6 +130,9 @@ def _spawn_module(script_path, argv=None):
         proc = Process(target=run_script_process,
                        args=(script_path, list(argv or [])))
         proc.start()
+    # The launcher is the foreground process at click time; pass that on so
+    # the module's first window opens in front instead of behind it.
+    allow_foreground(getattr(proc, "pid", None))
     if spare is not None and _warm_spare_root is not None:
         try:
             _warm_spare_root.after(WARM_SPARE_REFILL_MS, spare.start)

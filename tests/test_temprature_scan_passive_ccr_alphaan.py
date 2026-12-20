@@ -65,5 +65,22 @@ def test_warn_guard_reports_a_heater_left_on():
     assert [c for c in ls350.writes if c.startswith("RANGE")] == []
 
 
+# Issue #53 K: address auto-selection, hand-picked addresses kept
+def test_identify_picks_by_idn_and_keeps_user_choice():
+    alpha = f"GPIB0::{M.DEFAULT_ALPHA_PAD}::INSTR"
+    bus = {"GPIB0::5::INSTR": "LSCI,MODEL350,LSA1,1.0",
+           "GPIB0::7::INSTR": "LSCI,MODEL340,340A,1.0",
+           alpha: "NOVOCONTROL ALPHA-AN 1.0"}
+    g = S.visa_gui(M, "DielectricCCRSensingGUI")
+    S.run_identify(M, g, bus)
+    assert g._selected_addr(g.lcr_cb) == alpha
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"
+    assert g._selected_addr(g.ls340_cb) == "GPIB0::7::INSTR"
+    S.user_picks(g, g.lcr_cb, next(v for v in g.lcr_cb['values'] if v.startswith("GPIB0::7::")))
+    S.run_scan(M, g, bus)
+    assert g.lcr_cb.get() == "GPIB0::7::INSTR"         # user's pick survives the relabel
+    assert g.ls350_cb.get() != ""
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

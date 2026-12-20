@@ -108,5 +108,37 @@ def test_alpha_settings_checked_before_any_bus_traffic():
         raise AssertionError("ACV above the ZG4 ceiling accepted")
 
 
+# Issue #53 K: address auto-selection, hand-picked addresses kept
+ALPHA = f"GPIB0::{M.DEFAULT_ALPHA_PAD}::INSTR"
+BUS = {
+    "GPIB0::5::INSTR": "LSCI,MODEL350,LSA1,1.0",
+    "GPIB0::7::INSTR": "LSCI,MODEL340,340A,1.0",
+    ALPHA: "NOVOCONTROL ALPHA-AN 1.0",
+    "GPIB0::12::INSTR": "LSCI,MODEL350,LSB2,1.0",
+    "GPIB0::19::INSTR": "LSCI,MODEL340,340B,1.0",
+}
+
+
+def test_scan_visa_picks_alpha_and_lakeshores_by_lab_address():
+    g = S.visa_gui(M, "DielectricCCRHeatingGUI")
+    S.run_scan(M, g, BUS)          # list only (Alpha has a fixed address): no *IDN?
+    assert g.lcr_cb.get() == ALPHA
+    assert g.ls350_cb.get() == "GPIB0::12::INSTR"
+    assert g.ls340_cb.get() == "GPIB0::19::INSTR"
+
+
+def test_identify_picks_by_idn_and_keeps_user_choice():
+    g = S.visa_gui(M, "DielectricCCRHeatingGUI")
+    S.run_identify(M, g, BUS)
+    assert g._selected_addr(g.lcr_cb) == ALPHA
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"    # first MODEL350
+    assert g._selected_addr(g.ls340_cb) == "GPIB0::19::INSTR"   # MODEL340 at the lab hint
+    lbl = next(v for v in g.ls350_cb['values'] if v.startswith("GPIB0::12::"))
+    S.user_picks(g, g.ls350_cb, lbl)
+    S.run_identify(M, g, BUS)
+    S.run_scan(M, g, BUS)
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::12::INSTR"
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

@@ -75,8 +75,9 @@ def run_script_process(script_path, argv=None):
     pre-load); it is placed in sys.argv exactly as a shell invocation would.
     """
     # PICA icon on the module's windows (shared helper, Tk-free to import).
-    from pica.spawn_target import use_pica_icon
+    from pica.spawn_target import use_pica_icon, bring_to_front_once
     use_pica_icon()
+    bring_to_front_once()     # open in front of the launcher, not behind it
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
@@ -85,6 +86,15 @@ def run_script_process(script_path, argv=None):
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
         print(e)
         print("-------------------------")
+
+
+def _start_in_front(proc):
+    """Start a module process and let its window come to the front
+    (Windows keeps a background process from taking focus otherwise)."""
+    proc.start()
+    from pica.spawn_target import allow_foreground
+    allow_foreground(proc.pid)
+    return proc
 
 
 def launch_gpib_scanner():
@@ -101,7 +111,7 @@ def launch_gpib_scanner():
             return
             
         # Run it
-        Process(target=run_script_process, args=(scanner_path,)).start()
+        _start_in_front(Process(target=run_script_process, args=(scanner_path,)))
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
 
@@ -120,7 +130,7 @@ def launch_plotter_utility():
             return
             
         # Run it
-        Process(target=run_script_process, args=(plotter_path,)).start()
+        _start_in_front(Process(target=run_script_process, args=(plotter_path,)))
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch Plotter Utility: {e}")
 
@@ -1432,8 +1442,8 @@ class PICALauncherApp:
         if not self._confirm_second_copy(abs_path):
             return
         try:
-            proc = Process(target=run_script_process, args=(abs_path,))
-            proc.start()
+            proc = _start_in_front(
+                Process(target=run_script_process, args=(abs_path,)))
             proc.pica_script_path = abs_path     # for the double-click guard
             self.launched_processes = getattr(self, 'launched_processes', [])
             self.launched_processes.append(proc)

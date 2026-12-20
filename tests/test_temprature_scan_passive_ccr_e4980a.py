@@ -81,5 +81,31 @@ def test_files_and_run_log():
     assert os.path.exists(M.LS340LogFile.path_for(cfg['filepath']))
 
 
+# Issue #53 K: Scan VISA must auto-select the E4980A (no fixed lab address)
+BUS = {
+    "GPIB0::5::INSTR": "LSCI,MODEL350,LSA1,1.0",
+    "GPIB0::7::INSTR": "LSCI,MODEL340,340A,1.0",
+    "GPIB0::17::INSTR": "Keysight Technologies,E4980A,MY1,A.02",
+}
+
+
+def test_scan_visa_auto_selects_e4980a_ls350_and_ls340_by_idn():
+    g = S.visa_gui(M, "DielectricCCRSensingGUI")
+    S.run_scan(M, g, BUS)
+    assert g._selected_addr(g.lcr_cb) == "GPIB0::17::INSTR"
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"
+    assert g._selected_addr(g.ls340_cb) == "GPIB0::7::INSTR"
+
+
+def test_scan_visa_keeps_an_address_the_user_picked():
+    g = S.visa_gui(M, "DielectricCCRSensingGUI")
+    S.run_scan(M, g, BUS)
+    lbl = next(v for v in g.ls340_cb['values'] if v.startswith("GPIB0::5::"))
+    S.user_picks(g, g.ls340_cb, lbl)                   # odd, but the user's call
+    S.run_scan(M, g, BUS)
+    assert g._selected_addr(g.ls340_cb) == "GPIB0::5::INSTR"
+    assert g._selected_addr(g.lcr_cb) == "GPIB0::17::INSTR"
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

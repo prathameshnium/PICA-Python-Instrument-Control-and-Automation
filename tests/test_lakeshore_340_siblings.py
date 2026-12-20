@@ -265,6 +265,9 @@ APPROVED_EDITS = {
 #     for K2400-only R-T, and K2400 configuration/compliance fixes).
 #   19 Dec 2026: PPMS_Sync_Freq_Scan_E4980A_GUI.py v1.8 -> v1.9 (issue #53 A/B
 #     defaults: agnostic mode ON, 3 K/min first ramp).
+#   20 Dec 2026: Delta_RT_K6221_K2182_L350_Sensing_GUI.py v8.1 -> v8.2
+#     (issue #53 H: second Start froze the plot; stale end-of-run None in
+#     the data queue stopped the queue pump).
 APPROVED_REWRITES = {
     "lakeshore/T_Control_L350_RangeControl_GUI.py":
         "REWRITTEN on 27 Nov 2026 at the user's request",
@@ -281,6 +284,10 @@ APPROVED_REWRITES = {
     # issue #53 A/B defaults
     "keysight/PPMS_Sync_Freq_Scan_E4980A_GUI.py":
         "ISSUE53-AB",
+    # issue #53 H: v8.1 -> v8.2, a second Start no longer freezes the
+    # live plot (fresh data queue + run id per Start)
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py":
+        "issue #53 H",
 }
 
 

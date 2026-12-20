@@ -6,7 +6,9 @@ Purpose: Dielectric T-Scan during a passive CCR cooldown (Issue #53 F):
            Guard enforces RANGE 1,0 / RANGE 2,0 at start)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <run log>_LS340.csv file)
-Version: 1.0 (15 Dec 2026). Not yet run on the hardware.
+Version: 1.1 (20 Dec 2026): Scan VISA also queries *IDN? and auto-selects
+         the E4980A, LS350 and LS340; addresses picked by hand are kept.
+         1.0 (15 Dec 2026). Not yet run on the hardware.
 
 Built as a 100% standalone PICA module with zero shared-backend imports:
 the LS350/LS340 backend is the CCR COMMON BLOCK (byte-identical in every
@@ -2451,6 +2453,7 @@ class DielectricCCRBase(AnalyzerPanel):
         self.logo_image = None
         self.save_dir = ""
         self.resource_labels = {}
+        self._user_picked = set()     # address comboboxes the user set by hand
         self._visa_busy = False
         self._plot_dirty = False
         self._closing_pending = False
@@ -2691,6 +2694,9 @@ class DielectricCCRBase(AnalyzerPanel):
         self.use_ls340_cb.pack(side='left')
         self.ls340_cb = ttk.Combobox(r2, font=self.FONT_BASE, state='readonly', width=28)
         self.ls340_cb.pack(side='left', fill='x', expand=True, padx=4)
+        # <<ComboboxSelected>> fires only on a user choice, never on .set()
+        for cb in (self.lcr_cb, self.ls350_cb, self.ls340_cb):
+            cb.bind('<<ComboboxSelected>>', lambda e, c=cb: self._user_picked.add(c))
 
         r3 = ttk.Frame(frame, style='Card.TFrame')
         r3.grid(row=3, column=0, sticky='w', padx=8, pady=2)
@@ -2709,7 +2715,10 @@ class DielectricCCRBase(AnalyzerPanel):
         btns.grid_columnconfigure((0, 1, 2), weight=1)
         self.scan_btn = ttk.Button(btns, text="Scan VISA", command=self.start_visa_scan)
         self.scan_btn.grid(row=0, column=0, sticky='ew', padx=2)
-        _ToolTip(self.scan_btn, "List available VISA addresses on this PC.")
+        _ToolTip(self.scan_btn, "List available VISA addresses on this PC."
+                 if self.ADAPTER.ADDRESS_HINT else
+                 f"List VISA addresses and query *IDN? to auto-assign the {self.ANALYZER_NAME}, "
+                 "LS350 and LS340 (hand-picked addresses are kept).")
         self.identify_btn = ttk.Button(btns, text="Identify (*IDN?)", command=self.start_visa_identify)
         self.identify_btn.grid(row=0, column=1, sticky='ew', padx=2)
         _ToolTip(self.identify_btn, f"Queries *IDN? and auto-assigns the {self.ANALYZER_NAME}, LS350 and LS340.")
@@ -2938,6 +2947,25 @@ class DielectricCCRBase(AnalyzerPanel):
         lbl = cb.get()
         return self.resource_labels.get(lbl, lbl)
 
+    def _picked_addrs(self):
+        """Addresses the user chose by hand, read BEFORE a scan relabels."""
+        return {cb: self._selected_addr(cb) for cb in self._user_picked}
+
+    def _auto_pick(self, cb, label, prev):
+        """Fill an address combobox after a scan (Tk thread). A choice the
+        user made by hand is never overwritten while its address is still
+        on the bus (it only gets that address's new label); otherwise the
+        identified `label` is selected."""
+        addr = prev.get(cb)
+        if addr:
+            for lbl, a in self.resource_labels.items():
+                if a == addr:
+                    cb.set(lbl)
+                    return
+            self._user_picked.discard(cb)      # hand-picked device is gone
+        if label:
+            cb.set(label)
+
     def _update_y_scale(self):
         if not hasattr(self, 'ax_main'):
             return
@@ -3076,7 +3104,13 @@ class DielectricCCRBase(AnalyzerPanel):
             return
         try:
             rm = pyvisa.ResourceManager()
-            self.visa_queue.put(("scan", list(rm.list_resources())))
+            res = list(rm.list_resources())
+            if res and not self.ADAPTER.ADDRESS_HINT:
+                # No fixed lab address for this analyzer: only *IDN? can find
+                # it, so the scan identifies too (like the non-CCR T-scans).
+                self.visa_queue.put(("idn", self.ADAPTER.identify(rm, res)))
+                return
+            self.visa_queue.put(("scan", res))
         except Exception as e:
             self.visa_queue.put(("err", str(e)))
 
@@ -3162,20 +3196,26 @@ class DielectricCCRBase(AnalyzerPanel):
         elif kind == "scan":
             if payload:
                 self.log(f"Found VISA resources: {payload}")
+                prev = self._picked_addrs()
                 self.resource_labels = {r: r for r in payload}
                 for cb in (self.lcr_cb, self.ls350_cb, self.ls340_cb):
                     cb['values'] = payload
+                pa, p350, p340 = None, None, None
                 for r in payload:
                     if self.ADAPTER.ADDRESS_HINT and _is_gpib_address(r, self.ADAPTER.ADDRESS_HINT):
-                        self.lcr_cb.set(r)
+                        pa = r
                     if _is_gpib_address(r, LAKESHORE350_ADDRESS_HINT):
-                        self.ls350_cb.set(r)
+                        p350 = r
                     if _is_gpib_address(r, LAKESHORE340_ADDRESS_HINT):
-                        self.ls340_cb.set(r)
+                        p340 = r
+                self._auto_pick(self.lcr_cb, pa, prev)
+                self._auto_pick(self.ls350_cb, p350, prev)
+                self._auto_pick(self.ls340_cb, p340, prev)
             else:
                 self.log("No VISA instruments found.")
         elif kind == "idn":
             labeled = []
+            prev = self._picked_addrs()
             self.resource_labels = {}
             pa, p350, p340 = None, None, None
             for addr, rep in payload.items():
@@ -3197,12 +3237,9 @@ class DielectricCCRBase(AnalyzerPanel):
             if labeled:
                 for cb in (self.lcr_cb, self.ls350_cb, self.ls340_cb):
                     cb['values'] = labeled
-                if pa:
-                    self.lcr_cb.set(pa)
-                if p350:
-                    self.ls350_cb.set(p350)
-                if p340:
-                    self.ls340_cb.set(p340)
+                self._auto_pick(self.lcr_cb, pa, prev)
+                self._auto_pick(self.ls350_cb, p350, prev)
+                self._auto_pick(self.ls340_cb, p340, prev)
                 self.lbl_conn.config(
                     text=f"Identified: {self.ANALYZER_NAME}={'OK' if pa else '?'} | "
                          f"LS350={'OK' if p350 else '?'} | LS340={'OK' if p340 else '?'}"
@@ -3400,7 +3437,7 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
     only (optional heater-off guard), the LS340 A/B go to a side log and
     the analyzer sweeps the frequency list until Stop (or a stop T)."""
 
-    PROGRAM_VERSION = "1.0"
+    PROGRAM_VERSION = "1.1"
     FILE_TAG = "CCR_Cool"
     DEFAULT_SAMPLE = "CCR_Sample_Cool"
     GUARD_CHECK_EVERY = 5

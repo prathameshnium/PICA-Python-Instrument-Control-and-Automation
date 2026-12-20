@@ -36,6 +36,11 @@ Commands used on the Lake Shore (Model 340 User's Manual, Chapter 9):
   RANGE 0        heater off (Loop 1), no loop argument   RANGE?  -> n
   KRDG? <input>  kelvin reading
   RDGST? <input> reading status bit weighting
+
+v8.2, 20 Dec 2026 (issue #53 H): pressing Start again after a run no
+      longer freezes the live plot. Each Start gets a fresh data queue and
+      run id, so the previous worker's end-of-run marker cannot stop the
+      new run's queue pump; the plot lines and axes are reset on Start.
 """
 
 import tkinter as tk
@@ -328,7 +333,7 @@ class Combined_Backend:
 # -------------------------------------------------------------------------------
 class MeasurementAppGUI:
     """The main GUI application class (Front End)."""
-    PROGRAM_VERSION = "8.1"
+    PROGRAM_VERSION = "8.2"
     LOGO_SIZE = 110
     try:
         # Robust path finding for assets
@@ -954,6 +959,15 @@ class MeasurementAppGUI:
 
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
+            # issue #53 H (v8.2): every Start gets a fresh queue and run id.
+            # After Stop the previous worker still puts its end-of-run None
+            # on the queue, when nothing drains it any more; on the next
+            # Start that stale None made _process_data_queue return without
+            # rescheduling, so no point of the new run reached the plot.
+            # The run id also makes a run-1 worker still in its 1 s sleep
+            # exit instead of measuring alongside the new one.
+            self._run_id = getattr(self, '_run_id', 0) + 1
+            self.data_queue = queue.Queue()
             self.is_running = True
             self.start_time = time.time()
             self.start_button.config(state='disabled')
@@ -964,6 +978,9 @@ class MeasurementAppGUI:
                 self.data_storage[key].clear()
             for line in [self.line_main, self.line_sub1, self.line_sub2]:
                 line.set_data([], [])
+            for ax in (self.ax_main, self.ax_sub1, self.ax_sub2):
+                ax.relim()
+                ax.autoscale_view()
             self.ax_main.set_title(
                 f"Sample: {params['sample_name']} | I = {params['apply_current']:.2e} A",
                 fontweight='bold')
@@ -975,7 +992,8 @@ class MeasurementAppGUI:
 
             # Start the worker thread, the queue processor and the plot timer
             self.measurement_thread = threading.Thread(
-                target=self._measurement_worker, daemon=True)
+                target=self._measurement_worker,
+                args=(self._run_id, self.data_queue), daemon=True)
             self.measurement_thread.start()
             self.root.after(100, self._process_data_queue)
             self.root.after(250, self._refresh_plot)
@@ -1006,23 +1024,29 @@ class MeasurementAppGUI:
             messagebox.showinfo(
                 "Info", "Measurement stopped and instruments disconnected.")
 
-    def _measurement_worker(self):
-        """Worker thread to perform measurements and put data into a queue."""
-        while self.is_running:
+    def _measurement_worker(self, run_id=None, data_queue=None):
+        """Worker thread to perform measurements and put data into a queue.
+
+        run_id / data_queue are the ones of the Start that made this
+        thread (issue #53 H): it only ever writes to its own run's queue
+        and stops as soon as a newer Start has begun."""
+        q = data_queue if data_queue is not None else self.data_queue
+        while self.is_running and (
+                run_id is None or run_id == getattr(self, '_run_id', None)):
             try:
                 res, volt, temp, status = self.backend.get_measurement()
                 elapsed = time.time() - self.start_time
                 # Put the acquired data into the queue for the main thread
-                self.data_queue.put((res, volt, temp, status, elapsed))
+                q.put((res, volt, temp, status, elapsed))
                 time.sleep(1)  # Control the measurement frequency
             except Exception as e:
                 # If an error occurs, put it in the queue to be handled by the
                 # main thread
-                self.data_queue.put(e)
+                q.put(e)
                 break
         if not self.is_running:
             # Signal that the thread is done
-            self.data_queue.put(None)
+            q.put(None)
 
     def _process_data_queue(self):
         """Processes data from the queue. Refactored to reduce complexity."""
@@ -1040,8 +1064,10 @@ class MeasurementAppGUI:
                         "Runtime Error",
                         "A critical error occurred in the measurement thread.")
                     return  # Stop processing
-                if data is None:  # Sentinel value
-                    return  # Stop processing
+                if data is None:  # Sentinel value: end of a run
+                    # issue #53 H: skip it, never return here -- a return
+                    # skipped the reschedule below and froze the pump.
+                    continue
 
                 # Unpack and save data
                 self._handle_new_data_point(data)

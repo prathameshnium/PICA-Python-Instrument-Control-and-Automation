@@ -291,6 +291,115 @@ def logs(msgs):
     return [p for k, p in msgs if k in ("log", "error")]
 
 
+# --------------------------------------------------------------- VISA scan (Issue #53 K)
+
+class FakeCombo:
+    """ttk.Combobox stand-in: get/set and the 'values' item."""
+
+    def __init__(self, value=""):
+        self.value = value
+        self.items = {}
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+    def __setitem__(self, key, val):
+        self.items[key] = val
+
+    def __getitem__(self, key):
+        return self.items[key]
+
+
+class FakeLabel:
+    def __init__(self):
+        self.text = ""
+
+    def config(self, **kw):
+        self.text = kw.get("text", self.text)
+
+
+class FakeIdnInst:
+    """Any instrument for *IDN? discovery (plain open/close or `with`)."""
+
+    def __init__(self, idn):
+        self.idn = idn
+        self.timeout = 0
+        self.read_termination = self.write_termination = None
+
+    def query(self, cmd):
+        assert cmd == "*IDN?"
+        return self.idn
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def fake_pyvisa(idn_by_addr):
+    """A pyvisa stand-in whose ResourceManager() serves FakeIdnInst objects."""
+    rm = FakeRM({a: FakeIdnInst(i) for a, i in idn_by_addr.items()})
+
+    class _PyVisa:
+        @staticmethod
+        def ResourceManager():
+            return rm
+    return _PyVisa
+
+
+def visa_gui(mod, cls_name):
+    """A GUI instance with just the VISA scan/identify attributes (no Tk)."""
+    g = object.__new__(getattr(mod, cls_name))
+    g.lcr_cb, g.ls350_cb, g.ls340_cb = FakeCombo(), FakeCombo(), FakeCombo()
+    g.lbl_conn = FakeLabel()
+    g.resource_labels = {}
+    g._user_picked = set()
+    g._visa_busy = True
+    g.visa_queue = queue.Queue()
+    g.logged = []
+    g.log = g.logged.append
+    g._refresh_states = lambda: None
+    return g
+
+
+def user_picks(g, cb, value):
+    """What <<ComboboxSelected>> does when the user chooses an entry."""
+    cb.set(value)
+    g._user_picked.add(cb)
+
+
+def run_scan(mod, g, idn_by_addr):
+    """Scan VISA as the button does: worker (synchronous) then the Tk-side
+    queue handler. pyvisa is faked for the duration."""
+    real = mod.pyvisa
+    mod.pyvisa = fake_pyvisa(idn_by_addr)
+    try:
+        g._visa_busy = True
+        g._visa_scan_worker()
+        g._process_visa_queue()
+    finally:
+        mod.pyvisa = real
+
+
+def run_identify(mod, g, idn_by_addr):
+    real = mod.pyvisa
+    mod.pyvisa = fake_pyvisa(idn_by_addr)
+    try:
+        g._visa_busy = True
+        g._visa_identify_worker(list(idn_by_addr))
+        g._process_visa_queue()
+    finally:
+        mod.pyvisa = real
+
+
 def read_lines(path, encoding="utf-8"):
     with open(path, encoding=encoding, newline="") as f:
         return f.read().splitlines()
