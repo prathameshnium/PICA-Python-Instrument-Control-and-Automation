@@ -93,7 +93,7 @@ def _start_in_front(proc):
     (Windows keeps a background process from taking focus otherwise)."""
     proc.start()
     from pica.spawn_target import allow_foreground
-    allow_foreground(proc.pid)
+    allow_foreground(getattr(proc, "pid", None))
     return proc
 
 
