@@ -266,6 +266,8 @@ class PICALauncherApp:
         "Lakeshore CCR Temp Monitor": resource_path("lakeshore/T_Sensing_CCR_GUI.py"),
         "Delta Mode R-T (CCR)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py"),
         "Delta Mode R-T (T_Sensing, CCR)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py"),
+        # Fixed-current Delta Mode R vs time, no temperature control (experimental).
+        "Delta Mode vs Time": resource_path("keithley/delta_mode/Delta_vs_Time_K6221_K2182_GUI.py"),
         "K6517B R-T (CCR)": resource_path("keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py"),
         "K6517B R-T (T_Sensing, CCR)": resource_path("keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Sensing_GUI.py"),
         "K2400 R-T (CCR)": resource_path("keithley/k2400/RT_K2400_CCR_T_Control_GUI.py"),
@@ -338,6 +340,7 @@ class PICALauncherApp:
         # CCR-only: LS350 dual-heater ramp / passive cooldown + LS340 A/B log.
         "LCR Temp. Scan (CCR)": resource_path("keysight/Temprature_Scan_CCR_E4980A_GUI.py"),
         "LCR Temp. Scan (T_Sensing, CCR)": resource_path("keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py"),
+        "LCR Temp. Step Freq. Scan (CCR)": resource_path("keysight/Step_Frequency_Scan_CCR_E4980A_GUI.py"),
         # Continuous time-stamped sweeps, E4980A only; T from the PPMS log.
         "LCR Time Scan (Continuous)": resource_path("keysight/Time_Scan_Dielectric_E4980A_GUI.py"),
         "PPMS Sync Freq. Scan": resource_path("keysight/PPMS_Sync_Freq_Scan_E4980A_GUI.py"),
@@ -367,6 +370,7 @@ class PICALauncherApp:
         "Alpha-AN Temp. Scan (T_Sensing, CC34)": resource_path("novocontrol/Temprature_Scan_Passive_CC34_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Scan (CCR)": resource_path("novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Scan (T_Sensing, CCR)": resource_path("novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py"),
+        "Alpha-AN Temp. Step Freq. Scan (CCR)": resource_path("novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Step Freq. Scan (T_Control)": resource_path("novocontrol/Step_Frequency_Scan_AlphaAN_GUI.py"),
         "Alpha-AN Temp. Step Freq. Scan (T_Control, L340)": resource_path("novocontrol/Step_Frequency_Scan_L340_AlphaAN_GUI.py"),
         "Alpha-AN C-V Measurement": resource_path("novocontrol/CV_AlphaAN_GUI.py"),
@@ -376,6 +380,8 @@ class PICALauncherApp:
         "GPIB Scanner": resource_path("utils/GPIB_Instrument_Scanner_GUI.py"),
         "GPIB Scanner (32-bit)": resource_path("utils/GPIB_Scanner_32bit_GUI.py"),
         "SCPI Console": resource_path("utils/SCPI_Console_GUI.py"),
+        "PICA Console": resource_path("utils/PICA_Console_GUI.py"),
+        "Data Stitching": resource_path("utils/Data_Stitching_GUI.py"),
         "PICA Help": resource_path("README.md"),
         "PE Plotter": resource_path("utils/PE_plotter.py"),
         "Quick Calc": resource_path("utils/Quick_Calc_GUI.py"),
@@ -880,6 +886,8 @@ class PICALauncherApp:
                                       "Delta Mode R-T (CCR)", "control"),
                                      ("Delta Mode R vs. T (CCR Passive, L350 + L340)",
                                       "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
+                                  ("Delta Mode R vs. Time",
+                                   "Delta Mode vs Time"),
                                   ])
         self._create_suite_frame(left_col,
                                  'Mid Resistance (100 µΩ to 200 MΩ)',
@@ -1032,6 +1040,7 @@ class PICALauncherApp:
                                   ("Dielectric Temp. Scan (T_Sensing, Cryocon 34)", "LCR Temp. Scan (T_Sensing, CC34)", "sensing"),
                                   ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "LCR Temp. Scan (CCR)", "control"),
                                   ("Dielectric Temp. Scan (CCR Passive, L350 + L340)", "LCR Temp. Scan (T_Sensing, CCR)", "sensing"),
+                                  ("Temp. Step Freq. Scan (CCR, L350 + L340)", "LCR Temp. Step Freq. Scan (CCR)", "control"),
                                   ("Dielectric Time Scan (continuous, T from PPMS log)", "LCR Time Scan (Continuous)"),
                                   ])
         self._create_suite_frame(right_col,
@@ -1063,7 +1072,9 @@ class PICALauncherApp:
                                   ("Dielectric Temp. Scan (CCR Heating, L350 + L340)",
                                    "Alpha-AN Temp. Scan (CCR)", "control"),
                                   ("Dielectric Temp. Scan (CCR Passive, L350 + L340)",
-                                   "Alpha-AN Temp. Scan (T_Sensing, CCR)", "sensing")],
+                                   "Alpha-AN Temp. Scan (T_Sensing, CCR)", "sensing"),
+                                  ("Temp. Step Freq. Scan (CCR, L350 + L340)",
+                                   "Alpha-AN Temp. Step Freq. Scan (CCR)", "control")],
                                  experimental=True)
         self._create_suite_frame(right_col,
                                  'Lock-in Amplifier',
@@ -1350,6 +1361,10 @@ class PICALauncherApp:
                 ("GPIB Scanner", "GPIB Scanner"),
                 ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
                 ("SCPI Console", "SCPI Console"),
+                ("PICA Console (CCR commands)", "PICA Console"),
+            ]),
+            ("Data Tools", [
+                ("Data Stitching", "Data Stitching"),
             ]),
             ("PPMS Utilities", [
                 ("PPMS Plotter Utility", "PPMS Plotter Utility"),

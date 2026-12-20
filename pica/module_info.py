@@ -118,6 +118,17 @@ _DELTA_WHAT = ("Delta mode: the current is reversed at every point and the "
                "two voltage readings are averaged, which cancels thermal "
                "EMFs in the leads and contacts. ")
 
+_add("Delta Mode vs Time",
+     "Delta-mode resistance against elapsed time at a fixed current, with an "
+     "on-screen running average over a set number of points (display only; "
+     "the data file holds the raw readings). Runs until Stop or an optional "
+     "duration limit. No temperature control; an optional Lakeshore 350 "
+     "temperature column is read only. " + _DELTA_WHAT,
+     _DELTA + "; optional Lakeshore 350 (read only)",
+     "sample name; apply current (A); compliance (V); read delay (s); "
+     "averaging points; duration limit; 6221 GPIB address",
+     "Experimental: not yet run on the hardware.")
+
 _add("K6221 + 2182A DC Sweep I-V",
      "I-V sweep at a fixed temperature: the 6221 steps a DC current and the "
      "2182A reads the voltage at each point (single polarity, not Delta "
@@ -819,6 +830,20 @@ for _key, _an, _common in (("LCR Temp. Scan (T_Sensing, CCR)", _LCR, _LCR_COMMON
          _CCR_DIEL_FILES + " Reconnects to the analyzer by itself." +
          (" " + _ALPHA_NOTE if _an == _ALPHA else " Not yet run on the hardware."))
 
+for _key, _an, _common in (("LCR Temp. Step Freq. Scan (CCR)", _LCR, _LCR_COMMON),
+                           ("Alpha-AN Temp. Step Freq. Scan (CCR)", _ALPHA, _ALPHA_COMMON)):
+    _add(_key,
+         "A full frequency sweep at each of a list of temperature setpoints "
+         "on the CCR, instead of sweeping continuously along a ramp. " +
+         _CCR_HANDOVER,
+         _an + ", " + _CCR_PAIR_SHORT,
+         "sample name; setpoints (start, end, step or a manual list); "
+         "frequency delay (s); " + _common + "; safety cutoff (K); zone "
+         "preset; " + _VISA + "; Lakeshore 340 channel labels" +
+         ("; " + _ALPHA_OUTPUTS if _an == _ALPHA else ""),
+         "Experimental: not yet run on the hardware. " +
+         (_ALPHA_NOTE if _an == _ALPHA else ""))
+
 for _key, _t in (("Alpha-AN Temp. Step Freq. Scan (T_Control)", _L350),
                  ("Alpha-AN Temp. Step Freq. Scan (T_Control, L340)", _L340)):
     _add(_key,
@@ -975,12 +1000,14 @@ UTILITY_TOOLS = [
     ("PPMS Plotter Utility", "PPMS Plotter Utility", "Plotting"),
     ("P-E Plotter", "PE Plotter", "Plotting"),
     ("Memristor Analysis", "Memristor Analysis", "Plotting"),
+    ("Data Stitching", "Data Stitching", "Plotting"),
     ("Sequence Visualizer", "Sequence Visualizer", "PPMS Utilities"),
     ("PPMS Time Estimator", "PPMS Time Estimator", "PPMS Utilities"),
     ("MD Ratio Calculator", "MD Ratio Calculator", "PPMS Utilities"),
     ("GPIB / VISA Scanner", "GPIB Scanner", "Communication"),
     ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)", "Communication"),
     ("SCPI Console", "SCPI Console", "Communication"),
+    ("PICA Console (CCR commands)", "PICA Console", "Communication"),
     ("Quick Calc", "Quick Calc", "Calculators"),
     ("Time Utility", "Time Utility", "Calculators"),
     ("Unit Converter", "Unit Converter", "Calculators"),
@@ -1052,6 +1079,22 @@ _add("SCPI Console",
      "checking a command before it goes into a module.",
      "the one instrument you pick", "instrument address; timeout (ms); "
      "line terminator; the commands you type")
+_add("PICA Console",
+     "Paste one parameter-API command for a CCR module, see what it will do "
+     "(target module, each field's old and new value, fill only or fill and "
+     "Start), then launch the module with it. Never talks to an instrument. "
+     "Experimental, not yet used in the lab.",
+     "none (the console has no instrument code)",
+     "a command such as --set \"Sample Name=Sample_A\" --start, or a "
+     "module picked from the list")
+_add("Data Stitching",
+     "Merge columns from several data files on a common key column (time, "
+     "temperature, ...), e.g. LS350 resistance files with LS340 temperature "
+     "files. Exact, tolerance or opt-in interpolation matching; the output "
+     "is always a new file and the sources are never changed. Experimental, "
+     "new tool, not yet used on lab data.",
+     "none", "the data files; the key column and columns to bring in for "
+     "each; matching mode and tolerance")
 _add("Quick Calc",
      "A worksheet calculator: each line is typeset as written (fractions, "
      "powers, roots) with its value, as an exact fraction where it is one. "
@@ -2174,6 +2217,8 @@ CCR_EDITIONS = {
     "LCR Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'passive'),
     "Alpha-AN Temp. Scan (CCR)": ("Dielectric Temp. Scan", 'heating'),
     "Alpha-AN Temp. Scan (T_Sensing, CCR)": ("Dielectric Temp. Scan", 'passive'),
+    "LCR Temp. Step Freq. Scan (CCR)": ("Temp. Step Freq. Scan", 'heating'),
+    "Alpha-AN Temp. Step Freq. Scan (CCR)": ("Temp. Step Freq. Scan", 'heating'),
     "Lakeshore CCR Temp Control": ("Temperature Ramp", 'heating'),
     "Lakeshore CCR Temp Monitor": ("Temperature Monitor", 'passive'),
 }

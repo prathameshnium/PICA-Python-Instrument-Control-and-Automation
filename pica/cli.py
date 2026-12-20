@@ -13,6 +13,7 @@ ALL_GUI_MODULES = [
     "pica.keithley.delta_mode.Delta_RT_K6221_K2182_CC34_Sensing_GUI",
     "pica.keithley.delta_mode.Delta_RT_K6221_K2182_L350_T_Control_GUI",
     "pica.keithley.delta_mode.IV_K6221_DC_Sweep_GUI",
+    "pica.keithley.delta_mode.Delta_vs_Time_K6221_K2182_GUI",
     "pica.keithley.k2400.IV_K2400_GUI",
     "pica.keithley.k2400.K2400_DirectControl_GUI",
     "pica.keithley.k2400.Memristor_Sweep_K2400_GUI",
@@ -74,6 +75,8 @@ ALL_GUI_MODULES = [
     "pica.utils.GPIB_Instrument_Scanner_GUI",
     "pica.utils.PlotterUtil_GUI",
     "pica.utils.SCPI_Console_GUI",
+    "pica.utils.PICA_Console_GUI",
+    "pica.utils.Data_Stitching_GUI",
 
     # --- Added to the test registry: instantiation-verified GUI modules. ---
     # Keep this list complete; tests/test_gui_module_registry.py fails if a
@@ -97,6 +100,7 @@ ALL_GUI_MODULES = [
     # keysight
     "pica.keysight.Correction_OpenShort_E4980A_GUI",
     "pica.keysight.Frequency_Scan_E4980A_GUI",
+    "pica.keysight.Step_Frequency_Scan_CCR_E4980A_GUI",
     "pica.keysight.Step_Frequency_Scan_E4980A_GUI",
     "pica.keysight.Step_Frequency_Scan_L340_E4980A_GUI",
     "pica.keysight.Temprature_Scan_E4980A_GUI",
@@ -123,6 +127,7 @@ ALL_GUI_MODULES = [
     "pica.novocontrol.CV_AlphaAN_GUI",
     "pica.novocontrol.Diagnostics_AlphaAN_GUI",
     "pica.novocontrol.Step_Frequency_Scan_AlphaAN_GUI",
+    "pica.novocontrol.Step_Frequency_Scan_CCR_AlphaAN_GUI",
     "pica.novocontrol.Step_Frequency_Scan_L340_AlphaAN_GUI",
     "pica.novocontrol.Temprature_Scan_AlphaAN_GUI",
     "pica.novocontrol.Temprature_Scan_L340_AlphaAN_GUI",

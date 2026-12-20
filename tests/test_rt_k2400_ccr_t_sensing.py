@@ -72,12 +72,14 @@ def test_worker_run_enforce_guard():
     assert "K2400: Rear terminals, 4-Wire sensing" in rows[0][0]
     assert rows[1][0] == "# Passive mode: Cooling"
     assert S.K2400_IDN in rows[2][0]
-    assert rows[3] == S.DATA_COLUMNS_SENS
-    data = rows[4:]
+    assert S.check_main_header(rows, S.DATA_COLUMNS_SENS) == 4
+    data = rows[5:]
     assert len(data) == 3
     for r in data:
         assert math.isclose(float(r[7]), 1.0) and float(r[8]) == 1.0e-3
-    assert os.path.exists(M.LS340LogFile.path_for(cfg['filepath']))
+        assert r[-3:] == ["45.5000", "47.2500", "0"]
+    S.check_companions(M, GUI, REL, cfg, 3, ("LS350", "LS340", "K2400"),
+                       passive_mode="Cooling")
 
 
 def test_worker_strict_read_only_guard_leaves_ls350_alone():
@@ -89,13 +91,13 @@ def test_worker_strict_read_only_guard_leaves_ls350_alone():
 
 def test_worker_compliance_goes_to_note():
     rig, cfg, msgs = _run(compliance_tripped=True)
-    data = S.read_csv(cfg['filepath'])[4:]
-    assert all("k2400_compliance" in r[-1] for r in data)
+    data = S.read_csv(cfg['filepath'])[5:]
+    assert all("k2400_compliance" in r[S.NOTE_SENS] for r in data)
 
 
 def test_overflow_row_is_nan_not_dropped():
     rig, cfg, msgs = _run(voltage_value=9.9e37)
-    data = S.read_csv(cfg['filepath'])[4:]
+    data = S.read_csv(cfg['filepath'])[5:]
     assert len(data) == 3 and all(r[6] == "NaN" and r[7] == "NaN" for r in data)
 
 
@@ -120,6 +122,14 @@ def test_swapped_address_is_never_written():
 
 def test_stop_rule_follows_the_passive_mode():
     S.check_stop_direction(M, GUI)
+
+
+def test_ls340_dropout_keeps_the_run_going():
+    rig = S.dropout_rig(M, GUI)
+    cfg = S.sens_cfg(rig, M, "run_dropout.csv", sense_mode="4-Wire", wires=4)
+    msgs = S.run_fast_recovery(M, rig, cfg)
+    S.check_dropout_run(M, rig, cfg, S.DATA_COLUMNS_SENS, msgs)
+
 
 if __name__ == "__main__":
     sys.exit(S.run_main(dict(globals())))

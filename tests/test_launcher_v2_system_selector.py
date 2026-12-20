@@ -279,12 +279,14 @@ def test_ccr_places_ccr_protocols_right_below_fixed_t_iv():
     for mod_name in ("Ultra Low Resistance (~10 nΩ – 1 µΩ)",
                      "Low Resistance (above ~1 µΩ)"):
         labels = [p["label"] for p in _module(view, "DC Resistance", mod_name)["protocols"]]
-        assert labels[:3] == [
+        # fixed-T measurements (I-V, R vs. time) first, then the CCR protocols
+        assert labels[:4] == [
             "K6221 + 2182A DC Sweep I-V",
+            "R vs. Time (fixed current)",
             "R vs. T (CCR Heating, Lakeshore 350 + 340)",
             "R vs. T (CCR Passive, Lakeshore 350 + 340)",
         ], (mod_name, labels)
-        assert labels[3:] == [
+        assert labels[4:] == [
             "R vs. T (T Control, Lakeshore 350)",
             "R vs. T (T Sensing, Lakeshore 350)",
             "R vs. T (T Control, Lakeshore 340)",

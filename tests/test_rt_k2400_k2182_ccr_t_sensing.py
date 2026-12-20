@@ -62,10 +62,13 @@ def test_worker_run_enforce_guard():
     assert "K2400: Rear terminals (voltage from K2182A)" in rows[0][0]
     assert rows[1][0] == "# Passive mode: Cooling"
     assert S.K2182_IDN in rows[2][0]
-    assert rows[3] == S.DATA_COLUMNS_SENS
-    data = rows[4:]
+    assert S.check_main_header(rows, S.DATA_COLUMNS_SENS) == 4
+    data = rows[5:]
     assert len(data) == 3
     assert all(math.isclose(float(r[7]), 2.0) for r in data)
+    assert all(r[-3:] == ["45.5000", "47.2500", "0"] for r in data)
+    S.check_companions(M, GUI, REL, cfg, 3, ("LS350", "LS340", "K2400", "K2182A"),
+                       passive_mode="Cooling")
 
 
 def test_passive_mode_choice_reaches_the_header():
@@ -82,12 +85,20 @@ def test_passive_mode_choice_reaches_the_header():
 
 def test_empty_2182_trace_logs_a_nan_row():
     rig, cfg, msgs = _run(k2182_kwargs={"volts": ()})   # empty trace -> NaN row, kept
-    data = S.read_csv(cfg['filepath'])[4:]
+    data = S.read_csv(cfg['filepath'])[5:]
     assert len(data) == 3 and all(r[6] == "NaN" for r in data)
 
 
 def test_stop_rule_follows_the_passive_mode():
     S.check_stop_direction(M, GUI, k2182=True)
+
+
+def test_ls340_dropout_keeps_the_run_going():
+    rig = S.dropout_rig(M, GUI, k2182=True)
+    cfg = S.sens_cfg(rig, M, "run_dropout.csv", k2182_visa=S.ADDR_K2182)
+    msgs = S.run_fast_recovery(M, rig, cfg)
+    S.check_dropout_run(M, rig, cfg, S.DATA_COLUMNS_SENS, msgs)
+
 
 if __name__ == "__main__":
     sys.exit(S.run_main(dict(globals())))

@@ -76,10 +76,10 @@ def test_files_and_run_log():
         assert all(len(r.split("\t")) == 19 for r in lines[1:])
     lines = S.read_lines(cfg['filepath'])
     assert lines[1] == "# Passive mode: Cooling"
-    header = lines[4].split(",")
-    assert "dT_dt_K_min" in header and "Setpoint_K" not in header
-    assert all(len(r.split(",")) == len(header) for r in lines[5:])
-    assert os.path.exists(M.LS340LogFile.path_for(cfg['filepath']))
+    h, rows, data = S.run_log_table(cfg)
+    assert h == 5
+    assert "dT_dt_K_min" in rows[h] and "Setpoint_K" not in rows[h]
+    S.check_ccr_files(M, REL, "DielectricCCRSensingGUI", cfg, "E4980A", passive_mode="Cooling")
 
 
 # Issue #53 K: Scan VISA must auto-select the E4980A (no fixed lab address)
@@ -124,6 +124,15 @@ def test_passive_mode_choice_reaches_the_run_log_header():
 
 def test_stop_rule_follows_the_passive_mode():
     S.check_stop_direction(M)
+
+
+def test_ls340_dropout_writes_nan_rows_and_recovers():
+    cfg = S.cooling_cfg(M, FREQS, stop_temp=295.0)
+    msgs, ls340 = S.run_dropout(M, "DielectricCCRSensingGUI",
+                                S.FakeLS350(t0=300.0, goal=290.0, step=0.25), cfg,
+                                backoff_attr="RECONNECT_BACKOFF_S")
+    S.check_dropout(M, cfg, msgs, ls340)
+
 
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

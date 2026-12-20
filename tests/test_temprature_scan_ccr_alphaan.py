@@ -145,5 +145,18 @@ def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():
                                   f"GPIB0::{M.DEFAULT_ALPHA_PAD}::INSTR", "NOVOCONTROL ALPHA-AN 1.0")
 
 
+
+def test_run_log_diagnostics_and_metadata():
+    msgs, cfg, *_ = _run()
+    S.check_ccr_files(M, REL, "DielectricCCRHeatingGUI", cfg, "Alpha-AN")
+
+
+def test_ls340_dropout_writes_nan_rows_and_recovers():
+    cfg = S.heating_cfg(M, FREQS, target=12.0)
+    msgs, ls340 = S.run_dropout(M, "DielectricCCRHeatingGUI",
+                                S.FakeLS350(t0=4.0, goal=12.0, step=0.25), cfg)
+    S.check_dropout(M, cfg, msgs, ls340)
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

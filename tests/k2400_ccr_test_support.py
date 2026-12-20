@@ -41,15 +41,20 @@ ADDR_K2182 = "GPIB0::7::INSTR"
 ADDR_LS350 = "GPIB0::12::INSTR"
 ADDR_LS340 = "GPIB0::19::INSTR"
 
+# Issue #53 L: LS340 A (cold head), B (sample stage) and the dropout flag
+# follow the module's own columns in every CCR data file.
+CCR_COLUMNS = ["T_ColdHead_LS340A (K)", "T_SampleStage_LS340B (K)", "LS340_Dropout"]
 DATA_COLUMNS_CTRL = [
     "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350", "Setpoint_K",
     "Voltage_V", "Resistance_Ohm", "Current_A",
     "Heater1_pct", "Range1", "Heater2_pct", "Range2", "Zone", "Event",
-]
+] + CCR_COLUMNS
 DATA_COLUMNS_SENS = [
     "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350",
     "dT_dt_K_min", "Voltage_V", "Resistance_Ohm", "Current_A", "Note",
-]
+] + CCR_COLUMNS
+EVENT_CTRL = DATA_COLUMNS_CTRL.index("Event")
+NOTE_SENS = DATA_COLUMNS_SENS.index("Note")
 
 
 def read_text(rel):
@@ -233,6 +238,39 @@ def ls340_fake():
     })
 
 
+class FlakyLS340(FakeInst):
+    """LS340 that stops answering while dead_fn() is True (Issue #53 I).
+
+    While dead every query, write and device clear times out, *IDN? too, as
+    a hung unit on the bus does. Records clear() calls in .clears."""
+
+    def __init__(self, dead_fn):
+        super().__init__(LS340_IDN, {
+            "KRDG? A": "45.5", "KRDG? B": "47.25",
+            "RDGST? A": "0", "RDGST? B": "0", "RANGE?": "0",
+        })
+        self.dead_fn = dead_fn
+        self.clears = 0
+        self.log = []                 # every bus action, in order
+
+    def _check(self, what):
+        self.log.append(what)
+        if self.dead_fn():
+            raise RuntimeError("VI_ERROR_TMO (-1073807339): Timeout expired")
+
+    def write(self, cmd):
+        self._check(cmd)
+        super().write(cmd)
+
+    def query(self, cmd):
+        self._check(cmd)
+        return super().query(cmd)
+
+    def clear(self):
+        self._check("<device clear>")
+        self.clears += 1
+
+
 class FakeRM:
     def __init__(self, sessions):
         self.sessions = dict(sessions)
@@ -265,7 +303,7 @@ class Rig:
                 self.gui.stop_event.set()
 
         self.ls350 = ls350_fake()
-        self.ls340 = ls340_fake()
+        self.ls340 = ls340_fake() if ls340 is True or not ls340 else ls340
         sessions = {ADDR_LS350: self.ls350}
         if ls340:
             sessions[ADDR_LS340] = self.ls340
@@ -363,8 +401,9 @@ def run_stop_direction(mod, gui, mode, t0, step, stop_temp, k2182=False):
     msgs = rig.run(cfg)
     assert errors(msgs) == [], msgs
     rows = read_csv(cfg['filepath'])
-    col = rows[3].index("T_Sample_LS350_K")
-    temps = [float(r[col]) for r in rows[4:]]
+    hdr = next(i for i, r in enumerate(rows) if "T_Sample_LS350_K" in r)
+    col = rows[hdr].index("T_Sample_LS350_K")
+    temps = [float(r[col]) for r in rows[hdr + 1:]]
     return temps, "\n".join(p for k, p in msgs if k == "log")
 
 
@@ -383,10 +422,138 @@ def check_stop_direction(mod, gui, k2182=False):
     temps, text = run_stop_direction(mod, gui, None, 10.0, 0.25, 11.0, k2182)
     assert "Reached stop temperature <= 11 K" in text and len(temps) <= 2, temps
 
+def companion_paths(mod, data_path):
+    """(diagnostics CSV, metadata JSON) written next to a CCR data file."""
+    return mod.CCRDiagnosticsFile.path_for(data_path), mod.CCRRunMetadata.path_for(data_path)
+
+
+def read_json(path):
+    import json
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def diag_header(mod, measured):
+    """Diagnostics header of a module: COMMON BLOCK columns plus the module's
+    extra columns (STEP_DIAG_EXTRA_COLUMNS / CCR_DIAG_HEATER_W_COLUMNS)."""
+    extra = getattr(mod, "STEP_DIAG_EXTRA_COLUMNS", None) or getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", ())
+    return mod.CCRDiagnosticsFile(extra_columns=extra).header(measured)
+
 
 def read_csv(path):
     with open(path, encoding="utf-8", newline="") as f:
         return list(csv.reader(f))
+
+
+def pica_version_text():
+    """pica.__version__ as written in pica/__init__.py (read, not imported)."""
+    for line in read_text("pica/__init__.py").splitlines():
+        if line.startswith("__version__"):
+            return line.split("=", 1)[1].strip().strip("'\"")
+    raise AssertionError("no __version__ in pica/__init__.py")
+
+
+def check_main_header(rows, columns):
+    """Issue #53 L: CCR origin + sensor mapping line right above the columns."""
+    h = rows.index(columns)
+    line = rows[h - 1][0]
+    assert line.startswith("# CCR module:"), line
+    assert "LS340 A = cold head, LS340 B = sample stage" in line, line
+    assert "_diagnostics.csv" in line and "_metadata.json" in line, line
+    assert all("".join(r).isascii() for r in rows)
+    return h
+
+
+def check_companions(mod, gui_cls_name, rel, cfg, n_rows, idn_keys, passive_mode=None):
+    """Issue #53 M: diagnostics CSV + metadata JSON next to the data file."""
+    diag_path, meta_path = companion_paths(mod, cfg['filepath'])
+    assert not os.path.exists(os.path.splitext(cfg['filepath'])[0] + "_LS340.csv")
+    diag = read_csv(diag_path)
+    hdr = diag_header(mod, "Resistance_Ohm")
+    h = diag.index(hdr)
+    assert all(r[0].startswith("#") for r in diag[:h])
+    assert len(diag) - h - 1 == n_rows
+    for r in diag[h + 1:]:
+        assert len(r) == len(hdr) and r[hdr.index("LS340_Dropout")] in ("0", "1")
+    if getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", None):    # heating: watts appended
+        assert hdr[-2:] == ["Heater1_W", "Heater2_W"]
+        assert all(r[-1] != "NaN" and float(r[-1]) >= 0 and float(r[-2]) >= 0
+                   for r in diag[h + 1:])
+    else:
+        assert hdr[-1] == "Event"
+    j = read_json(meta_path)
+    assert j["program_file"] == os.path.basename(rel)
+    assert j["program_version"] == getattr(mod, gui_cls_name).PROGRAM_VERSION
+    assert j["pica_version"] == pica_version_text()
+    assert j["start_time"] and j["end_time"] and j["end_status"]
+    assert j["ccr_sensor_mapping"]["LS340 A"] == "cold head"
+    assert j["ccr_sensor_mapping"]["LS340 B"] == "sample stage"
+    for key in idn_keys:
+        assert j["instruments_idn"][key], key
+    assert j["parameters"]["filepath"] == cfg['filepath']
+    assert j["parameters"]["sample"] == cfg['sample']
+    if passive_mode is None:
+        assert "passive_mode" not in j
+    else:
+        assert j["passive_mode"] == passive_mode
+    return diag[h + 1:], j
+
+
+def dropout_rig(mod, gui_cls_name, k2182=False, points=8, dead=(3, 5)):
+    """Rig whose LS340 stops answering for readings dead[0]..dead[1]
+    (counted on the sample instrument's reads) and then comes back."""
+    holder = {}
+
+    def dead_fn():
+        rig = holder.get('rig')
+        src = None if rig is None else (rig.k2182 if k2182 else rig.k2400)
+        n = 0 if src is None else src.reads
+        return dead[0] <= n <= dead[1]
+
+    rig = Rig(mod, gui_cls_name, k2182=k2182, points=points, ls340=FlakyLS340(dead_fn))
+    holder['rig'] = rig
+    return rig
+
+
+def run_fast_recovery(mod, rig, cfg):
+    """Run with the LS340 recovery backoff set to 0 s (restored after)."""
+    saved = mod.LS340Reader.BACKOFF_S
+    mod.LS340Reader.BACKOFF_S = 0.0
+    try:
+        return rig.run(cfg)
+    finally:
+        mod.LS340Reader.BACKOFF_S = saved
+
+
+def check_dropout_run(mod, rig, cfg, columns, msgs, points=8, dead=(3, 5)):
+    """Issue #53 I: the run goes on, dropout rows are NaN + flagged, logging
+    resumes after device clear -> *CLS -> reopen, and *RST is never sent."""
+    assert errors(msgs) == [], msgs
+    rows = read_csv(cfg['filepath'])
+    h = rows.index(columns)
+    data = rows[h + 1:]
+    assert len(data) == points
+    ia, ib, idr = (columns.index(c) for c in CCR_COLUMNS)
+    want = ["1" if dead[0] <= k <= dead[1] else "0" for k in range(1, points + 1)]
+    assert [r[idr] for r in data] == want
+    for r in data:
+        if r[idr] == "1":
+            assert r[ia] == "NaN" and r[ib] == "NaN"
+        else:
+            assert float(r[ia]) == 45.5 and float(r[ib]) == 47.25
+    log = rig.ls340.log
+    assert not any("RST" in c.upper() for c in log), log
+    last = len(log) - 1 - log[::-1].index("<device clear>")
+    assert log[last + 1] == "*CLS" and log[last + 2] == "*IDN?", log[last:last + 3]
+    assert rig.ls340.clears >= 1
+    logs = [str(p) for k, p in msgs if k == "log"]
+    assert any("LS340 recovery" in p and "could not reopen" in p for p in logs)
+    assert any("LS340 recovery" in p and "session reopened" in p for p in logs)
+    diag = read_csv(mod.CCRDiagnosticsFile.path_for(cfg['filepath']))
+    hdr = diag_header(mod, "Resistance_Ohm")
+    drows = diag[diag.index(hdr) + 1:]
+    assert [r[hdr.index("LS340_Dropout")] for r in drows] == want
+    assert all(r[hdr.index("RDGST_340A")] == "OK" for r, w in zip(drows, want) if w == "0")
 
 
 def errors(msgs):

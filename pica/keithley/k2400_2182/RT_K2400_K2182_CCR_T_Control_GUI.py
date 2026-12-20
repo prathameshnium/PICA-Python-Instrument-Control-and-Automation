@@ -8,9 +8,15 @@ Purpose: R-T (CCR Heating) with a Keithley 2400 current source and a
          * Lake Shore Model 350 (sample T + dual-heater bumpless handover
            Output 2 -> Output 1)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
-           a separate flagged <data>_LS340.csv file)
+           in the data file, flagged on dropout; diagnostics CSV + metadata JSON)
          GitHub Issue #53 Sections E & F.
-Version: 1.2 (20 Dec 2026): selector for the big T readout (LS350 sample,
+Version: 1.3.1 (20 Dec 2026): diagnostics CSV gains Heater1_W / Heater2_W
+         (already computed for the plot; no extra queries).
+         1.3 (20 Dec 2026): LS340 A/B (cold head / sample stage) + LS340_Dropout
+         columns in the data file; LS340 dropout recovery (device clear, *CLS,
+         reopen; never *RST); <data>_diagnostics.csv replaces <data>_LS340.csv;
+         <data>_metadata.json per run (Issue #53 I, L, M). Not yet run on hardware.
+         1.2 (20 Dec 2026): selector for the big T readout (LS350 sample,
          LS340 A or B; display only, logging and control unchanged).
          1.1 (20 Dec 2026): Start clears the plot; bigger live T readouts.
 
@@ -31,7 +37,8 @@ Architecture & Safety:
     readings, never during one; readings right after a switch are tagged
     post_switch and kept.
   * Shutdown always turns the LS350 heaters off, then the 2400 output off.
-  * LS340 faults are flagged in <data>_LS340.csv and never disturb the run.
+  * LS340 dropouts write NaN + LS340_Dropout = 1 in the data file, are
+    recovered without *RST, and never disturb the run.
 """
 
 import csv
@@ -77,6 +84,7 @@ except ImportError:
 # stays 100% independent with zero shared-backend imports.
 # tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
+import json  # noqa: E402  (stdlib; the per-run metadata file, Issue #53 M)
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple  # noqa: E402
@@ -1435,16 +1443,25 @@ class LS340Reader:
       * Never sends *RST or Model 350 syntax (RANGE 1,0 / HTR? 1).
       * Verifies MODEL340 in *IDN? on connect.
       * try_connect() never raises; a failed connect keeps the address and
-        read_ab() retries it every BACKOFF_S seconds.
+        read_ab() retries it (recover(), rate limited as below).
       * read_ab() NEVER raises: (T_A, T_B, status_A, status_B) with NaN and
-        a status text on error. After FAIL_LIMIT consecutive failures the
-        session is dropped and reopened at most every BACKOFF_S seconds, so
-        a dead LS340 costs one short timeout per BACKOFF_S, not one per point.
-      The status texts end up flagged in the separate LS340 log file.
+        a status text on error, and sets .dropout (True while an LS340 was
+        asked for but gives no reading), which the data files flag.
+      * Dropout recovery (Issue #53 I), see recover(): after FAIL_LIMIT
+        consecutive failures, Selected Device Clear (viClear) -> *CLS ->
+        close and reopen the session (*IDN? checked). Never *RST (it resets
+        the 340 control loop). Never Interface Clear: IFC resets the GPIB
+        interface of EVERY instrument on the bus (LS350, Keithley, analyzer)
+        and can abort a transfer in progress, so it is left out on purpose.
+        Recovery runs at most once per backoff period, the period doubling
+        from BACKOFF_S up to BACKOFF_MAX_S until a reading succeeds, so a dead
+        LS340 costs a few short timeouts every few minutes, not one per point.
+      Recovery steps are queued as console messages: pop_events().
     """
 
     MODEL_TOKENS = ("MODEL340", "MODEL 340")
     BACKOFF_S = 30.0
+    BACKOFF_MAX_S = 300.0
     FAIL_LIMIT = 3
 
     def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
@@ -1455,7 +1472,11 @@ class LS340Reader:
         self._sleep = sleep_fn
         self.consecutive_errors = 0
         self._next_retry_at = 0.0
+        self._backoff_s = self.BACKOFF_S
         self.last_error = ""
+        self.dropout = False
+        self.recoveries = 0
+        self._events = deque(maxlen=50)
         if resource_manager is not None:
             self.rm = resource_manager
         else:
@@ -1568,21 +1589,83 @@ class LS340Reader:
             except Exception:
                 pass
 
+    def pop_events(self) -> List[str]:
+        """Recovery messages queued since the last call (for the console)."""
+        out = list(self._events)
+        self._events.clear()
+        return out
+
+    def recover(self, now: Optional[float] = None) -> bool:
+        """LS340 dropout recovery without a power cycle.  Never raises.
+
+        1. Selected Device Clear (pyvisa clear() = viClear), addressed to
+           the LS340 only; 2. *CLS; 3. close and reopen the session, which
+           checks *IDN? again.  NO *RST: it resets the 340 control loop.
+        NO Interface Clear: it would reset the bus interface of every other
+        instrument (LS350, Keithley, analyzer) and can cut their transfers.
+        Rate limited: the next attempt is allowed only after the backoff
+        period, which doubles (BACKOFF_S .. BACKOFF_MAX_S) until a reading
+        succeeds.  Returns True when the session is open again.
+        """
+        now = time.monotonic() if now is None else float(now)
+        wait = self._backoff_s
+        self._next_retry_at = now + wait
+        self._backoff_s = min(self._backoff_s * 2.0, self.BACKOFF_MAX_S)
+        if not self.address:
+            return False
+        self.recoveries += 1
+        steps: List[str] = []
+        inst, self.instrument = self.instrument, None
+        if inst is None and self.rm is not None:
+            try:
+                inst = self.rm.open_resource(self.address)
+                inst.timeout = self.timeout_ms
+                inst.read_termination = '\n'
+                inst.write_termination = '\n'
+            except Exception as e:
+                inst = None
+                steps.append(f"open failed ({type(e).__name__})")
+        if inst is not None:
+            try:
+                inst.clear()
+                steps.append("device clear")
+            except Exception as e:
+                steps.append(f"device clear failed ({type(e).__name__})")
+            try:
+                inst.write("*CLS")
+                steps.append("*CLS")
+            except Exception as e:
+                steps.append(f"*CLS failed ({type(e).__name__})")
+            try:
+                inst.close()
+            except Exception:
+                pass
+        try:
+            self.connect(self.address, self.timeout_ms)
+        except Exception as e:
+            self.last_error = str(e)
+            if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
+                self.address = ""          # wrong instrument: never retry it
+            self._next_retry_at = now + wait
+            self._events.append(
+                f"LS340 recovery {self.recoveries} ({', '.join(steps) or 'no session'}) "
+                f"could not reopen: {e}. Next try in {wait:.0f} s; rows keep LS340 = NaN.")
+            return False
+        self._next_retry_at = now + wait   # connect() cleared it; keep the rate limit
+        steps.append("session reopened")
+        self._events.append(
+            f"LS340 recovery {self.recoveries}: {', '.join(steps)} ({self.idn}).")
+        return True
+
     def read_ab(self, now: Optional[float] = None) -> Tuple[float, float, str, str]:
         """Read Sensor A & B plus RDGST? A/B.  Never raises."""
         now = time.monotonic() if now is None else float(now)
         if not self.instrument:
             if not self.address:
+                self.dropout = False
                 return math.nan, math.nan, "disconnected", "disconnected"
-            if now < self._next_retry_at:
-                return math.nan, math.nan, "no response", "no response"
-            try:
-                self.connect(self.address, self.timeout_ms)
-            except Exception as e:
-                self.last_error = str(e)
-                self._next_retry_at = now + self.BACKOFF_S
-                if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
-                    self.address = ""
+            self.dropout = True
+            if now < self._next_retry_at or not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
             ta = float(self.instrument.query("KRDG? A").strip())
@@ -1591,13 +1674,18 @@ class LS340Reader:
             sb_code = int(float(self.instrument.query("RDGST? B").strip()))
             self.consecutive_errors = 0
             self.last_error = ""
+            self.dropout = False
+            self._backoff_s = self.BACKOFF_S
             return ta, tb, describe_ls340_status(sa_code), describe_ls340_status(sb_code)
         except Exception as e:
             self.consecutive_errors += 1
             self.last_error = str(e)
+            self.dropout = True
             if self.consecutive_errors >= self.FAIL_LIMIT:
-                self._drop_session()
-                self._next_retry_at = now + self.BACKOFF_S
+                if now >= self._next_retry_at:
+                    self.recover(now)
+                else:
+                    self._drop_session()
             tag = "timeout" if "TMO" in str(e).upper() else f"err:{type(e).__name__}"
             return math.nan, math.nan, tag, tag
 
@@ -1683,43 +1771,144 @@ class RateTracker:
         return (self._buf[-1][1] - self._buf[0][1]) / dt * 60.0
 
 
-class LS340LogFile:
-    """Separate CSV for the Lake Shore 340 sensors A and B.
+# --- Three files per CCR run (Issue #53 L & M) --------------------------------
+# 1. the main data file: the module's own columns plus CCR_MAIN_COLUMNS;
+# 2. <data>_diagnostics.csv: every controller reading (CCRDiagnosticsFile);
+# 3. <data>_metadata.json: run facts, written at Start, updated at the end
+#    (CCRRunMetadata), so a crash still leaves one.
+# LS340 mapping verified in the lab on 19 Dec 2026: A = cold head, B = sample stage.
 
-    The sample data file carries only the sample and LS350 columns. The LS340
-    goes to <data file>_LS340.csv with the same Timestamp and Elapsed_s, so
-    the two files line up row for row. Opened whenever an LS340 address was
-    given, even if it is not answering: a bad or missing LS340 reading is
-    written as NaN with Flag = FLAG and its status, and never stops or slows
-    the sample measurement. Transient disk hiccups buffer rows in order.
+CCR_SENSOR_MAPPING = {
+    "LS350": "sample (control input; the module's main temperature)",
+    "LS340 A": "cold head",
+    "LS340 B": "sample stage",
+}
+CCR_MAPPING_TEXT = "LS340 A = cold head, LS340 B = sample stage, LS350 = sample"
+CCR_MAIN_COLUMNS = ("T_ColdHead_LS340A (K)", "T_SampleStage_LS340B (K)", "LS340_Dropout")
+
+
+def ccr_fmt(value: Any, spec: str = "{:.4f}") -> str:
+    """Number -> text, non-finite or missing -> 'NaN'."""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return "NaN"
+    return spec.format(val) if math.isfinite(val) else "NaN"
+
+
+def ccr_main_values(ta: float, tb: float, dropout: bool) -> List[str]:
+    """The CCR_MAIN_COLUMNS cells: LS340 A, LS340 B (NaN when missing), 0/1 flag."""
+    return [ccr_fmt(ta), ccr_fmt(tb), "1" if dropout else "0"]
+
+
+def ls340_header_text(ls340: Any) -> str:
+    if not getattr(ls340, "is_requested", False):
+        return "LS340: not used (LS340 columns NaN)"
+    if getattr(ls340, "is_connected", False):
+        return f"LS340: {ls340.idn}"
+    return "LS340: not answering at start (NaN, LS340_Dropout=1 until it answers)"
+
+
+def ccr_header_line(program_file: str, version: str, data_path: str) -> str:
+    """Main-file header line: CCR origin, sensor mapping, companion files."""
+    return ascii_label(
+        f"# CCR module: {os.path.basename(program_file)} v{version} | "
+        f"Sensor mapping: {CCR_MAPPING_TEXT} | "
+        f"Diagnostics: {os.path.basename(CCRDiagnosticsFile.path_for(data_path))} | "
+        f"Metadata: {os.path.basename(CCRRunMetadata.path_for(data_path))}"
+    )
+
+
+def pica_version_from_tree(program_file: str) -> str:
+    """__version__ read from pica/__init__.py of the tree this file sits in.
+
+    Read as text, not imported: importing the pica package would add a
+    dependency to a standalone script, and a stale installed pica can shadow
+    the repo.  '' when the file is not inside a PICA source tree.
+    """
+    d = os.path.dirname(os.path.abspath(program_file))
+    for _ in range(8):
+        if os.path.basename(d).lower() == "pica":
+            try:
+                with open(os.path.join(d, "__init__.py"), encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("__version__") and "=" in line:
+                            return line.split("=", 1)[1].strip().strip("'\"")
+            except OSError:
+                pass
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return ""
+
+
+class CCRDiagnosticsFile:
+    """<data file>_diagnostics.csv: every controller reading, time-stamped.
+
+    Replaces the old <data>_LS340.csv side log.  Opened for every run (the
+    LS350 columns matter even without an LS340); rows share Timestamp and
+    Elapsed_s with the main file.  write() takes a dict keyed by the second
+    field of FIELDS; anything missing is NaN (numbers) or blank (text).
+    Transient disk hiccups buffer rows in order; write() never raises.
+
+    Optional module columns: extra_columns (names, or (name, number format)
+    pairs) are appended after FIELDS; write(values, extra=...) takes their
+    values as a dict keyed by column name or a sequence in column order.
+    Missing extras are NaN (numbers) or blank (text). Without extras the
+    header and rows are exactly the fixed FIELDS columns.
     """
 
-    HEADER = ("Timestamp", "Elapsed_s", "T_LS340_A_K", "T_LS340_B_K",
-              "RDGST_340A", "RDGST_340B", "Flag")
+    # (column, key, number format or None for text)
+    FIELDS = (
+        ("Timestamp", "stamp", None),
+        ("Elapsed_s", "elapsed", "{:.2f}"),
+        ("T_LS350_K", "t350", "{:.4f}"),
+        ("RDGST_350", "st350", None),
+        ("Setpoint_K", "sp", "{:.4f}"),
+        ("Active_Output", "out", None),
+        ("Heater1_pct", "h1", "{:.2f}"),
+        ("Range1", "r1", None),
+        ("Heater2_pct", "h2", "{:.2f}"),
+        ("Range2", "r2", None),
+        ("T_ColdHead_LS340A (K)", "ta", "{:.4f}"),
+        ("T_SampleStage_LS340B (K)", "tb", "{:.4f}"),
+        ("RDGST_340A", "sa", None),
+        ("RDGST_340B", "sb", None),
+        ("Measured", "meas", "{:.6e}"),
+        ("Zone", "zone", None),
+        ("Handover", "handover", None),
+        ("LS340_Dropout", "dropout", None),
+        ("Event", "event", None),
+    )
 
-    @staticmethod
-    def flag_for(ta: float, tb: float, sa: str, sb: str) -> str:
-        ok = (sa == "OK" and sb == "OK"
-              and math.isfinite(ta) and math.isfinite(tb))
-        return "" if ok else "FLAG"
-
-    def __init__(self):
+    def __init__(self, extra_columns: Sequence[Any] = ()):
         self.fh = None
         self.writer = None
         self.path = None
         self._warned = False
         self._pending = deque(maxlen=500)
+        self.extra_columns = tuple(
+            (str(c), None) if isinstance(c, str) else (str(c[0]), c[1])
+            for c in extra_columns
+        )
 
     @staticmethod
     def path_for(data_path: str) -> str:
         stem, ext = os.path.splitext(data_path)
-        return f"{stem}_LS340{ext or '.csv'}"
+        return f"{stem}_diagnostics{ext or '.csv'}"
 
     @property
     def is_open(self) -> bool:
         return self.writer is not None
 
-    def open(self, data_path: str, idn: str, label_a: str, label_b: str) -> str:
+    def header(self, measured: str = "") -> List[str]:
+        cols = [c for c, _k, _f in self.FIELDS]
+        if measured:
+            cols[cols.index("Measured")] = f"Measured {ascii_label(measured)}"
+        return cols + [ascii_label(c) for c, _f in self.extra_columns]
+
+    def open(self, data_path: str, header_lines: Sequence[str], measured: str = "") -> str:
         self.close()
         self.path = self.path_for(data_path)
         self.fh = open(self.path, 'w', newline='', encoding='utf-8')
@@ -1727,28 +1916,55 @@ class LS340LogFile:
         self._warned = False
         self._pending.clear()
         self.writer.writerow([ascii_label(
-            f"# LS340: {idn or 'not answering at start'} | A={label_a}, B={label_b}"
+            f"# CCR diagnostics for {os.path.basename(data_path)}: every controller "
+            "reading; rows share Timestamp and Elapsed_s with it"
         )])
-        self.writer.writerow([ascii_label(
-            f"# Companion to {os.path.basename(data_path)}; rows share Timestamp and Elapsed_s"
-        )])
-        self.writer.writerow(list(self.HEADER))
+        for line in header_lines:
+            text = ascii_label(line)
+            self.writer.writerow([text if text.startswith("#") else f"# {text}"])
+        self.writer.writerow(self.header(measured))
         self.fh.flush()
         return self.path
 
-    def write(self, timestamp: str, elapsed: float, ta: float, tb: float,
-              sa: str, sb: str) -> Optional[str]:
-        """Append one row (flushing any buffered rows first). Returns warning on first error."""
+    @staticmethod
+    def handover_tag(event: Any) -> str:
+        parts = [p.strip() for p in str(event or "").split(";")]
+        return "; ".join(p for p in parts if p.startswith(("handover", "upshift")))
+
+    def row(self, values: Dict[str, Any], extra: Any = None) -> List[str]:
+        vals = dict(values)
+        if "handover" not in vals:
+            vals["handover"] = self.handover_tag(vals.get("event"))
+        if "dropout" in vals and isinstance(vals["dropout"], bool):
+            vals["dropout"] = 1 if vals["dropout"] else 0
+        out = []
+        for _col, key, spec in self.FIELDS:
+            val = vals.get(key)
+            if spec is not None:
+                out.append(ccr_fmt(val, spec))
+            else:
+                out.append("" if val is None else ascii_label(val))
+        if self.extra_columns:
+            if isinstance(extra, dict):
+                ex = [extra.get(c) for c, _f in self.extra_columns]
+            else:
+                ex = list(extra or ())
+                ex += [None] * (len(self.extra_columns) - len(ex))
+            for (_col, spec), val in zip(self.extra_columns, ex):
+                if spec is not None:
+                    out.append(ccr_fmt(val, spec))
+                else:
+                    out.append("" if val is None else ascii_label(val))
+        return out
+
+    def write(self, values: Dict[str, Any], extra: Any = None) -> Optional[str]:
+        """Append one row (flushing any buffered rows first). Returns a warning on first error."""
         if self.writer is None:
             return None
-        row = [
-            timestamp, f"{elapsed:.2f}",
-            f"{ta:.4f}" if math.isfinite(ta) else "NaN",
-            f"{tb:.4f}" if math.isfinite(tb) else "NaN",
-            ascii_label(sa), ascii_label(sb),
-            self.flag_for(ta, tb, sa, sb),
-        ]
-        self._pending.append(row)
+        try:
+            self._pending.append(self.row(values, extra))
+        except Exception as e:
+            return f"diagnostics row skipped: {e}"
         try:
             while self._pending:
                 self.writer.writerow(self._pending[0])
@@ -1761,7 +1977,7 @@ class LS340LogFile:
             if self._warned:
                 return None
             self._warned = True
-            return f"LS340 log write failed (buffering rows): {e}"
+            return f"diagnostics write failed (buffering rows): {e}"
 
     def close(self) -> None:
         if self.fh is not None:
@@ -1775,7 +1991,99 @@ class LS340LogFile:
         self.fh = None
         self.writer = None
 
+
+def _jsonable(obj: Any) -> Any:
+    """Plain JSON types only; NaN/inf -> None, anything else -> str."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_jsonable(v) for v in obj]
+    return str(obj)
+
+
+class CCRRunMetadata:
+    """<data file>_metadata.json, written at Start and updated at the end.
+
+    Holds start/end time, program file + PROGRAM_VERSION, PICA version, every
+    run parameter, the instrument *IDN? strings, the CCR sensor mapping and
+    (passive modules) the passive mode.  Each write goes to a temp file that
+    replaces the old one (fsync first), so a crash mid-write never leaves a
+    half file.  No method raises; failures come back as a warning string.
+    """
+
+    FORMAT = "PICA CCR run metadata 1"
+
+    def __init__(self):
+        self.path = None
+        self.data: Dict[str, Any] = {}
+
+    @staticmethod
+    def path_for(data_path: str) -> str:
+        return f"{os.path.splitext(data_path)[0]}_metadata.json"
+
+    def start(self, data_path: str, program_file: str, program_version: str,
+              parameters: Dict[str, Any], instruments: Dict[str, Any],
+              passive_mode: Optional[str] = None) -> Optional[str]:
+        self.path = self.path_for(data_path)
+        pica_ver = pica_version_from_tree(program_file)
+        self.data = {
+            "format": self.FORMAT,
+            "program_file": os.path.basename(program_file),
+            "program_version": str(program_version),
+            "pica_version": pica_ver or "unknown (module not inside a PICA source tree)",
+            "start_time": datetime.now().isoformat(timespec="seconds"),
+            "end_time": None,
+            "end_status": "running (no end time: the run is going on or it crashed)",
+            "files": {
+                "data": os.path.basename(data_path),
+                "diagnostics": os.path.basename(CCRDiagnosticsFile.path_for(data_path)),
+                "metadata": os.path.basename(self.path),
+            },
+            "ccr_sensor_mapping": dict(CCR_SENSOR_MAPPING),
+            "instruments_idn": _jsonable(instruments),
+            "parameters": _jsonable(parameters),
+        }
+        if passive_mode is not None:
+            self.data["passive_mode"] = str(passive_mode)
+        return self._write()
+
+    def update(self, **fields: Any) -> Optional[str]:
+        if not self.path:
+            return None
+        for key, val in fields.items():
+            self.data[key] = _jsonable(val)
+        return self._write()
+
+    def finish(self, status: str, **fields: Any) -> Optional[str]:
+        if not self.path:
+            return None
+        self.data["end_time"] = datetime.now().isoformat(timespec="seconds")
+        self.data["end_status"] = str(status)
+        return self.update(**fields)
+
+    def _write(self) -> Optional[str]:
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self.data, f, indent=2, ensure_ascii=True, allow_nan=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            return None
+        except Exception as e:
+            return f"metadata file not written: {e}"
+
 # END OF CCR COMMON BLOCK
+
+# Heater output power appended to the diagnostics file (COMMON BLOCK
+# extra_columns hook, 20 Dec 2026): computed from the heater % and range
+# this module already reads each cycle, so no extra bus traffic.
+CCR_DIAG_HEATER_W_COLUMNS = (("Heater1_W", "{:.5g}"), ("Heater2_W", "{:.5g}"))
 
 
 def _is_gpib_address(resource, hint):
@@ -2087,7 +2395,7 @@ class _ToolTip:
 class K2400K2182CCRTControlGUI:
     """K2400 + K2182A R-T (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
-    PROGRAM_VERSION = "1.2"
+    PROGRAM_VERSION = "1.3.1"
     LEFT_PANEL_WIDTH = 590
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
@@ -2354,7 +2662,7 @@ class K2400K2182CCRTControlGUI:
                   style='Bold.TLabel').grid(row=0, column=1, padx=6, pady=(6, 0), sticky='w')
         ttk.Label(frame, text="K2400 current source + K2182A voltmeter | CCR Dual-Heater Heating",
                   style='Muted.TLabel').grid(row=1, column=1, padx=6, sticky='w')
-        ttk.Label(frame, text="K2400/2182A + LS350 Dual-Heater + LS340 A/B side log | *IDN? verified",
+        ttk.Label(frame, text="K2400/2182A + LS350 Dual-Heater + LS340 A/B logged | *IDN? verified",
                   style='Muted.TLabel').grid(row=2, column=1, padx=6, pady=(0, 5), sticky='w')
 
     def _create_instruments_panel(self, parent, grid_row):
@@ -2416,7 +2724,7 @@ class K2400K2182CCRTControlGUI:
         self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         btn_swap = ttk.Button(r3, text="Swap A/B", command=self._swap_ls340_labels)
         btn_swap.pack(side='left', padx=4)
-        _ToolTip(btn_swap, "Swap LS340 Channel A and B role labels (updates cards, plot legend, and *_LS340.csv header).")
+        _ToolTip(btn_swap, "Swap LS340 Channel A and B role labels (updates cards, plot legend, and the data-file headers).")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
         btns.grid(row=4, column=0, sticky='ew', padx=6, pady=(3, 3))
@@ -2511,14 +2819,14 @@ class K2400K2182CCRTControlGUI:
         r8 = ttk.Frame(frame, style='Card.TFrame')
         r8.grid(row=8, column=0, columnspan=2, sticky='ew', padx=8, pady=2)
         ttk.Label(r8, text="Save to:", style='Muted.TLabel').pack(side='left')
-        self.lbl_save_dir = ttk.Label(r8, text="(default: ./data) [LS340 -> *_LS340.csv]", style='Muted.TLabel')
+        self.lbl_save_dir = ttk.Label(r8, text="(default: ./data) [+ *_diagnostics.csv, *_metadata.json]", style='Muted.TLabel')
         self.lbl_save_dir.pack(side='left', fill='x', expand=True, padx=6)
         self.open_dir_btn = ttk.Button(r8, text="Open", style='Small.TButton', command=self._open_save_dir)
         self.open_dir_btn.pack(side='right', padx=(3, 0))
         _ToolTip(self.open_dir_btn, "Open the save folder in File Explorer.")
         self.browse_btn = ttk.Button(r8, text="Browse...", command=self._browse_save_dir)
         self.browse_btn.pack(side='right')
-        _ToolTip(self.browse_btn, "Choose where sample R-T CSV and companion *_LS340.csv files are saved.")
+        _ToolTip(self.browse_btn, "Choose where sample R-T CSV and companion *_diagnostics.csv / *_metadata.json files are saved.")
 
         btns = ttk.Frame(frame, style='Card.TFrame')
         btns.grid(row=9, column=0, columnspan=2, sticky='ew', padx=6, pady=(4, 6))
@@ -3234,7 +3542,9 @@ class K2400K2182CCRTControlGUI:
         keithley = None
         k2182 = None
         fh = None
-        log340 = LS340LogFile()
+        diag = CCRDiagnosticsFile(extra_columns=CCR_DIAG_HEATER_W_COLUMNS)
+        meta = CCRRunMetadata()
+        run_error = ""
         pending_rows = deque(maxlen=500)
         set_keep_awake(True)
         try:
@@ -3265,7 +3575,7 @@ class K2400K2182CCRTControlGUI:
                 if err340:
                     self.data_queue.put(("log", (
                         f"WARN: LS340 not answering ({err340}). The measurement goes on; "
-                        "the LS340 log flags the missing readings and it is retried every 30 s.")))
+                        "rows get LS340 = NaN, LS340_Dropout = 1; recovery retried (30 s, backing off to 5 min).")))
                 else:
                     try:
                         ls340.clear_status()
@@ -3335,24 +3645,28 @@ class K2400K2182CCRTControlGUI:
                 f"Target={cfg['target_t']} K @ {rate} K/min | Preset: {cfg['preset_name']} (untested starting point)"
             )])
             writer.writerow([ascii_label(
-                f"# LS350: {idn350} (In {inp}) | K2400: {k_idn} | K2182A: {k2182_idn} | LS340 sensors A/B: "
-                + (f"see {os.path.basename(LS340LogFile.path_for(cfg['filepath']))}"
-                   if ls340.is_requested else "not used")
+                f"# LS350: {idn350} (In {inp}) | K2400: {k_idn} | K2182A: {k2182_idn} | {ls340_header_text(ls340)}"
             )])
+            writer.writerow([ccr_header_line(__file__, self.PROGRAM_VERSION, cfg['filepath'])])
             writer.writerow([
                 "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350", "Setpoint_K",
                 "Voltage_V", "Resistance_Ohm", "Current_A",
                 "Heater1_pct", "Range1", "Heater2_pct", "Range2", "Zone", "Event",
+                *CCR_MAIN_COLUMNS,
             ])
             fh.flush()
             self.data_queue.put(("log", f"CSV opened: {cfg['filepath']}"))
-            if ls340.is_requested:
-                try:
-                    path340 = log340.open(cfg['filepath'], ls340.idn,
-                                          cfg['label_a'], cfg['label_b'])
-                    self.data_queue.put(("log", f"LS340 A/B logging to: {path340}"))
-                except Exception as e:
-                    self.data_queue.put(("log", f"WARN: could not open the LS340 log file: {e}"))
+            try:
+                diag.open(cfg['filepath'], [
+                    f"LS350: {idn350} (In {inp}) | K2400: {k_idn} | K2182A: {k2182_idn}",
+                    f"{ls340_header_text(ls340)} | labels A={cfg['label_a']}, B={cfg['label_b']}",
+                ], measured="Resistance_Ohm")
+                self.data_queue.put(("log", f"Diagnostics CSV: {diag.path}"))
+            except Exception as e:
+                self.data_queue.put(("log", f"WARN: could not open the diagnostics file: {e}"))
+            warn = meta.start(cfg['filepath'], __file__, self.PROGRAM_VERSION, dict(cfg, rate_applied=rate),
+                              {"LS350": idn350, "LS340": ls340.idn or None, "K2400": k_idn, "K2182A": k2182_idn})
+            self.data_queue.put(("log", f"WARN: {warn}" if warn else f"Metadata JSON: {meta.path}"))
 
             # Safe Start sequence: heaters OFF -> OUTMODE -> pin setpoints -> PID/MOUT/RANGE -> ramp
             for n in (1, 2):
@@ -3459,6 +3773,8 @@ class K2400K2182CCRTControlGUI:
 
                 # Auxiliary LS340 read (isolated, never raises)
                 ta, tb, sa, sb = ls340.read_ab()
+                for msg in ls340.pop_events():          # LS340 recovery steps
+                    self.data_queue.put(("log", msg))
                 if ls340.is_requested:
                     if ls340.consecutive_errors > 0:
                         if ls340.consecutive_errors in (1, 3) or ls340.consecutive_errors % 10 == 0:
@@ -3629,7 +3945,14 @@ class K2400K2182CCRTControlGUI:
                 w2 = watts_from_output(htr[2], range_power(rng[2], out2_full_w), display_is_power=disp2)
                 z_num = "" if hstate.active_zone is None else str(hstate.active_zone + 1)
                 stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                warn = log340.write(stamp, elapsed, ta, tb, sa, sb)
+                warn = diag.write({
+                    'stamp': stamp, 'elapsed': elapsed, 't350': t_after,
+                    'st350': rdgst350 or "OK", 'sp': sp, 'out': active_out,
+                    'h1': htr[1], 'r1': rng[1], 'h2': htr[2], 'r2': rng[2],
+                    'ta': ta, 'tb': tb, 'sa': sa, 'sb': sb, 'meas': res,
+                    'zone': z_num, 'dropout': ls340.dropout,
+                    'event': "; ".join(event_parts),
+                }, extra={'Heater1_W': w1, 'Heater2_W': w2})
                 if warn:
                     self.data_queue.put(("log", f"WARN: {warn}"))
 
@@ -3642,6 +3965,7 @@ class K2400K2182CCRTControlGUI:
                     f"{cfg['current']:.4e}",
                     f"{htr[1]:.2f}", rng[1], f"{htr[2]:.2f}", rng[2], z_num,
                     ascii_label("; ".join(event_parts)),
+                    *ccr_main_values(ta, tb, ls340.dropout),
                 ])
                 try:
                     while pending_rows:
@@ -3702,6 +4026,7 @@ class K2400K2182CCRTControlGUI:
                     time.sleep(0.05)
 
         except Exception as exc:
+            run_error = str(exc)
             self.data_queue.put(("error", str(exc)))
         finally:
             set_keep_awake(False)
@@ -3713,7 +4038,12 @@ class K2400K2182CCRTControlGUI:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
                 self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, K2400 output OFF, sessions closed."))
-            log340.close()
+            diag.close()
+            warn = meta.finish(
+                f"error: {run_error}" if run_error
+                else ("stopped by user" if self.stop_event.is_set() else "finished"))
+            if warn:
+                self.data_queue.put(("log", f"WARN: {warn}"))
             if fh is not None:
                 try:
                     while pending_rows:
@@ -4010,7 +4340,612 @@ class K2400K2182CCRTControlGUI:
             self.root.after(100, self._poll_close_ready)
 
 
+
+# ==============================================================================
+# PARAMETER API BLOCK  (Issue #53 X; byte-identical in every _CCR module,
+# checked by tests/test_parameter_api_ccr.py. Edit all copies together.)
+# Experimental, 20 Dec 2026: not yet used on the hardware.
+#
+# Fills the module's inputs from the command line and, if asked, presses
+# Start, exactly as a person would: every value goes into the same Tk widget
+# (a field is found by its visible label), the widget's own callbacks run
+# (ticking a box, picking from a list, typing in a box), and --start invokes
+# the module's own Start button, so the same validation and the same Start
+# path run. Without a '--' flag (or -h) on the command line main() never
+# calls into this block and the module starts exactly as before; other
+# arguments are ignored, as they always were.
+#
+#   python <module>.py --set "Sample Name=Sample_A" --set "Ramp Rate (K/min)=2" --start
+#   python <module>.py --cmd "Sample Name=Sample_A; Ramp Rate (K/min)=2; start"
+#   python <module>.py --check [--json] [--set ... | --cmd ...]
+#
+# Grammar
+#   --set "Field=value"   one field; the value may contain ';'. Repeatable.
+#   --cmd "A=1; B=2; start"
+#                         several fields separated by ';'. The bare word
+#                         'start' (any case) is the same as --start.
+#   --start               press Start after every field is filled.
+#   --check               dry run: build the window hidden, fill it, report
+#                         old -> new for each field and any error, then
+#                         exit. Never starts and never shows a window.
+#                         --list-fields is the same thing.
+#   --json                with --check: report as JSON (the PICA Console).
+#   -h, --help            this text.
+#   Field names are the visible labels, compared without case, extra spaces
+#   or a trailing ':'. A field the module keeps in its entries dict goes by
+#   that key (its label also works). A tick box is named by its own text and
+#   takes on/off, true/false, yes/no or 1/0; an entry right after a tick box
+#   with no label of its own is "<box text> value"; a set of round buttons
+#   is named by the label before it and takes the text of one button; table
+#   cells under column headings are "Row <n> <heading>"; a list with no
+#   label goes by the module's name for it ("preset"). A repeated name gets
+#   " #2", " #3". --check lists them all.
+#   Fields are filled in the order given, so tick a box before filling the
+#   entry it enables, and pick a preset before editing the rows it loads. A
+#   greyed-out field cannot be set, as in the window. An address list that
+#   has not been scanned yet takes any address, as Scan / Identify would.
+#
+# Errors (unknown argument or field, a value a list or box cannot take, a
+# field set twice, a greyed-out field) are printed and logged in the window,
+# and nothing is started. A bad argument, name or value is found before
+# anything is filled; only a name that a list choice could still create,
+# and a greyed-out field, are found on the way, where filling stops.
+# ==============================================================================
+
+import sys as _api_sys
+
+API_INPUT_KINDS = {
+    'TEntry': 'entry', 'Entry': 'entry', 'TSpinbox': 'entry', 'Spinbox': 'entry',
+    'TCombobox': 'list', 'Text': 'text',
+    'TCheckbutton': 'box', 'Checkbutton': 'box',
+    'TRadiobutton': 'choice', 'Radiobutton': 'choice',
+}
+API_LABEL_CLASSES = ('TLabel', 'Label')
+API_TRUE = ('on', 'true', 'yes', '1')
+API_FALSE = ('off', 'false', 'no', '0')
+API_APPLY_DELAY_MS = 400
+API_HELP_FLAGS = ('-h', '--help')
+
+
+class ApiError(ValueError):
+    """A command-line request the parameter API cannot carry out."""
+
+
+def api_clean(text):
+    """Visible label -> field name: single spaces, no trailing ':'."""
+    return " ".join(str(text).split()).rstrip(':').strip()
+
+
+def api_key(name):
+    """Field name -> lookup key (no case, spaces or trailing ':')."""
+    return api_clean(name).lower()
+
+
+def api_split_command(text):
+    """'A=1; B=2; start' -> ([('A', '1'), ('B', '2')], True)."""
+    pairs, start = [], False
+    for part in str(text).split(';'):
+        part = part.strip()
+        if not part:
+            continue
+        if '=' not in part:
+            if part.lower() == 'start':
+                start = True
+                continue
+            raise ApiError(f"'{part}' is neither 'Field=value' nor 'start'.")
+        pairs.append(api_split_pair(part))
+    return pairs, start
+
+
+def api_split_pair(text):
+    """'Field=value' -> ('Field', 'value'); the value may contain '='."""
+    if '=' not in text:
+        raise ApiError(f"'{text}' is not 'Field=value'.")
+    name, value = text.split('=', 1)
+    if not api_clean(name):
+        raise ApiError(f"'{text}' has no field name before '='.")
+    return api_clean(name), value.strip()
+
+
+def api_parse_argv(argv):
+    """Command-line words -> {'sets', 'start', 'check', 'json', 'help'}.
+
+    Raises ApiError for anything it does not understand.
+    """
+    req = {'sets': [], 'start': False, 'check': False, 'json': False, 'help': False}
+    words = list(argv)
+    i = 0
+    while i < len(words):
+        word = words[i]
+        flag, eq, inline = word.partition('=')
+        if flag in ('--set', '--cmd'):
+            if eq:
+                value = inline
+            elif i + 1 < len(words):
+                i += 1
+                value = words[i]
+            else:
+                raise ApiError(f"{flag} needs a value, e.g. {flag} \"Sample Name=Sample_A\".")
+            if flag == '--set':
+                req['sets'].append(api_split_pair(value))
+            else:
+                pairs, start = api_split_command(value)
+                req['sets'].extend(pairs)
+                req['start'] = req['start'] or start
+        elif word == '--start':
+            req['start'] = True
+        elif word in ('--check', '--list-fields'):
+            req['check'] = True
+        elif word == '--json':
+            req['json'] = True
+        elif word in API_HELP_FLAGS:
+            req['help'] = True
+        else:
+            raise ApiError(f"Unknown argument '{word}'. Use --set, --cmd, --start, --check or --help.")
+        i += 1
+    seen = set()
+    for name, _value in req['sets']:
+        if api_key(name) in seen:
+            raise ApiError(f"Field '{name}' is set twice.")
+        seen.add(api_key(name))
+    if req['check'] and req['start']:
+        req['start'] = False      # a dry run never starts
+    return req
+
+
+def _api_text(widget):
+    try:
+        return api_clean(widget.cget('text'))
+    except Exception:
+        return ""
+
+
+def api_is_disabled(widget):
+    """True when a person could not change the widget (greyed out)."""
+    try:
+        if widget.instate(['disabled']):
+            return True
+        return widget.winfo_class() in ('TEntry', 'TSpinbox') and bool(widget.instate(['readonly']))
+    except Exception:
+        try:
+            return str(widget.cget('state')) == 'disabled'
+        except Exception:
+            return False
+
+
+def _api_grid_cell(widget):
+    """(row, column, columnspan) of a gridded widget, else (-1, -1, 1)."""
+    try:
+        info = widget.grid_info()
+        return (int(info.get('row', -1)), int(info.get('column', -1)),
+                int(info.get('columnspan', 1)))
+    except Exception:
+        return -1, -1, 1
+
+
+def _api_table_headers(children):
+    """Column headings of a grid table: labels in rows above every other cell.
+
+    -> (last heading row, {column: 'heading words'}) or (-1, {}) if none.
+    """
+    labels, first_cell = [], None
+    for w in children:
+        try:
+            cls = w.winfo_class()
+        except Exception:
+            continue
+        row, col, span = _api_grid_cell(w)
+        if row < 0:
+            continue
+        if cls in API_LABEL_CLASSES:
+            if _api_text(w):
+                labels.append((row, col, span, _api_text(w)))
+        elif first_cell is None or row < first_cell:
+            first_cell = row
+    heads = [h for h in labels if first_cell is not None and h[0] < first_cell]
+    if not heads:
+        return -1, {}
+    columns = {}
+    for row, col, span, text in sorted(heads):
+        for c in range(col, col + max(span, 1)):
+            columns[c] = f"{columns[c]} {text}" if c in columns else text
+    return max(h[0] for h in heads), columns
+
+
+def _api_attr_name(attr):
+    """'geom_mode_cb' -> 'geom mode' (last resort for a field with no label)."""
+    for tail in ('_cb', '_combo', '_entry', '_spin', '_text', '_chk'):
+        if attr.endswith(tail):
+            attr = attr[:-len(tail)]
+    return attr.replace('_', ' ').strip()
+
+
+def api_discover_fields(root, app=None):
+    """Every input under root -> ordered list of field dicts.
+
+    A field: {'name', 'aliases', 'kind', 'widget'} plus, for a set of round
+    buttons, 'options' ([(text, widget)]). A field the module keeps in its
+    own entries dict is named by that key, with the visible label as an
+    alias; otherwise the visible label names it (see the block header). A
+    field with no label at all takes the module's attribute name, then the
+    title of its box. A repeated name gets ' #2', ' #3'.
+    """
+    fields, groups = [], {}
+    own_names, attr_names = {}, {}
+    if app is not None:
+        for key, w in dict(getattr(app, 'entries', None) or {}).items():
+            own_names[str(w)] = api_clean(key)
+        for attr, w in list(vars(app).items()):
+            if hasattr(w, 'winfo_class') and not attr.startswith('_'):
+                attr_names.setdefault(str(w), _api_attr_name(attr))
+
+    def add(name, kind, widget, title="", **extra):
+        field = {'name': name, 'aliases': [], 'kind': kind, 'widget': widget}
+        own = own_names.get(str(widget))
+        if own and kind in ('entry', 'list', 'text'):
+            if name and name != title and api_key(name) != api_key(own):
+                field['aliases'].append(name)
+            field['name'] = own
+        elif not name or name == title:
+            field['name'] = attr_names.get(str(widget)) or name
+        field.update(extra)
+        fields.append(field)
+        return field
+
+    def walk(parent, prefix, title):
+        try:
+            children = parent.winfo_children()
+        except Exception:
+            return
+        head_row, headers = _api_table_headers(children)
+        caption = ""
+        for w in children:
+            try:
+                cls = w.winfo_class()
+            except Exception:
+                continue
+            if type(w).__name__.startswith('NavigationToolbar'):
+                continue                    # matplotlib's own plot buttons
+            row, col, _span = _api_grid_cell(w)
+            cell = f"Row {row - head_row} {headers[col]}" if headers and row > head_row and col in headers else ""
+            if cls in API_LABEL_CLASSES:
+                if _api_text(w):
+                    caption = _api_text(w)
+                continue
+            kind = API_INPUT_KINDS.get(cls)
+            if kind is None:
+                inner = title
+                if cls in ('TLabelframe', 'Labelframe'):
+                    inner = _api_text(w).lstrip('0123456789. ') or title
+                walk(w, cell or prefix, inner)
+                continue
+            if kind == 'text' and api_is_disabled(w):
+                continue                    # a read-only log pane, not an input
+            own = _api_text(w) if kind in ('box', 'choice') else ""
+            name = cell or (own if kind == 'box' else caption) or title
+            if prefix and not cell:
+                name = f"{prefix} {name}"
+            if kind == 'box':
+                add(name, kind, w)
+                if own:
+                    caption = f"{own} value"
+            elif kind == 'choice':
+                try:
+                    var = str(w.cget('variable'))
+                except Exception:
+                    var = str(id(w))
+                if var not in groups:
+                    groups[var] = add(name if caption or cell else "", kind, w, options=[])
+                groups[var]['options'].append((own, w))
+            else:
+                add(name, kind, w, title=title)
+
+    walk(root, "", "")
+    for field in fields:
+        if field['kind'] == 'choice' and not field['name']:
+            field['name'] = " / ".join(t for t, _w in field['options'])
+        field['name'] = field['name'] or f"Unnamed {field['kind']}"
+    counts = {}
+    for field in fields:
+        key = api_key(field['name'])
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] > 1:
+            field['name'] = f"{field['name']} #{counts[key]}"
+    return fields
+
+
+def api_field_value(field):
+    """The value a person sees in the field now, as text."""
+    w, kind = field['widget'], field['kind']
+    try:
+        if kind == 'text':
+            return w.get('1.0', 'end').strip()
+        if kind == 'box':
+            return 'on' if w.instate(['selected']) else 'off'
+        if kind == 'choice':
+            for text, rb in field['options']:
+                if rb.instate(['selected']):
+                    return text
+            return ""
+        return str(w.get())
+    except Exception:
+        return ""
+
+
+def api_field_choices(field):
+    """Allowed values (empty list = free text)."""
+    kind, w = field['kind'], field['widget']
+    if kind == 'box':
+        return ['on', 'off']
+    if kind == 'choice':
+        return [t for t, _w in field['options']]
+    if kind == 'list':
+        try:
+            values = [str(v) for v in (w.cget('values') or ())]
+        except Exception:
+            values = []
+        try:
+            readonly = bool(w.instate(['readonly']))
+        except Exception:
+            readonly = False
+        return values if readonly else []
+    return []
+
+
+def api_find_field(fields, name):
+    """Field by name, else by an alias that only one field has."""
+    key = api_key(name)
+    for field in fields:
+        if api_key(field['name']) == key:
+            return field
+    hits = [f for f in fields if any(api_key(a) == key for a in f.get('aliases', ()))]
+    return hits[0] if len(hits) == 1 else None
+
+
+def api_check_value(field, value):
+    """value -> the exact text the widget will take; ApiError if it cannot."""
+    kind = field['kind']
+    if kind == 'box':
+        low = value.strip().lower()
+        if low in API_TRUE:
+            return 'on'
+        if low in API_FALSE:
+            return 'off'
+        raise ApiError(f"'{field['name']}' is a tick box: use on/off, true/false, yes/no or 1/0, not '{value}'.")
+    choices = api_field_choices(field)
+    if choices:
+        for choice in choices:
+            if api_key(choice) == api_key(value):
+                return choice
+        shown = ", ".join(choices[:12]) + (" ..." if len(choices) > 12 else "")
+        raise ApiError(f"'{field['name']}' cannot take '{value}'. Choices: {shown}.")
+    return value
+
+
+def api_unknown_message(fields, name):
+    words = [w for w in api_key(name).replace('(', ' ').replace(')', ' ').split() if len(w) > 2]
+    near = [f['name'] for f in fields if any(w in api_key(f['name']) for w in words)]
+    hint = f" Did you mean: {', '.join(near[:6])}?" if near else " Run with --check to list the fields."
+    return f"Unknown field '{name}'.{hint}"
+
+
+def api_validate(fields, sets):
+    """Check names and values before anything is filled -> list of errors.
+
+    A name the window does not have yet is let through only after a list or
+    a set of round buttons, which can add fields (a preset with more zone
+    rows); it is checked again when its turn comes.
+    """
+    errors, may_add = [], False
+    for name, value in sets:
+        field = api_find_field(fields, name)
+        if field is None:
+            if not may_add:
+                errors.append(api_unknown_message(fields, name))
+            continue
+        may_add = may_add or field['kind'] in ('list', 'choice')
+        try:
+            api_check_value(field, value)
+        except ApiError as e:
+            errors.append(str(e))
+    return errors
+
+
+def api_set_field(field, value):
+    """Put value into the widget the way a person would. ApiError if greyed out."""
+    w, kind = field['widget'], field['kind']
+    if kind == 'choice':
+        for text, rb in field['options']:
+            if text == value:
+                if api_is_disabled(rb):
+                    raise ApiError(f"'{field['name']}' = '{value}' is greyed out right now.")
+                rb.invoke()
+                return
+        raise ApiError(f"'{field['name']}' has no button '{value}'.")
+    if api_is_disabled(w):
+        raise ApiError(f"'{field['name']}' is greyed out right now; tick the box that enables it first.")
+    if kind == 'box':
+        if (value == 'on') != bool(w.instate(['selected'])):
+            w.invoke()
+    elif kind == 'list':
+        w.set(value)
+        choices = [str(v) for v in (w.cget('values') or ())]
+        if value in choices:
+            w.event_generate('<<ComboboxSelected>>')
+        else:
+            api_fire_binding(w, '<KeyRelease>')
+    elif kind == 'text':
+        w.delete('1.0', 'end')
+        w.insert('1.0', value)
+        api_fire_binding(w, '<KeyRelease>')
+    else:
+        w.delete(0, 'end')
+        w.insert(0, value)
+        api_fire_binding(w, '<KeyRelease>')
+
+
+def api_fire_binding(widget, sequence):
+    """Run the widget's own handler for a key event, as typing would.
+
+    Tk sends a generated key event to the widget that has the keyboard
+    focus, not to the one asked for, so the handler bound on this widget
+    is run directly with the event fields Tk would not know ('??').
+    """
+    try:
+        script = widget.bind(sequence)
+    except Exception:
+        return
+    if not script:
+        return
+    script = script.replace('%#', '0')         # the serial must be a number
+    for code in 'bfhkstwxyAEKNTXYD':
+        script = script.replace('%' + code, '??')
+    script = script.replace('%W', str(widget))
+    try:
+        widget.tk.eval(script)
+    except Exception:
+        pass                    # a handler that returned 'break'
+
+
+def api_say(app, message, error=False, echo=True):
+    """Print, and log in the module's own log pane when it has one."""
+    if echo:
+        try:
+            print(message, file=_api_sys.stderr if error else _api_sys.stdout, flush=True)
+        except Exception:
+            pass
+    try:
+        app.log(message)
+    except Exception:
+        pass
+
+
+def api_apply(app, root, sets, start, echo=True):
+    """Fill every field in order, then press Start if asked.
+
+    Returns a report dict: {'sets': [...], 'errors': [...], 'started': bool}.
+    Nothing is filled when a name or value is wrong (see api_validate);
+    nothing is started when anything went wrong. The fields are looked up
+    again before each value, since a value can rebuild part of the window.
+    """
+    report = {'sets': [], 'errors': [], 'started': False}
+
+    def fail(message, tail):
+        report['errors'].append(message)
+        api_say(app, f"PARAMETER API ERROR: {message} {tail}", error=True, echo=echo)
+        return report
+
+    errors = api_validate(api_discover_fields(root, app), sets)
+    if errors:
+        for e in errors:
+            fail(e, "Nothing was filled or started.")
+        return report
+    for name, value in sets:
+        fields = api_discover_fields(root, app)
+        field = api_find_field(fields, name)
+        if field is None:
+            return fail(api_unknown_message(fields, name), "Filling stopped here; not started.")
+        try:
+            value = api_check_value(field, value)
+            old = api_field_value(field)
+            api_set_field(field, value)
+        except ApiError as e:
+            return fail(str(e), "Filling stopped here; not started.")
+        new = api_field_value(field)
+        report['sets'].append({'name': field['name'], 'old': old, 'new': new})
+        api_say(app, f"PARAMETER API: {field['name']}: '{old}' -> '{new}'", echo=echo)
+    if start:
+        button = getattr(app, 'start_button', None)
+        if button is None or api_is_disabled(button):
+            return fail("The Start button is not available right now.", "Not started.")
+        api_say(app, "PARAMETER API: pressing Start.", echo=echo)
+        button.invoke()
+        report['started'] = True
+    return report
+
+
+def api_fields_report(fields):
+    return [{'name': f['name'], 'aliases': list(f.get('aliases', ())), 'kind': f['kind'],
+             'value': api_field_value(f),
+             'choices': api_field_choices(f), 'disabled': api_is_disabled(f['widget'])}
+            for f in fields]
+
+
+def api_check(app, root, sets):
+    """Dry run in a hidden window: field list before, then a fill without Start."""
+    fields = api_fields_report(api_discover_fields(root, app))
+    report = api_apply(app, root, sets, start=False, echo=False)
+    report['fields'] = fields
+    return report
+
+
+def api_print_check(report, as_json, module_name):
+    if as_json:
+        import json   # only for --check --json (the PICA Console reads it)
+        print(json.dumps(dict(report, module=module_name)), flush=True)
+        return
+    print(f"{module_name}: {len(report['fields'])} fields")
+    for f in report['fields']:
+        extra = f"  [{', '.join(f['choices'][:8])}]" if f['choices'] else ""
+        grey = "  (greyed out)" if f['disabled'] else ""
+        print(f"  {f['name']} = '{f['value']}'{extra}{grey}")
+    for s in report['sets']:
+        print(f"  would set {s['name']}: '{s['old']}' -> '{s['new']}'")
+    for e in report['errors']:
+        print(f"  ERROR: {e}")
+    print("Check OK: nothing was started." if not report['errors'] else "Check FAILED: nothing was started.")
+
+
+def api_wants_cli(argv=None):
+    """True when main() was given a '--' flag or -h (else: start as before)."""
+    words = _api_sys.argv[1:] if argv is None else list(argv)
+    return any(str(w).startswith('--') or str(w) == '-h' for w in words)
+
+
+def api_main(gui_class, argv=None):
+    """Entry point used by main() when there are command-line arguments."""
+    argv = _api_sys.argv[1:] if argv is None else list(argv)
+    module_name = os.path.splitext(os.path.basename(__file__))[0]
+    try:
+        req = api_parse_argv(argv)
+    except ApiError as e:
+        print(f"PARAMETER API ERROR: {e} Nothing was started.", file=_api_sys.stderr, flush=True)
+        return 2
+    if req['help']:
+        print(API_BLOCK_HELP, flush=True)
+        return 0
+    root = tk.Tk()
+    if req['check']:
+        root.withdraw()
+        root.state = lambda *a, **k: 'withdrawn'    # keep the window hidden
+        try:
+            app = gui_class(root)
+            report = api_check(app, root, req['sets'])
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        api_print_check(report, req['json'], module_name)
+        return 1 if report['errors'] else 0
+    app = gui_class(root)
+    root.after(API_APPLY_DELAY_MS, lambda: api_apply(app, root, req['sets'], req['start']))
+    root.mainloop()
+    return 0
+
+
+API_BLOCK_HELP = """PICA parameter API (Issue #53 X, experimental)
+  --set "Field=value"      fill one field (repeatable)
+  --cmd "A=1; B=2; start"  fill several fields; 'start' presses Start
+  --start                  press Start after filling
+  --check [--json]         dry run in a hidden window; lists every field
+  Field names are the visible labels (no case, trailing ':' optional)."""
+# END OF PARAMETER API BLOCK
+
+
 def main():
+    if api_wants_cli():   # parameter API (Issue #53 X); no '--' flag: as before
+        raise SystemExit(api_main(K2400K2182CCRTControlGUI))
     root = tk.Tk()
     K2400K2182CCRTControlGUI(root)
     root.mainloop()

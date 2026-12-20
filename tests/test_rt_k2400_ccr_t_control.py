@@ -111,16 +111,17 @@ def test_worker_run_header_columns_and_shutdown():
 
     rows = S.read_csv(cfg['filepath'])
     assert "K2400: Rear terminals, 4-Wire sensing" in rows[0][0]
-    assert S.K2400_IDN in rows[1][0] and "_LS340.csv" in rows[1][0]
-    assert rows[2] == S.DATA_COLUMNS_CTRL
-    data = rows[3:]
+    assert S.K2400_IDN in rows[1][0] and S.LS340_IDN in rows[1][0]
+    assert S.check_main_header(rows, S.DATA_COLUMNS_CTRL) == 3
+    data = rows[4:]
     assert len(data) == 3
     for r in data:
         assert float(r[6]) == 1.0e-3 and math.isclose(float(r[7]), 1.0)
         assert float(r[8]) == 1.0e-3
-    assert all("".join(r).isascii() for r in rows)
-    side = S.read_csv(M.LS340LogFile.path_for(cfg['filepath']))
-    assert side[2] == list(M.LS340LogFile.HEADER) and len(side) == 6
+        assert r[-3:] == ["45.5000", "47.2500", "0"]
+    diag, meta = S.check_companions(M, GUI, REL, cfg, 3, ("LS350", "LS340", "K2400"))
+    assert meta["end_status"] == "stopped by user"
+    assert meta["parameters"]["rate_applied"] == 1.0
 
 
 def test_worker_front_2wire_in_header():
@@ -136,8 +137,8 @@ def test_worker_front_2wire_in_header():
 
 def test_worker_tags_compliance_in_event_column():
     rig, cfg, msgs = _run(compliance_tripped=True)
-    data = S.read_csv(cfg['filepath'])[3:]
-    assert all("k2400_compliance" in r[-1] for r in data)
+    data = S.read_csv(cfg['filepath'])[4:]
+    assert all("k2400_compliance" in r[S.EVENT_CTRL] for r in data)
     assert any("compliance tripped" in str(p) for k, p in msgs if k == "log")
 
 
@@ -164,6 +165,15 @@ def test_safe_shutdown_k2400_reports_but_never_raises():
     probs = M.safe_shutdown_k2400(k2400=k)
     assert probs and "OUTPUT OFF failed" in probs[0] and k.adapter.closed
     assert M.safe_shutdown_k2400() == []
+
+
+
+def test_ls340_dropout_keeps_the_run_going():
+    rig = S.dropout_rig(M, GUI)
+    cfg = S.ctrl_cfg(rig, M, "run_dropout.csv", sense_mode="4-Wire", wires=4)
+    msgs = S.run_fast_recovery(M, rig, cfg)
+    S.check_dropout_run(M, rig, cfg, S.DATA_COLUMNS_CTRL, msgs)
+    assert rig.k2400.names()[-1] == "shutdown"
 
 
 if __name__ == "__main__":

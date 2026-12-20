@@ -8,6 +8,8 @@ Tests for the CCR-only dual-controller modules (Issue #53 E & F):
   pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py
   pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Sensing_GUI.py
   pica/keysight/Temprature_Scan_CCR_E4980A_GUI.py        (dielectric, heating)
+  pica/keysight/Step_Frequency_Scan_CCR_E4980A_GUI.py    (step scan, STEP_SCAN_FILES)
+  pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py
   pica/keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py
   pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py
   pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py
@@ -52,10 +54,20 @@ CCR_FILES = (
     "pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py",
     "pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py",
 )
+# Issue #53 T: CCR step frequency scans. Heating only (no passive twin, so
+# they stay out of the heating/passive pairs above) and not yet in the
+# launchers. Held to the identical COMMON BLOCK, no shared import, no Lake
+# Shore *RST, the MOUT ramp-down, the GUI fixes and the three files of
+# Issue #53 I/L/M (COMMON BLOCK helpers, as every module above).
+STEP_SCAN_FILES = (
+    "pica/keysight/Step_Frequency_Scan_CCR_E4980A_GUI.py",
+    "pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py",
+)
+ALL_CCR_FILES = CCR_FILES + STEP_SCAN_FILES
 # Dielectric modules reset their ANALYZER (E4980A "*RST; *CLS", Alpha-AN
 # "*RST") exactly as the other T-scans do; only their Lake Shore block is
 # held to the no-*RST rule.
-ANALYZER_RST_FILES = tuple(rel for rel in CCR_FILES
+ANALYZER_RST_FILES = tuple(rel for rel in ALL_CCR_FILES
                            if rel.endswith(("_E4980A_GUI.py", "_AlphaAN_GUI.py")))
 HEATING_FILES = CCR_FILES[0::2]
 PASSIVE_FILES = CCR_FILES[1::2]
@@ -98,6 +110,8 @@ class FakeInst:
         self.state = dict(state or {})
         self.fail_queries = fail_queries
         self.closed = False
+        self.queries = 0              # every query, answered or not (bus traffic)
+        self.clears = 0
 
     def write(self, cmd):
         self.writes.append(cmd)
@@ -111,6 +125,7 @@ class FakeInst:
             self.state[f"OUTMODE? {parts[0]}"] = ",".join(parts[1:])
 
     def query(self, cmd):
+        self.queries += 1
         if cmd == "*IDN?":
             return self.idn
         if self.fail_queries:
@@ -119,7 +134,7 @@ class FakeInst:
         return self.state.get(cmd, "0")
 
     def clear(self):
-        pass
+        self.clears += 1
 
     def close(self):
         self.closed = True
@@ -146,12 +161,12 @@ def _ls350(state=None):
 def test_common_block_identical_and_ascii():
     ref = _block(CCR_FILES[0])
     assert ref.isascii()
-    for rel in CCR_FILES[1:]:
+    for rel in ALL_CCR_FILES[1:]:
         assert _block(rel) == ref, f"{rel}: CCR COMMON BLOCK drifted"
 
 
 def test_no_shared_import_and_no_rst():
-    for rel in CCR_FILES:
+    for rel in ALL_CCR_FILES:
         text = _read(rel)
         assert "ccr_dual_controller" not in text, rel
         if rel in ANALYZER_RST_FILES:
@@ -243,7 +258,7 @@ def test_dual_zones_use_lab_tested_out1_pid():
 def test_heater_resistance_fixed_25_ohm():
     # Both CCR heaters are fixed 25 ohm loads: no resistance field in the GUIs.
     assert M.OUT2_DEFAULT_RESISTANCE == 25.0
-    for rel in HEATING_FILES:
+    for rel in HEATING_FILES + STEP_SCAN_FILES:
         src = _read(rel)
         assert "out2_res_entry" not in src and "htr_res_cb" not in src, rel
 
@@ -276,7 +291,7 @@ def test_mout_bleed_ignores_zero_seed():
 
 
 def test_heating_modules_run_the_mout_ramp_down():
-    for rel in HEATING_FILES:
+    for rel in HEATING_FILES + STEP_SCAN_FILES:
         src = _read(rel)
         assert "mout_bleed_due(" in src and "start_mout_bleed(" in src, rel
 
@@ -373,19 +388,72 @@ def test_ls340_read_ab_and_never_raises():
     assert (ta, tb, sa, sb) == (45.5, 47.25, "OK", "temp underrange")
     assert all("RANGE" not in c and "SETP" not in c for c in inst.writes)
 
-    # A dead LS340 costs FAIL_LIMIT timeouts, then nothing until the retry.
+    assert r.dropout is False
+
+    # Issue #53 I: a dead LS340 gives NaN + dropout; after FAIL_LIMIT failures
+    # one recovery runs: device clear -> *CLS -> reopen (*IDN?), never *RST.
     inst.fail_queries = True
-    for k in range(M.LS340Reader.FAIL_LIMIT):
+    limit = M.LS340Reader.FAIL_LIMIT
+    for k in range(limit):
         ta, tb, sa, sb = r.read_ab(now=float(k))
-        assert math.isnan(ta) and sa == "timeout"
+        assert math.isnan(ta) and math.isnan(tb) and sa == "timeout"
+        assert r.dropout and r.is_requested
+    assert r.recoveries == 1 and inst.clears == 1
+    assert inst.writes[-1] == "*CLS"
+    events = r.pop_events()
+    assert len(events) == 1 and "device clear, *CLS, session reopened" in events[0]
+    assert r.pop_events() == []
+    # The reopened session still gives no reading: at most FAIL_LIMIT more
+    # timeouts, then the session is dropped until the backoff runs out.
+    for k in range(limit, 2 * limit):
+        assert math.isnan(r.read_ab(now=float(k))[0]) and r.dropout
     assert not r.is_connected and r.is_requested
-    n_queries = len(inst.writes)
-    for k in range(5, 30):
-        assert r.read_ab(now=float(k))[2] == "no response"
-    assert len(inst.writes) == n_queries          # no bus traffic while backing off
+    n_queries = inst.queries
+    for k in range(2 * limit, int(M.LS340Reader.BACKOFF_S) + limit - 1):
+        ta, _tb, sa, _sb = r.read_ab(now=float(k))
+        assert math.isnan(ta) and sa == "no response" and r.dropout
+    assert inst.queries == n_queries                # no bus traffic while backing off
+    assert r.recoveries == 1
+
     inst.fail_queries = False
-    assert r.read_ab(now=40.0)[0] == 45.5          # reconnected by itself
-    assert r.is_connected
+    assert r.read_ab(now=40.0)[0] == 45.5          # recovered by itself
+    assert r.is_connected and r.dropout is False and r.recoveries == 2
+    assert inst.clears == 2
+    assert r._backoff_s == M.LS340Reader.BACKOFF_S  # backoff reset by a good reading
+    assert not any("RST" in c.upper() for c in inst.writes)
+    assert all("RANGE" not in c and "SETP" not in c for c in inst.writes)
+
+
+def test_ls340_recovery_backs_off_and_never_raises():
+    class CountingDeadRM:
+        def __init__(self):
+            self.opens = 0
+
+        def open_resource(self, addr):
+            self.opens += 1
+            raise RuntimeError("VI_ERROR_RSRC_NFOUND")
+
+    rm = CountingDeadRM()
+    r = M.LS340Reader(resource_manager=rm, sleep_fn=lambda s: None)
+    r.address = "GPIB0::19::INSTR"        # asked for, never answered
+    tries = []
+    for k in range(0, 1200):
+        ta, tb, sa, sb = r.read_ab(now=float(k))
+        assert math.isnan(ta) and sa == "no response" and r.dropout
+        if r.recoveries > len(tries):
+            tries.append(k)
+    # 30 s doubling up to 300 s: attempts at 0, 30, 90, 210, 450, 750, 1050
+    assert tries == [0, 30, 90, 210, 450, 750, 1050], tries
+    events = r.pop_events()
+    assert len(events) == len(tries) and all("could not reopen" in e for e in events)
+    assert all("NaN" in e for e in events)
+    assert rm.opens == 2 * len(tries)     # recover() open + connect() open, nothing else
+
+    # No address -> no dropout flag (an LS340 was not asked for)
+    r2 = M.LS340Reader(resource_manager=FakeRM(None))
+    r2.read_ab()
+    assert r2.dropout is False
+    assert r2.recover(now=0.0) is False
 
 
 class DeadRM:
@@ -407,36 +475,198 @@ def test_ls340_wrong_model_is_not_retried():
     assert not r.is_requested
 
 
-def test_ls340_log_is_a_separate_flagged_file(tmp_path=None):
+def test_diagnostics_file_replaces_the_ls340_side_log(tmp_path=None):
+    # Issue #53 M: <data>_diagnostics.csv (every controller reading, NaN and
+    # LS340_Dropout = 1 on a dropout) replaces the old <data>_LS340.csv.
     import tempfile
     folder = str(tmp_path) if tmp_path else tempfile.mkdtemp()
     data = os.path.join(folder, "run_20261215_CCR.csv")
-    log = M.LS340LogFile()
-    path = log.open(data, "", "Cold Head", "Sample Stage")
-    assert path == os.path.join(folder, "run_20261215_CCR_LS340.csv")
-    assert log.write("2026-12-15 10:00:00", 1.0, 45.5, 47.25, "OK", "OK") is None
-    assert log.write("2026-12-15 10:00:02", 3.0, math.nan, math.nan,
-                     "timeout", "timeout") is None
-    log.close()
-    with open(path, encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    assert "not answering at start" in lines[0]
-    assert lines[2].split(",") == list(M.LS340LogFile.HEADER)
-    assert lines[3].endswith(",OK,OK,")
-    assert lines[4].endswith("NaN,NaN,timeout,timeout,FLAG")
+    diag = M.CCRDiagnosticsFile()
+    path = diag.open(data, ["LS350: LSCI,MODEL350,1,1", "LS340: not answering"],
+                     measured="Resistance (Ohm)")
+    assert path == os.path.join(folder, "run_20261215_CCR_diagnostics.csv")
+    assert diag.is_open
+    assert diag.write({'stamp': "2026-12-15 10:00:00", 'elapsed': 1.0, 't350': 50.0,
+                       'st350': "OK", 'sp': 50.0, 'out': 2, 'h1': 0.0, 'r1': 0,
+                       'h2': 12.5, 'r2': 3, 'ta': 45.5, 'tb': 47.25, 'sa': "OK",
+                       'sb': "OK", 'meas': 10.0, 'zone': "1", 'dropout': False,
+                       'event': "handover out2->out1; note"}) is None
+    assert diag.write({'stamp': "2026-12-15 10:00:02", 'elapsed': 3.0, 't350': 50.1,
+                       'ta': math.nan, 'tb': math.nan, 'sa': "timeout",
+                       'sb': "timeout", 'dropout': True}) is None
+    diag.close()
+    assert not diag.is_open
+    assert not os.path.exists(os.path.join(folder, "run_20261215_CCR_LS340.csv"))
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = list(M.csv.reader(f))
+    assert all("".join(r).isascii() for r in rows)
+    hdr = diag.header("Resistance (Ohm)")
+    h = rows.index(hdr)
+    assert h == 3 and all(r[0].startswith("#") for r in rows[:h])
+    assert "run_20261215_CCR.csv" in rows[0][0]
+    for col in ("T_LS350_K", "Setpoint_K", "Heater1_pct", "Range1", "Heater2_pct",
+                "Range2", "T_ColdHead_LS340A (K)", "T_SampleStage_LS340B (K)",
+                "Measured Resistance (Ohm)", "Zone", "Handover", "LS340_Dropout"):
+        assert col in hdr, col
+    good, bad = (dict(zip(hdr, r)) for r in rows[h + 1:])
+    assert len(rows) == h + 3
+    assert good["T_ColdHead_LS340A (K)"] == "45.5000" and good["LS340_Dropout"] == "0"
+    assert good["Handover"] == "handover out2->out1" and good["Active_Output"] == "2"
+    assert good["Measured Resistance (Ohm)"] == "1.000000e+01"
+    assert bad["T_ColdHead_LS340A (K)"] == "NaN" and bad["T_SampleStage_LS340B (K)"] == "NaN"
+    assert bad["LS340_Dropout"] == "1" and bad["RDGST_340A"] == "timeout"
+    assert bad["Setpoint_K"] == "NaN" and bad["Zone"] == "" and bad["Handover"] == ""
 
 
-def test_sample_files_carry_no_ls340_columns():
-    for rel in CCR_FILES:
+def test_diagnostics_extra_columns_hook(tmp_path=None):
+    # 20 Dec 2026: optional module columns after the fixed COMMON BLOCK ones
+    # (user: more forensic data is better). No extras -> unchanged output.
+    import tempfile
+    folder = str(tmp_path) if tmp_path else tempfile.mkdtemp()
+    vals = {'stamp': "2026-12-20 10:00:00", 'elapsed': 1.0, 't350': 50.0, 'sp': 50.0,
+            'h1': 10.0, 'r1': 3, 'event': "note"}
+    plain = M.CCRDiagnosticsFile()
+    fixed = [c for c, _k, _f in M.CCRDiagnosticsFile.FIELDS]
+    assert plain.header() == fixed and len(fixed) == 19
+    assert plain.row(vals) == plain.row(vals, extra={'X': 1}) == plain.row(vals, extra=[1])
+    ex = M.CCRDiagnosticsFile(extra_columns=("Phase", ("Heater1_W", "{:.5g}"),
+                                             ("Ramp_Rate_K_min", "{:.4f}"), "Freq_Hz"))
+    hdr = ex.header("Cp_F")
+    assert hdr[:19] == plain.header("Cp_F")
+    assert hdr[19:] == ["Phase", "Heater1_W", "Ramp_Rate_K_min", "Freq_Hz"]
+    base = plain.row(vals)
+    assert ex.row(vals) == base + ["", "NaN", "NaN", ""]           # all missing
+    assert ex.row(vals, extra={'Phase': "STAB", 'Heater1_W': 1.23456789}) == \
+        base + ["STAB", "1.2346", "NaN", ""]
+    assert ex.row(vals, extra=["MEAS", 0.5]) == base + ["MEAS", "0.5", "NaN", ""]
+    assert ex.row(vals, extra={'Heater1_W': math.nan, 'Freq_Hz': "1000"})[-4:] == \
+        ["", "NaN", "NaN", "1000"]
+    # ASCII-safe header and cells
+    odd = M.CCRDiagnosticsFile(extra_columns=("T_\u00b5_\u03a9", "Note"))
+    assert all(c.isascii() for c in odd.header())
+    assert all(c.isascii() for c in odd.row(vals, extra=["x", "\u2192 done"]))
+    # file round trip: header + row widths agree
+    path = ex.open(os.path.join(folder, "hook_run.csv"), ["LS350: fake"], measured="Cp_F")
+    assert ex.write(vals, extra={'Phase': "MEAS"}) is None
+    ex.close()
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = list(M.csv.reader(f))
+    h = rows.index(hdr)
+    assert rows[h + 1][19:] == ["MEAS", "NaN", "NaN", ""]
+    assert all("".join(r).isascii() for r in rows)
+
+
+def test_diagnostics_extra_columns_wired():
+    # Step scans keep their wide pre-port diagnostics; heating modules add the
+    # heater watts they already compute for the plot (no extra queries).
+    step_cols = ["Step", "Target_K", "Phase", "Ramp_Goal_K", "Ramp_Rate_K_min",
+                 "Heater1_W", "Heater2_W", "Freq_Hz", "D", "Analyzer_Status"]
+    for rel in STEP_SCAN_FILES:
         gui_part = _read(rel).split(END, 1)[1]
-        assert "T_LS340_A_K" not in gui_part and "RDGST_340A" not in gui_part, rel
-        assert "LS340LogFile()" in gui_part, rel
+        assert "CCRDiagnosticsFile(extra_columns=STEP_DIAG_EXTRA_COLUMNS)" in gui_part, rel
+        assert "}, extra={" in gui_part, rel
+        mod = _load(rel)
+        assert [c for c, _f in mod.STEP_DIAG_EXTRA_COLUMNS] == step_cols, rel
+    for rel in ALL_CCR_FILES:
+        gui_part = _read(rel).split(END, 1)[1]
+        if rel in HEATING_FILES:
+            assert "CCRDiagnosticsFile(extra_columns=CCR_DIAG_HEATER_W_COLUMNS)" in gui_part, rel
+            assert ("extra={'Heater1_W': w1, 'Heater2_W': w2}" in gui_part
+                    or "extra=self._heater_watts(htr, rng)" in gui_part), rel
+        elif rel in PASSIVE_FILES:
+            assert "extra_columns" not in gui_part, rel
+
+
+def test_t_control_heater_watts_from_cached_htrset():
+    dummy = object.__new__(M.CCRTempControlGUI)
+    dummy.heater_cfg = {'resistance': 1, 'max_current': 2, 'user_current': 0.0,
+                        'display': 1, 'display2': 1}
+    w = dummy._heater_watts({1: 100.0, 2: 0.0}, {1: 5, 2: 0})
+    assert w is not None and w[0] > 0 and w[1] == 0.0
+    dummy.heater_cfg = None                  # never raises
+    assert dummy._heater_watts({1: 1.0, 2: 1.0}, {1: 1, 2: 1}) is None
+
+
+def test_ccr_main_columns_and_header_line():
+    # Issue #53 L: physical names, NaN + flag on a dropout, ASCII header line
+    assert M.CCR_MAIN_COLUMNS == ("T_ColdHead_LS340A (K)", "T_SampleStage_LS340B (K)",
+                                  "LS340_Dropout")
+    assert M.ccr_main_values(45.5, 47.25, False) == ["45.5000", "47.2500", "0"]
+    assert M.ccr_main_values(math.nan, None, True) == ["NaN", "NaN", "1"]
+    line = M.ccr_header_line("/x/T_Control_L350_L340_CCR_GUI.py", "2.2", "/d/run.csv")
+    assert line.isascii() and line.startswith("# CCR module: T_Control_L350_L340_CCR_GUI.py v2.2")
+    assert "LS340 A = cold head, LS340 B = sample stage" in line
+    assert "run_diagnostics.csv" in line and "run_metadata.json" in line
+    unused = type("R", (), {"is_requested": False, "is_connected": False, "idn": ""})()
+    silent = type("R", (), {"is_requested": True, "is_connected": False, "idn": ""})()
+    assert "not used" in M.ls340_header_text(unused)
+    assert "LS340_Dropout=1" in M.ls340_header_text(silent)
+
+
+def test_metadata_json_start_and_finish(tmp_path=None):
+    # Issue #53 M: start/end time, program + PICA version, parameters, IDNs,
+    # sensor mapping, passive mode; ASCII JSON, NaN -> null, atomic rewrite.
+    import json
+    import tempfile
+    folder = str(tmp_path) if tmp_path else tempfile.mkdtemp()
+    data = os.path.join(folder, "run_meta.csv")
+    meta = M.CCRRunMetadata()
+    assert meta.update(x=1) is None and meta.finish("finished") is None  # not started
+    assert meta.start(data, os.path.join(ROOT, CCR_FILES[1]), "2.2",
+                      {"sample": "Sample_A", "rate": 1.5, "stop_temp": math.nan,
+                       "label": "10 \u03a9"},
+                      {"LS350": "LSCI,MODEL350,1,1", "LS340": None},
+                      passive_mode="Natural warming") is None
+    path = os.path.join(folder, "run_meta_metadata.json")
+    assert meta.path == path
+    with open(path, encoding="utf-8") as f:
+        j = json.load(f)
+    assert j["end_time"] is None and "running" in j["end_status"]
+    assert j["program_file"] == "T_Sensing_CCR_GUI.py" and j["program_version"] == "2.2"
+    with open(os.path.join(ROOT, "pica", "__init__.py"), encoding="utf-8") as f:
+        assert f'"{j["pica_version"]}"' in f.read() or f"'{j['pica_version']}'" in f.read()
+    assert j["parameters"]["stop_temp"] is None and j["parameters"]["rate"] == 1.5
+    assert j["instruments_idn"] == {"LS350": "LSCI,MODEL350,1,1", "LS340": None}
+    assert j["ccr_sensor_mapping"]["LS340 A"] == "cold head"
+    assert j["ccr_sensor_mapping"]["LS340 B"] == "sample stage"
+    assert j["passive_mode"] == "Natural warming"
+    assert j["files"]["diagnostics"] == "run_meta_diagnostics.csv"
+    assert meta.finish("stopped by user", points=12) is None
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
+    assert raw.isascii() and "NaN" not in raw
+    j = json.loads(raw)
+    assert j["end_time"] and j["end_status"] == "stopped by user" and j["points"] == 12
+    assert not os.path.exists(path + ".tmp")
+    assert M.pica_version_from_tree(os.path.join(folder, "x.py")) == ""
+    heating = M.CCRRunMetadata()
+    heating.start(data, os.path.join(ROOT, CCR_FILES[0]), "2.2", {}, {})
+    with open(path, encoding="utf-8") as f:
+        assert "passive_mode" not in json.load(f)
+
+
+def test_every_ccr_module_writes_three_files():
+    # Issue #53 L & M, wired into the GUI / worker part of every module
+    for rel in ALL_CCR_FILES:
+        gui_part = _read(rel).split(END, 1)[1]
+        assert "*CCR_MAIN_COLUMNS" in gui_part or "list(CCR_MAIN_COLUMNS)" in gui_part, rel
+        for needle in ("ccr_main_values(", "ccr_header_line(",
+                       "CCRDiagnosticsFile(", "CCRRunMetadata()", ".finish(",
+                       ".pop_events()", "dropout"):
+            assert needle in gui_part, f"{rel}: {needle}"
+        assert "LS340LogFile" not in gui_part and "_LS340.csv" not in gui_part, rel
+        assert "T_LS340_A_K" not in gui_part, rel
+        i = gui_part.find("meta.start(")
+        assert i >= 0, rel
+        call = gui_part[i:gui_part.index(")\n", i)]
+        if rel in PASSIVE_FILES:              # heating JSON: checked per worker test
+            assert "passive_mode=" in call, rel
 
 
 def test_ls340_cannot_stop_the_heating_run():
     gui_part = _read(CCR_FILES[0]).split(END, 1)[1]
     assert "LS340 {ch_name} safety cutoff" not in gui_part
-    for rel in CCR_FILES:
+    for rel in ALL_CCR_FILES:
         gui_part = _read(rel).split(END, 1)[1]
         assert "ls340.connect(" not in gui_part, rel     # only try_connect
 
@@ -523,12 +753,12 @@ def test_pin_setpoints_turns_ramp_off_and_pins():
     assert inst.writes == ["RAMP 1,0,0", "SETP 1,42.500", "RAMP 2,0,0", "SETP 2,42.500"]
 
 
-def test_ls340_log_buffers_transient_disk_errors(tmp_path=None):
+def test_diagnostics_file_buffers_transient_disk_errors(tmp_path=None):
     import tempfile
     folder = str(tmp_path) if tmp_path else tempfile.mkdtemp()
     data = os.path.join(folder, "run_buf_CCR.csv")
-    log = M.LS340LogFile()
-    path = log.open(data, "LSCI,MODEL340,1,1", "Cold Head", "Sample Stage")
+    log = M.CCRDiagnosticsFile()
+    path = log.open(data, ["LS340: LSCI,MODEL340,1,1"])
 
     real_writer = log.writer
     fail_once = [True]
@@ -541,9 +771,9 @@ def test_ls340_log_buffers_transient_disk_errors(tmp_path=None):
             real_writer.writerow(row)
 
     log.writer = FlakyWriter()
-    warn = log.write("2026-12-15 10:00:00", 1.0, 10.0, 11.0, "OK", "OK")
+    warn = log.write({'stamp': "2026-12-15 10:00:00", 'elapsed': 1.0, 't350': 10.0})
     assert warn and "buffering" in warn
-    assert log.write("2026-12-15 10:00:02", 3.0, 10.5, 11.5, "OK", "OK") is None
+    assert log.write({'stamp': "2026-12-15 10:00:02", 'elapsed': 3.0, 't350': 10.5}) is None
     log.close()
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
@@ -567,7 +797,8 @@ def test_heating_csv_note_matches_header_width():
     dummy.save_dir = folder
     dummy.ls350 = type("S", (), {"idn": "LSCI,MODEL350,1,1"})()
     dummy.ls340 = type("R", (), {"is_requested": False, "idn": ""})()
-    dummy.ls340_log = M.LS340LogFile()
+    dummy.diag = M.CCRDiagnosticsFile()
+    dummy.meta = M.CCRRunMetadata()
     dummy.params = {"target": 300.0, "rate": 1.0, "input": "A", "max_temp": 355.0,
                     "label_a": "Cold Head", "label_b": "Sample Stage"}
     dummy.preset_var = type("V", (), {"get": lambda self: M.DEFAULT_CCR_PRESET})()
@@ -581,8 +812,17 @@ def test_heating_csv_note_matches_header_width():
     dummy._close_data_file()
     with open(dummy.data_filepath, encoding="utf-8") as f:
         rows = list(M.csv.reader(f))
-    assert len(rows[3]) == 11
-    assert len(rows[4]) == 11 and rows[4][-1] == "test note"
+    hdr = rows[4]
+    assert hdr[0] == "Timestamp" and len(hdr) == 14
+    assert hdr[-3:] == list(M.CCR_MAIN_COLUMNS)
+    assert rows[3][0].startswith("# CCR module: T_Control_L350_L340_CCR_GUI.py")
+    assert len(rows[5]) == len(hdr) and rows[5][hdr.index("Note")] == "test note"
+    assert os.path.exists(M.CCRDiagnosticsFile.path_for(dummy.data_filepath))
+    import json
+    with open(M.CCRRunMetadata.path_for(dummy.data_filepath), encoding="utf-8") as f:
+        j = json.load(f)
+    assert j["end_time"] and j["end_status"] == "finished"
+    assert j["parameters"]["preset"] == M.DEFAULT_CCR_PRESET and "passive_mode" not in j
 
 
 # ------------------------------------------- GUI fixes (20 Dec 2026)
@@ -619,7 +859,7 @@ class _FakeCanvas:
 
 def test_start_clears_every_plot_line():
     from matplotlib.figure import Figure
-    for rel in CCR_FILES:
+    for rel in ALL_CCR_FILES:
         g = object.__new__(_gui_class(_load(rel)))
         g.figure = Figure()
         ax1, ax2 = g.figure.add_subplot(211), g.figure.add_subplot(212)
@@ -655,7 +895,7 @@ def test_clear_plot_failure_never_blocks_start():
 
 
 def test_live_temperature_fonts_are_larger():
-    for rel in CCR_FILES:
+    for rel in ALL_CCR_FILES:
         cls = _gui_class(_load(rel))
         assert 1.3 <= cls.FONT_T_LIVE[1] / 26 <= 1.5, rel        # was ('Segoe UI', 26, 'bold')
         assert 1.3 <= cls.FONT_T_CARD[1] / 11 <= 1.5, rel        # was ('Segoe UI', 11, 'bold')
@@ -719,6 +959,11 @@ def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode, primary=No
     while not g.data_queue.empty():
         msgs.append(g.data_queue.get_nowait())
     assert not [p for k, p in msgs if k == "error"], msgs
+    import json
+    with open(mod.CCRRunMetadata.path_for(path), encoding="utf-8") as f:
+        j = json.load(f)                                          # Issue #53 M
+    assert j["passive_mode"] == mode and j["end_time"], rel
+    assert os.path.exists(mod.CCRDiagnosticsFile.path_for(path)), rel
     with open(path, encoding="utf-8", newline="") as f:
         return list(M.csv.reader(f))
 
@@ -736,6 +981,9 @@ def test_passive_mode_reaches_the_delta_and_k6517b_headers():
             assert rows[0][0].startswith("# Sample:") and "Passive CCR" in rows[0][0], rel
             assert rows[1] == [f"# Passive mode: {mode}"], rel
             assert rows[2][0].startswith("# LS350:"), rel
+            assert rows[3][0].startswith("# CCR module:"), rel                # Issue #53 L
+            assert "LS340 A = cold head, LS340 B = sample stage" in rows[3][0], rel
+            assert rows[4][0] == "Timestamp" and rows[4][-3:] == list(M.CCR_MAIN_COLUMNS), rel
 
 
 def test_passive_mode_reaches_the_t_sensing_header():
@@ -746,18 +994,26 @@ def test_passive_mode_reaches_the_t_sensing_header():
         dummy.save_dir = tempfile.mkdtemp()
         dummy.ls350 = type("S", (), {"idn": "LSCI,MODEL350,1,1"})()
         dummy.ls340 = type("R", (), {"is_requested": False, "idn": ""})()
-        dummy.ls340_log = mod.LS340LogFile()
+        dummy.diag = mod.CCRDiagnosticsFile()
+        dummy.meta = mod.CCRRunMetadata()
         dummy.params = {"name": "TestRun", "input": "A", "guard": mod.GUARD_MODES[0],
                         "label_a": "Cold Head", "label_b": "Sample Stage",
                         "passive_mode": mode}
         dummy.log = lambda msg: None
         dummy._open_data_file()
         dummy.data_file.close()
+        dummy.diag.close()
         with open(dummy.data_filepath, encoding="utf-8", newline="") as f:
             rows = list(M.csv.reader(f))
         assert rows[0][0].startswith("# LS350:")
         assert rows[1] == [f"# Passive mode: {mode}"]
-        assert rows[3][0] == "Timestamp"
+        assert rows[3][0].startswith("# CCR module: T_Sensing_CCR_GUI.py")
+        assert rows[4][0] == "Timestamp" and rows[4][-3:] == list(M.CCR_MAIN_COLUMNS)
+        with open(dummy.diag.path, encoding="utf-8", newline="") as f:
+            assert [f"# Passive mode: {mode}"] in list(M.csv.reader(f))
+        import json
+        with open(dummy.meta.path, encoding="utf-8") as f:
+            assert json.load(f)["passive_mode"] == mode
 
 
 # ------------------------------------------- Passive wording + primary sensor
@@ -969,7 +1225,8 @@ def test_passive_stop_rule_t_sensing_tick():
         g.ls350 = type("L", (), {"get_temperature": lambda self, i: seq.pop(0),
                                  "get_reading_status": lambda self, i: ""})()
         g.ls340 = type("R", (), {"is_requested": False, "consecutive_errors": 0,
-                                 "read_ab": lambda self: (math.nan, math.nan, "", "")})()
+                                 "read_ab": lambda self: (math.nan, math.nan, "", ""),
+                                 "pop_events": lambda self: []})()
         g.params = {'input': "A", 'delay': 1.0, 'stop_temp': stop_at, 'passive_mode': mode}
         g.start_time = 0.0
         g.poll_count = 1

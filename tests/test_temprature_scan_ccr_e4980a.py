@@ -62,19 +62,16 @@ def test_per_frequency_files_keep_the_19_column_layout():
             assert 0 < float(vals[5]) < 1e-10              # Cp column (parallel C, F)
 
 
-def test_run_log_and_ls340_side_log():
+def test_run_log_diagnostics_and_metadata():
     msgs, cfg, *_ = _run()
-    lines = S.read_lines(cfg['filepath'])
-    header = lines[3].split(",")
+    h, rows, data = S.run_log_table(cfg)
+    assert h == 4
+    header = rows[h]
     assert header[:4] == ["Timestamp", "Elapsed_s", "Sweep", "Freq_Hz"]
     assert "Heater1_pct" in header and "Zone" in header
-    rows = [r.split(",") for r in lines[4:]]
-    assert rows and all(len(r) == len(header) for r in rows)
-    assert {r[3] for r in rows} == {M.freq_tag(f) for f in FREQS}
-    assert "T_LS340_A_K" not in lines[3]
-    log340 = M.LS340LogFile.path_for(cfg['filepath'])
-    assert os.path.exists(log340)
-    assert S.read_lines(log340)[2].split(",") == list(M.LS340LogFile.HEADER)
+    assert {r[3] for r in data} == {M.freq_tag(f) for f in FREQS}
+    j = S.check_ccr_files(M, REL, "DielectricCCRHeatingGUI", cfg, "E4980A")
+    assert j["end_status"] == "finished" and j["parameters"]["rate_applied"] == 1.0
 
 
 def test_three_failed_points_end_the_run_with_heaters_off():
@@ -110,6 +107,9 @@ def test_missing_ls340_does_not_stop_the_run():
         g._restore()
     assert not [p for k, p in msgs if k == "error"]
     assert any("LS340 not answering" in p for p in S.logs(msgs))
+    h, rows, data = S.run_log_table(cfg)
+    assert "not answering at start" in rows[h - 2][0]
+    assert data and all(r[-3:] == ["NaN", "NaN", "1"] for r in data)
 
 
 def test_frequency_list_parsing_and_limits():
@@ -191,6 +191,14 @@ def test_scan_visa_replaces_a_user_pick_that_left_the_bus():
 def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():
     S.check_stale_address_cleared(M, "DielectricCCRHeatingGUI",
                                   "GPIB0::17::INSTR", "Keysight Technologies,E4980A,MY1,A.02")
+
+
+
+def test_ls340_dropout_writes_nan_rows_and_recovers():
+    cfg = S.heating_cfg(M, FREQS, target=12.0)
+    msgs, ls340 = S.run_dropout(M, "DielectricCCRHeatingGUI",
+                                S.FakeLS350(t0=4.0, goal=12.0, step=0.25), cfg)
+    S.check_dropout(M, cfg, msgs, ls340)
 
 
 if __name__ == "__main__":

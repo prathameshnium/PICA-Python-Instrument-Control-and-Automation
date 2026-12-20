@@ -1,0 +1,1015 @@
+"""
+Module: Delta_vs_Time_K6221_K2182_GUI.py
+Purpose: Low-Resistance Delta Mode R vs time (GitHub Issue #53 item V):
+         * Keithley 6221 + 2182A in Delta Mode at a FIXED current
+           (10 nOhm - 100 MOhm); no temperature control of any kind.
+         * Plots R against elapsed time, with an on-screen running average
+           over a user-set number of points (display only; the data file
+           holds the raw readings).
+         * Runs until Stop, or until an optional duration limit.
+         * Optional read-only temperature column from a Lake Shore 350
+           (KRDG? only, *IDN? checked; never writes a setting).
+Version: 1.0 (20 Dec 2026): EXPERIMENTAL / UNTESTED ON HARDWARE. Instrument
+         code copied from Delta_RT_K6221_K2182_CCR_Sensing_GUI.py v2.1
+         (*IDN? check before any 6221 command, arm/trigger/read sequence,
+         SOUR:SWE:ABOR + SOUR:CLE:IMM shutdown only on a verified 6221,
+         Windows keep-awake, 3 consecutive Keithley misses end the run).
+
+Built as a 100% standalone PICA module with zero shared-backend imports.
+
+Open bench check (NOT fixed here): compliance is sent as
+`SOUR:DELT:PROT <V>`, copied from the existing Delta modules. The 6221
+manual documents compliance as `SOUR:CURR:COMP`; whether SOUR:DELT:PROT
+is accepted needs a check on the real instrument.
+"""
+
+import csv              # data-file rows, same writer as the other Delta modules
+import ctypes           # Windows keep-awake (SetThreadExecutionState)
+import math             # isfinite / nan for missed readings
+import os               # paths, fsync
+import queue            # worker -> GUI messages
+import runpy            # plotter / GPIB scanner launch (same as other modules)
+import threading        # measurement worker, stop event
+import time             # pacing, elapsed time
+import tkinter as tk
+from collections import deque   # running-average window, pending CSV rows
+from datetime import datetime   # timestamps, file name
+from multiprocessing import Process  # plotter / GPIB scanner launch
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+import matplotlib as mpl
+import matplotlib.gridspec as gridspec
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.figure import Figure
+
+try:
+    import pyvisa
+except ImportError:
+    pyvisa = None
+
+
+# -----------------------------------------------------------------------------
+# --- Helpers copied from Delta_RT_K6221_K2182_CCR_Sensing_GUI.py v2.1      ---
+# -----------------------------------------------------------------------------
+
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def set_keep_awake(active: bool) -> None:
+    """Prevent Windows from sleeping while a run is active (no-op on POSIX)."""
+    try:
+        if os.name == "nt":
+            flags = (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED) if active else _ES_CONTINUOUS
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds as HH:MM:SS."""
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def validate_keithley_idn(idn: str) -> None:
+    """Refuse to send reset/delta commands unless *IDN? identifies a Keithley 6221."""
+    up = str(idn or "").upper()
+    if "6221" not in up:
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley Model 6221. "
+            "Check that the Keithley and Lake Shore VISA addresses are not swapped."
+        )
+
+
+def validate_delta_params(current_a: float, compliance_v: float) -> None:
+    """Validate Keithley 6221 Delta Mode current and compliance limits."""
+    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+        raise ValueError(
+            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+        )
+    if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
+        raise ValueError(
+            f"Compliance voltage must be 0.1-105 V for K6221, got {compliance_v:g} V."
+        )
+
+
+def ascii_label(text) -> str:
+    """Data-file headers stay ASCII (lab PCs open files as cp1252)."""
+    return (
+        str(text)
+        .replace("\u2192", "->")
+        .replace("\u00b5", "u")
+        .replace("\u03a9", "Ohm")
+        .replace("\u00b1", "+/-")
+        .replace("\u0394", "d")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .encode("ascii", "replace")
+        .decode("ascii")
+    )
+
+
+def setup_keithley_delta(keithley, current_a, compliance_v, log_fn=None):
+    """Arm a verified Keithley 6221 + 2182A for Delta Mode without addressing the 2182A."""
+    keithley.write("*rst; status:preset; *cls")
+    try:
+        nvpr = int(float(keithley.query("SOUR:DELT:NVPR?").strip()))
+        if nvpr != 1 and log_fn:
+            log_fn(f"WARN: SOUR:DELT:NVPR? returned {nvpr} (check 6221-2182A link).")
+    except Exception:
+        pass
+    keithley.write(f"SOUR:DELT:HIGH {current_a}")
+    # BENCH CHECK PENDING: SOUR:DELT:PROT is what every existing Delta
+    # module sends for compliance. The 6221 manual documents the compliance
+    # command as SOUR:CURR:COMP; until a bench check confirms the 6221
+    # accepts SOUR:DELT:PROT, the compliance limit set here is unverified.
+    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
+    keithley.write("SOUR:DELT:ARM")
+    time.sleep(0.8)
+    try:
+        armed = int(float(keithley.query("SOUR:DELT:ARM?").strip()))
+        if armed != 1:
+            raise RuntimeError(f"Keithley 6221 failed to arm Delta Mode (SOUR:DELT:ARM? = {armed}).")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    keithley.write("INIT:IMM")
+
+
+def read_keithley_delta_voltage(keithley):
+    raw = keithley.query("SENSe:DATA:FRESh?").strip()
+    return float(raw.split(",")[0])
+
+
+def shutdown_keithley(keithley, close_session=True):
+    """SOUR:SWE:ABOR + SOUR:CLE:IMM, each in its own try block.
+
+    Only ever called with a session whose *IDN? was verified as a 6221;
+    an unverified session is closed without any write."""
+    problems = []
+    if keithley is None:
+        return problems
+    try:
+        keithley.write("SOUR:SWE:ABOR")
+    except Exception as e:
+        problems.append(f"K6221 SOUR:SWE:ABOR failed: {e}")
+    try:
+        keithley.write("SOUR:CLE:IMM")
+    except Exception as e:
+        problems.append(f"K6221 SOUR:CLE:IMM failed: {e}")
+    if close_session:
+        try:
+            keithley.close()
+        except Exception as e:
+            problems.append(f"K6221 close failed: {e}")
+    return problems
+
+
+class LS350Reader:
+    """Read-only Lake Shore 350: *IDN? check on connect, then KRDG? only.
+
+    Connect/IDN logic copied from LS350Control in the CCR Delta module;
+    this class has no method that writes anything to the instrument."""
+
+    MODEL_TOKENS = ("MODEL350", "MODEL 350")
+
+    def __init__(self, resource_manager):
+        self.rm = resource_manager
+        self.inst = None
+        self.idn = ""
+
+    @property
+    def is_connected(self):
+        return self.inst is not None
+
+    def connect(self, visa_address, timeout_ms=5000):
+        inst = self.rm.open_resource(visa_address)
+        inst.timeout = timeout_ms
+        inst.read_termination = '\n'
+        inst.write_termination = '\n'
+        try:
+            idn = inst.query('*IDN?').strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        flat = idn.upper().replace(" ", "")
+        if not any(tok.replace(" ", "") in flat for tok in self.MODEL_TOKENS):
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"'{idn}' is not a Lake Shore Model 350. "
+                "Check that the Keithley and Lake Shore VISA addresses are not swapped."
+            )
+        self.inst = inst
+        self.idn = idn
+        return idn
+
+    def get_temperature(self, control_input="A"):
+        if self.inst is None:
+            raise ConnectionError("Not connected to Lake Shore 350.")
+        return float(self.inst.query(f"KRDG? {control_input}").strip())
+
+    def close(self):
+        if self.inst is not None:
+            try:
+                self.inst.close()
+            except Exception:
+                pass
+            self.inst = None
+
+
+# -----------------------------------------------------------------------------
+# --- Running average and duration helpers (new in this module)            ---
+# -----------------------------------------------------------------------------
+
+class RunningAverage:
+    """Trailing mean of the last `window` readings. NaN readings take a slot
+    in the window but are left out of the mean (a missed reading must not
+    turn the average into NaN for the next `window` points)."""
+
+    def __init__(self, window):
+        self.window = max(1, int(window))
+        self._buf = deque(maxlen=self.window)
+
+    def add(self, value):
+        self._buf.append(value)
+        good = [v for v in self._buf if math.isfinite(v)]
+        return sum(good) / len(good) if good else math.nan
+
+
+def running_average(values, window):
+    """The RunningAverage series for a whole list (used when the window
+    is changed mid-run, so the on-screen curve is recomputed at once)."""
+    ra = RunningAverage(window)
+    return [ra.add(v) for v in values]
+
+
+def parse_window(text):
+    """Running-average window in points: an integer >= 1."""
+    try:
+        n = int(float(str(text).strip()))
+    except ValueError:
+        raise ValueError(f"Average window must be a whole number of points, got '{text}'.")
+    if n < 1:
+        raise ValueError(f"Average window must be at least 1 point, got {n}.")
+    return n
+
+
+def parse_duration_min(text):
+    """Optional duration limit in minutes. Blank = run until Stop (None)."""
+    txt = str(text).strip()
+    if not txt:
+        return None
+    val = float(txt)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"Duration must be a number of minutes > 0, or blank, got '{text}'.")
+    return val
+
+
+DATA_COLUMNS = [
+    "Timestamp", "Elapsed_s", "Voltage_V", "Resistance_Ohm", "Current_A",
+    "T_LS350_K", "Note",
+]
+
+
+def _is_gpib_address(resource, hint):
+    """True if resource is on the GPIB primary address named in hint, such
+    as "::19::" or "::23::INSTR", on any board. Secondary-address copies
+    (board::primary::secondary::INSTR), which a Lakeshore answers on, are
+    not a match."""
+    want = [part for part in hint.split("::") if part.isdigit()][:1]
+    parts = resource.split("::")
+    return (len(parts) == 3 and parts[0].upper().startswith("GPIB")
+            and parts[1:2] == want)
+
+
+def run_script_process(script_path):
+    """Execute a script with runpy in its own directory (new process)."""
+    try:
+        os.chdir(os.path.dirname(script_path))
+        runpy.run_path(script_path, run_name="__main__")
+    except Exception as e:
+        print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
+        print(e)
+
+
+def _launch_util(filename, title):
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(script_dir, "..", "..", "utils", filename)
+        if not os.path.exists(path):
+            messagebox.showerror("File Not Found", f"{title} not found at:\n{path}")
+            return
+        Process(target=run_script_process, args=(path,)).start()
+    except Exception as e:
+        messagebox.showerror("Launch Error", f"Failed to launch {title}: {e}")
+
+
+def launch_plotter_utility():
+    _launch_util("PlotterUtil_GUI.py", "Plotter Utility")
+
+
+def launch_gpib_scanner():
+    _launch_util("GPIB_Instrument_Scanner_GUI.py", "GPIB Scanner")
+
+
+# -----------------------------------------------------------------------------
+# --- FRONT END (GUI) ---
+# -----------------------------------------------------------------------------
+
+class DeltaVsTimeGUI:
+    """Delta Mode R vs time at a fixed current (K6221 + 2182A)."""
+
+    PROGRAM_VERSION = "1.0"
+    LEFT_PANEL_WIDTH = 470
+    CONSOLE_MAX_LINES = 2000
+    MAX_K_MISSES = 3
+    MIN_DELAY_S = 0.2
+
+    CLR_BG_DARK = '#B8A392'
+    CLR_HEADER = '#E5DCD3'
+    CLR_FG_LIGHT = '#2C2825'
+    CLR_FRAME_BG = '#E5DCD3'
+    CLR_CARD_BG = '#F4EFEA'
+    CLR_TEXT_DARK = '#1A1A1A'
+    CLR_ACCENT_GREEN = '#5B8C3E'
+    CLR_ACCENT_RED = '#BA4F45'
+    CLR_ACCENT_GOLD = '#A55346'
+    CLR_AVG = '#2D4F8C'
+    CLR_RUN_BANNER = '#CFE0F5'
+    CLR_DONE = '#9BC25B'
+    CLR_CONSOLE_BG = '#EBE3DB'
+    CLR_GRAPH_BG = '#F4EFEA'
+
+    FONT_BASE = ('Segoe UI', 11)
+    FONT_SMALL = ('Segoe UI', 10)
+    FONT_TITLE = ('Segoe UI', 12, 'bold')
+    FONT_CONSOLE = ('Consolas', 10)
+    FONT_BIG = ('Segoe UI', 20, 'bold')
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f"Delta Mode R vs Time (K6221/2182A) v{self.PROGRAM_VERSION}")
+        self.root.geometry("1500x900")
+        self.root.minsize(1150, 700)
+        try:
+            self.root.state('zoomed')
+        except tk.TclError:
+            pass
+        self.root.configure(bg=self.CLR_BG_DARK)
+
+        self.is_running = False
+        self.save_dir = ""
+        self._plot_dirty = False
+        self._closing_pending = False
+        self._close_deadline = 0.0
+        self._terminal_status = None
+        self._pump_id = None
+        self._plot_id = None
+
+        self.stop_event = threading.Event()
+        self.data_queue = queue.Queue()
+        self.visa_queue = queue.Queue()
+        self.worker_thread = None
+        self.worker_done = threading.Event()
+        self.worker_done.set()
+
+        self.data_storage = {'time': [], 'voltage': [], 'resistance': [],
+                             'temperature': [], 'avg': []}
+        self.avg_window = 10
+        self._avg = RunningAverage(self.avg_window)
+        self.show_avg_var = tk.BooleanVar(master=self.root, value=True)
+        self.use_ls350_var = tk.BooleanVar(master=self.root, value=False)
+        self.log_scale_var = tk.BooleanVar(master=self.root, value=False)
+
+        self.setup_styles()
+        self.create_widgets()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
+
+    # ------------------------------------------------------------- layout --
+    def setup_styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use('clam')
+        style.configure('.', background=self.CLR_BG_DARK,
+                        foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
+        style.configure('TFrame', background=self.CLR_BG_DARK)
+        style.configure('TPanedWindow', background=self.CLR_BG_DARK)
+        style.configure('TLabel', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
+        style.configure('TCheckbutton', background=self.CLR_FRAME_BG, foreground=self.CLR_FG_LIGHT)
+        style.map('TCheckbutton', background=[('active', self.CLR_FRAME_BG)])
+        style.configure('Header.TLabel', background=self.CLR_HEADER)
+        style.configure('TButton', font=('Segoe UI', 10, 'bold'), padding=(8, 4),
+                        foreground=self.CLR_FG_LIGHT, background=self.CLR_CARD_BG)
+        style.map('TButton', background=[('active', self.CLR_ACCENT_GOLD), ('disabled', '#DCD3CA')])
+        style.configure('Start.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
+                        background=self.CLR_ACCENT_GREEN, foreground='#FFFFFF')
+        style.configure('Stop.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
+                        background=self.CLR_ACCENT_RED, foreground='#FFFFFF')
+        style.configure('TLabelframe', background=self.CLR_FRAME_BG)
+        style.configure('TLabelframe.Label', background=self.CLR_FRAME_BG,
+                        foreground=self.CLR_FG_LIGHT, font=self.FONT_TITLE)
+        mpl.rcParams.update({'font.family': 'Segoe UI', 'font.size': 10.5,
+                             'axes.titlesize': 12, 'axes.labelsize': 10.5})
+
+    def create_widgets(self):
+        header = tk.Frame(self.root, bg=self.CLR_HEADER)
+        header.pack(side='top', fill='x')
+        ttk.Label(header, text="Low-Resistance Delta Mode: R vs Time (K6221 + 2182A)",
+                  style='Header.TLabel', font=('Segoe UI', 14, 'bold'),
+                  foreground=self.CLR_ACCENT_GOLD).pack(side='left', padx=14, pady=7)
+        ttk.Button(header, text="📈", command=launch_plotter_utility, width=3).pack(
+            side='right', padx=(4, 10), pady=5)
+        ttk.Button(header, text="📟", command=launch_gpib_scanner, width=3).pack(
+            side='right', padx=4, pady=5)
+        tk.Label(header, text=f"v{self.PROGRAM_VERSION} (experimental)", bg=self.CLR_HEADER,
+                 fg=self.CLR_FG_LIGHT, font=self.FONT_SMALL).pack(side='right', padx=10)
+        self.lbl_elapsed = tk.Label(header, text="00:00:00", bg=self.CLR_CARD_BG,
+                                    fg=self.CLR_FG_LIGHT, font=('Consolas', 11, 'bold'),
+                                    padx=8, pady=3)
+        self.lbl_elapsed.pack(side='right', padx=6, pady=6)
+
+        self.lbl_status = tk.Label(self.root, text="IDLE", bg=self.CLR_FRAME_BG,
+                                   fg=self.CLR_TEXT_DARK, font=('Segoe UI', 11, 'bold'), pady=4)
+        self.lbl_status.pack(side='top', fill='x')
+
+        self.main_pane = ttk.PanedWindow(self.root, orient='horizontal')
+        self.main_pane.pack(fill='both', expand=True, padx=10, pady=8)
+        left = ttk.Frame(self.main_pane, width=self.LEFT_PANEL_WIDTH)
+        left.pack_propagate(False)
+        self.main_pane.add(left, weight=0)
+        right = ttk.Frame(self.main_pane)
+        self.main_pane.add(right, weight=1)
+
+        self._create_left_panel(left)
+        self._create_graph_panel(right)
+
+    def _create_left_panel(self, parent):
+        inst = ttk.LabelFrame(parent, text="Instruments")
+        inst.pack(fill='x', padx=6, pady=4)
+        inst.grid_columnconfigure(1, weight=1)
+        ttk.Label(inst, text="Keithley 6221:").grid(row=0, column=0, sticky='w', padx=6, pady=3)
+        self.keithley_cb = ttk.Combobox(inst, font=self.FONT_BASE)
+        self.keithley_cb.grid(row=0, column=1, sticky='ew', padx=6, pady=3)
+        ttk.Checkbutton(inst, text="Read T from a Lake Shore 350 (read-only, KRDG?)",
+                        variable=self.use_ls350_var).grid(
+            row=1, column=0, columnspan=2, sticky='w', padx=6, pady=(6, 2))
+        ttk.Label(inst, text="Lake Shore 350:").grid(row=2, column=0, sticky='w', padx=6, pady=3)
+        self.ls350_cb = ttk.Combobox(inst, font=self.FONT_BASE)
+        self.ls350_cb.grid(row=2, column=1, sticky='ew', padx=6, pady=3)
+        ttk.Label(inst, text="LS350 input:").grid(row=3, column=0, sticky='w', padx=6, pady=3)
+        self.input_cb = ttk.Combobox(inst, values=("A", "B", "C", "D"), width=4, state='readonly')
+        self.input_cb.set("A")
+        self.input_cb.grid(row=3, column=1, sticky='w', padx=6, pady=3)
+        self.scan_button = ttk.Button(inst, text="Scan for Instruments", command=self.start_visa_scan)
+        self.scan_button.grid(row=4, column=0, columnspan=2, sticky='ew', padx=6, pady=4)
+
+        par = ttk.LabelFrame(parent, text="Run Parameters")
+        par.pack(fill='x', padx=6, pady=4)
+        par.grid_columnconfigure(1, weight=1)
+        self.entries = {}
+        rows = (
+            ("Sample Name", "Sample_A"),
+            ("Apply Current (A)", "1E-6"),
+            ("Compliance (V)", "10"),
+            ("Read Delay (s)", "1"),
+            ("Duration (min, opt)", ""),
+            ("Average Window (points)", "10"),
+        )
+        for r, (label, default) in enumerate(rows):
+            ttk.Label(par, text=label + ":").grid(row=r, column=0, sticky='w', padx=6, pady=3)
+            e = ttk.Entry(par, font=self.FONT_BASE)
+            e.insert(0, default)
+            e.grid(row=r, column=1, sticky='ew', padx=6, pady=3)
+            self.entries[label] = e
+        self.entries["Average Window (points)"].bind('<Return>', lambda _e: self._apply_avg_window())
+        self.entries["Average Window (points)"].bind('<FocusOut>', lambda _e: self._apply_avg_window())
+        ttk.Label(par, text="Blank duration = run until Stop.", font=self.FONT_SMALL).grid(
+            row=len(rows), column=0, columnspan=2, sticky='w', padx=6)
+
+        ctl = ttk.Frame(parent)
+        ctl.pack(fill='x', padx=6, pady=4)
+        ctl.grid_columnconfigure((0, 1), weight=1)
+        self.file_button = ttk.Button(ctl, text="Browse Save Location...", command=self._browse_save_dir)
+        self.file_button.grid(row=0, column=0, columnspan=2, sticky='ew', pady=3)
+        self.start_button = ttk.Button(ctl, text="Start", style='Start.TButton',
+                                       command=self.start_measurement)
+        self.start_button.grid(row=1, column=0, sticky='ew', padx=(0, 3), pady=3)
+        self.stop_button = ttk.Button(ctl, text="Stop", style='Stop.TButton',
+                                      command=self.stop_measurement, state='disabled')
+        self.stop_button.grid(row=1, column=1, sticky='ew', padx=(3, 0), pady=3)
+
+        live = ttk.LabelFrame(parent, text="Live")
+        live.pack(fill='x', padx=6, pady=4)
+        self.present = {}
+        for r, name in enumerate(("R (last)", "R (running avg)", "Voltage", "T (LS350)", "Points")):
+            ttk.Label(live, text=name + ":").grid(row=r, column=0, sticky='w', padx=6, pady=1)
+            font = self.FONT_BIG if name.startswith("R") else self.FONT_BASE
+            lbl = ttk.Label(live, text="--", font=font)
+            lbl.grid(row=r, column=1, sticky='w', padx=6, pady=1)
+            self.present[name] = lbl
+
+        con = ttk.LabelFrame(parent, text="Console")
+        con.pack(fill='both', expand=True, padx=6, pady=4)
+        self.console = scrolledtext.ScrolledText(con, state='disabled', bg=self.CLR_CONSOLE_BG,
+                                                 fg=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE,
+                                                 wrap='word', height=10, bd=0)
+        self.console.pack(fill='both', expand=True, padx=4, pady=4)
+        self.log("Console ready. Scan for instruments, choose a save location, then Start.")
+        self.log("NOTE: compliance uses SOUR:DELT:PROT, copied from the other Delta modules; "
+                 "awaiting a bench check (manual documents SOUR:CURR:COMP).")
+        if pyvisa is None:
+            self.log("CRITICAL: PyVISA not found. Please run 'pip install pyvisa'.")
+
+    def _create_graph_panel(self, parent):
+        bar = tk.Frame(parent, bg=self.CLR_GRAPH_BG)
+        bar.pack(side='top', fill='x')
+        tk.Checkbutton(bar, text="Show running average", variable=self.show_avg_var,
+                       bg=self.CLR_GRAPH_BG, command=self._force_plot_refresh).pack(side='left', padx=6)
+        tk.Checkbutton(bar, text="Log R axis", variable=self.log_scale_var,
+                       bg=self.CLR_GRAPH_BG, command=self._force_plot_refresh).pack(side='left', padx=6)
+
+        self.figure = Figure(figsize=(8, 8), dpi=100, facecolor=self.CLR_GRAPH_BG)
+        self.canvas = FigureCanvasTkAgg(self.figure, parent)
+        self._build_axes()
+        toolbar = NavigationToolbar2Tk(self.canvas, parent, pack_toolbar=False)
+        toolbar.update()
+        toolbar.pack(side='bottom', fill='x')
+        self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=4, pady=4)
+
+    def _build_axes(self):
+        gs = gridspec.GridSpec(2, 2, figure=self.figure, height_ratios=(2, 1))
+        self.ax_main = self.figure.add_subplot(gs[0, :])
+        self.ax_volt = self.figure.add_subplot(gs[1, 0])
+        self.ax_temp = self.figure.add_subplot(gs[1, 1])
+        self.line_main, = self.ax_main.plot([], [], color=self.CLR_ACCENT_RED, marker='o',
+                                            markersize=3, linestyle='-', linewidth=0.8,
+                                            label="R")
+        self.line_avg, = self.ax_main.plot([], [], color=self.CLR_AVG, linewidth=2.0,
+                                           label="Running avg")
+        self.ax_main.set_title("Resistance vs Time", fontweight='bold')
+        self.ax_main.set_xlabel("Time (s)")
+        self.ax_main.set_ylabel("Resistance (Ohm)")
+        self.ax_main.grid(True, linestyle='--', alpha=0.6)
+        self.line_volt, = self.ax_volt.plot([], [], color=self.CLR_ACCENT_GOLD, marker='.',
+                                            markersize=4, linestyle='-')
+        self.ax_volt.set_xlabel("Time (s)")
+        self.ax_volt.set_ylabel("Voltage (V)")
+        self.ax_volt.grid(True, linestyle='--', alpha=0.6)
+        self.line_temp, = self.ax_temp.plot([], [], color=self.CLR_ACCENT_GREEN, marker='.',
+                                            markersize=4, linestyle='-')
+        self.ax_temp.set_xlabel("Time (s)")
+        self.ax_temp.set_ylabel("T LS350 (K)")
+        self.ax_temp.grid(True, linestyle='--', alpha=0.6)
+        self.figure.tight_layout(pad=2.5)
+
+    # ------------------------------------------------------------ console --
+    def log(self, message):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.console.config(state='normal')
+        self.console.insert('end', f"[{ts}] {message}\n")
+        lines = int(self.console.index('end-1c').split('.')[0])
+        if lines > self.CONSOLE_MAX_LINES:
+            self.console.delete('1.0', f"{lines - self.CONSOLE_MAX_LINES}.0")
+        self.console.see('end')
+        self.console.config(state='disabled')
+
+    def _beep(self):
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+
+    def _set_status(self, text, bg):
+        self.lbl_status.config(text=text, bg=bg)
+
+    # ------------------------------------------------------------ run ------
+    def _read_config(self):
+        """Validate the form and return the worker config (raises ValueError)."""
+        sample = self.entries["Sample Name"].get().strip() or "Sample_A"
+        current = float(self.entries["Apply Current (A)"].get())
+        compliance = float(self.entries["Compliance (V)"].get())
+        delay = float(self.entries["Read Delay (s)"].get())
+        if not math.isfinite(delay):
+            raise ValueError("Read Delay must be a finite number.")
+        delay = max(self.MIN_DELAY_S, delay)
+        duration_min = parse_duration_min(self.entries["Duration (min, opt)"].get())
+        window = parse_window(self.entries["Average Window (points)"].get())
+        validate_delta_params(current, compliance)
+
+        k_visa = self.keithley_cb.get().strip()
+        use_ls350 = bool(self.use_ls350_var.get())
+        ls350_visa = self.ls350_cb.get().strip() if use_ls350 else ""
+        if not k_visa:
+            raise ValueError("Select the Keithley 6221 VISA address.")
+        if use_ls350 and not ls350_visa:
+            raise ValueError("Select the Lake Shore 350 VISA address, or untick the T read-out.")
+        if ls350_visa and ls350_visa == k_visa:
+            raise ValueError("Keithley and Lake Shore VISA addresses must be different.")
+
+        out_dir = self.save_dir or os.path.join(os.getcwd(), "data")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_sample = "".join(c if c.isalnum() or c in "-_" else "_" for c in sample)
+        filepath = os.path.join(out_dir, f"{safe_sample}_{stamp}_Delta_vs_Time.csv")
+        return {
+            'sample': sample, 'current': current, 'compliance': compliance,
+            'delay': delay, 'duration_s': None if duration_min is None else duration_min * 60.0,
+            'window': window, 'k_visa': k_visa, 'ls350_visa': ls350_visa,
+            'input': self.input_cb.get() or "A", 'filepath': filepath, 'out_dir': out_dir,
+        }
+
+    def start_measurement(self):
+        if self.is_running or not self.worker_done.is_set():
+            return
+        try:
+            cfg = self._read_config()
+            os.makedirs(cfg['out_dir'], exist_ok=True)
+        except Exception as e:
+            # Before the run: no dialog anyway, log + banner only.
+            self.log(f"ERROR starting Delta vs Time: {e}")
+            self._set_status(f"NOT STARTED: {str(e)[:80]}", self.CLR_ACCENT_RED)
+            return
+
+        for lst in self.data_storage.values():
+            lst.clear()
+        self.avg_window = cfg['window']
+        self._avg = RunningAverage(self.avg_window)
+        self._clear_plot_for_new_run()
+        self.stop_event.clear()
+        self.worker_done.clear()
+        self.data_queue = queue.Queue()   # issue #53 H: fresh queue per Start
+        self.is_running = True
+        self._terminal_status = None
+        self._set_status("DELTA vs TIME - ACQUIRING", self.CLR_RUN_BANNER)
+        self.start_button.config(state='disabled')
+        self.stop_button.config(state='normal')
+
+        self.worker_thread = threading.Thread(
+            target=self._run_worker, args=(cfg, self.data_queue, self.stop_event), daemon=True)
+        self.worker_thread.start()
+        self._pump_id = self.root.after(100, self._process_data_queue)
+        self._plot_id = self.root.after(250, self._refresh_plot)
+
+    def stop_measurement(self):
+        if self.is_running:
+            self.log("Stopping Delta vs Time...")
+            self.stop_event.set()
+
+    def _open_rm(self):
+        if pyvisa is None:
+            raise ConnectionError("PyVISA is not available.")
+        return pyvisa.ResourceManager()
+
+    def _run_worker(self, cfg, q, stop_event):
+        """Measurement thread. Talks to the GUI only through q."""
+        keithley = None
+        ls350 = None
+        fh = None
+        writer = None
+        pending_rows = deque(maxlen=500)
+        set_keep_awake(True)
+        try:
+            rm = self._open_rm()
+
+            if cfg['ls350_visa']:
+                ls350 = LS350Reader(rm)
+                idn350 = ls350.connect(cfg['ls350_visa'], timeout_ms=5000)
+                q.put(("log", f"LS350 connected (read-only): {idn350}"))
+            else:
+                idn350 = "not used"
+
+            k_inst = rm.open_resource(cfg['k_visa'])
+            try:
+                k_inst.timeout = max(25000, int(cfg['delay'] * 3000))
+                k_idn = k_inst.query("*IDN?").strip()
+                validate_keithley_idn(k_idn)
+            except Exception:
+                # Not a verified 6221: close it without sending anything.
+                try:
+                    k_inst.close()
+                except Exception:
+                    pass
+                raise
+            keithley = k_inst
+            q.put(("log", f"K6221 connected: {k_idn}"))
+            setup_keithley_delta(keithley, cfg['current'], cfg['compliance'],
+                                 log_fn=lambda m: q.put(("log", m)))
+            q.put(("log", "K6221/2182A Delta Mode armed."))
+
+            fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
+            writer = csv.writer(fh)
+            dur = "until Stop" if cfg['duration_s'] is None else f"{cfg['duration_s'] / 60.0:g} min"
+            writer.writerow([ascii_label(
+                f"# Sample: {cfg['sample']} | Delta vs time | I={cfg['current']:.4e} A | "
+                f"Vcomp={cfg['compliance']} V | Delay={cfg['delay']:g} s | Duration={dur}")])
+            writer.writerow([ascii_label(
+                f"# K6221: {k_idn} | LS350: {idn350}"
+                + (f" (In {cfg['input']}, read-only)" if ls350 is not None else ""))])
+            writer.writerow(DATA_COLUMNS)
+            fh.flush()
+            os.fsync(fh.fileno())
+            q.put(("log", f"CSV opened: {cfg['filepath']}"))
+
+            t_start = time.time()
+            k_misses = 0
+            t_misses = 0
+            while not stop_event.is_set():
+                note = ""
+                try:
+                    voltage = read_keithley_delta_voltage(keithley)
+                    res = voltage / cfg['current']
+                    k_misses = 0
+                except Exception as ke:
+                    k_misses += 1
+                    voltage, res = math.nan, math.nan
+                    note = "K6221 miss"
+                    q.put(("log", f"WARN K6221 miss {k_misses}/{self.MAX_K_MISSES}: {ke}"))
+                    if k_misses >= self.MAX_K_MISSES:
+                        raise RuntimeError(
+                            f"Keithley 6221 failed {self.MAX_K_MISSES} consecutive reads: {ke}")
+
+                temp = math.nan
+                if ls350 is not None:
+                    try:
+                        temp = ls350.get_temperature(cfg['input'])
+                        if t_misses:
+                            q.put(("log", "LS350 read-out recovered."))
+                        t_misses = 0
+                    except Exception as le:
+                        # Read-only extra: a miss gives NaN, never ends the run.
+                        t_misses += 1
+                        if t_misses in (1, 3) or t_misses % 10 == 0:
+                            q.put(("log", f"WARN LS350 read miss ({t_misses}): {le}"))
+
+                elapsed = time.time() - t_start
+                stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                pending_rows.append([
+                    stamp, f"{elapsed:.2f}",
+                    f"{voltage:.6e}" if math.isfinite(voltage) else "NaN",
+                    f"{res:.6e}" if math.isfinite(res) else "NaN",
+                    f"{cfg['current']:.4e}",
+                    f"{temp:.4f}" if math.isfinite(temp) else "NaN",
+                    ascii_label(note),
+                ])
+                try:
+                    while pending_rows:
+                        writer.writerow(pending_rows[0])
+                        pending_rows.popleft()
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                except Exception as we:
+                    q.put(("log", f"WARN CSV write failed (buffering): {we}"))
+
+                q.put(("point", {'time': elapsed, 'voltage': voltage, 'res': res, 'temp': temp}))
+
+                if cfg['duration_s'] is not None and elapsed >= cfg['duration_s']:
+                    q.put(("log", f"Duration of {cfg['duration_s'] / 60.0:g} min reached. Complete."))
+                    q.put(("status", (f"COMPLETE: {format_elapsed(elapsed)} elapsed", self.CLR_DONE)))
+                    break
+
+                deadline = time.monotonic() + cfg['delay']
+                while time.monotonic() < deadline and not stop_event.is_set():
+                    time.sleep(0.05)
+
+        except Exception as exc:
+            q.put(("error", str(exc)))
+        finally:
+            set_keep_awake(False)
+            probs = shutdown_keithley(keithley)   # no-op unless the 6221 was verified
+            if ls350 is not None:
+                ls350.close()
+            if probs:
+                q.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
+            elif keithley is not None:
+                q.put(("log", "Shutdown clean: K6221 cleared, sessions closed."))
+            if fh is not None:
+                try:
+                    while pending_rows:
+                        writer.writerow(pending_rows.popleft())
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    fh.close()
+                except Exception:
+                    pass
+            self.worker_done.set()
+            q.put(("done", None))
+
+    def _process_data_queue(self):
+        self._pump_id = None
+        done = False
+        q = self.data_queue
+        try:
+            while True:
+                kind, payload = q.get_nowait()
+                if kind == "log":
+                    self.log(payload)
+                elif kind == "error":
+                    self.log(f"RUNTIME ERROR: {payload}")
+                    self._beep()
+                    self._terminal_status = (f"ERROR: {payload[:80]}", self.CLR_ACCENT_RED)
+                    self._set_status(*self._terminal_status)
+                elif kind == "status":
+                    self._terminal_status = payload
+                    self._set_status(*payload)
+                elif kind == "point":
+                    self._handle_point(payload)
+                elif kind == "done":
+                    done = True
+                    break
+        except queue.Empty:
+            pass
+
+        if done:
+            self.is_running = False
+            if self._plot_id is not None:
+                try:
+                    self.root.after_cancel(self._plot_id)
+                except Exception:
+                    pass
+                self._plot_id = None
+            self._redraw_plots()
+            if self._terminal_status is None:
+                self._set_status("STOPPED", self.CLR_FRAME_BG)
+            self.start_button.config(state='normal')
+            self.stop_button.config(state='disabled')
+            if self._closing_pending:
+                self.root.destroy()
+            return
+        self._pump_id = self.root.after(100, self._process_data_queue)
+
+    def _handle_point(self, d):
+        avg = self._avg.add(d['res'])
+        st = self.data_storage
+        st['time'].append(d['time'])
+        st['voltage'].append(d['voltage'])
+        st['resistance'].append(d['res'])
+        st['temperature'].append(d['temp'])
+        st['avg'].append(avg)
+
+        def fmt(v, unit, spec=".4e"):
+            return f"{v:{spec}} {unit}" if math.isfinite(v) else "NaN"
+
+        self.lbl_elapsed.config(text=format_elapsed(d['time']))
+        self.present["R (last)"].config(text=fmt(d['res'], "Ohm"))
+        self.present["R (running avg)"].config(text=fmt(avg, "Ohm"))
+        self.present["Voltage"].config(text=fmt(d['voltage'], "V", ".3e"))
+        self.present["T (LS350)"].config(text=fmt(d['temp'], "K", ".3f"))
+        self.present["Points"].config(text=str(len(st['time'])))
+        self._plot_dirty = True
+
+    def _apply_avg_window(self):
+        """Window change (mid-run allowed): recompute the on-screen average."""
+        try:
+            n = parse_window(self.entries["Average Window (points)"].get())
+        except ValueError as e:
+            self.log(f"WARN: {e} Keeping {self.avg_window}.")
+            return
+        if n == self.avg_window:
+            return
+        self.avg_window = n
+        series = running_average(self.data_storage['resistance'], n)
+        self.data_storage['avg'][:] = series
+        self._avg = RunningAverage(n)
+        for v in self.data_storage['resistance'][-n:]:
+            self._avg.add(v)
+        self.log(f"Running average window set to {n} points (display only).")
+        self._force_plot_refresh()
+
+    # ------------------------------------------------------------ plots ----
+    def _force_plot_refresh(self):
+        self._plot_dirty = True
+        if not self.is_running:
+            self._redraw_plots()
+
+    def _redraw_plots(self):
+        st = self.data_storage
+        t = st['time']
+        self.line_main.set_data(t, st['resistance'])
+        if self.show_avg_var.get():
+            self.line_avg.set_data(t, st['avg'])
+            self.line_avg.set_label(f"Running avg ({self.avg_window} pts)")
+            self.ax_main.legend(loc='best', fontsize=9)
+        else:
+            self.line_avg.set_data([], [])
+            leg = self.ax_main.get_legend()
+            if leg is not None:
+                leg.remove()
+        self.line_volt.set_data(t, st['voltage'])
+        self.line_temp.set_data(t, st['temperature'])
+        log_y = bool(self.log_scale_var.get())
+        self.ax_main.set_yscale('log' if log_y else 'linear')
+        self._autoscale(self.ax_main, t, st['resistance'], log_y=log_y)
+        self._autoscale(self.ax_volt, t, st['voltage'])
+        self._autoscale(self.ax_temp, t, st['temperature'])
+        self.canvas.draw_idle()
+
+    def _clear_plot_for_new_run(self):
+        for ln in (self.line_main, self.line_avg, self.line_volt, self.line_temp):
+            ln.set_data([], [])
+        for ax in (self.ax_main, self.ax_volt, self.ax_temp):
+            ax.relim()
+            ax.autoscale_view()
+        self._plot_dirty = False
+        self.canvas.draw_idle()
+
+    def _refresh_plot(self):
+        self._plot_id = None
+        if self._plot_dirty:
+            self._plot_dirty = False
+            self._redraw_plots()
+        if self.is_running:
+            self._plot_id = self.root.after(250, self._refresh_plot)
+
+    @staticmethod
+    def _autoscale(ax, x, y, log_y=False, margin=0.05):
+        pairs = [(a, b) for a, b in zip(x, y)
+                 if math.isfinite(a) and math.isfinite(b) and (not log_y or b > 0)]
+        if not pairs:
+            return
+        xs = [p[0] for p in pairs]
+        ys = [p[1] for p in pairs]
+        xmin, xmax = min(xs), max(xs)
+        ymin, ymax = min(ys), max(ys)
+        xpad = (xmax - xmin) * margin or 0.5
+        ax.set_xlim(xmin - xpad, xmax + xpad)
+        if log_y:
+            ax.set_ylim(ymin / (1 + margin), ymax * (1 + margin))
+        else:
+            ypad = (ymax - ymin) * margin or abs(ymax) * margin or 1e-12
+            ax.set_ylim(ymin - ypad, ymax + ypad)
+
+    # ------------------------------------------------------------ VISA -----
+    def start_visa_scan(self):
+        self.scan_button.config(state='disabled')
+        self.log("Scanning for VISA instruments...")
+        threading.Thread(target=self._visa_scan_worker, daemon=True).start()
+        self.root.after(100, self._process_visa_queue)
+
+    def _visa_scan_worker(self):
+        try:
+            self.visa_queue.put(self._open_rm().list_resources())
+        except Exception as e:
+            self.visa_queue.put(e)
+
+    def _process_visa_queue(self):
+        try:
+            result = self.visa_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._process_visa_queue)
+            return
+        if isinstance(result, Exception):
+            self.log(f"ERROR during VISA scan: {result}")
+        elif result:
+            self.log(f"Found: {result}")
+            self.keithley_cb['values'] = result
+            self.ls350_cb['values'] = result
+            for res in result:   # address hints only; *IDN? decides at Start
+                if _is_gpib_address(res, "::13::"):
+                    self.keithley_cb.set(res)
+                if _is_gpib_address(res, "::12::"):
+                    self.ls350_cb.set(res)
+        else:
+            self.log("No VISA instruments found.")
+        self.scan_button.config(state='normal')
+
+    def _browse_save_dir(self):
+        path = filedialog.askdirectory()
+        if path:
+            self.save_dir = path
+            self.log(f"Save location set to: {path}")
+
+    # ------------------------------------------------------------ close ----
+    def _on_closing(self):
+        if self.is_running or not self.worker_done.is_set():
+            if not messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"):
+                return
+            self._closing_pending = True
+            self._close_deadline = time.monotonic() + 10.0
+            self.stop_measurement()
+            self.root.after(100, self._poll_close_ready)
+        else:
+            self.root.destroy()
+
+    def _poll_close_ready(self):
+        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+            self.root.destroy()
+        else:
+            self.root.after(100, self._poll_close_ready)
+
+
+def main():
+    root = tk.Tk()
+    DeltaVsTimeGUI(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

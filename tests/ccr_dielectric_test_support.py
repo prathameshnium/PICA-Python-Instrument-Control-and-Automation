@@ -133,6 +133,35 @@ class FakeLS340:
         pass
 
 
+class FlakyLS340(FakeLS340):
+    """LS340 that stops answering while dead_fn() is True (Issue #53 I):
+    queries, writes, device clear and *IDN? all time out, as a hung unit
+    does. Every bus action is recorded in .log."""
+
+    def __init__(self, dead_fn):
+        super().__init__()
+        self.dead_fn = dead_fn
+        self.log = []
+        self.clears = 0
+
+    def _check(self, what):
+        self.log.append(what)
+        if self.dead_fn():
+            raise RuntimeError("VI_ERROR_TMO (-1073807339): Timeout expired")
+
+    def write(self, cmd):
+        self._check(cmd)
+        super().write(cmd)
+
+    def query(self, cmd):
+        self._check(cmd)
+        return super().query(cmd)
+
+    def clear(self):
+        self._check("<device clear>")
+        self.clears += 1
+
+
 class FakeRM:
     def __init__(self, mapping):
         self.mapping = dict(mapping)
@@ -285,6 +314,120 @@ def run_worker(g, cfg, timeout=60.0):
     while not g.data_queue.empty():
         out.append(g.data_queue.get_nowait())
     return out
+
+
+# --------------------------------------------------------------- Issue #53 L & M
+
+CCR_COLUMNS = ["T_ColdHead_LS340A (K)", "T_SampleStage_LS340B (K)", "LS340_Dropout"]
+
+
+def diag_header(mod, measured):
+    """Diagnostics header of a module: COMMON BLOCK columns plus the module's
+    extra columns (STEP_DIAG_EXTRA_COLUMNS / CCR_DIAG_HEATER_W_COLUMNS)."""
+    extra = getattr(mod, "STEP_DIAG_EXTRA_COLUMNS", None) or getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", ())
+    return mod.CCRDiagnosticsFile(extra_columns=extra).header(measured)
+
+
+def read_csv(path):
+    import csv
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(csv.reader(f))
+
+
+def run_log_table(cfg):
+    """(header row index, header, data rows) of the run log."""
+    rows = read_csv(cfg['filepath'])
+    h = [r[0] if r else "" for r in rows].index("Timestamp")
+    return h, rows, rows[h + 1:]
+
+
+def pica_version_text():
+    with open(os.path.join(ROOT, "pica", "__init__.py"), encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("__version__"):
+                return line.split("=", 1)[1].strip().strip("'\"")
+    raise AssertionError("no __version__")
+
+
+def check_ccr_files(mod, rel, cls_name, cfg, idn_key, passive_mode=None):
+    """Run log: CCR header line + LS340 A/B + dropout columns; diagnostics
+    CSV row for row; metadata JSON with the run facts."""
+    import json
+    h, rows, data = run_log_table(cfg)
+    header = rows[h]
+    assert header[-3:] == CCR_COLUMNS
+    line = rows[h - 1][0]
+    assert line.startswith("# CCR module:") and os.path.basename(rel) in line
+    assert "LS340 A = cold head, LS340 B = sample stage" in line
+    assert all("".join(r).isascii() for r in rows)
+    assert data and all(len(r) == len(header) for r in data)
+    assert all(r[-3:] == ["45.5000", "47.2500", "0"] for r in data)
+    assert not os.path.exists(os.path.splitext(cfg['filepath'])[0] + "_LS340.csv")
+    diag = read_csv(mod.CCRDiagnosticsFile.path_for(cfg['filepath']))
+    dh = diag_header(mod, "Cp_F")
+    drows = diag[diag.index(dh) + 1:]
+    assert len(drows) == len(data)
+    assert all(float(r[dh.index("Measured Cp_F")]) > 0 for r in drows)
+    if getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", None):    # heating: watts appended
+        assert dh[-2:] == ["Heater1_W", "Heater2_W"]
+        assert all(len(r) == len(dh) and float(r[-1]) >= 0 and float(r[-2]) >= 0
+                   for r in drows)
+    else:
+        assert dh[-1] == "Event"
+    with open(mod.CCRRunMetadata.path_for(cfg['filepath']), encoding="utf-8") as f:
+        j = json.load(f)
+    assert j["program_file"] == os.path.basename(rel)
+    assert j["program_version"] == getattr(mod, cls_name).PROGRAM_VERSION
+    assert j["pica_version"] == pica_version_text()
+    assert j["start_time"] and j["end_time"] and j["end_status"]
+    assert j["ccr_sensor_mapping"]["LS340 A"] == "cold head"
+    assert j["instruments_idn"][idn_key] == "FAKE ANALYZER"
+    assert j["instruments_idn"]["LS340"] == "LSCI,MODEL340,FAKE,1.0"
+    assert j["parameters"]["freqs"] == list(cfg['freqs'])
+    assert j.get("passive_mode") == passive_mode
+    return j
+
+
+def run_dropout(mod, cls_name, ls350, cfg, dead=(3, 5), backoff_attr=None):
+    """Worker run whose LS340 stops answering for analyzer points
+    dead[0]..dead[1] and then comes back; recovery backoff set to 0 s."""
+    fake = fake_adapter_class(mod)
+    ls340 = FlakyLS340(lambda: dead[0] <= len(fake.CALLS["measured"]) <= dead[1])
+    g = make_gui(mod, cls_name, ls350, ls340, fake)
+    saved = mod.LS340Reader.BACKOFF_S
+    mod.LS340Reader.BACKOFF_S = 0.0
+    saved2 = getattr(mod, backoff_attr) if backoff_attr else None
+    if backoff_attr:
+        setattr(mod, backoff_attr, (0,))
+    try:
+        msgs = run_worker(g, cfg)
+    finally:
+        mod.LS340Reader.BACKOFF_S = saved
+        if backoff_attr:
+            setattr(mod, backoff_attr, saved2)
+        g._restore()
+    return msgs, ls340
+
+
+def check_dropout(mod, cfg, msgs, ls340, dead=(3, 5)):
+    assert not [p for k, p in msgs if k == "error"], logs(msgs)
+    h, rows, data = run_log_table(cfg)
+    assert len(data) > dead[1] + 1                    # the run went on
+    want = ["1" if dead[0] <= k <= dead[1] else "0" for k in range(1, len(data) + 1)]
+    assert [r[-1] for r in data] == want
+    for r in data:
+        if r[-1] == "1":
+            assert r[-3] == "NaN" and r[-2] == "NaN"
+        else:
+            assert r[-3:-1] == ["45.5000", "47.2500"]
+    assert not any("RST" in c.upper() for c in ls340.log), ls340.log
+    last = len(ls340.log) - 1 - ls340.log[::-1].index("<device clear>")
+    assert ls340.log[last + 1:last + 3] == ["*CLS", "*IDN?"]
+    text = "\n".join(logs(msgs))
+    assert "could not reopen" in text and "session reopened" in text
+    diag = read_csv(mod.CCRDiagnosticsFile.path_for(cfg['filepath']))
+    dh = diag_header(mod, "Cp_F")
+    assert [r[dh.index("LS340_Dropout")] for r in diag[diag.index(dh) + 1:]] == want
 
 
 def logs(msgs):

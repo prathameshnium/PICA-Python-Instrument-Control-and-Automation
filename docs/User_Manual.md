@@ -473,6 +473,12 @@ A standalone, multiprocessing-enabled tool for detailed data analysis. Unlike th
 The PICA Plotter Utility, a tool for data visualization and comparative analysis of multiple datasets including live plotting.
 :::
 
+#### 5.2.1 Data Stitching Tool
+
+*File Reference: `pica/utils/Data_Stitching_GUI.py`* (Tools menu, experimental)
+
+Merges columns from several files on a common key column (time, temperature, ...). The first file supplies the output rows. Matching is Exact, Tolerance (nearest key within +/- a tolerance; rows outside it stay empty) or, opt-in, Interpolation (linear, inside the measured range only, every value flagged). Source files are opened read-only, the output always goes to a new file, and every copied value is re-read and checked against its source. A report is saved next to the output.
+
 ### 5.3 Embedded Document Viewer
 
 To ensure the software is self-contained (useful for offline lab computers), PICA includes an in-app viewer for project documentation: this User Manual, the README, the Change Log and the License.
@@ -776,6 +782,7 @@ impedance analyzer enables the characterization of dielectric anomalies over the
 
   * **Scientific Objective:** Ideal for superconductors, metallic films, and low-impedance devices. It actively cancels thermal offsets (Seebeck EMFs) generated in leads and contacts.
   * **Principle:** Uses the Keithley **Delta mode** (current reversal).
+  * **Delta Mode R vs. Time** *(experimental)*: a fixed current, R plotted against elapsed time with a display-only running average, until Stop or an optional duration limit. An optional Lake Shore 350 column logs temperature read only; no temperature is controlled.
 
 :::{note}
 **Understanding "Delta Mode":** The term "Delta Mode" refers specifically to a technique used by Keithley Models 6220 and 6221 Current Sources in conjunction with the Model 2182/2182A Nanovoltmeter for very low resistance measurements. This method is described in detail in the [Keithley Low Level Measurements Handbook](https://www.tek.com/en/documents/product-article/keithley-low-level-measurements-handbook---7th-edition). In this documentation, "Ultra Low Resistance Measurements" is used as the general scientific term, while "Delta Mode" may appear when specifically referencing the Keithley-specific method or program files.
@@ -997,7 +1004,10 @@ PICA also includes standalone utilities for monitoring and controlling temperatu
   * **Range Control (L350 / L340):** Zone-based PID control with CCR PID support and a dual-heater option on the Lakeshore 350.
   * **CCR (L350 + L340):** Temp Control and Temp Monitor, plus heating / cooling editions of Delta Mode R-T, K2400 R-T, K2400 + 2182 R-T, K6517B R-T, E4980A Temp. Scan and Alpha-AN Temp. Scan, all on one Lakeshore 350 + 340 backend.
     * **Heating** drives both LS350 heaters (Output 2 below 6 K, handover to Output 1); **cooling** logs a passive cooldown and never turns a heater on.
-    * The LS340 A and B readings go to a separate `_LS340.csv` file; an LS340 fault is only flagged there and never stops the run.
+    * The LS340 A and B readings are the last columns of the main data file: `T_ColdHead_LS340A (K)`, `T_SampleStage_LS340B (K)` and `LS340_Dropout`. A header line names the sensor mapping (A = cold head, B = sample stage). If the LS340 stops answering, its columns read NaN with `LS340_Dropout = 1` and the run goes on. After 3 failed readings PICA tries device clear, `*CLS`, then closing and reopening the session, waiting 30 s and then longer (up to 300 s) between tries. It never sends `*RST`, which would reset the control loop.
+    * Each run also writes `<data>_diagnostics.csv` (LS350 temperature and setpoint, active output, both heaters and ranges, LS340 A/B and status, zone, handover, dropout flag and events) and `<data>_metadata.json` (start and end time, end status, program and PICA versions, every run parameter, the instruments' `*IDN?` strings, the sensor mapping and, in Passive editions, the passive mode). The metadata file is written at Start, so a crashed run still leaves one. Heating modules add `Heater1_W` and `Heater2_W` at the end of the diagnostics rows. The CCR step frequency scans also add `Step`, `Target_K`, `Phase`, `Ramp_Goal_K`, `Ramp_Rate_K_min`, `Heater1_W`, `Heater2_W`, `Freq_Hz`, `D` and `Analyzer_Status`; `D` is NaN and `Freq_Hz` and `Analyzer_Status` are blank on rows taken outside a sweep.
+    * **Temp. Step Freq. Scan (CCR, L350 + L340)** (E4980A and Alpha-AN, experimental): at each temperature setpoint, in the order typed, the LS350 dual-heater ramp brings the sample to the setpoint and waits for stability, then a full frequency sweep runs. It writes one file per setpoint and a stabilisation summary as well as the CCR files above.
+    * **Parameter API** (experimental): every `_CCR` module can be filled, and optionally started, from a command prompt, for example `python RT_K2400_CCR_T_Control_GUI.py --cmd "Sample Name=Sample_A; Ramp Rate (K/min)=2; start"`. `--set "Field=value"` sets one field and can be repeated; `--start` presses Start; `--check --json` is a dry run in a hidden window that lists every field with its old and new value and starts nothing. Field names are the visible labels (case and a trailing `:` ignored), and fields are filled in the order given. A bad name or value stops everything before any field is filled. The values go through the module's own widgets, validation and Start button. Without a `--` flag the module opens normally. **PICA Console** (Tools menu) shows what a pasted command will do before it launches the module.
     * The K2400 editions keep Rear (default) / Front terminals and, on the K2400-only pair, 2-wire / 4-wire sensing (default 4-wire), set before the output is turned on and written to the data-file header.
     * The dielectric editions write the same per-frequency files as the other T-scans (PICA `.dat` and/or WinDETA for the Alpha-AN). Their heater logic runs between points, so long low-frequency points delay it; tick **LS350 TLIMIT** for a hardware limit.
     * If an address answers with the wrong instrument (swapped cables or addresses), the CCR modules close it without sending any shutdown, ramp-down or output-off commands. Alpha-AN sample names must be plain ASCII, and Ramp / zone / window / stop-temperature entries must be finite numbers.

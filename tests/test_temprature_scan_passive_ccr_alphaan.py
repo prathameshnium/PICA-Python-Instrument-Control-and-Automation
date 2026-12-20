@@ -102,5 +102,27 @@ def test_passive_mode_choice_reaches_the_run_log_header():
 def test_stop_rule_follows_the_passive_mode():
     S.check_stop_direction(M)
 
+
+def test_run_log_diagnostics_and_metadata():
+    cfg = S.cooling_cfg(M, FREQS, stop_temp=295.0)
+    fake = S.fake_adapter_class(M)
+    g = S.make_gui(M, "DielectricCCRSensingGUI",
+                   S.FakeLS350(t0=300.0, goal=290.0, step=0.25), S.FakeLS340(), fake)
+    try:
+        msgs = S.run_worker(g, cfg)
+    finally:
+        g._restore()
+    assert not [p for k, p in msgs if k == "error"], S.logs(msgs)
+    S.check_ccr_files(M, REL, "DielectricCCRSensingGUI", cfg, "Alpha-AN", passive_mode="Cooling")
+
+
+def test_ls340_dropout_writes_nan_rows_and_recovers():
+    cfg = S.cooling_cfg(M, FREQS, stop_temp=295.0)
+    msgs, ls340 = S.run_dropout(M, "DielectricCCRSensingGUI",
+                                S.FakeLS350(t0=300.0, goal=290.0, step=0.25), cfg,
+                                backoff_attr="RECONNECT_BACKOFF_S")
+    S.check_dropout(M, cfg, msgs, ls340)
+
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

@@ -1131,6 +1131,7 @@ CATALOG = [
             ("Delta Mode R vs. T (T Sensing, Cryocon 34)", "Delta Mode R-T (T_Sensing, CC34)", "sensing"),
             ("Delta Mode R vs. T (CCR Heating, L350 + L340)", "Delta Mode R-T (CCR)", "control"),
             ("Delta Mode R vs. T (CCR Passive, L350 + L340)", "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
+            ("Delta Mode R vs. Time", "Delta Mode vs Time", None),
         ],
     },
     {
@@ -1286,6 +1287,7 @@ CATALOG = [
             ("Dielectric Temp. Scan (T Sensing, Cryocon 34)", "LCR Temp. Scan (T_Sensing, CC34)", "sensing"),
             ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "LCR Temp. Scan (CCR)", "control"),
             ("Dielectric Temp. Scan (CCR Passive, L350 + L340)", "LCR Temp. Scan (T_Sensing, CCR)", "sensing"),
+            ("Temp. Step Freq. Scan (CCR, L350 + L340)", "LCR Temp. Step Freq. Scan (CCR)", "control"),
             ("Dielectric Time Scan (continuous, T from PPMS log)", "LCR Time Scan (Continuous)", None),
         ],
     },
@@ -1310,6 +1312,7 @@ CATALOG = [
             ("Dielectric Temp. Scan (T Sensing, Cryocon 34)", "Alpha-AN Temp. Scan (T_Sensing, CC34)", "sensing"),
             ("Dielectric Temp. Scan (CCR Heating, L350 + L340)", "Alpha-AN Temp. Scan (CCR)", "control"),
             ("Dielectric Temp. Scan (CCR Passive, L350 + L340)", "Alpha-AN Temp. Scan (T_Sensing, CCR)", "sensing"),
+            ("Temp. Step Freq. Scan (CCR, L350 + L340)", "Alpha-AN Temp. Step Freq. Scan (CCR)", "control"),
         ],
     },
     {
@@ -1490,6 +1493,13 @@ QUICK_CATALOG = [
                              "heater is used; the Lakeshore 350 reads the "
                              "sample and the Lakeshore 340 logs sensors A "
                              "and B."},
+                    {'label': "R vs. Time (fixed current)",
+                     'key': "Delta Mode vs Time", 'family': None,
+                     'desc': "Delta-mode resistance against elapsed time at "
+                             "a fixed current, with an on-screen running "
+                             "average. No temperature control; an optional "
+                             "read-only Lakeshore 350 temperature column. "
+                             "Experimental, not yet run on the hardware."},
                 ],
             },
             {
@@ -1552,6 +1562,13 @@ QUICK_CATALOG = [
                              "heater is used; the Lakeshore 350 reads the "
                              "sample and the Lakeshore 340 logs sensors A "
                              "and B."},
+                    {'label': "R vs. Time (fixed current)",
+                     'key': "Delta Mode vs Time", 'family': None,
+                     'desc': "Delta-mode resistance against elapsed time at "
+                             "a fixed current, with an on-screen running "
+                             "average. No temperature control; an optional "
+                             "read-only Lakeshore 350 temperature column. "
+                             "Experimental, not yet run on the hardware."},
                 ],
             },
             {
@@ -1973,6 +1990,16 @@ QUICK_CATALOG = [
                      'family': 'control', 'systems': ('ccr', 'ln2'),
                      'desc': "Each Lakeshore 340 setpoint is held while a "
                              "full Alpha frequency sweep is run."},
+                    {'label': "Temp. Step Freq. Scan (CCR, Lakeshore 350 + 340)",
+                     'key': "Alpha-AN Temp. Step Freq. Scan (CCR)",
+                     'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Each CCR setpoint is held while a full Alpha "
+                             "frequency sweep is run. The Lakeshore 350 "
+                             "heats with Output 2 at the lowest "
+                             "temperatures and hands over to Output 1; the "
+                             "Lakeshore 340 logs sensors A and B. "
+                             "Experimental, not yet run on the hardware."},
                 ],
             },
             {
@@ -2071,6 +2098,16 @@ QUICK_CATALOG = [
                      'family': 'control', 'systems': ('ccr', 'ln2'),
                      'desc': "Each Lakeshore 340 setpoint is held while a "
                              "full frequency sweep is run."},
+                    {'label': "Temp. Step Freq. Scan (CCR, Lakeshore 350 + 340)",
+                     'key': "LCR Temp. Step Freq. Scan (CCR)",
+                     'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Each CCR setpoint is held while a full E4980A "
+                             "frequency sweep is run. The Lakeshore 350 "
+                             "heats with Output 2 at the lowest "
+                             "temperatures and hands over to Output 1; the "
+                             "Lakeshore 340 logs sensors A and B. "
+                             "Experimental, not yet run on the hardware."},
                     {'label': "Field Step Freq. Scan (PPMS, manual H)",
                      'key': "LCR Field Step Freq. Scan (PPMS, manual H)",
                      'family': 'sensing', 'systems': ('mfp',),
@@ -3659,7 +3696,11 @@ class PICALauncherV2:
         tools_menu.add_command(label="GPIB Scanner (32-bit, no VISA)",
                                command=lambda: self.launch_script("GPIB Scanner (32-bit)"))
         tools_menu.add_command(label="SCPI Console", command=lambda: self.launch_script("SCPI Console"))
+        tools_menu.add_command(label="PICA Console (CCR commands)",
+                               command=lambda: self.launch_script("PICA Console"))
         tools_menu.add_command(label="Plotter Utility", command=launch_plotter_utility)
+        tools_menu.add_command(label="Data Stitching",
+                               command=lambda: self.launch_script("Data Stitching"))
         tools_menu.add_separator()
         # Diagnostic Tools: read-only programs that interrogate an
         # instrument and write a log, rather than measuring a sample.
@@ -8838,13 +8879,15 @@ class PICALauncherV2:
             ("Plotting", [("Plotter Utility", launch_plotter_utility),
                           ("PPMS Plotter Utility", "PPMS Plotter Utility"),
                           ("P-E Plotter", "PE Plotter"),
-                          ("Memristor Analysis", "Memristor Analysis")]),
+                          ("Memristor Analysis", "Memristor Analysis"),
+                          ("Data Stitching", "Data Stitching")]),
             ("PPMS Utilities", [("Sequence Visualizer", "Sequence Visualizer"),
                                 ("PPMS Time Estimator", "PPMS Time Estimator"),
                                 ("MD Ratio Calculator", "MD Ratio Calculator")]),
             ("Communication", [("GPIB / VISA Scanner", self._launch_gpib_scanner),
                                ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
-                               ("SCPI Console", "SCPI Console")]),
+                               ("SCPI Console", "SCPI Console"),
+                               ("PICA Console (CCR commands)", "PICA Console")]),
             ("Calculators", [("Quick Calc", "Quick Calc"),
                              ("Time Utility", "Time Utility"),
                              ("Unit Converter", "Unit Converter"),

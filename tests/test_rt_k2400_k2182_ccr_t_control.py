@@ -80,11 +80,13 @@ def test_worker_run_header_columns_and_shutdown():
     rows = S.read_csv(cfg['filepath'])
     assert "K2400: Rear terminals (voltage from K2182A)" in rows[0][0]
     assert S.K2400_IDN in rows[1][0] and S.K2182_IDN in rows[1][0]
-    assert rows[2] == S.DATA_COLUMNS_CTRL
-    data = rows[3:]
+    assert S.check_main_header(rows, S.DATA_COLUMNS_CTRL) == 3
+    data = rows[4:]
     assert len(data) == 3
     for r in data:
         assert float(r[6]) == 2.0e-3 and math.isclose(float(r[7]), 2.0)
+        assert r[-3:] == ["45.5000", "47.2500", "0"]
+    S.check_companions(M, GUI, REL, cfg, 3, ("LS350", "LS340", "K2400", "K2182A"))
 
 
 def test_wrong_2182_address_stops_before_any_write():
@@ -97,7 +99,15 @@ def test_wrong_2182_address_stops_before_any_write():
 
 def test_compliance_tagged_in_event_column():
     rig, cfg, msgs = _run(k2400_kwargs={"compliance_tripped": True})
-    assert all("k2400_compliance" in r[-1] for r in S.read_csv(cfg['filepath'])[3:])
+    assert all("k2400_compliance" in r[S.EVENT_CTRL] for r in S.read_csv(cfg['filepath'])[4:])
+
+
+
+def test_ls340_dropout_keeps_the_run_going():
+    rig = S.dropout_rig(M, GUI, k2182=True)
+    cfg = S.ctrl_cfg(rig, M, "run_dropout.csv", k2182_visa=S.ADDR_K2182)
+    msgs = S.run_fast_recovery(M, rig, cfg)
+    S.check_dropout_run(M, rig, cfg, S.DATA_COLUMNS_CTRL, msgs)
 
 
 if __name__ == "__main__":
