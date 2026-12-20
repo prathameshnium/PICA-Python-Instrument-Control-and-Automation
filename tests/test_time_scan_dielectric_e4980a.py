@@ -589,8 +589,13 @@ def test_gui_start_runs_until_stop_and_writes_files(tmp_path):
             app.start_measurement()
             assert app.is_running
             assert str(app.start_button.cget("state")) == "disabled"
+            # Plot redraws are throttled (_redraw_interval = 1 s), so 8
+            # points can land before the line is refreshed past its first
+            # point; wait for both the points and a redraw that shows them.
             deadline = time.time() + 15.0
-            while app.points_done < 8 and time.time() < deadline:
+            while (app.points_done < 8
+                   or len(app.line_main.get_xdata()) < 2) \
+                    and time.time() < deadline:
                 _pump(root, 0.05)
         assert app.points_done >= 8
         assert "Sweep" in app.status_label.cget("text")
