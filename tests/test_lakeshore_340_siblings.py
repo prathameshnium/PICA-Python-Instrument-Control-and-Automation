@@ -247,6 +247,32 @@ APPROVED_EDITS = {
             "                type(exception), exception, exception.__traceback__)))",
         ],
     },
+    # 20 Dec 2026: worker traceback captured in worker thread (matching CC34)
+    # and NaN temperatures filtered before min/max in _rescale_main_axis.
+    "keysight/Temprature_Scan_Passive_E4980A_GUI.py": {
+        "removed": [
+            "            self.data_queue.put(e)",
+            '        self.log(f"RUNTIME ERROR: {traceback.format_exc()}")',
+        ],
+        "added": [
+            "            # The traceback is formatted HERE, in the thread where the",
+            "            # exception is live. Formatting it on the GUI thread printed",
+            "            # 'NoneType: None' and lost the fault.",
+            "            self.data_queue.put(('ERROR', e, traceback.format_exc()))",
+            "                    elif isinstance(data, tuple) and data[0] == 'ERROR':",
+            "                        _, exc, tb_text = data",
+            '                        self.log(f"WORKER TRACEBACK:\\n{tb_text}")',
+            "                        terminal = exc",
+            "        # NaN temperatures (sensor-fault points) must not reach min/max:",
+            "        # a NaN in the first position makes both NaN and the x-axis would",
+            "        # never rescale again for the rest of the run.",
+            "        temps = [t for t in temps if t == t]",
+            "        # The worker's traceback was already logged by the queue pump",
+            "        # (it is formatted in the worker thread, where the exception is",
+            "        # live); format_exc() here would only print 'NoneType: None'.",
+            '        self.log(f"RUNTIME ERROR: {type(exception).__name__}: {exception}")',
+        ],
+    },
 }
 
 

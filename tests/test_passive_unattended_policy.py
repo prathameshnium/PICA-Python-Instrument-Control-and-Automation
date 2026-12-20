@@ -81,6 +81,48 @@ def test_beep_helper_and_version():
     assert m.Integrated_CT_GUI.PROGRAM_VERSION.startswith("1.4")
 
 
+def test_worker_traceback_and_nan_xaxis_in_ls350_and_l340():
+    import importlib.util
+    l340_path = os.path.join(
+        project_root, "pica", "keysight",
+        "Temprature_Scan_Passive_L340_E4980A_GUI.py")
+    spec = importlib.util.spec_from_file_location(
+        "passive_l340_policy_check", l340_path)
+    l340 = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = l340
+    spec.loader.exec_module(l340)
+
+    for label, mod in (("LS350", m), ("L340", l340)):
+        worker_src = inspect.getsource(mod.Integrated_CT_GUI._measurement_worker)
+        assert "self.data_queue.put(('ERROR', e, traceback.format_exc()))" in worker_src, label
+        err_src = inspect.getsource(mod.Integrated_CT_GUI._handle_runtime_error)
+        assert "format_exc" not in err_src.replace(
+            "format_exc() here would only print", ""), label
+
+        h = Harness()
+        mod.Integrated_CT_GUI._handle_runtime_error(h, ValueError("sensor boom"))
+        assert any("ValueError: sensor boom" in line for line in h.logs), (label, h.logs)
+        assert not any("NoneType: None" in line for line in h.logs), (label, h.logs)
+
+        class FakeAxis:
+            def __init__(self):
+                self.xlim = None
+
+            def set_xlim(self, lo, hi):
+                self.xlim = (lo, hi)
+
+        gui = object.__new__(mod.Integrated_CT_GUI)
+        gui.plot_freq = 1e3
+        gui.ax_main = FakeAxis()
+        gui._apply_y_scale = lambda ax, values, key: None
+        gui.data_storage = {"cp": {1e3: {"v": [1.0, 2.0, 3.0],
+                                         "T": [float("nan"), 80.0, 90.0]}}}
+        mod.Integrated_CT_GUI._rescale_main_axis(gui)
+        assert gui.ax_main.xlim is not None, label
+        lo, hi = gui.ax_main.xlim
+        assert lo < 80.0 and hi > 90.0, (label, gui.ax_main.xlim)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

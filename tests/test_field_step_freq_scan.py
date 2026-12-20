@@ -406,6 +406,106 @@ def test_cryocon_link_refuses_commands_without_question_mark():
     raise AssertionError("CryoconLink.query accepted a non-query command")
 
 
+def test_cryocon_idn_markers_include_spaced_spelling():
+    assert "CRYOCON" in m.CRYOCON_IDN_MARKERS
+    assert "CRYO-CON" in m.CRYOCON_IDN_MARKERS
+    assert "CRYO CON" in m.CRYOCON_IDN_MARKERS
+
+
+def test_cryocon_verify_units_requires_kelvin():
+    for ok_reply in ("K", "K\r\n", "k"):
+        link = m.CryoconLink.__new__(m.CryoconLink)
+        link.channel = "B"
+        link.instrument = _ScriptedInstrument([ok_reply])
+        link._last_io = 0.0
+        assert link.verify_units() == "K"
+        assert link.instrument.queries == ["INPUT B:UNITS?"]
+
+    for bad_reply in ("C", "F", "V", ""):
+        link = m.CryoconLink.__new__(m.CryoconLink)
+        link.channel = "A"
+        link.instrument = _ScriptedInstrument([bad_reply])
+        link._last_io = 0.0
+        try:
+            link.verify_units()
+        except ValueError as exc:
+            assert "channel A" in str(exc) and "Kelvin" in str(exc)
+        else:
+            raise AssertionError(f"Expected ValueError for units {bad_reply!r}")
+
+
+def test_cryocon_init_rejects_non_kelvin_and_closes_session():
+    class _FakeInst:
+        def __init__(self):
+            self.timeout = None
+            self.closed = False
+            self.queries = []
+
+        def query(self, cmd):
+            self.queries.append(cmd)
+            if cmd == "*IDN?":
+                return "Cryo Con Model 34, Rev 3.03A"
+            if cmd == "INPUT C:UNITS?":
+                return "C"
+            raise AssertionError(f"Unexpected query: {cmd}")
+
+        def close(self):
+            self.closed = True
+
+    inst = _FakeInst()
+
+    class _FakeRM:
+        def open_resource(self, addr):
+            return inst
+
+    class _FakePyvisa:
+        ResourceManager = staticmethod(_FakeRM)
+
+    old_pyvisa = m.pyvisa
+    old_sleep = m.time.sleep
+    m.pyvisa = _FakePyvisa
+    m.time.sleep = lambda *_a, **_k: None
+    try:
+        try:
+            m.CryoconLink("GPIB1::23::INSTR", channel="C", log=lambda _msg: None)
+        except ValueError as exc:
+            assert "channel C" in str(exc) and "'C'" in str(exc)
+        else:
+            raise AssertionError("Expected ValueError for non-Kelvin channel")
+        assert inst.closed is True
+        assert inst.queries == ["*IDN?", "INPUT C:UNITS?"]
+    finally:
+        m.pyvisa = old_pyvisa
+        m.time.sleep = old_sleep
+
+
+def test_lakeshore350_open_warns_when_350_missing_from_idn():
+    class _FakeInst:
+        def __init__(self, idn):
+            self.idn = idn
+            self.timeout = None
+
+        def query(self, cmd):
+            assert cmd == "*IDN?"
+            return self.idn
+
+    for idn, expect_warn in (
+        ("LSCI,MODEL350,12345,1.0", False),
+        ("LSCI,MODEL340,12345,1.0", True),
+    ):
+        logs = []
+        link = m.Lakeshore350_Link.__new__(m.Lakeshore350_Link)
+        link.address = "GPIB1::12::INSTR"
+        link._log = logs.append
+        link.rm = type("_RM", (), {"open_resource": lambda _s, _a: _FakeInst(idn)})()
+        link._open()
+        assert link.idn == idn
+        if expect_warn:
+            assert any("WARNING" in line and "350" in line for line in logs), logs
+        else:
+            assert not logs, logs
+
+
 def test_thermometer_defaults():
     assert m.THERMO_DEFAULT_ADDR[m.THERMO_LS350] == "GPIB1::12::INSTR"
     assert m.THERMO_DEFAULT_ADDR[m.THERMO_CC34] == "GPIB1::23::INSTR"

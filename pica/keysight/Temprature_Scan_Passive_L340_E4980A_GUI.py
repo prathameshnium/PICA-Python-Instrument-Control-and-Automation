@@ -1634,7 +1634,10 @@ class Integrated_CT_GUI:
         except Exception as e:
             # Last-resort safety net for unexpected (non-comm) bugs only;
             # comm errors are handled by the retry loop above.
-            self.data_queue.put(e)
+            # The traceback is formatted HERE, in the thread where the
+            # exception is live. Formatting it on the GUI thread printed
+            # 'NoneType: None' and lost the fault.
+            self.data_queue.put(('ERROR', e, traceback.format_exc()))
 
     def _reconnect_with_backoff(self, attempt):
         """Worker-thread helper: close and re-open both instruments,
@@ -1675,6 +1678,10 @@ class Integrated_CT_GUI:
                         self._handle_log_message(data[4:])
                     elif isinstance(data, str) and data == "KILL":
                         terminal = "KILL"          # defer; keep draining
+                    elif isinstance(data, tuple) and data[0] == 'ERROR':
+                        _, exc, tb_text = data
+                        self.log(f"WORKER TRACEBACK:\n{tb_text}")
+                        terminal = exc
                     elif isinstance(data, Exception):
                         terminal = data
                     elif isinstance(data, tuple) and data[0] == 'CYCLE':
@@ -1939,6 +1946,10 @@ class Integrated_CT_GUI:
 
         self._apply_y_scale(self.ax_main, vals, "cp")
 
+        # NaN temperatures (sensor-fault points) must not reach min/max:
+        # a NaN in the first position makes both NaN and the x-axis would
+        # never rescale again for the rest of the run.
+        temps = [t for t in temps if t == t]
         if temps:
             xlo, xhi = min(temps), max(temps)
             if xhi > xlo:
@@ -1964,7 +1975,10 @@ class Integrated_CT_GUI:
     # ------------------------------------------------------------------
     def _handle_runtime_error(self, exception):
         # UNATTENDED POLICY: no modal dialog (see _handle_kill_event).
-        self.log(f"RUNTIME ERROR: {traceback.format_exc()}")
+        # The worker's traceback was already logged by the queue pump
+        # (it is formatted in the worker thread, where the exception is
+        # live); format_exc() here would only print 'NoneType: None'.
+        self.log(f"RUNTIME ERROR: {type(exception).__name__}: {exception}")
         self.stop_measurement(False)
         self.log(f"A critical error occurred: {exception}. Measurement "
                  "stopped; all written data is on disk.")

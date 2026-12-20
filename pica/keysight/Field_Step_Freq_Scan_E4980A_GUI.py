@@ -488,6 +488,10 @@ class Lakeshore350_Link:
         self.instrument = self.rm.open_resource(self.address)
         self.instrument.timeout = 10000
         self.idn = self.instrument.query("*IDN?").strip()
+        if "350" not in self.idn:
+            self._log(
+                f"WARNING: {self.address} IDN does not contain '350': "
+                f"'{self.idn}'.")
 
     def read_temperature(self):
         """-> (kelvin or None, raw reply)."""
@@ -525,7 +529,7 @@ CRYOCON_CONNECT_ATTEMPTS = 3        # tries for the first '*IDN?'
 CRYOCON_RETRY_WAIT_S = 1.5          # pause between those tries
 CRYOCON_READ_RETRIES = 3            # extra tries before a reading becomes None
 CRYOCON_READ_RETRY_S = 0.3
-CRYOCON_IDN_MARKERS = ("CRYOCON", "CRYO-CON")
+CRYOCON_IDN_MARKERS = ("CRYOCON", "CRYO-CON", "CRYO CON")
 
 
 class CryoconLink:
@@ -551,6 +555,11 @@ class CryoconLink:
             raise ValueError(
                 f"{visa_address} is not a Cryo-con: it identifies itself as "
                 f"'{self.idn}'.")
+        try:
+            self.verify_units()
+        except Exception:
+            self.close()
+            raise
 
     def _drop_session(self):
         if self.instrument is not None:
@@ -609,6 +618,22 @@ class CryoconLink:
             self._last_io = time.time()
         return reply.strip()
 
+    def verify_units(self):
+        """Confirm the chosen input channel reports in Kelvin.
+
+        INPUT? reports in the channel's own display units, so a channel
+        left in C or F would silently log wrong numbers as Temperature_K.
+        """
+        ch = self.channel
+        units = self.query(f"INPUT {ch}:UNITS?").upper()
+        if not units.startswith("K"):
+            raise ValueError(
+                f"Cryocon channel {ch} is reporting in '{units}', not "
+                "Kelvin. Either set that channel to K on the Cryocon front "
+                "panel (this program never writes to it), or pick the "
+                "channel your sample sensor is actually on.")
+        return units
+
     def read_temperature(self):
         """-> (kelvin or None, raw reply). A status reply (dots/dashes) is
         retried in place a few times, then reported as None."""
@@ -626,6 +651,11 @@ class CryoconLink:
         self._drop_session()
         time.sleep(CRYOCON_RETRY_WAIT_S)
         self._open_and_identify()
+        try:
+            self.verify_units()
+        except Exception:
+            self._drop_session()
+            raise
         return self.idn
 
     def close(self):
