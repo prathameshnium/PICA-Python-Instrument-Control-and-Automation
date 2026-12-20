@@ -48,6 +48,7 @@ import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
 import threading
 import queue
+import math
 import os
 import time
 import traceback
@@ -140,6 +141,10 @@ def launch_gpib_scanner():
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")# -------------------------------------------------------------------------------
 # --- BACKEND INSTRUMENT CONTROL ---
 # -------------------------------------------------------------------------------
+
+# A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
+# "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
+K6517B_OVERFLOW = 9.9e37
 
 # RDGST? bit weights, Model 340 manual printed 9-41.
 RDGST_BITS = (
@@ -304,11 +309,13 @@ class Combined_Backend:
         reading_status = self.lakeshore.get_reading_status(sensor)
         heater_output = self.lakeshore.get_heater_output()  # HTR?, no argument
         resistance = self.keithley.resistance
-        if resistance != 0 and resistance != float(
-                'inf') and resistance == resistance:
+        resistance = float(resistance) if resistance is not None else float('nan')
+        if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
+            resistance = float('nan')
+        if math.isfinite(resistance) and resistance != 0:
             current = self.params['source_voltage'] / resistance
         else:
-            current = 0.0
+            current = float('nan')
         return current_temp, heater_output, current, resistance, reading_status
 
     def close_instruments(self):
@@ -1042,7 +1049,11 @@ class Integrated_RT_GUI:
             while not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
                 if isinstance(data, Exception):
-                    self.log(f"RUNTIME ERROR: {traceback.format_exc()}")
+                    # Format the exception the worker sent. format_exc() here only
+                    # ever printed "NoneType: None" (same fix as commit 391f2b7).
+                    self.log("RUNTIME ERROR:\n" + "".join(
+                        traceback.format_exception(
+                            type(data), data, data.__traceback__)))
                     self.stop_measurement(False)
                     messagebox.showerror(
                         "Runtime Error", f"A critical error occurred: {data}")

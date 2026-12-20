@@ -44,6 +44,7 @@ import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
 import threading
 import queue
+import math
 import os
 import re
 import time
@@ -90,6 +91,10 @@ except ImportError:
 # ===============================================================================
 # CRYOCON LINK HARDENING  (read-only; inlined so each module stays standalone)
 # ===============================================================================
+
+# A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
+# "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
+K6517B_OVERFLOW = 9.9e37
 #
 # Three failures seen on a Cryo-con Model 34 Rev 3.03A, 28 Aug 2026:
 #
@@ -713,11 +718,13 @@ class Combined_Backend:
         # doing on its own, which may be non-zero during a passive scan.
         heater_output = self.cryocon.get_heater_output(1)
         resistance = self.keithley.resistance
-        if resistance != 0 and resistance != float(
-                'inf') and resistance == resistance:
+        resistance = float(resistance) if resistance is not None else float('nan')
+        if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
+            resistance = float('nan')
+        if math.isfinite(resistance) and resistance != 0:
             current = self.params['source_voltage'] / resistance
         else:
-            current = 0.0
+            current = float('nan')
         return current_temp, heater_output, current, resistance
 
     def close_instruments(self):
