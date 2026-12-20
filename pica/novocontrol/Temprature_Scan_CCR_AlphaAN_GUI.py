@@ -2598,8 +2598,14 @@ class AlphaAN_Backend:
 
     # --- connection ---------------------------------------------------
 
-    def connect(self, visa_addr):
-        """Open the session and confirm we are talking to an Alpha with ZG4."""
+    def connect(self, visa_addr, allow_ifc=False):
+        """Open the session and confirm we are talking to an Alpha with ZG4.
+
+        allow_ifc defaults to False in CCR mode because LS350/LS340 share the
+        same GPIB bus and asserting Interface Clear (IFC) resets every device
+        on the bus. Pass allow_ifc=True only for an explicit pre-run bus
+        recovery when no other instruments are active.
+        """
         if not self.rm:
             raise ConnectionError("VISA Resource Manager unavailable.")
 
@@ -2619,16 +2625,30 @@ class AlphaAN_Backend:
                     CONNECT_READY_TIMEOUT_S, "while connecting").strip()
             except Exception as exc:
                 # A board left not-CIC by another program (WinALPHA /
-                # WinDETA) fails every transfer. Reclaim it ONCE with
-                # Interface Clear and retry; any other error is raised.
+                # WinDETA) fails every transfer. Never assert IFC unless the
+                # caller explicitly opted in (allow_ifc=True), because IFC
+                # resets EVERY device on the shared CCR GPIB bus (LS350/LS340).
                 if visa_error_code(exc) != VI_ERROR_NCIC:
                     raise
                 board = gpib_board_of(visa_addr)
+                if not allow_ifc:
+                    print(f"  WARN: GPIB board {board} is not "
+                          f"Controller-In-Charge (VI_ERROR_NCIC). GPIB "
+                          f"Interface Clear (IFC) is suppressed during CCR "
+                          f"runs to protect other instruments on the bus "
+                          f"(LS350/LS340). Close WinALPHA / WinDETA and any "
+                          f"other GPIB program, then retry.")
+                    raise ConnectionError(
+                        f"GPIB board {board} is not Controller-In-Charge "
+                        f"(VI_ERROR_NCIC); Interface Clear (IFC) was "
+                        f"suppressed to protect other instruments on the "
+                        f"bus (LS350/LS340). Close WinALPHA / WinDETA and "
+                        f"any other GPIB program, then try again.") from exc
                 print(f"  GPIB board {board} is not Controller-In-Charge "
                       f"(another GPIB program such as WinALPHA may have "
                       f"taken the bus). Reclaiming it with Interface "
                       f"Clear...")
-                self.send_interface_clear(board)
+                self.send_interface_clear(board, allow_ifc=True)
                 try:
                     idn = self._query_idn_until_answered(
                         CONNECT_READY_TIMEOUT_S, "while connecting").strip()
@@ -2676,14 +2696,22 @@ class AlphaAN_Backend:
         print(f"  Connected: {idn} | ZG4 interface code {code}")
         return idn, code
 
-    def send_interface_clear(self, board):
+    def send_interface_clear(self, board, allow_ifc=False):
         """Assert IFC on a GPIB board and make it Controller-In-Charge.
 
-        IFC resets the GPIB interface of every device on the bus (they are
-        unaddressed); it is not a device clear and sends no command bytes,
-        so instrument settings and measurements are not touched. Only ever
-        sent after the board reported 'not CIC', never on a healthy board.
+        IFC resets the GPIB interface of EVERY device on the bus (including
+        LS350/LS340) and can abort active transfers. In CCR mode it is
+        suppressed unless the caller explicitly passes allow_ifc=True (never
+        during an active run).
         """
+        if not allow_ifc:
+            print(f"  WARN: GPIB Interface Clear (IFC) on GPIB{board} is "
+                  f"suppressed during CCR runs to protect other instruments "
+                  f"on the bus (LS350/LS340).")
+            raise ConnectionError(
+                f"Interface Clear (IFC) on GPIB{board} is suppressed "
+                f"(allow_ifc=False) to protect other instruments on the "
+                f"bus (LS350/LS340).")
         if board is None:
             raise ConnectionError(
                 "Interface Clear needs a GPIB address (GPIBn::...).")
@@ -3186,13 +3214,14 @@ class AlphaDielectric:
         return any(k in up for k in cls.IDN_KEYS)
 
     @staticmethod
-    def identify(rm, addresses, timeout_ms=2000):
+    def identify(rm, addresses, timeout_ms=2000, allow_ifc=False):
         """*IDN? with EOI-only framing (the Alpha has no newline terminator;
         the Lakeshores assert EOI on their replies), never on ASRL ports.
-        A board left not-Controller-In-Charge by WinALPHA / WinDETA gets
-        ONE Interface Clear and the query is retried once."""
+        In CCR mode allow_ifc defaults to False so IFC is never asserted on
+        the shared GPIB bus (LS350/LS340) unless explicitly requested."""
         out = {}
         cleared = set()
+        warned = set()
 
         def _idn(addr):
             with rm.open_resource(addr) as dev:
@@ -3209,19 +3238,33 @@ class AlphaDielectric:
                 out[addr] = _idn(addr)
             except Exception as e:
                 board = gpib_board_of(addr)
-                if (visa_error_code(e) == VI_ERROR_NCIC and board is not None
-                        and board not in cleared):
-                    cleared.add(board)
-                    try:
-                        intfc = rm.open_resource(f"GPIB{board}::INTFC")
+                if visa_error_code(e) == VI_ERROR_NCIC and board is not None:
+                    if allow_ifc and board not in cleared:
+                        cleared.add(board)
                         try:
-                            intfc.send_ifc()
-                        finally:
-                            intfc.close()
-                        out[addr] = _idn(addr)
+                            intfc = rm.open_resource(f"GPIB{board}::INTFC")
+                            try:
+                                intfc.send_ifc()
+                            finally:
+                                intfc.close()
+                            out[addr] = _idn(addr)
+                            continue
+                        except Exception as e2:
+                            e = e2
+                    elif not allow_ifc:
+                        if board not in warned:
+                            warned.add(board)
+                            print(f"  WARN: GPIB board {board} is not "
+                                  f"Controller-In-Charge (VI_ERROR_NCIC); "
+                                  f"Interface Clear (IFC) is suppressed to "
+                                  f"protect other instruments on the bus "
+                                  f"(LS350/LS340).")
+                        out[addr] = (
+                            f"ERROR: GPIB board {board} is not "
+                            f"Controller-In-Charge (IFC suppressed to "
+                            f"protect LS350/LS340 on the bus): {e}"
+                        )
                         continue
-                    except Exception as e2:
-                        e = e2
                 out[addr] = f"ERROR: {e}"
         return out
 
@@ -3230,7 +3273,8 @@ class AlphaDielectric:
         """Read-only check: *IDN? + INTTYP? through connect(), then the
         session is dropped WITHOUT the shutdown sequence (nothing was set)."""
         b = AlphaAN_Backend()
-        idn, code = b.connect(addr)
+        # Never assert GPIB IFC on the shared CCR bus during probe.
+        idn, code = b.connect(addr, allow_ifc=False)
         try:
             b.instrument.close()
         except Exception:
@@ -3245,7 +3289,8 @@ class AlphaDielectric:
                                   params['mtm'], params['wire_mode'])
         self.params = params
         self.c0 = c0_from_params(params)
-        idn, _code = self.backend.connect(params['lcr_visa'])
+        # Never assert GPIB IFC on the shared CCR bus (LS350/LS340).
+        idn, _code = self.backend.connect(params['lcr_visa'], allow_ifc=False)
         self.backend.initialize_instrument(params)
         self.idn = idn.strip()
         return self.idn
@@ -3271,8 +3316,10 @@ class AlphaDielectric:
         return f"status {status} ({status_message(status)})"
 
     def reconnect(self):
+        # Never assert GPIB IFC mid-run: it resets EVERY instrument on the
+        # bus, including LS350/LS340.
         self.backend.release_for_reconnect()
-        self.backend.connect(self.params['lcr_visa'])
+        self.backend.connect(self.params['lcr_visa'], allow_ifc=False)
         self.backend.initialize_instrument(self.params)
 
     def close(self):

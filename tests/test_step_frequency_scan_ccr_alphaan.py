@@ -138,5 +138,105 @@ def test_gui_source_rules():
     st.check_gui_source(REL)
 
 
+def _ncic_fixture(mod):
+    class _VisaErr(Exception):
+        def __init__(self, code):
+            super().__init__(f"VISA error {code}")
+            self.error_code = code
+
+    ifc_calls = []
+
+    class _Dev:
+        def __init__(self, addr):
+            self.addr = addr
+            self.timeout = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def query(self, cmd):
+            raise _VisaErr(mod.VI_ERROR_NCIC)
+
+        def send_ifc(self):
+            ifc_calls.append(self.addr)
+
+        def close(self):
+            pass
+
+    class _RM:
+        def __init__(self):
+            self.opened = []
+
+        def open_resource(self, addr):
+            self.opened.append(addr)
+            if "INTFC" in addr:
+                ifc_calls.append(f"OPEN:{addr}")
+            return _Dev(addr)
+
+    return _RM(), ifc_calls
+
+
+def test_reconnect_and_connect_on_ncic_never_assert_ifc():
+    import contextlib
+    import io
+
+    rm, ifc_calls = _ncic_fixture(MOD)
+    adapter = MOD.AlphaDielectric()
+    adapter.params = {'lcr_visa': "GPIB0::10::INSTR"}
+    adapter.backend.rm = rm
+    adapter.backend.instrument = None
+
+    sic_calls = []
+    orig_sic = adapter.backend.send_interface_clear
+
+    def _spy_sic(*args, **kwargs):
+        sic_calls.append((args, kwargs))
+        return orig_sic(*args, **kwargs)
+
+    adapter.backend.send_interface_clear = _spy_sic
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            adapter.reconnect()
+        except ConnectionError as exc:
+            assert "suppressed" in str(exc).lower()
+            assert "LS350/LS340" in str(exc)
+        else:
+            raise AssertionError("Expected ConnectionError on VI_ERROR_NCIC during reconnect()")
+    assert sic_calls == []
+    assert ifc_calls == []
+    assert "suppressed" in buf.getvalue().lower()
+    assert "LS350/LS340" in buf.getvalue()
+
+    # Default connect() and send_interface_clear() must also suppress IFC.
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        try:
+            adapter.backend.connect("GPIB0::10::INSTR")
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("Expected ConnectionError on default connect() with VI_ERROR_NCIC")
+    assert sic_calls == []
+    assert ifc_calls == []
+
+    try:
+        orig_sic(0)
+    except ConnectionError as exc:
+        assert "suppressed" in str(exc).lower()
+    else:
+        raise AssertionError("Expected ConnectionError on send_interface_clear() without allow_ifc=True")
+    assert ifc_calls == []
+
+    # Default identify() must also suppress IFC on VI_ERROR_NCIC.
+    out = MOD.AlphaDielectric.identify(rm, ["GPIB0::10::INSTR"])
+    assert "IFC suppressed" in out["GPIB0::10::INSTR"]
+    assert ifc_calls == []
+
+
 if __name__ == "__main__":
     sys.exit(sup.run_tests(dict(globals())))
