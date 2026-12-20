@@ -5,6 +5,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
+- **Hidden-desktop test runner** (`tools/run_tests_hidden.py`): runs the whole suite, with the real-window tests (`PICA_REAL_WINDOWS=1`), on an invisible Windows desktop so no windows pop up on screen. Output goes to a log in the temp folder (its path is printed), and a test stuck for more than 5 minutes dumps its stack into the log. Windows only; elsewhere it runs pytest normally. Beeps are not silenced.
 - **CCR Passive modules, Cooling / Natural warming switch**: every CCR Passive edition (Lakeshore, Delta Mode, K2400, K2400 + 2182, K6517B, E4980A, Alpha-AN) has a "Passive mode" choice, locked during a run. The measurement is identical; the choice is written as `# Passive mode: <choice>` as row 2 of the data file (so every data row in these files moves down by one row), sets the optional auto-stop direction, and sets the banner and log wording ("PASSIVE COOLING ..." / "PASSIVE NATURAL WARMING ...").
 - **CCR modules, "Big readout:" selector** (#53 N): all 14 CCR modules can show the LS350 sample sensor, LS340 A (cold head) or LS340 B (sample stage) as the large live temperature. Display only: the data file, its headers and the LS350 control input do not change; the LS350 reading moves into the LS340 card it swaps with.
 - **Plotter Utility v2.2, drop points**: leave chosen points of the active file out of the plot by data row (e.g. `5, 12, 40-45`; data row 1 = the first row below the column names), with Restore and Clear. The file itself is never changed. Saving a figure with points dropped also writes `<figure>_dropped_rows.txt` next to it, listing what was left out.
@@ -35,6 +36,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Docs**: README, User Manual and docs home page note that PICA has been submitted to conda-forge ([staged-recipes #35555](https://github.com/conda-forge/staged-recipes/pull/35555)); pip stays the install route until it is accepted.
 
 ### Fixed
+- **CI hang in the launcher double-launch test**: under `PICA_REAL_WINDOWS=1` the test's fake process had no pid, so a real error dialog opened and CI waited forever. Fixed in the test.
 - **CCR Passive modules, auto-stop direction**: the optional stop temperature only worked for a cooldown (`T <= stop T`). It now follows the Passive mode: Cooling stops at `T <= stop T`, Natural warming at `T >= stop T`. The field is renamed "Stop at T (K, opt)"; left blank, the run logs until Stop, as before.
 - **CCR modules, plot and address**: Start clears the previous run's curve, and a stale address is cleared after Scan / Identify instead of staying selected.
 - **Delta Mode passive R-T (Lakeshore 350 / 340)**: the plot no longer freezes on a second Start.

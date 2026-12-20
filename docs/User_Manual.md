@@ -361,6 +361,14 @@ PICA_REAL_WINDOWS=1 python -B -m pytest -p no:cacheprovider
 PICA_REAL_WINDOWS=1 xvfb-run --auto-servernum python -B -m pytest -p no:cacheprovider
 ```
 
+On Windows, `tools/run_tests_hidden.py` runs the suite with `PICA_REAL_WINDOWS=1` on an invisible desktop, so the windows never appear on screen. The output goes to a log file in your temp folder (the path is printed), and a test stuck for more than 5 minutes dumps its stack into that log. Anything after the options is passed to pytest. On other systems it simply runs pytest. Beeps are not silenced.
+
+```bash
+python tools/run_tests_hidden.py                 # whole suite
+python tools/run_tests_hidden.py tests/test_x.py -k name
+python tools/run_tests_hidden.py --log my.log -- -x
+```
+
 To run one module's tests on their own (most test files also run as plain Python):
 
 ```bash

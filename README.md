@@ -516,6 +516,7 @@ What to expect:
   # Linux without a display, as in CI
   PICA_REAL_WINDOWS=1 xvfb-run --auto-servernum python -B -m pytest -p no:cacheprovider
   ```
+* **Hide the windows on Windows.** `python tools/run_tests_hidden.py` runs the suite with `PICA_REAL_WINDOWS=1` on an invisible desktop and writes the output to a log in your temp folder (path printed). Extra arguments go to pytest, e.g. `python tools/run_tests_hidden.py tests/test_x.py -k name`. Beeps are not silenced.
 * **Run one module's tests on their own.** Most test files also run as plain Python:
   ```bash
   python -B -m pytest -p no:cacheprovider tests/test_iv_k2400_run_path.py
