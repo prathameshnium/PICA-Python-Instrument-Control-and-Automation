@@ -437,6 +437,37 @@ def run_passive_mode(mod, mode):
     return cfg
 
 
+def run_stop_direction(mod, mode, t0, goal, stop_temp, step=0.25):
+    """Passive worker with a moving LS350 T -> (point temperatures, log text)."""
+    fake = fake_adapter_class(mod)
+    g = make_gui(mod, "DielectricCCRSensingGUI",
+                 FakeLS350(t0=t0, goal=goal, step=step), FakeLS340(), fake)
+    try:
+        cfg = cooling_cfg(mod, (1000.0,), stop_temp=stop_temp)
+        cfg['passive_mode'] = mode
+        msgs = run_worker(g, cfg)
+    finally:
+        g._restore()
+    assert not [p for k, p in msgs if k == "error"], logs(msgs)
+    return [p['temp'] for k, p in msgs if k == "point"], "\n".join(logs(msgs))
+
+
+def check_stop_direction(mod):
+    """Cooling stops at T <= stop T (unchanged); Natural warming at T >= stop T,
+    never on the first point when the stop T is above the starting T."""
+    temps, text = run_stop_direction(mod, "Natural warming", 290.0, 300.0, 292.0)
+    assert len(temps) > 2 and temps[0] < 292.0, temps
+    assert temps[-1] >= 292.0 - 0.5 and max(temps) < 293.0, temps
+    assert "Reached stop temperature >= 292 K" in text, text
+    temps, text = run_stop_direction(mod, "Cooling", 300.0, 290.0, 298.0)
+    assert len(temps) > 2 and temps[0] > 298.0, temps
+    assert temps[-1] <= 298.0 + 0.5 and min(temps) > 297.0, temps
+    assert "Reached stop temperature <= 298 K" in text, text
+    # no mode in cfg (older callers) -> the cooling rule
+    temps, text = run_stop_direction(mod, None, 300.0, 290.0, 298.0)
+    assert "Reached stop temperature <= 298 K" in text, text
+
+
 def read_lines(path, encoding="utf-8"):
     with open(path, encoding=encoding, newline="") as f:
         return f.read().splitlines()

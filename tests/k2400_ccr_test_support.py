@@ -338,6 +338,52 @@ def sens_cfg(rig, mod, name, **extra):
     return cfg
 
 
+def ramp_ls350(inst, t0, step):
+    """Make a fake LS350 read t0, t0 + step, ... on KRDG? A."""
+    state = {'t': t0 - step}
+    orig = inst.query
+
+    def query(cmd):
+        if cmd == "KRDG? A":
+            state['t'] += step
+            return f"{state['t']:.4f}"
+        return orig(cmd)
+    inst.query = query
+
+
+def run_stop_direction(mod, gui, mode, t0, step, stop_temp, k2182=False):
+    """Passive worker on a ramping LS350 -> (sample T per CSV row, log text).
+    At most 200 points, so a run whose stop rule never fires still ends."""
+    rig = Rig(mod, gui, k2182=k2182, points=200)
+    ramp_ls350(rig.ls350, t0, step)
+    extra = {'k2182_visa': ADDR_K2182} if k2182 else {'sense_mode': "4-Wire", 'wires': 4}
+    cfg = sens_cfg(rig, mod, "run_stop_dir.csv", stop_temp=stop_temp, **extra)
+    if mode is not None:
+        cfg['passive_mode'] = mode
+    msgs = rig.run(cfg)
+    assert errors(msgs) == [], msgs
+    rows = read_csv(cfg['filepath'])
+    col = rows[3].index("T_Sample_LS350_K")
+    temps = [float(r[col]) for r in rows[4:]]
+    return temps, "\n".join(p for k, p in msgs if k == "log")
+
+
+def check_stop_direction(mod, gui, k2182=False):
+    """Cooling stops at T <= stop T (unchanged); Natural warming at T >= stop T,
+    never on the first point when the stop T is above the starting T."""
+    temps, text = run_stop_direction(mod, gui, "Natural warming", 10.0, 0.25, 11.0, k2182)
+    assert 2 < len(temps) < 200 and temps[0] < 11.0, temps
+    assert temps[-1] >= 11.0 - 0.5 and max(temps) < 12.0, temps
+    assert "Reached stop temperature >= 11 K" in text, text
+    temps, text = run_stop_direction(mod, gui, "Cooling", 10.0, -0.25, 9.0, k2182)
+    assert 2 < len(temps) < 200 and temps[0] > 9.0, temps
+    assert temps[-1] <= 9.0 + 0.5 and min(temps) > 8.0, temps
+    assert "Reached stop temperature <= 9 K" in text, text
+    # the old rule would have stopped a warming run on its first point
+    temps, text = run_stop_direction(mod, gui, None, 10.0, 0.25, 11.0, k2182)
+    assert "Reached stop temperature <= 11 K" in text and len(temps) <= 2, temps
+
+
 def read_csv(path):
     with open(path, encoding="utf-8", newline="") as f:
         return list(csv.reader(f))

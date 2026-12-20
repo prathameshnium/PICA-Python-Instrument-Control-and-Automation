@@ -118,5 +118,8 @@ def test_swapped_address_is_never_written():
     assert rig.k2400.names() == [] and rig.k2400.adapter.closed
 
 
+def test_stop_rule_follows_the_passive_mode():
+    S.check_stop_direction(M, GUI)
+
 if __name__ == "__main__":
     sys.exit(S.run_main(dict(globals())))

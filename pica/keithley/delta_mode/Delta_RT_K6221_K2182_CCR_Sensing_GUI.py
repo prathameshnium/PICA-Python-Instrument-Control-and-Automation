@@ -7,7 +7,11 @@ Purpose: Low-Resistance Delta Mode R-T (CCR Passive Sensing):
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <data>_LS340.csv file)
          GitHub Issue #53 Section F.
-Version: 2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts;
+Version: 2.2.1 (20 Dec 2026): auto-stop follows the Passive mode
+         (Cooling T <= stop T, Natural warming T >= stop T).
+         2.2 (20 Dec 2026): selector for the big T readout (LS350 sample,
+         LS340 A or B; display only); banner and log follow Passive mode.
+         2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts;
          Cooling / Natural warming toggle, written to the data-file header.
 
 Built as a 100% standalone PICA module with zero shared-backend imports.
@@ -1808,9 +1812,22 @@ GUARD_MODES = (
     "Off (strict read-only)",
 )
 
-# Passive run direction, chosen before Start and only recorded in the
-# data-file header (the measurement itself is the same either way).
+# Passive run direction, chosen before Start (locked during a run): written to
+# the data-file header and sets the auto-stop direction. Cooling stops at
+# T <= stop T, Natural warming at T >= stop T.
 PASSIVE_MODES = ("Cooling", "Natural warming")
+
+
+def passive_stop_reached(t, stop_t, mode):
+    """Auto-stop rule for a passive run (mode = a PASSIVE_MODES entry)."""
+    if mode == PASSIVE_MODES[1]:
+        return t >= stop_t
+    return t <= stop_t
+
+
+def passive_stop_op(mode):
+    """'>=' for Natural warming, '<=' for Cooling (log and banner text)."""
+    return ">=" if mode == PASSIVE_MODES[1] else "<="
 
 
 def setup_keithley_delta(keithley, current_a, compliance_v, log_fn=None):
@@ -1899,7 +1916,7 @@ class _ToolTip:
 class DeltaCCRSensingGUI:
     """Low-Resistance Delta Mode R-T (CCR Passive Sensing)."""
 
-    PROGRAM_VERSION = "2.1"
+    PROGRAM_VERSION = "2.2.1"
     LEFT_PANEL_WIDTH = 570
     GUARD_CHECK_EVERY = 5
     CONSOLE_MAX_LINES = 2000
@@ -2071,7 +2088,7 @@ class DeltaCCRSensingGUI:
         )
         self.lbl_heater_pill.pack(side='right', padx=4, pady=6)
         tk.Label(
-            header, text="LOW-R COOLING", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
+            header, text="LOW-R PASSIVE", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
             font=('Segoe UI', 10, 'bold'), padx=8, pady=3,
         ).pack(side='right', padx=4, pady=6)
 
@@ -2243,7 +2260,7 @@ class DeltaCCRSensingGUI:
             ("Compliance (V)", "10", 1, 1),
             ("Read Delay (s)", "1.0", 2, 0),
             ("dT/dt Window (s)", "30", 2, 1),
-            ("Stop at T <= K (opt)", "", 3, 0),
+            ("Stop at T (K, opt)", "", 3, 0),
         ]
         for label, default, row_i, col_i in specs:
             cell = ttk.Frame(frame, style='Card.TFrame')
@@ -2274,7 +2291,9 @@ class DeltaCCRSensingGUI:
             rb.pack(side='left', padx=6)
             self.passive_mode_rbs.append(rb)
             _ToolTip(rb, "Is the sample cooling down or warming up on its own? "
-                         "Only written to the data-file header; locked while a run is going.")
+                         "Sets the auto-stop direction (Cooling: T <= stop T, Natural warming: "
+                         "T >= stop T) and is written to the data-file header; "
+                         "locked while a run is going.")
 
         r5 = ttk.Frame(frame, style='Card.TFrame')
         r5.grid(row=6, column=0, columnspan=2, sticky='ew', padx=8, pady=3)
@@ -2291,7 +2310,7 @@ class DeltaCCRSensingGUI:
         btns = ttk.Frame(frame, style='Card.TFrame')
         btns.grid(row=7, column=0, columnspan=2, sticky='ew', padx=6, pady=(5, 7))
         btns.grid_columnconfigure((0, 1), weight=1)
-        self.start_button = ttk.Button(btns, text="Start Cooling Delta R-T",
+        self.start_button = ttk.Button(btns, text="Start Passive Delta R-T",
                                        style='Start.TButton', command=self.start_measurement)
         self.start_button.grid(row=0, column=0, sticky='ew', padx=4)
         self.stop_button = ttk.Button(btns, text="Stop",
@@ -2321,7 +2340,7 @@ class DeltaCCRSensingGUI:
         status_frame.grid(row=0, column=0, sticky='ew', pady=(0, 4))
         status_frame.grid_columnconfigure(0, weight=1)
         self.lbl_status = tk.Label(
-            status_frame, text="READY: PASSIVE DELTA R-T (CCR COOLING)",
+            status_frame, text="READY: PASSIVE DELTA R-T (CCR)",
             font=('Segoe UI', 13, 'bold'), bg=self.CLR_FRAME_BG,
             fg=self.CLR_TEXT_DARK, pady=6, padx=10, anchor='w',
         )
@@ -2331,6 +2350,7 @@ class DeltaCCRSensingGUI:
             bg=self.CLR_FRAME_BG, fg=self.CLR_COOL_BLUE, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
+        self._build_primary_selector(status_frame)
 
         strip = tk.Frame(panel, bg=self.CLR_BG_DARK)
         strip.grid(row=1, column=0, sticky='ew', pady=(0, 4))
@@ -2386,7 +2406,7 @@ class DeltaCCRSensingGUI:
 
         self.line_main, = self.ax_main.plot([], [], color=self.CLR_COOL_BLUE, marker='o',
                                             markersize=2.5, linewidth=1.4, linestyle='-')
-        self.ax_main.set_title("Resistance vs. Sample Temperature (Passive Cooling)", fontweight='bold')
+        self.ax_main.set_title("Resistance vs. Sample Temperature (Passive)", fontweight='bold')
         self.ax_main.set_ylabel("Resistance (Ohm)")
         self._update_y_scale()
 
@@ -2463,6 +2483,7 @@ class DeltaCCRSensingGUI:
         lb = self.ls340_label_b.get().strip() or "Ch B"
         self.present_titles["LS340 A"].config(text=f"340A ({la[:12]})".upper())
         self.present_titles["LS340 B"].config(text=f"340B ({lb[:12]})".upper())
+        self._render_temp_display()
         self.line_sub2_340a.set_label(f"340A ({la[:14]})")
         self.line_sub2_340b.set_label(f"340B ({lb[:14]})")
         self._force_plot_refresh()
@@ -2695,19 +2716,15 @@ class DeltaCCRSensingGUI:
                     text=f"Identified: K6221={'OK' if pk else '?'} | LS350={'OK' if p350 else '?'} | LS340={'OK' if p340 else '?'}"
                 )
         elif kind == "check":
-            self.lbl_current_temp.config(text=f"{payload['temp']:.3f} K")
+            self._show_temp('350', payload['temp'])
             self._update_heater_indicator(payload['r1'], payload['r2'])
             self.log(
                 f"Check OK — K6221: {payload['k_idn'][:36]} | "
                 f"LS350: {payload['temp']:.3f} K ({payload['sensor']}, {payload['units']}, O1=R{payload['r1']}, O2=R{payload['r2']})"
             )
             if 'ta' in payload:
-                self.present["LS340 A"].config(
-                    text=f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa']
-                )
-                self.present["LS340 B"].config(
-                    text=f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb']
-                )
+                self._show_temp('A', payload['ta'], f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa'])
+                self._show_temp('B', payload['tb'], f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb'])
                 self.log(f"  LS340: A={payload['ta']:.2f} K ({payload['sa']}), B={payload['tb']:.2f} K ({payload['sb']})")
             elif 'ls340_err' in payload:
                 self.log(f"WARN: LS340 not answering ({payload['ls340_err']}); run can still proceed.")
@@ -2729,7 +2746,7 @@ class DeltaCCRSensingGUI:
                 raise ValueError("All numeric run parameters must be finite numbers.")
             delay = max(0.2, raw_delay)
             win_s = max(5.0, raw_win)
-            stop_txt = self.entries["Stop at T <= K (opt)"].get().strip()
+            stop_txt = self.entries["Stop at T (K, opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
             if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
                 raise ValueError("Stop temperature must be a finite number > 0 K.")
@@ -2772,7 +2789,7 @@ class DeltaCCRSensingGUI:
 
             self.is_running = True
             self._terminal_status = None
-            self.lbl_status.config(text="PASSIVE COOLING DELTA R-T — ACQUIRING", bg=self.CLR_COOL_BANNER)
+            self.lbl_status.config(text=f"PASSIVE {self._passive_word('upper')} DELTA R-T - ACQUIRING", bg=self.CLR_COOL_BANNER)
             self._refresh_states()
 
             self.worker_thread = threading.Thread(
@@ -2782,12 +2799,12 @@ class DeltaCCRSensingGUI:
             self.root.after(100, self._process_data_queue)
             self.root.after(250, self._refresh_plot)
         except Exception as e:
-            self.log(f"ERROR starting Cooling Delta R-T: {e}")
+            self.log(f"ERROR starting Passive {self._passive_word('title')} Delta R-T: {e}")
             messagebox.showerror("Start Error", str(e))
 
     def stop_measurement(self):
         if self.is_running:
-            self.log("Stopping Passive Cooling Delta R-T...")
+            self.log(f"Stopping Passive {self._passive_word('title')} Delta R-T...")
             self.stop_event.set()
 
     def _run_guard(self, ls350, ls340, mode, at_start=False):
@@ -3013,9 +3030,10 @@ class DeltaCCRSensingGUI:
                     'sa': sa, 'sb': sb, 'dtdt': dtdt, 'voltage': voltage, 'res': res,
                 }))
 
-                if cfg['stop_temp'] is not None and not rdgst350 and t_after <= cfg['stop_temp']:
-                    self.data_queue.put(("log", f"Reached stop temperature <= {cfg['stop_temp']:g} K. Complete."))
-                    self.data_queue.put(("status", (f"COMPLETE: REACHED {t_after:.2f} K <= {cfg['stop_temp']:g} K", '#9BC25B')))
+                if cfg['stop_temp'] is not None and not rdgst350 and passive_stop_reached(
+                        t_after, cfg['stop_temp'], cfg.get('passive_mode', PASSIVE_MODES[0])):
+                    self.data_queue.put(("log", f"Reached stop temperature {passive_stop_op(cfg.get('passive_mode'))} {cfg['stop_temp']:g} K. Complete."))
+                    self.data_queue.put(("status", (f"COMPLETE: REACHED {t_after:.2f} K {passive_stop_op(cfg.get('passive_mode'))} {cfg['stop_temp']:g} K", '#9BC25B')))
                     break
 
                 deadline = time.monotonic() + cfg['delay']
@@ -3078,7 +3096,7 @@ class DeltaCCRSensingGUI:
             if self._terminal_status is not None:
                 self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
             else:
-                self.lbl_status.config(text="COOLING DELTA R-T STOPPED", bg=self.CLR_FRAME_BG)
+                self.lbl_status.config(text=f"{self._passive_word('upper')} DELTA R-T STOPPED", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
                 self.root.destroy()
@@ -3097,12 +3115,12 @@ class DeltaCCRSensingGUI:
         self.data_storage['dtdt'].append(d['dtdt'])
 
         self.lbl_elapsed.config(text=format_elapsed(d['time']))
-        self.lbl_current_temp.config(text=f"{d['temp']:.3f} K")
+        self._show_temp('350', d['temp'])
         self.present["Resistance"].config(text=f"{d['res']:.3e} Ohm" if math.isfinite(d['res']) else "NaN")
         self.present["Delta V"].config(text=f"{d['voltage']:.3e} V" if math.isfinite(d['voltage']) else "NaN")
         self.present["dT/dt"].config(text=f"{d['dtdt']:+.2f} K/min" if math.isfinite(d['dtdt']) else "--")
-        self.present["LS340 A"].config(text=f"{d['ta']:.2f} K" if math.isfinite(d['ta']) else d['sa'])
-        self.present["LS340 B"].config(text=f"{d['tb']:.2f} K" if math.isfinite(d['tb']) else d['sb'])
+        self._show_temp('A', d['ta'], f"{d['ta']:.2f} K" if math.isfinite(d['ta']) else d['sa'])
+        self._show_temp('B', d['tb'], f"{d['tb']:.2f} K" if math.isfinite(d['tb']) else d['sb'])
         self.present["Points"].config(text=str(len(self.data_storage['time'])))
         self._plot_dirty = True
 
@@ -3139,6 +3157,92 @@ class DeltaCCRSensingGUI:
         self.ax_sub2.relim()
         self.ax_sub2.autoscale_view()
         self.canvas.draw_idle()
+
+    # --- Primary sensor selector (Issue #53 N, 20 Dec 2026) -----------------
+    # DISPLAY ONLY: picks which reading the big live readout shows. Logging,
+    # file columns/headers and the LS350 control input never read from here.
+    PRIMARY_SENSORS = ("LS350 sample", "LS340 A (cold head)", "LS340 B (sample stage)")
+    PRIMARY_SWAP_TITLE = "LS350 SAMPLE"
+
+    def _build_primary_selector(self, parent):
+        box = tk.Frame(parent, bg=self.CLR_FRAME_BG)
+        box.grid(row=0, column=2, sticky='e', padx=(0, 10))
+        tk.Label(box, text="Big readout:", font=self.FONT_CAPTION, bg=self.CLR_FRAME_BG,
+                 fg=self.CLR_TEXT_DARK, anchor='w').pack(fill='x')
+        self.primary_sensor_var = tk.StringVar(value=self.PRIMARY_SENSORS[0])
+        self.primary_sensor_cb = ttk.Combobox(box, textvariable=self.primary_sensor_var,
+                                              values=self.PRIMARY_SENSORS, state='readonly',
+                                              width=22)
+        self.primary_sensor_cb.pack(fill='x')
+        self.primary_sensor_cb.bind('<<ComboboxSelected>>',
+                                    lambda _e: self._render_temp_display())
+        _ToolTip(self.primary_sensor_cb,
+                 "Which temperature the big number shows (can be changed during a run). "
+                 "Display only: the data file and the LS350 control input do not change. "
+                 "The LS350 reading moves into the LS340 card it swaps with.")
+
+    def _primary_key(self):
+        var = getattr(self, 'primary_sensor_var', None)
+        choice = var.get() if var is not None else self.PRIMARY_SENSORS[0]
+        return {self.PRIMARY_SENSORS[1]: 'A', self.PRIMARY_SENSORS[2]: 'B'}.get(choice, '350')
+
+    def _show_temp(self, key, value, card_text=None):
+        """Store a display reading ('350', 'A' or 'B') and redraw the readouts."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = math.nan
+        if card_text is None:
+            card_text = f"{value:.3f} K" if math.isfinite(value) else "--"
+        self.__dict__.setdefault('_temp_disp', {})[key] = (value, card_text)
+        self._render_temp_display()
+
+    def _render_temp_display(self):
+        """Big readout = the chosen sensor; the LS350 reading takes the card
+        of the LS340 channel shown big, so no reading disappears."""
+        try:
+            disp = self.__dict__.get('_temp_disp', {})
+            prim = self._primary_key()
+            if prim == '350' and '350' not in disp:
+                big = "--- K"
+            else:
+                v = disp.get(prim, (math.nan, "--"))[0]
+                big = f"{v:.3f} K" if math.isfinite(v) else "--"
+            base_fg = self.__dict__.setdefault('_big_fg', self.lbl_current_temp.cget('fg'))
+            colors = {'A': getattr(self, 'CLR_LS340_A', base_fg),
+                      'B': getattr(self, 'CLR_LS340_B', base_fg)}
+            self.lbl_current_temp.config(text=big, fg=colors.get(prim, base_fg))
+            cards = getattr(self, 'present', {})
+            titles = getattr(self, 'present_titles', {})
+            saved = self.__dict__.setdefault('_card_title_base', {})
+            for k in ('A', 'B'):
+                card = cards.get(f"LS340 {k}")
+                if card is not None:
+                    shown = disp.get('350' if k == prim else k, (math.nan, "--"))[1]
+                    card.config(text=shown, fg=base_fg if k == prim else colors[k])
+                tl = titles.get(f"LS340 {k}")
+                if tl is None:
+                    continue
+                cur = str(tl.cget('text'))
+                if k == prim and cur != self.PRIMARY_SWAP_TITLE:
+                    saved[k] = cur
+                    tl.config(text=self.PRIMARY_SWAP_TITLE)
+                elif k != prim and k in saved:
+                    if cur == self.PRIMARY_SWAP_TITLE:
+                        tl.config(text=saved[k])
+                    del saved[k]
+        except Exception as e:
+            if not self.__dict__.get('_temp_disp_warned'):
+                self._temp_disp_warned = True
+                self.log(f"WARN: live T readout not updated ({e}); logging goes on.")
+
+    def _passive_word(self, style="lower"):
+        """'cooling' or 'natural warming' from the Passive mode switch, for
+        banner and log text (the stop rule reads cfg, not this Tk variable)."""
+        var = getattr(self, 'passive_mode_var', None)
+        mode = var.get() if var is not None else PASSIVE_MODES[0]
+        word = "natural warming" if mode == PASSIVE_MODES[1] else "cooling"
+        return {"upper": word.upper(), "title": word.title()}.get(style, word)
 
     def _clear_plot_for_new_run(self):
         """Blank every plot line on Start so the last run's curve does not

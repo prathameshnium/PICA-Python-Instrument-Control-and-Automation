@@ -29,6 +29,7 @@ Runs under pytest or as plain python: python tests/test_ccr_modules.py
 import importlib.util
 import math
 import os
+import re
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -681,9 +682,10 @@ class _DictRM:
         return self.sessions[addr]
 
 
-def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode):
+def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode, primary=None):
     """Run a Keithley passive worker up to its file header (Stop is already
-    set, so no point is taken) and return the CSV rows."""
+    set, so no point is taken) and return the CSV rows. primary = a choice
+    of the big-readout selector, set on the GUI before the worker runs."""
     import queue
     import tempfile
     import threading
@@ -695,6 +697,8 @@ def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode):
     g.data_queue = queue.Queue()
     g.cmd_queue = queue.Queue()
     g.worker_done = threading.Event()
+    if primary is not None:
+        g.primary_sensor_var = _FakeVar(primary)
     ls350 = FakeInst("LSCI,MODEL350,1234,1.0", {"RANGE? 1": "0", "RANGE? 2": "0"})
     rm = _DictRM({"GPIB0::12::INSTR": ls350, "GPIB0::24::INSTR": FakeInst(k_idn)})
     saved = (mod._pyvisa, getattr(mod, setup_name))
@@ -754,6 +758,244 @@ def test_passive_mode_reaches_the_t_sensing_header():
         assert rows[0][0].startswith("# LS350:")
         assert rows[1] == [f"# Passive mode: {mode}"]
         assert rows[3][0] == "Timestamp"
+
+
+# ------------------------------------------- Passive wording + primary sensor
+# (20 Dec 2026): banner/log text follows the Cooling / Natural warming switch;
+# the big T readout can show the LS350 sample, LS340 A or LS340 B (display
+# only, Issue #53 N). Classes made with __new__: no Tk window.
+
+class _FakeVar:
+    def __init__(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class _FakeLabel:
+    def __init__(self, text="--", fg="#000000"):
+        self.opts = {'text': text, 'fg': fg}
+
+    def config(self, **kw):
+        self.opts.update(kw)
+
+    def cget(self, key):
+        return self.opts[key]
+
+    @property
+    def text(self):
+        return self.opts['text']
+
+
+def _passive_texts(rel, g):
+    """Evaluate every banner / log f-string that uses _passive_word."""
+    gui = _read(rel).split(END, 1)[1]
+    lits = re.findall(r"""f"[^"\n]*\{self\._passive_word\([^)]*\)\}[^"\n]*\"""", gui)
+    assert len(lits) >= 2, rel
+    env = {'self': g, 'e': 'boom', 'temp': 120.0, 'stop_t': 100.0}
+    return [eval(lit, {}, env) for lit in lits]
+
+
+def test_passive_banner_and_log_follow_the_mode():
+    for rel in PASSIVE_FILES:
+        mod = _load(rel)
+        g = object.__new__(_gui_class(mod))
+        texts = {}
+        for mode in mod.PASSIVE_MODES:
+            g.passive_mode_var = _FakeVar(mode)
+            texts[mode] = _passive_texts(rel, g)
+        cool, warm = texts["Cooling"], texts["Natural warming"]
+        banner_c = [t for t in cool if t.startswith("PASSIVE ")]
+        banner_w = [t for t in warm if t.startswith("PASSIVE ")]
+        assert banner_c and all(t.startswith("PASSIVE COOLING ") for t in banner_c), rel
+        assert banner_w and all(t.startswith("PASSIVE NATURAL WARMING ") for t in banner_w), rel
+        assert not any("COOLING" in t.upper() for t in warm), (rel, warm)
+        assert any("natural warming" in t.lower() for t in warm if not t.startswith("PASSIVE")), rel
+        assert all(t.isascii() for t in cool + warm), rel
+        # before a choice applies the wording is neutral
+        gui = _read(rel).split(END, 1)[1]
+        ready = re.findall(r'"READY: [^"]*"', gui)
+        assert ready and not any("COOLING" in r for r in ready), (rel, ready)
+        assert 'text="Start Cooling' not in gui, rel
+        # the stop rule itself is untouched
+        assert re.search(r"<= (cfg\['stop_temp'\]|stop_t)", gui), rel
+        # no switch at all (older callers) -> cooling, as before
+        del g.passive_mode_var
+        assert g._passive_word('upper') == "COOLING", rel
+
+
+def _display_gui(rel, primary="LS350 sample"):
+    g = object.__new__(_gui_class(_load(rel)))
+    g.lbl_current_temp = _FakeLabel("--- K", fg="#BIGFG")
+    g.present = {k: _FakeLabel() for k in ("LS340 A", "LS340 B", "Points")}
+    g.present_titles = {"LS340 A": _FakeLabel("340A (COLD HEAD)"),
+                        "LS340 B": _FakeLabel("340B (SAMPLE STAGE)")}
+    g.logged = []
+    g.log = g.logged.append
+    g.primary_sensor_var = _FakeVar(primary)
+    return g
+
+
+def test_primary_sensor_selector_swaps_display_only():
+    for rel in CCR_FILES:
+        cls = _gui_class(_load(rel))
+        assert cls.PRIMARY_SENSORS == ("LS350 sample", "LS340 A (cold head)",
+                                       "LS340 B (sample stage)"), rel
+        g = _display_gui(rel)
+        g._show_temp('350', 291.234)
+        g._show_temp('A', 45.1, "45.10 K")
+        g._show_temp('B', 290.5, "290.50 K")
+        assert g.lbl_current_temp.text == "291.234 K", rel          # default = LS350
+        assert g.present["LS340 A"].text == "45.10 K" and g.present["LS340 B"].text == "290.50 K"
+
+        g.primary_sensor_var.set("LS340 A (cold head)")             # changed mid-run
+        g._render_temp_display()
+        assert g.lbl_current_temp.text == "45.100 K", rel
+        assert g.present["LS340 A"].text == "291.234 K", rel        # LS350 moved into card A
+        assert g.present_titles["LS340 A"].text == "LS350 SAMPLE", rel
+        assert g.present["LS340 B"].text == "290.50 K", rel
+        assert g.present_titles["LS340 B"].text == "340B (SAMPLE STAGE)", rel
+
+        g.primary_sensor_var.set("LS340 B (sample stage)")
+        g._show_temp('350', 291.0)                                 # next poll
+        assert g.lbl_current_temp.text == "290.500 K", rel
+        assert g.present["LS340 A"].text == "45.10 K", rel
+        assert g.present_titles["LS340 A"].text == "340A (COLD HEAD)", rel
+        assert g.present["LS340 B"].text == "291.000 K", rel
+        assert g.present_titles["LS340 B"].text == "LS350 SAMPLE", rel
+
+        g.primary_sensor_var.set("LS350 sample")
+        g._render_temp_display()
+        assert g.lbl_current_temp.text == "291.000 K", rel
+        assert g.lbl_current_temp.cget('fg') == "#BIGFG", rel
+        assert g.present["LS340 B"].text == "290.50 K", rel
+        assert g.present_titles["LS340 B"].text == "340B (SAMPLE STAGE)", rel
+        assert g.logged == [], rel
+
+
+def test_primary_sensor_nan_or_absent_ls340_shows_dashes():
+    for rel in CCR_FILES:
+        g = _display_gui(rel, "LS340 A (cold head)")
+        g._show_temp('350', 120.0)                     # LS340 never read
+        assert g.lbl_current_temp.text == "--", rel
+        assert g.present["LS340 A"].text == "120.000 K", rel
+        g._show_temp('A', math.nan, "NaN\nOVERRANGE")   # LS340 reads NaN
+        assert g.lbl_current_temp.text == "--", rel
+        g._show_temp('B', None, "--")                   # LS340 not connected
+        g.primary_sensor_var.set("LS340 B (sample stage)")
+        g._render_temp_display()
+        assert g.lbl_current_temp.text == "--", rel
+        assert g.present["LS340 A"].text == "NaN\nOVERRANGE", rel
+        assert g.logged == [], rel
+        # a broken label never stops the caller
+        g.lbl_current_temp = None
+        g._show_temp('350', 121.0)
+        assert len(g.logged) == 1 and "readout not updated" in g.logged[0], rel
+
+
+def test_primary_sensor_never_reaches_logging_or_control():
+    names = ("_temp_disp", "primary_sensor_var", "_primary_key", "_render_temp_display")
+    display_methods = ("_build_primary_selector", "_primary_key", "_show_temp",
+                       "_render_temp_display", "_refresh_channel_titles")
+    for rel in CCR_FILES:
+        gui = _read(rel).split(END, 1)[1]
+        assert "lbl_current_temp.cget('text')" not in gui, rel
+        for m in re.finditer(r"\n    def (\w+)\(self", gui):
+            if m.group(1) in display_methods:
+                continue
+            body = _method_source(rel, m.group(1))
+            hits = [n for n in names if n in body]
+            if m.group(1) == "_update_rate_hint" or "rate_cap_for(" in body:
+                # the rate hint reads the stored LS350 value, never the big label
+                assert hits in ([], ["_temp_disp"]), (rel, m.group(1), hits)
+                assert "['350']" in body or not hits, rel
+                continue
+            assert not hits, (rel, m.group(1), hits)
+
+
+def test_primary_sensor_choice_leaves_file_headers_alone():
+    cases = (
+        (CCR_FILES[3], "setup_keithley_delta", "KEITHLEY INSTRUMENTS INC.,MODEL 6221,1,A01",
+         {'current': 1.0e-6, 'compliance': 10.0}),
+        (CCR_FILES[5], "setup_keithley_6517b", "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A01",
+         {'source_v': 10.0}),
+    )
+    for rel, setup_name, k_idn, extra in cases:
+        rows = [_passive_keithley_header(rel, setup_name, k_idn, extra, "Cooling", primary=p)
+                for p in (None, "LS340 A (cold head)", "LS340 B (sample stage)")]
+        assert rows[0] == rows[1] == rows[2], rel
+
+
+def test_passive_stop_rule_follows_the_mode():
+    """Cooling stops at T <= stop T, Natural warming at T >= stop T; the worker
+    takes the mode from cfg (set at Start), never from the Tk variable."""
+    for rel in PASSIVE_FILES:
+        mod = _load(rel)
+        cool, warm = mod.PASSIVE_MODES
+        assert mod.passive_stop_reached(100.0, 100.0, cool) and mod.passive_stop_reached(99.0, 100.0, cool)
+        assert not mod.passive_stop_reached(101.0, 100.0, cool), rel
+        assert mod.passive_stop_reached(100.0, 100.0, warm) and mod.passive_stop_reached(101.0, 100.0, warm)
+        assert not mod.passive_stop_reached(99.0, 100.0, warm), rel
+        assert mod.passive_stop_reached(99.0, 100.0, None), rel           # no mode -> cooling
+        assert (mod.passive_stop_op(cool), mod.passive_stop_op(warm)) == ("<=", ">="), rel
+        gui = _read(rel).split(END, 1)[1]
+        assert "<= cfg['stop_temp']" not in gui and "temp <= stop_t" not in gui, rel
+        assert "Stop at T <=" not in gui and "Auto-stop at T <=" not in gui, rel
+        if "T_Sensing_CCR" in rel:
+            body = _method_source(rel, "_logging_tick")
+            assert "self.params.get('passive_mode', PASSIVE_MODES[0])" in body, rel
+            assert "passive_stop_reached(temp, stop_t, mode)" in body, rel
+        else:
+            assert gui.count('"Stop at T (K, opt)"') == 2, rel             # entry + lookup
+            body = _method_source(rel, "_run_worker")
+            assert "passive_stop_reached(" in body, rel
+            assert "cfg.get('passive_mode', PASSIVE_MODES[0])" in body, rel
+            assert "passive_mode_var" not in body, rel
+        starts = [_method_source(rel, n) for n in ("start_measurement", "start_monitoring")]
+        assert any("'passive_mode': self.passive_mode_var.get()" in s for s in starts), rel
+
+
+def test_passive_stop_rule_t_sensing_tick():
+    """T_Sensing auto-stop on a dummy (no Tk): warming stops at T >= stop T only."""
+    mod = _load(CCR_FILES[1])
+    for mode, temps, stop_at in (("Natural warming", (290.0, 291.0, 292.0, 293.0), 292.0),
+                                 ("Cooling", (300.0, 299.0, 298.0, 297.0), 298.0)):
+        g = object.__new__(_gui_class(mod))
+        seq = list(temps)
+        g.ls350 = type("L", (), {"get_temperature": lambda self, i: seq.pop(0),
+                                 "get_reading_status": lambda self, i: ""})()
+        g.ls340 = type("R", (), {"is_requested": False, "consecutive_errors": 0,
+                                 "read_ab": lambda self: (math.nan, math.nan, "", "")})()
+        g.params = {'input': "A", 'delay': 1.0, 'stop_temp': stop_at, 'passive_mode': mode}
+        g.start_time = 0.0
+        g.poll_count = 1
+        g.ls350_misses = 0
+        g.lbl_elapsed = _FakeLabel()
+        g.rate_tracker = type("T", (), {"update": lambda self, e, t: 0.0})()
+        g.csv_writer = None
+        g.data_storage = {k: [] for k in ("time", "temp350", "ls340_a", "ls340_b", "dtdt")}
+        g.logged = []
+        g.log = g.logged.append
+        g._show_temp = lambda *a, **k: None
+        g._update_tiles = lambda *a, **k: None
+        g._update_plot = lambda: None
+        g._beep = lambda: None
+        stops, polls = [], []
+        g.stop_monitoring = lambda reason="", banner_color=None: stops.append(reason)
+        g._schedule_poll = polls.append
+        for _ in temps:
+            if stops:
+                break
+            g._logging_tick()
+        op = ">=" if mode == "Natural warming" else "<="
+        assert g.data_storage['temp350'][0] != stop_at, mode       # not the first point
+        assert len(g.data_storage['temp350']) == 3, (mode, g.data_storage)
+        assert stops == [f"Complete: reached {stop_at:.2f} K {op} {stop_at:g} K"], stops
+        assert any(f"{op} {stop_at:g} K. {mode} run complete." in m for m in g.logged), g.logged
 
 
 if __name__ == "__main__":

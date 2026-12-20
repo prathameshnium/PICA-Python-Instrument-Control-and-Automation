@@ -6,7 +6,9 @@ Purpose: Dielectric T-Scan on a CCR warming ramp (GitHub Issue #53 E & F):
            Output 2 -> Output 1, zone table, rate caps)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            a separate flagged <run log>_LS340.csv file)
-Version: 1.2 (20 Dec 2026): Start clears the plot; bigger live T readouts; a
+Version: 1.3 (20 Dec 2026): selector for the big T readout (LS350 sample,
+         LS340 A or B; display only, logging and control unchanged).
+         1.2 (20 Dec 2026): Start clears the plot; bigger live T readouts; a
          stale address is cleared after Scan/Identify.
          1.1 (20 Dec 2026): Scan VISA / Identify never overwrite an
          address picked by hand (Lakeshores and Alpha-AN still auto-selected).
@@ -3769,6 +3771,7 @@ class DielectricCCRBase(AnalyzerPanel):
             bg=self.CLR_FRAME_BG, fg=self.ACCENT, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
+        self._build_primary_selector(status_frame)
 
         strip = tk.Frame(panel, bg=self.CLR_BG_DARK)
         strip.grid(row=1, column=0, sticky='ew', pady=(0, 4))
@@ -3925,6 +3928,7 @@ class DielectricCCRBase(AnalyzerPanel):
         lb = self.ls340_label_b.get().strip() or "Ch B"
         self.present_titles["LS340 A"].config(text=f"340A ({la[:12]})".upper())
         self.present_titles["LS340 B"].config(text=f"340B ({lb[:12]})".upper())
+        self._render_temp_display()
         self.line_sub2_340a.set_label(f"340A ({la[:14]})")
         self.line_sub2_340b.set_label(f"340B ({lb[:14]})")
         self._force_plot_refresh()
@@ -4021,6 +4025,84 @@ class DielectricCCRBase(AnalyzerPanel):
                                    fontweight='bold')
         self._autoscale(self.ax_main, pf['T'], pf['cp'], log_y=self.log_scale_var.get())
         self._autoscale(self.ax_sub1, pf['T'], pf['d'])
+
+    # --- Primary sensor selector (Issue #53 N, 20 Dec 2026) -----------------
+    # DISPLAY ONLY: picks which reading the big live readout shows. Logging,
+    # file columns/headers and the LS350 control input never read from here.
+    PRIMARY_SENSORS = ("LS350 sample", "LS340 A (cold head)", "LS340 B (sample stage)")
+    PRIMARY_SWAP_TITLE = "LS350 SAMPLE"
+
+    def _build_primary_selector(self, parent):
+        box = tk.Frame(parent, bg=self.CLR_FRAME_BG)
+        box.grid(row=0, column=2, sticky='e', padx=(0, 10))
+        tk.Label(box, text="Big readout:", font=self.FONT_CAPTION, bg=self.CLR_FRAME_BG,
+                 fg=self.CLR_TEXT_DARK, anchor='w').pack(fill='x')
+        self.primary_sensor_var = tk.StringVar(value=self.PRIMARY_SENSORS[0])
+        self.primary_sensor_cb = ttk.Combobox(box, textvariable=self.primary_sensor_var,
+                                              values=self.PRIMARY_SENSORS, state='readonly',
+                                              width=22)
+        self.primary_sensor_cb.pack(fill='x')
+        self.primary_sensor_cb.bind('<<ComboboxSelected>>',
+                                    lambda _e: self._render_temp_display())
+        _ToolTip(self.primary_sensor_cb,
+                 "Which temperature the big number shows (can be changed during a run). "
+                 "Display only: the data file and the LS350 control input do not change. "
+                 "The LS350 reading moves into the LS340 card it swaps with.")
+
+    def _primary_key(self):
+        var = getattr(self, 'primary_sensor_var', None)
+        choice = var.get() if var is not None else self.PRIMARY_SENSORS[0]
+        return {self.PRIMARY_SENSORS[1]: 'A', self.PRIMARY_SENSORS[2]: 'B'}.get(choice, '350')
+
+    def _show_temp(self, key, value, card_text=None):
+        """Store a display reading ('350', 'A' or 'B') and redraw the readouts."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = math.nan
+        if card_text is None:
+            card_text = f"{value:.3f} K" if math.isfinite(value) else "--"
+        self.__dict__.setdefault('_temp_disp', {})[key] = (value, card_text)
+        self._render_temp_display()
+
+    def _render_temp_display(self):
+        """Big readout = the chosen sensor; the LS350 reading takes the card
+        of the LS340 channel shown big, so no reading disappears."""
+        try:
+            disp = self.__dict__.get('_temp_disp', {})
+            prim = self._primary_key()
+            if prim == '350' and '350' not in disp:
+                big = "--- K"
+            else:
+                v = disp.get(prim, (math.nan, "--"))[0]
+                big = f"{v:.3f} K" if math.isfinite(v) else "--"
+            base_fg = self.__dict__.setdefault('_big_fg', self.lbl_current_temp.cget('fg'))
+            colors = {'A': getattr(self, 'CLR_LS340_A', base_fg),
+                      'B': getattr(self, 'CLR_LS340_B', base_fg)}
+            self.lbl_current_temp.config(text=big, fg=colors.get(prim, base_fg))
+            cards = getattr(self, 'present', {})
+            titles = getattr(self, 'present_titles', {})
+            saved = self.__dict__.setdefault('_card_title_base', {})
+            for k in ('A', 'B'):
+                card = cards.get(f"LS340 {k}")
+                if card is not None:
+                    shown = disp.get('350' if k == prim else k, (math.nan, "--"))[1]
+                    card.config(text=shown, fg=base_fg if k == prim else colors[k])
+                tl = titles.get(f"LS340 {k}")
+                if tl is None:
+                    continue
+                cur = str(tl.cget('text'))
+                if k == prim and cur != self.PRIMARY_SWAP_TITLE:
+                    saved[k] = cur
+                    tl.config(text=self.PRIMARY_SWAP_TITLE)
+                elif k != prim and k in saved:
+                    if cur == self.PRIMARY_SWAP_TITLE:
+                        tl.config(text=saved[k])
+                    del saved[k]
+        except Exception as e:
+            if not self.__dict__.get('_temp_disp_warned'):
+                self._temp_disp_warned = True
+                self.log(f"WARN: live T readout not updated ({e}); logging goes on.")
 
     def _clear_plot_for_new_run(self):
         """Blank every plot line on Start so the last run's curve does not
@@ -4252,7 +4334,7 @@ class DielectricCCRBase(AnalyzerPanel):
                          f"LS350={'OK' if p350 else '?'} | LS340={'OK' if p340 else '?'}"
                 )
         elif kind == "check":
-            self.lbl_current_temp.config(text=f"{payload['temp']:.3f} K")
+            self._show_temp('350', payload['temp'])
             self._show_check_heaters(payload)
             self.log(
                 f"Check OK — {self.ANALYZER_NAME}: {payload['a_idn'][:40]} | "
@@ -4260,10 +4342,8 @@ class DielectricCCRBase(AnalyzerPanel):
                 f"O1=R{payload['r1']}, O2=R{payload['r2']})"
             )
             if 'ta' in payload:
-                self.present["LS340 A"].config(
-                    text=f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa'])
-                self.present["LS340 B"].config(
-                    text=f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb'])
+                self._show_temp('A', payload['ta'], f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa'])
+                self._show_temp('B', payload['tb'], f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb'])
                 self.log(f"  LS340: A={payload['ta']:.2f} K ({payload['sa']}), "
                          f"B={payload['tb']:.2f} K ({payload['sb']})")
             elif 'ls340_err' in payload:
@@ -4435,7 +4515,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
     Out 1 bumpless handover), LS340 A/B side log, frequency sweeps on the
     analyzer for the whole ramp."""
 
-    PROGRAM_VERSION = "1.2"
+    PROGRAM_VERSION = "1.3"
     FILE_TAG = "CCR_Heat"
     DEFAULT_SAMPLE = "CCR_Sample"
     ACCENT = '#B85A4A'
@@ -5250,7 +5330,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
     def _handle_point(self, d):
         self._store_point(d)
         self.lbl_elapsed.config(text=format_elapsed(d['time']))
-        self.lbl_current_temp.config(text=f"{d['temp']:.3f} K")
+        self._show_temp('350', d['temp'])
         if d['f'] == self._plot_freq():
             self.present["Cp"].config(text=f"{d['cp']:.4e} F" if math.isfinite(d['cp']) else "NaN")
             self.present["tan d (D)"].config(text=f"{d['d']:.4e}" if math.isfinite(d['d']) else "NaN")
@@ -5259,8 +5339,8 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
         r1, r2 = d['rng'][1], d['rng'][2]
         self.present["Out 1"].config(text=f"{d['h1']:.1f}% R{r1}\n{format_power(d['w1'])}" if r1 else "off")
         self.present["Out 2"].config(text=f"{d['h2']:.1f}% R{r2}\n{format_power(d['w2'])}" if r2 else "off")
-        self.present["LS340 A"].config(text=f"{d['ta']:.2f} K" if math.isfinite(d['ta']) else d['sa'])
-        self.present["LS340 B"].config(text=f"{d['tb']:.2f} K" if math.isfinite(d['tb']) else d['sb'])
+        self._show_temp('A', d['ta'], f"{d['ta']:.2f} K" if math.isfinite(d['ta']) else d['sa'])
+        self._show_temp('B', d['tb'], f"{d['tb']:.2f} K" if math.isfinite(d['tb']) else d['sb'])
         if r2 > 0 and r1 == 0:
             self.lbl_heater_pill.config(text=f"ACTIVE: OUT 2 R{r2} ({format_power(d['w2'])})", bg=self.CLR_OUT2_BLUE)
         elif r1 > 0 and r2 == 0:

@@ -455,6 +455,7 @@ A standalone, multiprocessing-enabled tool for detailed data analysis. Unlike th
   * **Flexible Axis Control:** Toggling linear/log scales to analyze data spanning orders of magnitude.
   * **Comment lines:** the number of comment lines at the top of a file is detected on load and shown in the *Comment lines at top* box; change it to re-read that file, or press **Auto** to go back to the detected count.
   * **Any common encoding:** UTF-8, files re-saved from Excel (UTF-8 with BOM, UTF-16) and Windows-native exports such as WinDETA's (cp1252) load as they are.
+  * **Drop points** *(v2.2)*: type data rows of the active file (e.g. `5, 12, 40-45`; data row 1 is the first row below the column names) and press **Drop** to leave them out of the plot; **Restore** puts rows back and **Clear** restores all. The file itself is never changed. Saving a figure with points dropped also writes `<figure>_dropped_rows.txt` beside it, listing what was left out.
 
 :::{figure} Images/screenshots/02_Plotter_Utility.png
 :alt: Plotter Utility
@@ -544,6 +545,8 @@ running and its Launch button is clicked again, the launcher asks
 *"<module> is already running. Launch another?"*; **Yes** always launches.
 There is no prompt once the earlier window is closed, for a different module,
 or for a copy started outside the launcher.
+
+A newly launched module window opens in front of the launcher.
 
 > **Two shortcuts find any program.** **`Ctrl+Shift+A`** opens **Advanced
 > Options**: every module PICA ships, nothing filtered. **`Ctrl+F`** opens
@@ -990,6 +993,9 @@ PICA also includes standalone utilities for monitoring and controlling temperatu
     * The K2400 editions keep Rear (default) / Front terminals and, on the K2400-only pair, 2-wire / 4-wire sensing (default 4-wire), set before the output is turned on and written to the data-file header.
     * The dielectric editions write the same per-frequency files as the other T-scans (PICA `.dat` and/or WinDETA for the Alpha-AN). Their heater logic runs between points, so long low-frequency points delay it; tick **LS350 TLIMIT** for a hardware limit.
     * If an address answers with the wrong instrument (swapped cables or addresses), the CCR modules close it without sending any shutdown, ramp-down or output-off commands. Alpha-AN sample names must be plain ASCII, and Ramp / zone / window / stop-temperature entries must be finite numbers.
+    * **Scan VISA** on the E4980A and Alpha-AN CCR editions also queries `*IDN?` and picks the LCR meter, Lakeshore 350 and Lakeshore 340; an address you picked by hand is kept, and a stale one is cleared. Start clears the previous run's curve.
+    * The CCR Passive editions have a **Cooling / Natural warming** switch (locked during a run). It is written to the data file as `# Passive mode: ...` in row 2, so every data row sits one row lower than before. It also sets the status banner and log wording and the direction of the optional **Stop at T (K, opt)**: Cooling stops once T falls to the stop temperature, Natural warming once T rises to it. Left blank, the run logs until you press Stop.
+    * Every CCR module has a **Big readout:** selector choosing which sensor is shown as the large live temperature: LS350 sample, LS340 A (cold head) or LS340 B (sample stage). It is display only: the data file, its headers and the LS350 control input do not change, and the LS350 reading moves into the LS340 card it swaps with.
     * None has run on the CCR yet; zone values are untested starting points.
   * **Step-wise Control (Basic):** A step-sequence controller that ramps to each setpoint, waits for stabilization, and hands off to an external measurement.
   * **Step-wise Control (Advanced)** *(new in v1.0.6)*: A self-contained advanced version of the step-sequence controller. It adds an **adaptive ramp rate** (computed per step and hard-capped by an editable low-temperature rate table, taming overshoot on LN2-dewar probes below 100 K), an optional **approach-from-one-side** mode for hysteresis-sensitive measurements, configurable **stability criteria** (tolerance band, rolling window, drift limit, timeout), and per-setpoint summary logging alongside safety features such as a hard kill-switch temperature and a soft Max-Temp limit with graceful abort.

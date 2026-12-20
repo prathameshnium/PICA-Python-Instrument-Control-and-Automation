@@ -4,7 +4,11 @@ Purpose: Passive CCR / Multi-Sensor Temperature Monitor combining
          Lake Shore Model 350 (sample temperature, read-only) and Lake Shore
          Model 340 (Sensor A & Sensor B logged to a separate flagged CSV).
          GitHub Issue #53 Section F.
-Version: 2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts;
+Version: 2.2.1 (20 Dec 2026): auto-stop follows the Passive mode
+         (Cooling T <= stop T, Natural warming T >= stop T).
+         2.2 (20 Dec 2026): selector for the big T readout (LS350 sample,
+         LS340 A or B; display only); banner and log follow Passive mode.
+         2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts;
          Cooling / Natural warming toggle, written to the data-file header.
 
 Built as a 100% standalone PICA module with zero shared-backend imports.
@@ -1805,9 +1809,22 @@ GUARD_MODES = (
     "Off (strict read-only)",
 )
 
-# Passive run direction, chosen before Start and only recorded in the
-# data-file header (the measurement itself is the same either way).
+# Passive run direction, chosen before Start (locked during a run): written to
+# the data-file header and sets the auto-stop direction. Cooling stops at
+# T <= stop T, Natural warming at T >= stop T.
 PASSIVE_MODES = ("Cooling", "Natural warming")
+
+
+def passive_stop_reached(t, stop_t, mode):
+    """Auto-stop rule for a passive run (mode = a PASSIVE_MODES entry)."""
+    if mode == PASSIVE_MODES[1]:
+        return t >= stop_t
+    return t <= stop_t
+
+
+def passive_stop_op(mode):
+    """'>=' for Natural warming, '<=' for Cooling (log and banner text)."""
+    return ">=" if mode == PASSIVE_MODES[1] else "<="
 
 
 class _ToolTip:
@@ -1867,7 +1884,7 @@ class _ToolTip:
 class CCRTempMonitorGUI:
     """CCR Passive / Multi-Sensor Temperature Monitor GUI."""
 
-    PROGRAM_VERSION = "2.1"
+    PROGRAM_VERSION = "2.2.1"
     LEFT_PANEL_WIDTH = 570
     IDLE_POLL_MS = 2000
     GUARD_CHECK_EVERY = 5
@@ -2041,7 +2058,7 @@ class CCRTempMonitorGUI:
         )
         self.lbl_heater_pill.pack(side='right', padx=4, pady=6)
         tk.Label(
-            header, text="CCR COOLING", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
+            header, text="CCR PASSIVE", bg=self.CLR_COOL_BLUE, fg="#FFFFFF",
             font=('Segoe UI', 10, 'bold'), padx=8, pady=3,
         ).pack(side='right', padx=4, pady=6)
 
@@ -2218,10 +2235,10 @@ class CCRTempMonitorGUI:
 
         r1b = ttk.Frame(frame, style='Card.TFrame')
         r1b.grid(row=2, column=0, sticky='w', padx=8, pady=3)
-        ttk.Label(r1b, text="Auto-stop at T <= (optional):").pack(side='left')
+        ttk.Label(r1b, text="Auto-stop at T (optional):").pack(side='left')
         self.stop_temp_entry = self._inline_entry(r1b, "", 7)
         ttk.Label(r1b, text="K  (blank = manual Stop)", style='Muted.TLabel').pack(side='left')
-        _ToolTip(self.stop_temp_entry, "Optional base temperature: automatically stops logging once sample T reaches or falls below this value.")
+        _ToolTip(self.stop_temp_entry, "Optional auto-stop temperature: logging stops once sample T falls to it (Cooling) or rises to it (Natural warming).")
 
         r2 = ttk.Frame(frame, style='Card.TFrame')
         r2.grid(row=3, column=0, sticky='ew', padx=8, pady=3)
@@ -2244,7 +2261,9 @@ class CCRTempMonitorGUI:
             rb.pack(side='left', padx=6)
             self.passive_mode_rbs.append(rb)
             _ToolTip(rb, "Is the sample cooling down or warming up on its own? "
-                         "Only written to the data-file header; locked while a run is going.")
+                         "Sets the auto-stop direction (Cooling: T <= stop T, Natural warming: "
+                         "T >= stop T) and is written to the data-file header; "
+                         "locked while a run is going.")
 
         r3 = ttk.Frame(frame, style='Card.TFrame')
         r3.grid(row=5, column=0, sticky='ew', padx=8, pady=3)
@@ -2261,7 +2280,7 @@ class CCRTempMonitorGUI:
         btns = ttk.Frame(frame, style='Card.TFrame')
         btns.grid(row=6, column=0, sticky='ew', padx=6, pady=(6, 8))
         btns.grid_columnconfigure((0, 1), weight=1)
-        self.start_button = ttk.Button(btns, text="Start Cooling Log", style='Start.TButton',
+        self.start_button = ttk.Button(btns, text="Start Passive Log", style='Start.TButton',
                                        command=self.start_monitoring)
         self.start_button.grid(row=0, column=0, sticky='ew', padx=4)
         self.stop_button = ttk.Button(btns, text="Stop Logging", style='Stop.TButton',
@@ -2291,7 +2310,7 @@ class CCRTempMonitorGUI:
         status_frame.grid(row=0, column=0, sticky='ew', pady=(0, 4))
         status_frame.grid_columnconfigure(0, weight=1)
         self.lbl_status = tk.Label(
-            status_frame, text="READY: PASSIVE CCR COOLING MONITOR",
+            status_frame, text="READY: PASSIVE CCR MONITOR",
             font=('Segoe UI', 13, 'bold'), bg=self.CLR_FRAME_BG,
             fg=self.CLR_TEXT_DARK, pady=6, padx=10, anchor='w',
         )
@@ -2301,6 +2320,7 @@ class CCRTempMonitorGUI:
             bg=self.CLR_FRAME_BG, fg=self.CLR_COOL_BLUE, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
+        self._build_primary_selector(status_frame)
 
         strip = tk.Frame(panel, bg=self.CLR_BG_DARK)
         strip.grid(row=1, column=0, sticky='ew', pady=(0, 4))
@@ -2427,6 +2447,7 @@ class CCRTempMonitorGUI:
         lb = self.ls340_label_b.get().strip() or "Ch B"
         self.present_titles["LS340 A"].config(text=f"LS340 A ({la[:12]})".upper())
         self.present_titles["LS340 B"].config(text=f"LS340 B ({lb[:12]})".upper())
+        self._render_temp_display()
         self.line_340a.set_label(f"LS340 A ({la[:14]})")
         self.line_340b.set_label(f"LS340 B ({lb[:14]})")
         self._refresh_plot_legend()
@@ -2739,12 +2760,12 @@ class CCRTempMonitorGUI:
             set_keep_awake(True)
             self.is_running = True
             self.lbl_status.config(
-                text="PASSIVE COOLING MONITOR — LOGGING ACTIVE", bg=self.CLR_COOL_BANNER
+                text=f"PASSIVE {self._passive_word('upper')} MONITOR - LOGGING ACTIVE", bg=self.CLR_COOL_BANNER
             )
             self._refresh_states()
             self._schedule_poll(200)
         except Exception as e:
-            self.log(f"ERROR starting cooling monitor: {e}")
+            self.log(f"ERROR starting passive {self._passive_word()} monitor: {e}")
             set_keep_awake(False)
             self.is_running = False
             self._close_data_file()
@@ -2789,7 +2810,7 @@ class CCRTempMonitorGUI:
             temp = self.ls350.get_temperature(self.input_var.get())
             r1 = self.ls350.get_heater_range(1)
             r2 = self.ls350.get_heater_range(2)
-            self.lbl_current_temp.config(text=f"{temp:.3f} K")
+            self._show_temp('350', temp)
             self._update_heater_indicator(r1, r2)
         except Exception as e:
             self.log(f"Idle read stopped: {e}")
@@ -2839,7 +2860,7 @@ class CCRTempMonitorGUI:
                 pass
 
         dtdt = self.rate_tracker.update(elapsed, temp) if not st350 else math.nan
-        self.lbl_current_temp.config(text=f"{temp:.3f} K")
+        self._show_temp('350', temp)
         self._update_tiles(temp, ta, tb, sa, sb, dtdt)
 
         if self.csv_writer:
@@ -2867,10 +2888,11 @@ class CCRTempMonitorGUI:
         self._update_plot()
 
         stop_t = self.params.get('stop_temp')
-        if stop_t is not None and not st350 and temp <= stop_t:
-            self.log(f"Reached auto-stop temperature T={temp:.3f} K <= {stop_t:g} K. Cooldown complete.")
+        mode = self.params.get('passive_mode', PASSIVE_MODES[0])
+        if stop_t is not None and not st350 and passive_stop_reached(temp, stop_t, mode):
+            self.log(f"Reached auto-stop temperature T={temp:.3f} K {passive_stop_op(mode)} {stop_t:g} K. {mode} run complete.")
             self._beep()
-            self.stop_monitoring(reason=f"Complete: reached {temp:.2f} K <= {stop_t:g} K",
+            self.stop_monitoring(reason=f"Complete: reached {temp:.2f} K {passive_stop_op(mode)} {stop_t:g} K",
                                  banner_color='#9BC25B')
             return
 
@@ -2878,16 +2900,102 @@ class CCRTempMonitorGUI:
 
     def _update_tiles(self, temp, ta, tb, sa, sb, dtdt):
         if self.ls340.is_requested:
-            self.present["LS340 A"].config(text=f"{ta:.2f} K\n{sa}" if math.isfinite(ta) else f"NaN\n{sa}")
-            self.present["LS340 B"].config(text=f"{tb:.2f} K\n{sb}" if math.isfinite(tb) else f"NaN\n{sb}")
+            self._show_temp('A', ta, f"{ta:.2f} K\n{sa}" if math.isfinite(ta) else f"NaN\n{sa}")
+            self._show_temp('B', tb, f"{tb:.2f} K\n{sb}" if math.isfinite(tb) else f"NaN\n{sb}")
             dt_sa = f"{temp - ta:+.2f} K" if math.isfinite(ta) else "--"
             self.present["Delta T (S-A)"].config(text=dt_sa)
         else:
-            self.present["LS340 A"].config(text="--")
-            self.present["LS340 B"].config(text="--")
+            self._show_temp('A', math.nan, "--")
+            self._show_temp('B', math.nan, "--")
             self.present["Delta T (S-A)"].config(text="--")
         self.present["dT/dt"].config(text=f"{dtdt:+.2f} K/min" if math.isfinite(dtdt) else "--")
         self.present["Points"].config(text=str(len(self.data_storage['time'])))
+
+    # --- Primary sensor selector (Issue #53 N, 20 Dec 2026) -----------------
+    # DISPLAY ONLY: picks which reading the big live readout shows. Logging,
+    # file columns/headers and the LS350 control input never read from here.
+    PRIMARY_SENSORS = ("LS350 sample", "LS340 A (cold head)", "LS340 B (sample stage)")
+    PRIMARY_SWAP_TITLE = "LS350 SAMPLE"
+
+    def _build_primary_selector(self, parent):
+        box = tk.Frame(parent, bg=self.CLR_FRAME_BG)
+        box.grid(row=0, column=2, sticky='e', padx=(0, 10))
+        tk.Label(box, text="Big readout:", font=self.FONT_CAPTION, bg=self.CLR_FRAME_BG,
+                 fg=self.CLR_TEXT_DARK, anchor='w').pack(fill='x')
+        self.primary_sensor_var = tk.StringVar(value=self.PRIMARY_SENSORS[0])
+        self.primary_sensor_cb = ttk.Combobox(box, textvariable=self.primary_sensor_var,
+                                              values=self.PRIMARY_SENSORS, state='readonly',
+                                              width=22)
+        self.primary_sensor_cb.pack(fill='x')
+        self.primary_sensor_cb.bind('<<ComboboxSelected>>',
+                                    lambda _e: self._render_temp_display())
+        _ToolTip(self.primary_sensor_cb,
+                 "Which temperature the big number shows (can be changed during a run). "
+                 "Display only: the data file and the LS350 control input do not change. "
+                 "The LS350 reading moves into the LS340 card it swaps with.")
+
+    def _primary_key(self):
+        var = getattr(self, 'primary_sensor_var', None)
+        choice = var.get() if var is not None else self.PRIMARY_SENSORS[0]
+        return {self.PRIMARY_SENSORS[1]: 'A', self.PRIMARY_SENSORS[2]: 'B'}.get(choice, '350')
+
+    def _show_temp(self, key, value, card_text=None):
+        """Store a display reading ('350', 'A' or 'B') and redraw the readouts."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = math.nan
+        if card_text is None:
+            card_text = f"{value:.3f} K" if math.isfinite(value) else "--"
+        self.__dict__.setdefault('_temp_disp', {})[key] = (value, card_text)
+        self._render_temp_display()
+
+    def _render_temp_display(self):
+        """Big readout = the chosen sensor; the LS350 reading takes the card
+        of the LS340 channel shown big, so no reading disappears."""
+        try:
+            disp = self.__dict__.get('_temp_disp', {})
+            prim = self._primary_key()
+            if prim == '350' and '350' not in disp:
+                big = "--- K"
+            else:
+                v = disp.get(prim, (math.nan, "--"))[0]
+                big = f"{v:.3f} K" if math.isfinite(v) else "--"
+            base_fg = self.__dict__.setdefault('_big_fg', self.lbl_current_temp.cget('fg'))
+            colors = {'A': getattr(self, 'CLR_LS340_A', base_fg),
+                      'B': getattr(self, 'CLR_LS340_B', base_fg)}
+            self.lbl_current_temp.config(text=big, fg=colors.get(prim, base_fg))
+            cards = getattr(self, 'present', {})
+            titles = getattr(self, 'present_titles', {})
+            saved = self.__dict__.setdefault('_card_title_base', {})
+            for k in ('A', 'B'):
+                card = cards.get(f"LS340 {k}")
+                if card is not None:
+                    shown = disp.get('350' if k == prim else k, (math.nan, "--"))[1]
+                    card.config(text=shown, fg=base_fg if k == prim else colors[k])
+                tl = titles.get(f"LS340 {k}")
+                if tl is None:
+                    continue
+                cur = str(tl.cget('text'))
+                if k == prim and cur != self.PRIMARY_SWAP_TITLE:
+                    saved[k] = cur
+                    tl.config(text=self.PRIMARY_SWAP_TITLE)
+                elif k != prim and k in saved:
+                    if cur == self.PRIMARY_SWAP_TITLE:
+                        tl.config(text=saved[k])
+                    del saved[k]
+        except Exception as e:
+            if not self.__dict__.get('_temp_disp_warned'):
+                self._temp_disp_warned = True
+                self.log(f"WARN: live T readout not updated ({e}); logging goes on.")
+
+    def _passive_word(self, style="lower"):
+        """'cooling' or 'natural warming' from the Passive mode switch, for
+        banner and log text (the stop rule reads cfg, not this Tk variable)."""
+        var = getattr(self, 'passive_mode_var', None)
+        mode = var.get() if var is not None else PASSIVE_MODES[0]
+        word = "natural warming" if mode == PASSIVE_MODES[1] else "cooling"
+        return {"upper": word.upper(), "title": word.title()}.get(style, word)
 
     def _clear_plot_for_new_run(self):
         """Blank every plot line on Start so the last run's curve does not
@@ -3010,7 +3118,7 @@ class CCRTempMonitorGUI:
 
     def _on_closing(self):
         if self.is_running:
-            if not messagebox.askyesno("Exit", "Cooling monitor is running. Stop and exit?"):
+            if not messagebox.askyesno("Exit", "Passive monitor is running. Stop and exit?"):
                 return
             self.stop_monitoring(reason="Closed by user")
         self._cancel_poll()

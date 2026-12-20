@@ -506,5 +506,99 @@ def test_small_files_keep_a_marker_on_every_point():
     assert m(0) == 1 and m(399) == 1 and m(400) == 2 and m(100_000) == 500
 
 
+# --- Drop points by row number (v2.2) ---------------------------------------
+
+def _sha(path):
+    import hashlib
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def test_drop_row_spec_parsing():
+    parse = _plotter_reader()._parse_row_spec
+    assert parse("5, 12, 40-45", 100) == ({5, 12, 40, 41, 42, 43, 44, 45}, None)
+    assert parse("3 3;2-4  40 - 41", 100) == ({2, 3, 4, 40, 41}, None)  # duplicates merge
+    for bad in ("", "  ", "abc", "5,x", "1.5", "-3", "0", "7-3", "4-", "101", "99-101"):
+        rows, err = parse(bad, 100)
+        assert rows is None and err, bad
+    assert "100 data row" in parse("101", 100)[1]
+    assert parse("1", 0)[0] is None
+    fmt = _plotter_reader()._format_rows
+    assert fmt({45, 5, 12, 40, 41, 42, 43, 44}) == "5, 12, 40-45" and fmt(set()) == ""
+
+
+def _drop_app(path):
+    app = _live_app(path, "T", "R")
+    app.drop_entry_var, app.drop_list_var, app.drop_msg_var = _Var(""), _Var(""), _Var("")
+    app.load_file_data(path)
+    return app
+
+
+def test_dropped_rows_leave_the_plot_but_not_the_file():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "p.csv")
+        with open(path, "w", newline="") as fh:
+            fh.write("# run\nT,R\n" + "".join(f"{i},{i * 10}\n" for i in range(1, 11)))
+        before = _sha(path)
+        app = _drop_app(path)
+        app.drop_entry_var.set("2, 5-6")
+        assert app.drop_rows_handler()
+        line = app._plot_lines[path]
+        assert list(line.get_xdata()) == [1, 3, 4, 7, 8, 9, 10]
+        assert "2, 5-6" in app.drop_list_var.get() and app.drop_msg_var.get() == ""
+        assert len(app.file_data_cache[path]["data"]["T"]) == 10  # cache untouched
+        # bad input: inline message, nothing changes
+        app.drop_entry_var.set("11")
+        assert not app.drop_rows_handler()
+        assert app.drop_msg_var.get() and app._dropped()[path] == {2, 5, 6}
+        # restore one row, then clear all
+        app.drop_entry_var.set("5")
+        assert app.restore_rows_handler()
+        assert list(app._plot_lines[path].get_xdata()) == [1, 3, 4, 5, 7, 8, 9, 10]
+        app.clear_dropped_handler()
+        assert len(app._plot_lines[path].get_xdata()) == 10
+        assert app.drop_list_var.get() == "Dropped rows: none"
+        assert _sha(path) == before
+
+
+def test_saved_figure_carries_the_dropped_row_list():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "p.csv")
+        with open(path, "w", newline="") as fh:
+            fh.write("T,R\n" + "".join(f"{i},{i}\n" for i in range(1, 21)))
+        app = _drop_app(path)
+        app.figure.savefig = app._savefig_with_dropped_rows  # as _create_plot_canvas does
+        out = os.path.join(d, "fig.png")
+        app.figure.savefig(out)  # nothing dropped: no sidecar
+        assert os.path.exists(out) and not os.path.exists(os.path.join(d, "fig_dropped_rows.txt"))
+        app.drop_entry_var.set("3,10-12")
+        app.drop_rows_handler()
+        app.figure.savefig(out)
+        side = os.path.join(d, "fig_dropped_rows.txt")
+        text = open(side, encoding="utf-8").read()
+        assert "# Dropped rows: 3, 10-12" in text and f"# File: {path}" in text
+        assert "data row 1" in text and text.isascii()
+
+
+def test_dropped_rows_stay_on_the_same_data_rows_as_the_file_grows():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "p.csv")
+        with open(path, "w", newline="") as fh:
+            fh.write("T,R\n1,10\n2,20\n3,30\n4,4")  # last line still being written
+        app = _drop_app(path)
+        assert app.file_data_cache[path]["tail_row"]
+        app.drop_entry_var.set("2, 4")
+        app.drop_rows_handler()
+        assert list(app._plot_lines[path].get_xdata()) == [1, 3]
+        _append(path, "0\n5,50\n6,60\n")  # row 4 completes, rows 5-6 arrive
+        app.append_file_data()
+        line = app._plot_lines[path]
+        assert list(line.get_xdata()) == [1, 3, 5, 6] and list(line.get_ydata()) == [10, 30, 50, 60]
+        app.drop_entry_var.set("6")
+        app.drop_rows_handler()
+        _append(path, "7,70\n")
+        app.append_file_data()
+        assert list(app._plot_lines[path].get_xdata()) == [1, 3, 5, 7]
+
 if __name__ == "__main__":
     run_module_tests(globals())

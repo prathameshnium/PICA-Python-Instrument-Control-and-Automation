@@ -5,7 +5,9 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B to a separate flagged CSV).
          GitHub Issue #53 Sections E & F.
-Version: 2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts.
+Version: 2.2 (20 Dec 2026): selector for the big T readout (LS350 sample,
+         LS340 A or B; display only, logging and control unchanged).
+         2.1 (20 Dec 2026): Start clears the plot; bigger live T readouts.
 
 Built as a 100% standalone PICA module on the proven architecture of
 T_Control_L350_RangeControl_GUI.py (v9.1), leaving all older modules intact.
@@ -1872,7 +1874,7 @@ class _ToolTip:
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.1"
+    PROGRAM_VERSION = "2.2"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -2686,6 +2688,7 @@ class CCRTempControlGUI:
             bg=self.CLR_FRAME_BG, fg=self.CLR_OUT1_TERRA, padx=14,
         )
         self.lbl_current_temp.grid(row=0, column=1, sticky='e')
+        self._build_primary_selector(status_frame)
 
         strip = tk.Frame(panel, bg=self.CLR_BG_DARK)
         strip.grid(row=1, column=0, sticky='ew', pady=(0, 4))
@@ -2821,6 +2824,7 @@ class CCRTempControlGUI:
         lb = self.ls340_label_b.get().strip() or "Ch B"
         self.present_titles["LS340 A"].config(text=f"LS340 A ({la[:12]})".upper())
         self.present_titles["LS340 B"].config(text=f"LS340 B ({lb[:12]})".upper())
+        self._render_temp_display()
         self.line_340a.set_label(f"LS340 A ({la[:14]})")
         self.line_340b.set_label(f"LS340 B ({lb[:14]})")
         self._refresh_plot_legend()
@@ -3014,9 +3018,12 @@ class CCRTempControlGUI:
             coldest = target
             cur_t = None
             try:
-                cur_t = float(self.lbl_current_temp.cget('text').split()[0])
+                v350 = float(self.__dict__.get('_temp_disp', {})['350'][0])
+                if not math.isfinite(v350):
+                    raise ValueError("no LS350 reading yet")
+                cur_t = v350   # LS350 value, not the (selectable) big readout
                 coldest = min(target, cur_t)
-            except (ValueError, IndexError):
+            except (ValueError, IndexError, KeyError, TypeError):
                 pass
             cap = rate_cap_for(coldest, caps, default)
             if rate > cap and self.rate_cap_var.get():
@@ -3952,7 +3959,7 @@ class CCRTempControlGUI:
         try:
             temp = self.ls350.get_temperature(inp)
             sp = self.ls350.get_setpoint(1)
-            self.lbl_current_temp.config(text=f"{temp:.3f} K")
+            self._show_temp('350', temp)
             self.present["Setpoint"].config(text=f"{sp:.3f} K")
             for n in (1, 2):
                 pct = self.ls350.get_heater_output(n)
@@ -4126,7 +4133,7 @@ class CCRTempControlGUI:
         w1 = watts_from_output(htr[1], range_power(rng[1], self._out_full_power(1)), display_is_power=disp1)
         w2 = watts_from_output(htr[2], range_power(rng[2], self._out_full_power(2)), display_is_power=disp2)
 
-        self.lbl_current_temp.config(text=f"{temp:.3f} K")
+        self._show_temp('350', temp)
         self.present["Setpoint"].config(text=f"{sp:.3f} K")
         self._update_ls340_tiles(ta, tb, sa, sb)
         for n in (1, 2):
@@ -4328,15 +4335,89 @@ class CCRTempControlGUI:
 
     def _update_ls340_tiles(self, ta, tb, sa, sb):
         if not self.ls340.is_requested:
-            self.present["LS340 A"].config(text="--")
-            self.present["LS340 B"].config(text="--")
+            self._show_temp('A', math.nan, "--")
+            self._show_temp('B', math.nan, "--")
             return
-        self.present["LS340 A"].config(
-            text=f"{ta:.2f} K\n{sa}" if math.isfinite(ta) else f"NaN\n{sa}"
-        )
-        self.present["LS340 B"].config(
-            text=f"{tb:.2f} K\n{sb}" if math.isfinite(tb) else f"NaN\n{sb}"
-        )
+        self._show_temp('A', ta, f"{ta:.2f} K\n{sa}" if math.isfinite(ta) else f"NaN\n{sa}")
+        self._show_temp('B', tb, f"{tb:.2f} K\n{sb}" if math.isfinite(tb) else f"NaN\n{sb}")
+
+    # --- Primary sensor selector (Issue #53 N, 20 Dec 2026) -----------------
+    # DISPLAY ONLY: picks which reading the big live readout shows. Logging,
+    # file columns/headers and the LS350 control input never read from here.
+    PRIMARY_SENSORS = ("LS350 sample", "LS340 A (cold head)", "LS340 B (sample stage)")
+    PRIMARY_SWAP_TITLE = "LS350 SAMPLE"
+
+    def _build_primary_selector(self, parent):
+        box = tk.Frame(parent, bg=self.CLR_FRAME_BG)
+        box.grid(row=0, column=2, sticky='e', padx=(0, 10))
+        tk.Label(box, text="Big readout:", font=self.FONT_CAPTION, bg=self.CLR_FRAME_BG,
+                 fg=self.CLR_TEXT_DARK, anchor='w').pack(fill='x')
+        self.primary_sensor_var = tk.StringVar(value=self.PRIMARY_SENSORS[0])
+        self.primary_sensor_cb = ttk.Combobox(box, textvariable=self.primary_sensor_var,
+                                              values=self.PRIMARY_SENSORS, state='readonly',
+                                              width=22)
+        self.primary_sensor_cb.pack(fill='x')
+        self.primary_sensor_cb.bind('<<ComboboxSelected>>',
+                                    lambda _e: self._render_temp_display())
+        _ToolTip(self.primary_sensor_cb,
+                 "Which temperature the big number shows (can be changed during a run). "
+                 "Display only: the data file and the LS350 control input do not change. "
+                 "The LS350 reading moves into the LS340 card it swaps with.")
+
+    def _primary_key(self):
+        var = getattr(self, 'primary_sensor_var', None)
+        choice = var.get() if var is not None else self.PRIMARY_SENSORS[0]
+        return {self.PRIMARY_SENSORS[1]: 'A', self.PRIMARY_SENSORS[2]: 'B'}.get(choice, '350')
+
+    def _show_temp(self, key, value, card_text=None):
+        """Store a display reading ('350', 'A' or 'B') and redraw the readouts."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = math.nan
+        if card_text is None:
+            card_text = f"{value:.3f} K" if math.isfinite(value) else "--"
+        self.__dict__.setdefault('_temp_disp', {})[key] = (value, card_text)
+        self._render_temp_display()
+
+    def _render_temp_display(self):
+        """Big readout = the chosen sensor; the LS350 reading takes the card
+        of the LS340 channel shown big, so no reading disappears."""
+        try:
+            disp = self.__dict__.get('_temp_disp', {})
+            prim = self._primary_key()
+            if prim == '350' and '350' not in disp:
+                big = "--- K"
+            else:
+                v = disp.get(prim, (math.nan, "--"))[0]
+                big = f"{v:.3f} K" if math.isfinite(v) else "--"
+            base_fg = self.__dict__.setdefault('_big_fg', self.lbl_current_temp.cget('fg'))
+            colors = {'A': getattr(self, 'CLR_LS340_A', base_fg),
+                      'B': getattr(self, 'CLR_LS340_B', base_fg)}
+            self.lbl_current_temp.config(text=big, fg=colors.get(prim, base_fg))
+            cards = getattr(self, 'present', {})
+            titles = getattr(self, 'present_titles', {})
+            saved = self.__dict__.setdefault('_card_title_base', {})
+            for k in ('A', 'B'):
+                card = cards.get(f"LS340 {k}")
+                if card is not None:
+                    shown = disp.get('350' if k == prim else k, (math.nan, "--"))[1]
+                    card.config(text=shown, fg=base_fg if k == prim else colors[k])
+                tl = titles.get(f"LS340 {k}")
+                if tl is None:
+                    continue
+                cur = str(tl.cget('text'))
+                if k == prim and cur != self.PRIMARY_SWAP_TITLE:
+                    saved[k] = cur
+                    tl.config(text=self.PRIMARY_SWAP_TITLE)
+                elif k != prim and k in saved:
+                    if cur == self.PRIMARY_SWAP_TITLE:
+                        tl.config(text=saved[k])
+                    del saved[k]
+        except Exception as e:
+            if not self.__dict__.get('_temp_disp_warned'):
+                self._temp_disp_warned = True
+                self.log(f"WARN: live T readout not updated ({e}); logging goes on.")
 
     def _clear_plot_for_new_run(self):
         """Blank every plot line on Start so the last run's curve does not

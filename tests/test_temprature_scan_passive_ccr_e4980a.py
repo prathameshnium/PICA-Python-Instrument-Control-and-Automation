@@ -122,5 +122,8 @@ def test_passive_mode_choice_reaches_the_run_log_header():
         assert lines[1] == f"# Passive mode: {mode}"
 
 
+def test_stop_rule_follows_the_passive_mode():
+    S.check_stop_direction(M)
+
 if __name__ == "__main__":
     sys.exit(S.run_tests(dict(globals())))

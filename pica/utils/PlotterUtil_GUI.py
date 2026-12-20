@@ -9,7 +9,10 @@ Legacy tag: v3 (old file-series number; current version is PROGRAM_VERSION)
 # Purpose:      A general-purpose CSV/DAT file plotter for the PICA suite.
 # Author:       Prathamesh Deshmukh
 # Created:      06/10/2025
-# Version:      2.1 (Multi-file & Multi-instance support)
+# Version:      2.2 (Multi-file & Multi-instance support)
+# Changelog:    2.2 - drop points by data-row number (per file, undoable);
+#               the source file is never changed and a saved figure gets a
+#               <name>_dropped_rows.txt sidecar listing what was left out.
 # -------------------------------------------------------------------------------
 
 import tkinter as tk
@@ -29,7 +32,7 @@ import subprocess  # starts "Open New Plotter Window" directly, no middle proces
 
 
 class PlotterAppGUI:
-    PROGRAM_VERSION = "2.1"
+    PROGRAM_VERSION = "2.2"
     CLR_BG = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG = '#2C2825'
@@ -62,6 +65,11 @@ class PlotterAppGUI:
 
     # Set by _build_plot_area; None until matplotlib is loaded
     figure = ax_main = canvas = None
+    # Drop-points widgets' variables; None until create_widgets builds them
+    drop_entry_var = drop_list_var = drop_msg_var = None
+    # Wording of the row numbering, shown in the UI and the export sidecar
+    ROW_NUMBERING = ("data row 1 = first data row below the column names "
+                     "(comment and blank lines are not counted)")
 
     def __init__(self, root):
         self.root = root
@@ -409,13 +417,15 @@ class PlotterAppGUI:
         ttk.Label(comment_frame, textvariable=self.comment_source_var,
                   font=('Segoe UI', 9, 'italic')).pack(side='left', padx=5)
 
+        self._create_drop_rows_frame(params_frame, row=4)
+
         ttk.Button(
             params_frame,
             text="Reload & Plot",
             style="Plot.TButton",
             command=lambda: self.load_file_data(
                 self.active_filepath)).grid(
-            row=4,
+            row=5,
             column=0,
             columnspan=2,
             sticky='ew',
@@ -455,6 +465,34 @@ class PlotterAppGUI:
         self.console.pack(fill='both', expand=True, padx=5, pady=5)
 
         return panel
+
+    def _create_drop_rows_frame(self, parent, row):
+        """'Drop points' box: hide rows of the active file from the plot."""
+        frame = ttk.Frame(parent, style='TFrame')
+        frame.grid(row=row, column=0, columnspan=2, sticky='ew', padx=10, pady=(5, 0))
+        frame.grid_columnconfigure(0, weight=1)
+        ttk.Label(frame, text="Drop points from the active file (rows, e.g. 5, 12, 40-45):"
+                  ).grid(row=0, column=0, columnspan=4, sticky='w')
+        ttk.Label(frame, text=f"Numbering: {self.ROW_NUMBERING}. The file itself is never changed.",
+                  font=('Segoe UI', 8, 'italic'), wraplength=360, justify='left'
+                  ).grid(row=1, column=0, columnspan=4, sticky='w')
+        self.drop_entry_var = tk.StringVar(value="")
+        entry = ttk.Entry(frame, textvariable=self.drop_entry_var)
+        entry.grid(row=2, column=0, sticky='ew', pady=3)
+        entry.bind("<Return>", lambda e: self.drop_rows_handler())
+        ttk.Button(frame, text="Drop", width=6, command=self.drop_rows_handler
+                   ).grid(row=2, column=1, padx=(5, 0))
+        ttk.Button(frame, text="Restore", width=8, command=self.restore_rows_handler
+                   ).grid(row=2, column=2, padx=(5, 0))
+        ttk.Button(frame, text="Clear", width=6, command=self.clear_dropped_handler
+                   ).grid(row=2, column=3, padx=(5, 0))
+        self.drop_list_var = tk.StringVar(value="Dropped rows: none")
+        ttk.Label(frame, textvariable=self.drop_list_var, wraplength=360, justify='left'
+                  ).grid(row=3, column=0, columnspan=4, sticky='w')
+        self.drop_msg_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=self.drop_msg_var, foreground=self.CLR_ACCENT_RED,
+                  font=('Segoe UI', 9), wraplength=360, justify='left'
+                  ).grid(row=4, column=0, columnspan=4, sticky='w')
 
     def _create_right_panel(self, parent):
         panel = ttk.Frame(parent)
@@ -536,6 +574,8 @@ class PlotterAppGUI:
         ax_main.grid(True, linestyle='--', alpha=0.6)
         figure.tight_layout()
         self.figure, self.ax_main = figure, ax_main
+        # The toolbar's Save button calls figure.savefig: record dropped rows
+        figure.savefig = self._savefig_with_dropped_rows
 
         self.canvas = FigureCanvasTkAgg(self.figure, container)
         self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=5, pady=5)
@@ -715,6 +755,7 @@ class PlotterAppGUI:
                 del self.file_ui_elements[path]
             if path in self.file_data_cache:
                 del self.file_data_cache[path]
+            self._dropped().pop(path, None)
             self.log(f"Removed file: {os.path.basename(path)}")
 
             # If the active file was removed, find a new one or reset
@@ -760,6 +801,7 @@ class PlotterAppGUI:
 
     def _show_comment_lines(self, filepath):
         """Puts the file's comment-line count in the box."""
+        self._show_dropped_rows()
         info = self.file_data_cache.get(filepath) or {}
         n = info.get('comment_lines')
         self.comment_lines_var.set("" if n is None else str(n))
@@ -792,6 +834,7 @@ class PlotterAppGUI:
         self._store_table(fp, table, n)
         headers = table[0]
         info['comment_override'] = n
+        self._forget_dropped_rows(fp, "the comment-line count changed")
         self.log(f"'{os.path.basename(fp)}': first {n} lines treated as comments.")
         self._reload_with_headers(fp, headers)
 
@@ -809,6 +852,7 @@ class PlotterAppGUI:
             return
         if self.file_data_cache[fp].pop('comment_override', None) is not None:
             self.log(f"'{os.path.basename(fp)}': comment lines back to auto-detect.")
+            self._forget_dropped_rows(fp, "the comment-line count changed")
             try:
                 table = self._read_data_snapshot(fp)
                 self._store_table(fp, table, None)
@@ -1237,7 +1281,7 @@ class PlotterAppGUI:
             self.plot_data()
             return
         raw_x, raw_y = data[x_col], data[y_col]
-        finite_mask = np.isfinite(raw_x) & np.isfinite(raw_y)
+        finite_mask = self._visible_mask(fp, raw_x, raw_y)
         if not finite_mask.any():
             self.plot_data()
             return
@@ -1379,7 +1423,7 @@ class PlotterAppGUI:
         if self.y_log_var.get() and np.any(raw_y <= 0):
             self.log(f"Warning: Y log-scale active for '{os.path.basename(filepath)}', but non-positive data exists.")
 
-        finite_mask = np.isfinite(raw_x) & np.isfinite(raw_y)
+        finite_mask = self._visible_mask(filepath, raw_x, raw_y)
         plot_x = raw_x[finite_mask]
         plot_y = raw_y[finite_mask]
 
@@ -1450,6 +1494,181 @@ class PlotterAppGUI:
         messagebox.showerror(
             "File Load Error",
             f"Could not read the data file. It may be empty, malformed, or in use.\n\nDetails: {e}")
+
+    # --- Drop points by row number ---------------------------------------
+    # Row r (1-based) is index r-1 of the columns the plotter read. Live
+    # update only appends rows (a re-read unfinished last line keeps its
+    # index), so a number stays on the same data row as the file grows.
+
+    def _dropped(self):
+        """{filepath: set of dropped 1-based row numbers}."""
+        return self.__dict__.setdefault('dropped_rows', {})
+
+    @staticmethod
+    def _parse_row_spec(text, n_rows):
+        """'5, 12, 40-45' -> (set of rows, None) or (None, error message).
+
+        Commas, semicolons or spaces separate items; duplicates and overlaps
+        merge. Rows must be whole numbers from 1 to n_rows.
+        """
+        text = text.replace(';', ',').replace(',', ' ')
+        while ' -' in text or '- ' in text:  # '40 - 45' -> '40-45'
+            text = text.replace(' -', '-').replace('- ', '-')
+        items = text.split()
+        if not items:
+            return None, "Enter row numbers, e.g. 5, 12, 40-45."
+        rows = set()
+        for item in items:
+            lo_txt, sep, hi_txt = item.partition('-')
+            if not lo_txt.isdigit() or (sep and not hi_txt.isdigit()):
+                return None, f"'{item}' is not a row number or a range like 40-45."
+            lo = int(lo_txt)
+            hi = int(hi_txt) if sep else lo
+            if lo < 1:
+                return None, "Rows start at 1."
+            if hi < lo:
+                return None, f"'{item}': the range must go from low to high."
+            if hi > n_rows:
+                return None, (f"'{item}': the file has {n_rows} data row(s)."
+                              if n_rows else "The file has no data rows.")
+            rows.update(range(lo, hi + 1))
+        return rows, None
+
+    @staticmethod
+    def _format_rows(rows):
+        """{5, 12, 40, 41, 42} -> '5, 12, 40-42'."""
+        out, run = [], []
+        for r in sorted(rows):
+            if run and r == run[-1] + 1:
+                run.append(r)
+                continue
+            if run:
+                out.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+            run = [r]
+        if run:
+            out.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+        return ", ".join(out)
+
+    def _visible_mask(self, filepath, raw_x, raw_y):
+        """Rows that are plotted: finite in X and Y and not dropped."""
+        mask = np.isfinite(raw_x) & np.isfinite(raw_y)
+        dropped = self._dropped().get(filepath)
+        if dropped:
+            n = len(mask)
+            idx = [r - 1 for r in dropped if r <= n]  # rows not read yet: nothing to hide
+            mask[idx] = False
+        return mask
+
+    def _set_drop_message(self, text):
+        if self.drop_msg_var is not None:
+            self.drop_msg_var.set(text)
+
+    def _show_dropped_rows(self):
+        """Puts the active file's dropped rows in the list label."""
+        if self.drop_list_var is None:
+            return
+        fp = self.active_filepath
+        rows = self._dropped().get(fp) if fp else None
+        if rows:
+            self.drop_list_var.set(f"Dropped rows ({len(rows)}) from "
+                                   f"{os.path.basename(fp)}: {self._format_rows(rows)}")
+        else:
+            self.drop_list_var.set("Dropped rows: none")
+
+    def _active_row_count(self):
+        info = self.file_data_cache.get(self.active_filepath) or {}
+        headers = info.get('headers')
+        return len(info['data'][headers[0]]) if headers and info.get('data') else 0
+
+    def _edit_dropped_rows(self, drop):
+        """Drop (drop=True) or restore the rows typed in the box."""
+        fp = self.active_filepath
+        if not fp or fp not in self.file_data_cache:
+            self._set_drop_message("Add a file first (click its name to make it active).")
+            return False
+        text = self.drop_entry_var.get() if self.drop_entry_var is not None else ""
+        rows, error = self._parse_row_spec(text, self._active_row_count())
+        if error:
+            self._set_drop_message(error)  # inline, no dialog
+            return False
+        self._set_drop_message("")
+        current = self._dropped().setdefault(fp, set())
+        name = os.path.basename(fp)
+        if drop:
+            current |= rows
+            self.log(f"'{name}': dropped row(s) {self._format_rows(rows)} from the plot "
+                     f"(the file is not changed).")
+        else:
+            current -= rows
+            self.log(f"'{name}': restored row(s) {self._format_rows(rows)}.")
+        if not current:
+            self._dropped().pop(fp, None)
+        if self.drop_entry_var is not None:
+            self.drop_entry_var.set("")
+        self._show_dropped_rows()
+        self.plot_data()
+        return True
+
+    def drop_rows_handler(self):
+        return self._edit_dropped_rows(True)
+
+    def restore_rows_handler(self):
+        return self._edit_dropped_rows(False)
+
+    def clear_dropped_handler(self):
+        """Restores every dropped row of the active file."""
+        fp = self.active_filepath
+        self._set_drop_message("")
+        if fp and self._dropped().pop(fp, None):
+            self.log(f"'{os.path.basename(fp)}': all dropped rows restored.")
+            self._show_dropped_rows()
+            self.plot_data()
+
+    def _forget_dropped_rows(self, fp, reason):
+        """Clears a file's drops when its row numbering changes."""
+        rows = self._dropped().pop(fp, None)
+        if rows:
+            msg = (f"Dropped rows {self._format_rows(rows)} of '{os.path.basename(fp)}' "
+                   f"cleared: {reason}, so the row numbers no longer match.")
+            self.log(msg)
+            self._set_drop_message(msg)
+            self._show_dropped_rows()
+
+    def _dropped_rows_report(self, filepaths, export_name):
+        """Text of the export sidecar, or None when no plotted file has drops."""
+        lines = []
+        for fp in filepaths:
+            rows = self._dropped().get(fp)
+            if rows:
+                lines += [f"# File: {fp}", f"# Dropped rows: {self._format_rows(rows)}"]
+        if not lines:
+            return None
+        head = [f"# PICA Plotter Utility v{self.PROGRAM_VERSION}: points left out of {export_name}",
+                f"# Saved: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                f"# Row numbering: {self.ROW_NUMBERING}.",
+                "# The source data files were not changed."]
+        return "\n".join(head + lines) + "\n"
+
+    def _savefig_with_dropped_rows(self, fname, *args, **kwargs):
+        """figure.savefig, then a <name>_dropped_rows.txt sidecar if any
+        plotted file has dropped rows. Nothing extra is written otherwise."""
+        from matplotlib.figure import Figure  # loaded already with the figure
+        result = Figure.savefig(self.figure, fname, *args, **kwargs)
+        if not isinstance(fname, str) and not hasattr(fname, '__fspath__'):
+            return result  # saved to a stream: no folder to put a sidecar in
+        path = os.fspath(fname)
+        report = self._dropped_rows_report(list(self._plot_lines), os.path.basename(path))
+        if report is None:
+            return result
+        sidecar = os.path.splitext(path)[0] + "_dropped_rows.txt"
+        try:
+            with open(sidecar, 'w', encoding='utf-8') as f:
+                f.write(report)
+            self.log(f"Dropped-row list saved with the figure: {sidecar}")
+        except OSError as e:
+            self.log(f"WARNING: figure saved but the dropped-row list could not be "
+                     f"written to {sidecar}: {e}")
+        return result
 
     def toggle_live_update(self):
         if self.live_update_var.get():

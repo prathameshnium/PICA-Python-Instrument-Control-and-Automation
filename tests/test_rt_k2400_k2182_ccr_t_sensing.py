@@ -86,5 +86,8 @@ def test_empty_2182_trace_logs_a_nan_row():
     assert len(data) == 3 and all(r[6] == "NaN" for r in data)
 
 
+def test_stop_rule_follows_the_passive_mode():
+    S.check_stop_direction(M, GUI, k2182=True)
+
 if __name__ == "__main__":
     sys.exit(S.run_main(dict(globals())))
