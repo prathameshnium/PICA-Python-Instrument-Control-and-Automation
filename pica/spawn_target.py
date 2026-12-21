@@ -317,11 +317,27 @@ def maximize_first_window_once():
 #      matplotlib is loaded.
 #   4. Coalesce rapid FigureCanvasTkAgg.draw_idle() bursts (33 ms floor) so
 #      pan/zoom storms never starve Tk clicks or scrolling.
+#   5. Batch tk.Text / ScrolledText append-at-END console writes into a single
+#      after_idle flush (keeping 100% of every line completely scrollable, zero
+#      truncation) with smart near-bottom see('end') so scrolling up never
+#      snaps back down.
+#   6. Debounce scrollable left-panel inner-frame <Configure> callbacks
+#      (canvas.configure(scrollregion=canvas.bbox("all"))) (~40 ms) across all
+#      GUIs while running the first <Configure> immediately.
 # Opt out by setting PICA_NO_TK_OPT=1.
 
 TK_OPT_ENV = "PICA_NO_TK_OPT"
 MPL_RESIZE_DEBOUNCE_MS = 50
 MPL_DRAW_IDLE_MIN_MS = 33
+CANVAS_SCROLLREGION_DEBOUNCE_MS = 40
+TEXT_NEAR_BOTTOM_FRAC = 0.999
+
+_TEXT_FLUSH_BEFORE_METHODS = (
+    "get", "delete", "replace", "index", "compare", "count", "search", "dump",
+    "bbox", "dlineinfo", "tag_add", "tag_remove", "tag_ranges",
+    "tag_nextrange", "tag_prevrange", "tag_names", "mark_set", "mark_unset",
+    "mark_names", "edit_modified", "edit_reset", "edit_undo", "edit_redo",
+)
 
 
 def tk_opt_enabled():
@@ -482,6 +498,325 @@ def _patch_mpl_tk_resize():
     return True
 
 
+def _wrap_canvas_child_configure(widget, func, tcl_error):
+    """Debounce <Configure> callbacks on frames embedded inside a tk.Canvas.
+
+    The first <Configure> runs immediately so initial scrollregion sizing has
+    zero flash or delay; duplicate unchanged sizes are skipped; rapid resize
+    bursts coalesce to one call after CANVAS_SCROLLREGION_DEBOUNCE_MS.
+    """
+    state = {
+        "first_done": False,
+        "last_size": None,
+        "pending_size": None,
+        "after_id": None,
+    }
+
+    def debounced_configure(event):
+        w = getattr(event, "width", None)
+        h = getattr(event, "height", None)
+        size = (w, h) if (w is not None and h is not None) else None
+
+        if not state["first_done"]:
+            state["first_done"] = True
+            state["last_size"] = size
+            return func(event)
+
+        if not hasattr(widget, "after"):
+            state["last_size"] = size
+            return func(event)
+
+        pending = state["after_id"]
+        if size is not None and size == state["last_size"]:
+            if pending is not None:
+                try:
+                    widget.after_cancel(pending)
+                except Exception:
+                    pass
+                state["after_id"] = None
+                state["pending_size"] = None
+            return
+
+        if pending is not None:
+            if size is not None and size == state["pending_size"]:
+                return
+            try:
+                widget.after_cancel(pending)
+            except Exception:
+                pass
+            state["after_id"] = None
+
+        state["pending_size"] = size
+        saved_event = event
+
+        def _apply():
+            state["after_id"] = None
+            state["pending_size"] = None
+            state["last_size"] = size
+            try:
+                func(saved_event)
+            except tcl_error:
+                pass
+
+        try:
+            state["after_id"] = widget.after(
+                CANVAS_SCROLLREGION_DEBOUNCE_MS, _apply)
+        except tcl_error:
+            state["after_id"] = None
+            state["pending_size"] = None
+        except Exception:
+            state["after_id"] = None
+            state["pending_size"] = None
+            state["last_size"] = size
+            return func(event)
+
+    return debounced_configure
+
+
+def _patch_canvas_child_configure(tkinter):
+    """Debounce scrollable-panel inner-frame <Configure> bindings globally."""
+    misc_cls = getattr(tkinter, "Misc", None)
+    canvas_cls = getattr(tkinter, "Canvas", None)
+    if misc_cls is None or canvas_cls is None:
+        return False
+    if getattr(misc_cls, "_pica_debounced_canvas_configure", False):
+        return True
+    orig_bind = getattr(misc_cls, "bind", None)
+    if orig_bind is None:
+        return False
+    tcl_error = getattr(tkinter, "TclError", Exception)
+
+    def debounced_bind(self, sequence=None, func=None, add=None):
+        if (sequence == "<Configure>" and callable(func)
+                and not isinstance(self, canvas_cls)
+                and isinstance(getattr(self, "master", None), canvas_cls)):
+            func = _wrap_canvas_child_configure(self, func, tcl_error)
+        return orig_bind(self, sequence, func, add)
+
+    misc_cls.bind = debounced_bind
+    misc_cls._pica_debounced_canvas_configure = True
+    return True
+
+
+def _flatten_text_chunks(queue):
+    """Coalesce queued (chars, args) appends into minimal args for Text.insert."""
+    pairs = []
+    for chars, args in queue:
+        text = str(chars)
+        if not args:
+            pairs.append((text, ""))
+        elif len(args) == 1:
+            tag = "" if args[0] in ("", (), None) else args[0]
+            pairs.append((text, tag))
+        else:
+            tag0 = "" if args[0] in ("", (), None) else args[0]
+            pairs.append((text, tag0))
+            for i in range(1, len(args), 2):
+                c = str(args[i])
+                raw_t = args[i + 1] if (i + 1) < len(args) else ""
+                t = "" if raw_t in ("", (), None) else raw_t
+                pairs.append((c, t))
+
+    merged = []
+    for text, tag in pairs:
+        if merged and merged[-1][1] == tag:
+            merged[-1] = (merged[-1][0] + text, tag)
+        else:
+            merged.append((text, tag))
+
+    if not merged:
+        return ()
+    if len(merged) == 1 and merged[0][1] == "":
+        return (merged[0][0],)
+    flat = []
+    for text, tag in merged:
+        flat.append(text)
+        flat.append(tag)
+    return tuple(flat)
+
+
+def _is_text_disabled(widget):
+    """Return True if a tk.Text widget currently has state == 'disabled'."""
+    cget = getattr(widget, "cget", None)
+    if cget is None:
+        return False
+    try:
+        return str(cget("state")).lower() == "disabled"
+    except Exception:
+        return False
+
+
+def _is_text_near_bottom(widget):
+    """Return True when the widget is unmapped, fits in view, or is scrolled
+    to the bottom so incoming logs auto-follow without yanking a user who has
+    scrolled up to read earlier lines."""
+    ismapped = getattr(widget, "winfo_ismapped", None)
+    if ismapped is not None:
+        try:
+            if not ismapped():
+                return True
+        except Exception:
+            pass
+    yview = getattr(widget, "yview", None)
+    if yview is None:
+        return True
+    try:
+        yv = yview()
+        if len(yv) >= 2:
+            bottom = float(yv[1])
+            if bottom <= 0.0:
+                return True
+            return bottom >= TEXT_NEAR_BOTTOM_FRAC
+    except Exception:
+        pass
+    return True
+
+
+def _patch_text_batched_flush(tkinter):
+    """Batch tk.Text / ScrolledText append-at-END writes into after_idle.
+
+    Zero lines are ever dropped or truncated (100% of text remains scrollable).
+    Any read or non-END mutation flushes the queue synchronously first so all
+    existing code and tests observe exact standard Tk semantics.
+    """
+    text_cls = getattr(tkinter, "Text", None)
+    if text_cls is None:
+        return False
+    if getattr(text_cls, "_pica_batched_text", False):
+        return True
+    orig_insert = getattr(text_cls, "insert", None)
+    orig_see = getattr(text_cls, "see", None)
+    if orig_insert is None or orig_see is None:
+        return False
+    orig_configure = getattr(text_cls, "configure", None)
+    orig_destroy = getattr(text_cls, "destroy", None)
+    tcl_error = getattr(tkinter, "TclError", Exception)
+
+    def _flush(widget, allow_see=True, from_timer=False):
+        flush_id = getattr(widget, "_pica_text_flush_id", None)
+        if flush_id is not None:
+            widget._pica_text_flush_id = None
+            if not from_timer:
+                after_cancel = getattr(widget, "after_cancel", None)
+                if after_cancel is not None:
+                    try:
+                        after_cancel(flush_id)
+                    except Exception:
+                        pass
+
+        queue = getattr(widget, "_pica_text_queue", None)
+        pending_see = getattr(widget, "_pica_pending_see_end", False)
+        widget._pica_pending_see_end = False
+
+        if not queue:
+            if pending_see and allow_see and _is_text_near_bottom(widget):
+                try:
+                    orig_see(widget, "end")
+                except tcl_error:
+                    pass
+            return
+
+        chunks = list(queue)
+        queue.clear()
+
+        want_see = (pending_see and allow_see
+                    and _is_text_near_bottom(widget))
+        was_disabled = _is_text_disabled(widget)
+        flat_args = _flatten_text_chunks(chunks)
+        if not flat_args:
+            return
+
+        try:
+            if was_disabled and orig_configure is not None:
+                orig_configure(widget, state="normal")
+            try:
+                orig_insert(widget, "end", *flat_args)
+                if want_see:
+                    orig_see(widget, "end")
+            finally:
+                if was_disabled and orig_configure is not None:
+                    try:
+                        orig_configure(widget, state="disabled")
+                    except tcl_error:
+                        pass
+        except tcl_error:
+            pass
+
+    def batched_insert(self, index, chars, *args):
+        if (isinstance(index, str) and index.lower() == "end"
+                and hasattr(self, "after_idle")):
+            if _is_text_disabled(self):
+                return orig_insert(self, index, chars, *args)
+            queue = getattr(self, "_pica_text_queue", None)
+            if queue is None:
+                queue = []
+                self._pica_text_queue = queue
+            queue.append((chars, args))
+            if getattr(self, "_pica_text_flush_id", None) is None:
+                try:
+                    self._pica_text_flush_id = self.after_idle(
+                        lambda w=self: _flush(w, allow_see=True,
+                                              from_timer=True))
+                except tcl_error:
+                    self._pica_text_flush_id = None
+                    queue.clear()
+                except Exception:
+                    self._pica_text_flush_id = None
+                    _flush(self, allow_see=True)
+            return None
+
+        if getattr(self, "_pica_text_queue", None):
+            _flush(self, allow_see=True)
+        return orig_insert(self, index, chars, *args)
+
+    def smart_see(self, index):
+        if (isinstance(index, str) and index.lower() == "end"
+                and getattr(self, "_pica_text_queue", None)):
+            self._pica_pending_see_end = True
+            return None
+        if getattr(self, "_pica_text_queue", None):
+            _flush(self, allow_see=False)
+        return orig_see(self, index)
+
+    def _make_flushing_wrapper(orig_method):
+        def wrapped(self, *args, **kwargs):
+            if getattr(self, "_pica_text_queue", None):
+                _flush(self, allow_see=True)
+            return orig_method(self, *args, **kwargs)
+        return wrapped
+
+    text_cls.insert = batched_insert
+    text_cls.see = smart_see
+    text_cls._pica_flush_text = _flush
+
+    for name in _TEXT_FLUSH_BEFORE_METHODS:
+        orig_method = getattr(text_cls, name, None)
+        if orig_method is not None:
+            setattr(text_cls, name, _make_flushing_wrapper(orig_method))
+
+    if orig_destroy is not None:
+        def cleanup_destroy(self, *args, **kwargs):
+            flush_id = getattr(self, "_pica_text_flush_id", None)
+            if flush_id is not None:
+                self._pica_text_flush_id = None
+                after_cancel = getattr(self, "after_cancel", None)
+                if after_cancel is not None:
+                    try:
+                        after_cancel(flush_id)
+                    except Exception:
+                        pass
+            queue = getattr(self, "_pica_text_queue", None)
+            if queue is not None:
+                queue.clear()
+            self._pica_pending_see_end = False
+            return orig_destroy(self, *args, **kwargs)
+
+        text_cls.destroy = cleanup_destroy
+
+    text_cls._pica_batched_text = True
+    return True
+
+
 def optimize_tk_responsiveness():
     """Install low-risk global Tk responsiveness patches.
 
@@ -516,7 +851,21 @@ def optimize_tk_responsiveness():
     except Exception:
         pass
 
-    # B. Debounce Matplotlib resize + apply 'fast' rcParams + coalesce draw_idle
+    # B. Batch tk.Text / ScrolledText append-at-END writes (100% scrollable,
+    # zero dropped lines) + smart near-bottom see('end').
+    try:
+        _patch_text_batched_flush(tkinter)
+    except Exception:
+        pass
+
+    # C. Debounce scrollable left-panel inner-frame <Configure> callbacks
+    # (canvas.configure(scrollregion=canvas.bbox("all"))).
+    try:
+        _patch_canvas_child_configure(tkinter)
+    except Exception:
+        pass
+
+    # D. Debounce Matplotlib resize + apply 'fast' rcParams + coalesce draw_idle
     # without ever importing matplotlib eagerly.
     def _patch_mpl_all():
         _apply_mpl_fast_rcparams()

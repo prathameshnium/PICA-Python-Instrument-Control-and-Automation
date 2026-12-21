@@ -113,10 +113,13 @@ def test_importing_spawn_target_stays_tk_and_mpl_free():
 
 # -------------------------------------------------------------- env opt-out
 def test_env_opt_out_disables_patching(monkeypatch):
-    tk, _ = _fake_tkinter(monkeypatch)
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
     _mod, canvas_cls, _calls = _fake_mpl_module(monkeypatch)
     orig_tk_init = tk.Tk.__init__
     orig_paned_init = tk.PanedWindow.__init__
+    orig_text_insert = tk.Text.insert
+    orig_text_see = tk.Text.see
+    orig_misc_bind = tk.Misc.bind
     orig_resize = canvas_cls.resize
 
     monkeypatch.setenv(spawn_target.TK_OPT_ENV, "1")
@@ -125,6 +128,9 @@ def test_env_opt_out_disables_patching(monkeypatch):
 
     assert tk.Tk.__init__ is orig_tk_init
     assert tk.PanedWindow.__init__ is orig_paned_init
+    assert tk.Text.insert is orig_text_insert
+    assert tk.Text.see is orig_text_see
+    assert tk.Misc.bind is orig_misc_bind
     assert canvas_cls.resize is orig_resize
 
     monkeypatch.delenv(spawn_target.TK_OPT_ENV)
@@ -470,3 +476,418 @@ def test_patch_mpl_draw_idle_coalesces_bursts(monkeypatch):
     assert 1 <= ms <= spawn_target.MPL_DRAW_IDLE_MIN_MS
     cb()
     assert len(draws) == 2
+
+
+# ------------------------------------ batched tk.Text console flush (zero-loss)
+def _fake_tk_with_text_and_canvas(monkeypatch):
+    """Fake tkinter with Misc, Canvas, Frame, Text, PanedWindow, Tk."""
+    class Misc:
+        def __init__(self, master=None):
+            self.master = master
+            self._bindings = []
+            self._next_id = 1
+            self._timers = {}
+            self._idle = {}
+            self.after_calls = []
+            self.after_idle_calls = []
+            self.cancelled = []
+
+        def bind(self, sequence=None, func=None, add=None):
+            if func is None:
+                return list(self._bindings)
+            self._bindings.append((sequence, func, add))
+            return f"bind#{len(self._bindings)}"
+
+        def after(self, ms, func):
+            tok = f"after#{self._next_id}"
+            self._next_id += 1
+            self.after_calls.append((ms, tok))
+            self._timers[tok] = func
+            return tok
+
+        def after_idle(self, func):
+            tok = f"idle#{self._next_id}"
+            self._next_id += 1
+            self.after_idle_calls.append(tok)
+            self._idle[tok] = func
+            return tok
+
+        def after_cancel(self, tok):
+            self.cancelled.append(tok)
+            self._timers.pop(tok, None)
+            self._idle.pop(tok, None)
+
+        def fire_timers(self):
+            items = list(self._timers.items())
+            self._timers.clear()
+            for _tok, fn in items:
+                fn()
+
+        def fire_idle(self):
+            items = list(self._idle.items())
+            self._idle.clear()
+            for _tok, fn in items:
+                fn()
+
+    class Tk(Misc):
+        def bind_class(self, cls, seq, func, add=None):
+            pass
+
+    class PanedWindow(Misc):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.kwargs = dict(kwargs)
+
+    class Canvas(Misc):
+        pass
+
+    class Frame(Misc):
+        pass
+
+    class Text(Misc):
+        def __init__(self, master=None):
+            super().__init__(master)
+            self._state = "normal"
+            self._content = ""
+            self._yview = (0.0, 1.0)
+            self._mapped = True
+            self.raw_inserts = []
+            self.raw_sees = []
+            self.destroyed = False
+
+        def cget(self, key):
+            if key == "state":
+                return self._state
+            raise KeyError(key)
+
+        def configure(self, **kwargs):
+            if "state" in kwargs:
+                self._state = kwargs["state"]
+
+        config = configure
+
+        def winfo_ismapped(self):
+            return self._mapped
+
+        def yview(self):
+            return self._yview
+
+        def insert(self, index, chars, *args):
+            if self._state == "disabled":
+                return
+            self.raw_inserts.append((index, chars, args))
+            if not args:
+                added = str(chars)
+            elif len(args) == 1:
+                added = str(chars)
+            else:
+                added = str(chars) + "".join(
+                    str(args[i]) for i in range(1, len(args), 2))
+            if str(index).lower() == "end":
+                self._content += added
+            else:
+                self._content = added + self._content
+
+        def see(self, index):
+            self.raw_sees.append(index)
+
+        def get(self, *_args):
+            return self._content
+
+        def delete(self, *_args):
+            self._content = ""
+
+        def index(self, idx):
+            return str(idx)
+
+        def destroy(self):
+            self.destroyed = True
+
+    mod = types.ModuleType("tkinter")
+    mod.Misc = Misc
+    mod.Tk = Tk
+    mod.PanedWindow = PanedWindow
+    mod.Canvas = Canvas
+    mod.Frame = Frame
+    mod.Text = Text
+    mod.TclError = FakeTclError
+    monkeypatch.setitem(sys.modules, "tkinter", mod)
+    return mod
+
+
+def test_text_batched_flush_coalesces_burst_and_keeps_100_percent_lines(
+        monkeypatch):
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
+    monkeypatch.delenv(spawn_target.TK_OPT_ENV, raising=False)
+    monkeypatch.delitem(sys.modules, "matplotlib.backends.backend_tkagg",
+                        raising=False)
+    spawn_target.optimize_tk_responsiveness()
+
+    t = tk.Text()
+    t._yview = (0.5, 1.0)  # at bottom
+
+    # Simulate 100 classic console log() calls with state toggling
+    for i in range(100):
+        t.config(state="normal")
+        t.insert("end", f"line {i}\n")
+        t.see("end")
+        t.config(state="disabled")
+
+    # Nothing hit raw Tcl yet; only 1 after_idle callback was scheduled.
+    assert t.raw_inserts == []
+    assert t.raw_sees == []
+    assert len(t.after_idle_calls) == 1
+    assert t.cget("state") == "disabled"
+
+    # Idle flush runs ONCE, inserts ALL 100 lines, calls see('end') ONCE,
+    # and restores disabled state.
+    t.fire_idle()
+    assert len(t.raw_inserts) == 1
+    assert t.raw_sees == ["end"]
+    assert t.cget("state") == "disabled"
+    expected = "".join(f"line {i}\n" for i in range(100))
+    assert t.get("1.0", "end") == expected
+    assert len(t.get("1.0", "end").splitlines()) == 100
+
+
+def test_text_smart_see_does_not_yank_scrolled_up_user(monkeypatch):
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
+    monkeypatch.delenv(spawn_target.TK_OPT_ENV, raising=False)
+    spawn_target.optimize_tk_responsiveness()
+
+    t = tk.Text()
+    t._yview = (0.15, 0.65)  # user scrolled up to read earlier output
+
+    for i in range(10):
+        t.config(state="normal")
+        t.insert("end", f"msg {i}\n")
+        t.see("end")
+        t.config(state="disabled")
+
+    t.fire_idle()
+    # All 10 lines MUST be inserted (zero loss), but see('end') NOT called!
+    assert len(t.raw_inserts) == 1
+    assert t.raw_sees == []
+    assert len(t.get("1.0", "end").splitlines()) == 10
+
+    # Explicit see('end') with no pending batch still works immediately.
+    t.see("end")
+    assert t.raw_sees == ["end"]
+
+
+def test_text_batched_flush_preserves_mixed_tags_and_synchronous_reads(
+        monkeypatch):
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
+    monkeypatch.delenv(spawn_target.TK_OPT_ENV, raising=False)
+    spawn_target.optimize_tk_responsiveness()
+
+    t = tk.Text()
+    t.insert("end", "a\n", "info")
+    t.insert("end", "b\n", "info")
+    t.insert("end", "c\n", ("err", "bold"))
+    t.insert("end", "d\n", ())
+    t.insert("end", "e\n")
+
+    # Synchronous get() flushes immediately and cancels the idle callback.
+    content = t.get("1.0", "end")
+    assert content == "a\nb\nc\nd\ne\n"
+    assert len(t.raw_inserts) == 1
+    assert t.raw_inserts[0] == (
+        "end", "a\nb\n", ("info", "c\n", ("err", "bold"), "d\ne\n", ""))
+    assert len(t.cancelled) == 1
+
+    # Disabled widget ignores insert() just like native Tk.
+    t.config(state="disabled")
+    t.insert("end", "ignored\n")
+    t.fire_idle()
+    assert t.get("1.0", "end") == "a\nb\nc\nd\ne\n"
+
+    # Non-end insert flushes pending end-inserts first, then runs in order.
+    t.config(state="normal")
+    t.insert("end", "tail\n")
+    t.insert("1.0", "head\n")
+    assert t.get("1.0", "end") == "head\na\nb\nc\nd\ne\ntail\n"
+
+
+def test_text_destroy_cancels_pending_flush(monkeypatch):
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
+    monkeypatch.delenv(spawn_target.TK_OPT_ENV, raising=False)
+    spawn_target.optimize_tk_responsiveness()
+
+    t = tk.Text()
+    t.insert("end", "pending\n")
+    t.destroy()
+    assert t.destroyed is True
+    assert len(t.cancelled) == 1
+    t.fire_idle()
+    assert t.raw_inserts == []
+
+
+# ----------------------- debounced scrollable Canvas inner-frame <Configure>
+def test_canvas_child_configure_debounces_and_runs_first_immediately(
+        monkeypatch):
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
+    monkeypatch.delenv(spawn_target.TK_OPT_ENV, raising=False)
+    spawn_target.optimize_tk_responsiveness()
+
+    canvas = tk.Canvas()
+    inner = tk.Frame(master=canvas)
+    seen = []
+    inner.bind("<Configure>", lambda e: seen.append((e.width, e.height)))
+
+    cb = inner._bindings[0][1]
+    # 1. First Configure runs immediately.
+    cb(_ev(320, 800))
+    assert seen == [(320, 800)]
+    assert inner.after_calls == []
+
+    # 2. Duplicate unchanged size is ignored.
+    cb(_ev(320, 800))
+    assert seen == [(320, 800)]
+    assert inner.after_calls == []
+
+    # 3. 10 rapid Configure events coalesce to 1 debounced call.
+    for i in range(1, 11):
+        cb(_ev(320 + i, 800 + i * 2))
+    assert seen == [(320, 800)]
+    assert len(inner.after_calls) == 10
+    assert all(ms == spawn_target.CANVAS_SCROLLREGION_DEBOUNCE_MS
+               for ms, _ in inner.after_calls)
+    assert len(inner.cancelled) == 9
+
+    inner.fire_timers()
+    assert seen == [(320, 800), (330, 820)]
+
+    # 4. Returning to last applied size cancels pending timer.
+    cb(_ev(350, 850))
+    cb(_ev(330, 820))
+    inner.fire_timers()
+    assert seen == [(320, 800), (330, 820)]
+
+
+def test_canvas_configure_only_wraps_canvas_children(monkeypatch):
+    tk = _fake_tk_with_text_and_canvas(monkeypatch)
+    monkeypatch.delenv(spawn_target.TK_OPT_ENV, raising=False)
+    spawn_target.optimize_tk_responsiveness()
+
+    root = tk.Tk()
+    canvas = tk.Canvas(master=root)
+    outer_frame = tk.Frame(master=root)
+
+    canvas_seen = []
+    outer_seen = []
+    canvas.bind("<Configure>", lambda e: canvas_seen.append(e.width))
+    outer_frame.bind("<Configure>", lambda e: outer_seen.append(e.width))
+
+    for w in (100, 120, 140):
+        canvas._bindings[0][1](_ev(w, 200))
+        outer_frame._bindings[0][1](_ev(w, 200))
+
+    # Neither Canvas itself nor non-Canvas children are debounced.
+    assert canvas_seen == [100, 120, 140]
+    assert outer_seen == [100, 120, 140]
+    assert canvas.after_calls == []
+    assert outer_frame.after_calls == []
+
+
+def test_real_tk_text_batching_and_canvas_debounce():
+    """End-to-end verification against real CPython Tkinter Text/Canvas."""
+    code = r"""
+import tkinter as tk
+from tkinter import scrolledtext, ttk
+from pica import spawn_target
+
+spawn_target.optimize_tk_responsiveness()
+root = tk.Tk()
+root.geometry("420x260+3000+3000")
+
+# 1. Real ScrolledText: 300 lines with mixed tags + disabled state + smart see
+st = scrolledtext.ScrolledText(root, width=40, height=8)
+st.pack(fill="both", expand=True)
+st.tag_configure("warn", foreground="red")
+root.update()
+
+for i in range(300):
+    st.config(state="normal")
+    if i % 50 == 0:
+        st.insert(tk.END, f"WARN {i}\n", "warn")
+    else:
+        st.insert(tk.END, f"line {i}\n")
+    st.see(tk.END)
+    st.config(state="disabled")
+
+root.update()
+assert str(st.cget("state")) == "disabled"
+lines = st.get("1.0", "end-1c").splitlines()
+assert len(lines) == 300, f"expected 300 lines, got {len(lines)}"
+assert lines[0] == "WARN 0" and lines[-1] == "line 299"
+assert len(st.tag_ranges("warn")) == 12  # 6 tagged lines * 2 endpoints
+assert st.yview()[1] >= 0.999
+
+# Scroll up to top, log 20 more lines: viewport must NOT snap back down!
+st.yview_moveto(0.0)
+root.update()
+top_before = st.yview()[0]
+assert top_before < 0.05
+
+for i in range(300, 320):
+    st.config(state="normal")
+    st.insert(tk.END, f"extra {i}\n")
+    st.see(tk.END)
+    st.config(state="disabled")
+
+root.update()
+lines2 = st.get("1.0", "end-1c").splitlines()
+assert len(lines2) == 320, f"expected 320 lines, got {len(lines2)}"
+assert st.yview()[0] < 0.05, f"viewport snapped down: {st.yview()}"
+
+# 2. Real Canvas + inner ttk.Frame <Configure> scrollregion update
+c = tk.Canvas(root, width=200, height=100)
+inner = ttk.Frame(c)
+hits = []
+inner.bind("<Configure>", lambda e: (hits.append((e.width, e.height)),
+                                     c.configure(scrollregion=c.bbox("all"))))
+c.create_window((0, 0), window=inner, anchor="nw")
+for i in range(10):
+    ttk.Label(inner, text=f"Item {i}").pack()
+c.pack()
+root.update()
+assert len(hits) >= 1
+sr = c.cget("scrollregion")
+assert sr and len(str(sr).split()) == 4
+
+root.destroy()
+print("REAL_TK_OK")
+"""
+    res = subprocess.run([sys.executable, "-c", code], cwd=REPO,
+                         capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr or res.stdout
+    assert "REAL_TK_OK" in res.stdout
+
+
+# ----------------------------------------- PyPI / ZIP / Portable logo packaging
+def test_packaged_logos_consistent_across_manifest_gitattributes_and_spec():
+    logo_dir = os.path.join(REPO, "pica", "assets", "LOGO")
+    expected_runtime = {
+        "UGC_DAE_CSR_NBG.png",
+        "UGC_DAE_CSR_NBG_140.png",
+        "UGC_DAE_CSR_NBG_64.png",
+        "PICA_LOGO_ICON.ico",
+    }
+    for name in expected_runtime:
+        assert os.path.isfile(os.path.join(logo_dir, name)), name
+
+    manifest = open(os.path.join(REPO, "MANIFEST.in"), encoding="utf-8").read()
+    gitattrs = open(os.path.join(REPO, ".gitattributes"),
+                    encoding="utf-8").read()
+    spec = open(os.path.join(REPO, "PICA_Utils_Portable.spec"),
+                encoding="utf-8").read()
+
+    assert "recursive-include pica/assets *" in manifest
+    for name in expected_runtime:
+        assert f"exclude pica/assets/LOGO/{name}" not in manifest
+        assert f"/pica/assets/LOGO/{name} export-ignore" not in gitattrs
+    assert "UGC_DAE_CSR_NBG_Full_Size.png" in manifest
+    assert "UGC_DAE_CSR_NBG_Full_Size.png" in gitattrs
+    assert "icon='pica/assets/LOGO/PICA_LOGO_ICON.ico'" in spec
+    assert "('pica/assets/LOGO', 'pica/assets/LOGO')" in spec
