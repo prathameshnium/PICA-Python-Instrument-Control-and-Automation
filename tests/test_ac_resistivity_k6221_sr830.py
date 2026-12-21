@@ -582,11 +582,11 @@ def test_no_command_outside_the_documented_mnemonic_sets_is_ever_sent():
     """
     known = {
         # SR830 manual ch.5
-        'OUTX', '*IDN?', 'FMOD', 'RSLP', 'HARM', 'PHAS', 'ISRC', 'ICPL',
-        'IGND', 'ILIN', 'SYNC', 'RMOD', 'OFSL', 'OFLT', 'SENS', 'FREQ?',
-        'SNAP?', 'LIAS?', 'SENS?', 'AGAN', 'APHS', 'FMOD?', 'HARM?', 'PHAS?',
-        'RSLP?', 'ISRC?', 'ICPL?', 'IGND?', 'ILIN?', 'SYNC?', 'OFLT?',
-        'OFSL?', 'RMOD?',
+        'OUTX', '*IDN?', '*STB?', 'FMOD', 'RSLP', 'HARM', 'PHAS', 'ISRC',
+        'ICPL', 'IGND', 'ILIN', 'SYNC', 'RMOD', 'OFSL', 'OFLT', 'SENS',
+        'FREQ?', 'SNAP?', 'LIAS?', 'SENS?', 'AGAN', 'APHS', 'FMOD?', 'HARM?',
+        'PHAS?', 'RSLP?', 'ISRC?', 'ICPL?', 'IGND?', 'ILIN?', 'SYNC?',
+        'OFLT?', 'OFSL?', 'RMOD?',
         # 6221 manual sections 7 and 10
         '*RST', '*CLS', 'SOUR:CURR:COMP', 'SOUR:WAVE:FUNC', 'SOUR:WAVE:OFFS',
         'SOUR:WAVE:RANG', 'SOUR:WAVE:DUR:TIME', 'SOUR:WAVE:PMAR:STAT',
@@ -626,6 +626,108 @@ def test_the_module_never_divides_a_voltage_by_a_peak_current():
         or "peak_amps / math.sqrt(2.0)" in GUI_SOURCE
     # resistance_from_lockin is the only place a voltage meets a current.
     assert GUI_SOURCE.count("x_volts / current_rms") == 1
+
+
+# ------------------------------------------- SCI-6 regressions
+
+def test_lockin_health_checks_r_magnitude_not_just_x():
+    full_scale = gui.SENS_VOLTS[20]      # 10 mV
+    # Pure quadrature near full scale must be flagged even when X == 0.
+    problems = _health(x_volts=0.0, y_volts=0.95 * full_scale)
+    assert any("sensitivity" in problem for problem in problems)
+    # Combined X and Y above headroom must also be flagged.
+    problems = _health(x_volts=0.65 * full_scale, y_volts=0.70 * full_scale)
+    assert any("sensitivity" in problem for problem in problems)
+    # Below headroom in R stays quiet.
+    assert _health(x_volts=0.6 * full_scale, y_volts=0.6 * full_scale) == []
+    # Call site in _run_worker must forward y_volts.
+    assert "y_volts=y_volts" in GUI_SOURCE
+
+
+def test_voltage_mode_isrc_restriction_and_validation():
+    assert len(gui.ISRC_LABELS) == 4
+    assert gui.VOLTAGE_ISRC_LABELS == ["A", "A-B"]
+    isrc_row = [r for r in gui.ACResistivityGUI.LOCKIN_ENUM_ROWS
+                if r[0] == "isrc"][0]
+    assert isrc_row[2] == ["A", "A-B"]
+
+    lockin = FakeInstrument(SR830_IDN)
+    with _PatchVisa(lockin):
+        backend = gui.SR830Lockin("GPIB0::8::INSTR")
+    for bad_isrc in (2, 3, -1, True):
+        lockin.writes.clear()
+        try:
+            backend.configure_for_external_reference(
+                1, 0.0, bad_isrc, 0, 0, 3, 1, 20, 9, 3, 1)
+        except ValueError:
+            assert lockin.writes == []
+            continue
+        raise AssertionError("accepted non-voltage ISRC %r" % (bad_isrc,))
+
+
+def test_settle_seconds_scales_with_low_frequency_ac_cycles():
+    # OFLT 9 (300 ms) * OFSL 3 (10) = 3.0 s filter settle.
+    # At 0.05 Hz, 3 cycles = 60.0 s dominates.
+    assert abs(gui.settle_seconds(9, 3, frequency_hz=0.05) - 60.0) < 1e-12
+    assert abs(gui.settle_seconds(9, 3, 2.0, frequency_hz=0.05) - 62.0) < 1e-12
+    # At 100 Hz, 3 cycles = 0.03 s so filter settle dominates.
+    assert abs(gui.settle_seconds(9, 3, frequency_hz=100.0) - 3.0) < 1e-12
+    # Custom min_cycles works.
+    assert abs(gui.settle_seconds(
+        9, 3, frequency_hz=0.5, min_cycles=5.0) - 10.0) < 1e-12
+    # frequency_hz=None preserves legacy filter-only wait.
+    assert abs(gui.settle_seconds(9, 3, frequency_hz=None) - 3.0) < 1e-12
+
+
+def test_auto_phase_and_auto_gain_poll_stb_and_read_back():
+    class PollingFakeInstrument(FakeInstrument):
+        def __init__(self, idn, stb_sequence, answers):
+            super().__init__(idn, answers)
+            self.stb_sequence = list(stb_sequence)
+
+        def query(self, command):
+            if command == '*STB?':
+                self.queries.append(command)
+                return self.stb_sequence.pop(0)
+            return super().query(command)
+
+    lockin = PollingFakeInstrument(
+        SR830_IDN, ["0", "0", "2", "0", "2"],
+        {"PHAS?": "42.50", "SENS?": "18"})
+    with _PatchVisa(lockin):
+        backend = gui.SR830Lockin("GPIB0::8::INSTR")
+    lockin.writes.clear()
+    lockin.queries.clear()
+    phase = backend.auto_phase(timeout_s=1.0, poll_s=0.0)
+    assert abs(phase - 42.5) < 1e-12
+    assert lockin.writes == ['APHS']
+    assert lockin.queries == ['*STB?', '*STB?', '*STB?', 'PHAS?']
+    assert backend.last_auto_timed_out is False
+
+    lockin.writes.clear()
+    lockin.queries.clear()
+    sens = backend.auto_gain(timeout_s=1.0, poll_s=0.0)
+    assert sens == 18
+    assert lockin.writes == ['AGAN']
+    assert lockin.queries == ['*STB?', '*STB?', 'SENS?']
+    assert backend.last_auto_timed_out is False
+
+    # Timeout when IFC bit never rises.
+    stuck = PollingFakeInstrument(SR830_IDN, ["0", "0", "0"], {})
+    with _PatchVisa(stuck):
+        backend = gui.SR830Lockin("GPIB0::8::INSTR")
+    assert backend.auto_gain(timeout_s=0.0, poll_s=0.0) is None
+    assert backend.last_auto_timed_out is True
+
+    # Stop check short-circuits without reading back SENS?.
+    stopped = PollingFakeInstrument(SR830_IDN, ["2"], {"SENS?": "18"})
+    with _PatchVisa(stopped):
+        backend = gui.SR830Lockin("GPIB0::8::INSTR")
+    stopped.queries.clear()
+    assert backend.auto_gain(
+        timeout_s=1.0, poll_s=0.0, stop_check=lambda: True) is None
+    assert backend.last_auto_timed_out is False
+    assert stopped.queries == []
 
 
 if __name__ == "__main__":

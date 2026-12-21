@@ -370,6 +370,15 @@ def test_a_comm_failure_no_longer_ends_the_run():
             (key, logged)
 
 
+def test_sr830_cc34_health_isrc_and_low_freq_settle():
+    mod = MODULES["sr830"]
+    fs = mod.SENS_VOLTS[20]
+    assert mod.lockin_health(0, 13.0, 13.0, 0.0, 20, y_volts=0.95 * fs)
+    assert mod.VOLTAGE_ISRC_LABELS == ["A", "A-B"]
+    assert abs(mod.settle_seconds(9, 3, frequency_hz=0.05) - 60.0) < 1e-12
+    assert abs(mod.settle_seconds(9, 3, frequency_hz=None) - 3.0) < 1e-12
+
+
 def _run_all():
     failures = 0
     for name, func in sorted(globals().items()):

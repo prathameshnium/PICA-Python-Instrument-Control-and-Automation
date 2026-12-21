@@ -1113,6 +1113,80 @@ def test_the_k197a_module_has_no_phase_to_keep():
                        "_keep_auto_phase")
 
 
+def test_auto_phase_and_auto_gain_settle_between_and_read_back():
+    events = []
+
+    class ReadbackLockin:
+        def auto_phase(self):
+            events.append("APHS")
+            return 15.25
+
+        def auto_gain(self):
+            events.append("AGAN")
+            return 17
+
+    mod = MODULES["sr830"]
+    gui = object.__new__(mod.ACResistanceCC34SensingGUI)
+    gui.io_lock = threading.Lock()
+    gui.data_queue = queue.Queue()
+    gui.params = {
+        "settle": SETTLE_S,
+        "detector": {"auto_phase": True, "auto_gain": True, "phase": 0.0,
+                     "codes": {"sens": 20}},
+    }
+    gui.detector = ReadbackLockin()
+
+    def sleep(seconds):
+        events.append(("SLEEP", seconds))
+        return True
+    gui._sleep_interruptibly = sleep
+
+    assert gui._auto_functions(True) is True
+    assert events == ["APHS", ("SLEEP", SETTLE_S), "AGAN"]
+    assert gui.params["detector"]["phase"] == 15.25
+    assert gui.params["detector"]["codes"]["sens"] == 17
+
+    items = []
+    while not gui.data_queue.empty():
+        items.append(gui.data_queue.get_nowait())
+    assert any(k == "log" and "15.25 deg" in p for k, p in items), items
+    assert any(k == "log" and "code 17" in p for k, p in items), items
+    assert ("lockin_state", {"phase": 15.25}) in items, items
+    assert ("lockin_state", {"sens": 17}) in items, items
+
+
+def test_auto_function_timeout_logs_warning_without_crashing():
+    class TimeoutLockin:
+        last_auto_timed_out = True
+
+        def auto_phase(self):
+            return None
+
+        def auto_gain(self):
+            return None
+
+    mod = MODULES["sr830"]
+    gui = object.__new__(mod.ACResistanceCC34SensingGUI)
+    gui.io_lock = threading.Lock()
+    gui.data_queue = queue.Queue()
+    gui.params = {
+        "settle": 0.1,
+        "detector": {"auto_phase": True, "auto_gain": True, "phase": 0.0,
+                     "codes": {"sens": 20}},
+    }
+    gui.detector = TimeoutLockin()
+    gui._sleep_interruptibly = lambda seconds: True
+
+    assert gui._auto_functions(True) is True
+    logs = []
+    while not gui.data_queue.empty():
+        k, p = gui.data_queue.get_nowait()
+        if k == "log":
+            logs.append(p)
+    assert any("APHS" in m and "WARNING" in m for m in logs), logs
+    assert any("AGAN" in m and "WARNING" in m for m in logs), logs
+
+
 def _run_all():
     failures = 0
     for name, func in sorted(globals().items()):

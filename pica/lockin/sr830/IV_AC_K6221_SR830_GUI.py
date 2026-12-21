@@ -200,6 +200,10 @@ def is_sr830_idn(idn):
 # input and the current return does not appear in the reading.
 ISRC_LABELS = ["A", "A-B", "I (1 MOhm, 1e6 V/A)", "I (100 MOhm, 1e8 V/A)"]
 ISRC_SHORT = ["A", "A-B", "I 1e6", "I 1e8"]
+# Voltage-mode resistivity divides voltage (V rms) by I_rms; current-input
+# modes (2, 3) output V proportional to current and must not be offered here.
+VOLTAGE_ISRC_LABELS = ISRC_LABELS[:2]
+VOLTAGE_ISRC_CODES = (0, 1)
 
 ICPL_LABELS = ["AC", "DC"]                       # ICPL: AC i=0, DC i=1
 IGND_LABELS = ["Float", "Ground"]                # IGND: Float i=0, Ground i=1
@@ -276,15 +280,31 @@ DETECTOR_FREQ_LIMIT_NAME = "SR830 external reference"
 # does not happen, so this module declines instead of pretending.
 AGAN_MAX_OFLT_CODE = 10  # 1 s
 
+# SR830 manual ch.5, Interface Commands (*STB?): bit 1 (IFC) is 1 when no
+# command execution (such as AGAN or APHS) is in progress.
+STB_IFC_BIT = 1
+AUTO_COMMAND_POLL_S = 0.1
+AUTO_COMMAND_TIMEOUT_S = 60.0
+
 # The 6221 phase marker is this pairing's reference cable, so the marker is
 # switched on at every run.
 USE_PHASE_MARKER = True
 
 
-def settle_seconds(oflt_code, ofsl_code, extra_seconds=0.0):
-    """How long to wait after changing the drive before the point is read."""
-    return (OFLT_SECONDS[oflt_code] * SETTLE_TIME_CONSTANTS[ofsl_code]
-            + max(0.0, extra_seconds))
+def settle_seconds(oflt_code, ofsl_code, extra_seconds=0.0,
+                   frequency_hz=None, min_cycles=3.0):
+    """How long to wait after changing the drive before the point is read.
+
+    When frequency_hz is positive, ensures at least min_cycles AC cycles
+    (min_cycles / frequency_hz) in addition to the lock-in filter settle.
+    """
+    filter_settle = OFLT_SECONDS[oflt_code] * SETTLE_TIME_CONSTANTS[ofsl_code]
+    if frequency_hz is not None and frequency_hz > 0:
+        cycle_settle = float(min_cycles) / float(frequency_hz)
+        wait = max(filter_settle, cycle_settle)
+    else:
+        wait = filter_settle
+    return wait + max(0.0, float(extra_seconds))
 
 
 def resistance_from_lockin(x_volts, y_volts, current_rms):
@@ -302,7 +322,7 @@ def resistance_from_lockin(x_volts, y_volts, current_rms):
 
 
 def lockin_health(lia_status, programmed_hz, measured_hz, x_volts, sens_code,
-                  frequency_tolerance=0.01, headroom=0.9):
+                  frequency_tolerance=0.01, headroom=0.9, y_volts=0.0):
     """Everything that makes a reading untrustworthy, as a list of strings.
 
     An empty list means the point is good. This is the check that catches a
@@ -326,10 +346,13 @@ def lockin_health(lia_status, programmed_hz, measured_hz, x_volts, sens_code,
                 "Reference frequency mismatch: 6221 set to %.4f Hz, SR830 "
                 "sees %.4f Hz." % (programmed_hz, measured_hz))
     full_scale = SENS_VOLTS[sens_code]
-    if abs(x_volts) > headroom * full_scale:
+    r_volts = math.hypot(x_volts, y_volts)
+    if r_volts > headroom * full_scale:
         problems.append(
-            "X is %.0f%% of the %s full scale: the sensitivity is too low."
-            % (100.0 * abs(x_volts) / full_scale, SENS_LABELS[sens_code]))
+            "R is %.0f%% of the %s full scale (X=%.3E V, Y=%.3E V): the "
+            "sensitivity is too low."
+            % (100.0 * r_volts / full_scale, SENS_LABELS[sens_code],
+               x_volts, y_volts))
     return problems
 
 
@@ -379,6 +402,11 @@ class SR830Lockin:
             raise ValueError(
                 "Phase must be between %g and %g degrees."
                 % (PHAS_MIN, PHAS_MAX))
+        if isinstance(isrc, bool) or isrc not in VOLTAGE_ISRC_CODES:
+            raise ValueError(
+                "Input configuration ISRC=%r is not a voltage input. This "
+                "voltage-mode resistivity module only supports 0 (A) or "
+                "1 (A-B)." % (isrc,))
         for command in (
                 'FMOD 0',            # external reference
                 'RSLP 1',            # TTL rising edge
@@ -435,13 +463,61 @@ class SR830Lockin:
     def read_sensitivity(self):
         return int(float(self.instrument.query('SENS?').strip()))
 
-    def auto_gain(self):
-        """AGAN. Does nothing above a 1 s time constant, so the caller checks."""
-        self.instrument.write('AGAN')
+    def read_phase(self):
+        """PHAS?: the reference phase in use, in degrees."""
+        return float(self.instrument.query('PHAS?').strip())
 
-    def auto_phase(self):
-        """APHS: zero the phase against whatever the reference edge is now."""
+    def wait_for_command(self, timeout_s=AUTO_COMMAND_TIMEOUT_S,
+                         poll_s=AUTO_COMMAND_POLL_S, stop_check=None):
+        """Poll *STB? bit 1 (IFC) until an auto command finishes.
+
+        Returns True when IFC reports idle, or False if stopped or timed out.
+        """
+        self.last_auto_timed_out = False
+        deadline = time.time() + max(0.0, float(timeout_s))
+        if poll_s > 0:
+            time.sleep(min(poll_s, max(0.0, deadline - time.time())))
+        while True:
+            if stop_check is not None and stop_check():
+                return False
+            stb = int(float(self.instrument.query('*STB?').strip()))
+            if stb & (1 << STB_IFC_BIT):
+                return True
+            if time.time() >= deadline:
+                self.last_auto_timed_out = True
+                return False
+            time.sleep(min(poll_s, max(0.0, deadline - time.time())))
+
+    def auto_gain(self, wait=True, timeout_s=AUTO_COMMAND_TIMEOUT_S,
+                  poll_s=AUTO_COMMAND_POLL_S, stop_check=None):
+        """AGAN. Does nothing above a 1 s time constant, so the caller checks.
+
+        When wait is True, polls *STB? bit 1 (IFC) until completion and
+        returns the read-back SENS? code (or None if stopped or timed out).
+        """
+        self.instrument.write('AGAN')
+        if not wait:
+            return None
+        if not self.wait_for_command(
+                timeout_s=timeout_s, poll_s=poll_s, stop_check=stop_check):
+            return None
+        return self.read_sensitivity()
+
+    def auto_phase(self, wait=True, timeout_s=AUTO_COMMAND_TIMEOUT_S,
+                   poll_s=AUTO_COMMAND_POLL_S, stop_check=None):
+        """APHS: zero the phase against whatever the reference edge is now.
+
+        When wait is True, polls *STB? bit 1 (IFC) until completion and
+        returns the read-back PHAS? value in degrees (or None if stopped or
+        timed out).
+        """
         self.instrument.write('APHS')
+        if not wait:
+            return None
+        if not self.wait_for_command(
+                timeout_s=timeout_s, poll_s=poll_s, stop_check=stop_check):
+            return None
+        return self.read_phase()
 
     def close(self):
         if self.instrument is not None:
@@ -794,9 +870,9 @@ class ACCurrentSweepGUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            SCRIPT_DIR, "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Modern Dark Theme (PICA Standard) ---
     CLR_BG_DARK = '#B8A392'
@@ -816,7 +892,7 @@ class ACCurrentSweepGUI:
     FONT_READOUT = ('Segoe UI', 18, 'bold')
     # Lock-in front end settings, in the order they are laid out.
     LOCKIN_ENUM_ROWS = [
-        ("isrc", "Input configuration", ISRC_LABELS),
+        ("isrc", "Input configuration", VOLTAGE_ISRC_LABELS),
         ("icpl", "Input coupling", ICPL_LABELS),
         ("ignd", "Input shield", IGND_LABELS),
         ("ilin", "Notch filters", ILIN_LABELS),
@@ -1513,11 +1589,18 @@ class ACCurrentSweepGUI:
                 % (PHAS_MIN, PHAS_MAX))
         detector_codes = {key: combo.current()
                           for key, combo in self.enum_widgets.items()}
+        if (isinstance(detector_codes['isrc'], bool)
+                or detector_codes['isrc'] not in VOLTAGE_ISRC_CODES):
+            raise ValueError(
+                "Input configuration ISRC=%r is not a voltage input. This "
+                "voltage-mode resistivity module only supports 0 (A) or "
+                "1 (A-B)." % (detector_codes['isrc'],))
         extra_settle = number('extra_settle', "Extra settle")
         if extra_settle < 0:
             raise ValueError("The extra settle time cannot be negative.")
         settle = settle_seconds(
-            detector_codes['oflt'], detector_codes['ofsl'], extra_settle)
+            detector_codes['oflt'], detector_codes['ofsl'], extra_settle,
+            frequency_hz=frequency)
         detector_params = {
             'harmonic': harmonic,
             'phase': phase,
@@ -1639,7 +1722,7 @@ class ACCurrentSweepGUI:
             lia = self.detector.read_lia_status()
             sens_code = self.detector.read_sensitivity()
         problems = lockin_health(
-            lia, frequency, locked_hz, x_volts, sens_code)
+            lia, frequency, locked_hz, x_volts, sens_code, y_volts=y_volts)
         resistance, magnitude, _theta_check = resistance_from_lockin(
             x_volts, y_volts, current_rms)
         return {
@@ -1651,17 +1734,49 @@ class ACCurrentSweepGUI:
             'problems': problems,
         }
 
-    def _auto_functions(self, first_point):
+    def _auto_functions(self, first_point, settle_s=None):
         """AGAN / APHS if they were asked for. True if the output was moved."""
         params = self.params['detector']
+        do_phase = bool(params['auto_phase'] and first_point)
+        do_gain = bool(params['auto_gain'])
         moved = False
-        with self.io_lock:
-            if params['auto_phase'] and first_point:
-                self.detector.auto_phase()
-                moved = True
-            if params['auto_gain']:
-                self.detector.auto_gain()
-                moved = True
+        if do_phase:
+            with self.io_lock:
+                new_phase = self.detector.auto_phase()
+            moved = True
+            if new_phase is not None:
+                params['phase'] = new_phase
+                self.data_queue.put((
+                    'log', "Auto Phase completed: PHAS? = %.2f deg."
+                    % new_phase))
+                self.data_queue.put(('lockin_state', {'phase': new_phase}))
+            elif getattr(self.detector, 'last_auto_timed_out', False):
+                self.data_queue.put((
+                    'log', "WARNING: SR830 did not report APHS complete "
+                           "(*STB? IFC) before timeout."))
+            if do_gain:
+                wait_s = self.params['settle'] if settle_s is None else settle_s
+                if not self._sleep_interruptibly(wait_s):
+                    return False
+        if do_gain:
+            with self.io_lock:
+                new_sens = self.detector.auto_gain()
+            moved = True
+            if new_sens is not None:
+                if 'codes' in params:
+                    params['codes']['sens'] = new_sens
+                sens_label = (
+                    SENS_LABELS[new_sens]
+                    if 0 <= new_sens < len(SENS_LABELS)
+                    else "code %d" % new_sens)
+                self.data_queue.put((
+                    'log', "Auto Gain completed: SENS? = %s (code %d)."
+                    % (sens_label, new_sens)))
+                self.data_queue.put(('lockin_state', {'sens': new_sens}))
+            elif getattr(self.detector, 'last_auto_timed_out', False):
+                self.data_queue.put((
+                    'log', "WARNING: SR830 did not report AGAN complete "
+                           "(*STB? IFC) before timeout."))
         return moved
 
     def _prepare_instruments(self):
@@ -1791,6 +1906,8 @@ class ACCurrentSweepGUI:
                     self.status_var.set(payload)
                 elif kind == 'point':
                     self._record_point(payload)
+                elif kind == 'lockin_state':
+                    self._update_lockin_ui(payload)
                 elif kind == 'failed':
                     self.log("RUNTIME ERROR: %s" % payload)
                     self.status_var.set("Stopped on an error. Current is off.")
@@ -1806,6 +1923,19 @@ class ACCurrentSweepGUI:
             pass
         if self.is_running:
             self.root.after(200, self._process_data_queue)
+
+    def _update_lockin_ui(self, state):
+        """Reflect read-back auto-function values in the GUI controls."""
+        if ('phase' in state and hasattr(self, 'entries')
+                and 'phase' in self.entries):
+            entry = self.entries['phase']
+            entry.delete(0, 'end')
+            entry.insert(0, "%.2f" % state['phase'])
+        if ('sens' in state and hasattr(self, 'enum_widgets')
+                and 'sens' in self.enum_widgets):
+            sens = state['sens']
+            if 0 <= sens < len(SENS_LABELS):
+                self.enum_widgets['sens'].current(sens)
 
     def _record_point(self, point):
         self.readout_vars['resistance'].set("%.5G" % point['resistance'])

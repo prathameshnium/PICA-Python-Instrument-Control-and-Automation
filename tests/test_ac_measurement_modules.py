@@ -253,6 +253,98 @@ def test_sr830_tables_line_up():
     assert abs(module.settle_seconds(9, 3, -5.0) - 3.0) < 1e-12
 
 
+def test_sci6_fixes_across_all_sr830_modules():
+    """All four SCI-6 fixes must hold in every SR830 measurement module."""
+    class _StubVisa:
+        def __init__(self, session):
+            self._session = session
+
+        def ResourceManager(self):
+            session = self._session
+
+            class _RM:
+                def open_resource(self, address):
+                    return session
+            return _RM()
+
+    class _PollingSR830:
+        def __init__(self):
+            self.writes = []
+            self.queries = []
+            self.stb = ["0", "2", "0", "2"]
+            self.read_termination = None
+            self.write_termination = None
+            self.timeout = None
+
+        def write(self, cmd):
+            self.writes.append(cmd)
+
+        def query(self, cmd):
+            self.queries.append(cmd)
+            if cmd == "*IDN?":
+                return "Stanford_Research_Systems,SR830,s/n1,ver1.07"
+            if cmd == "*STB?":
+                return self.stb.pop(0)
+            if cmd == "PHAS?":
+                return "21.75"
+            if cmd == "SENS?":
+                return "19"
+            raise IOError("unexpected query %r" % (cmd,))
+
+        def close(self):
+            pass
+
+    for name in SR830_MODULES:
+        module = MODULES[name]
+        # 1. lockin_health checks R = hypot(X, Y).
+        fs = module.SENS_VOLTS[20]
+        assert module.lockin_health(
+            0, 133.0, 133.0, 0.0, 20, y_volts=0.95 * fs), name
+        assert module.lockin_health(
+            0, 133.0, 133.0, 0.65 * fs, 20, y_volts=0.70 * fs), name
+        assert not module.lockin_health(
+            0, 133.0, 133.0, 0.60 * fs, 20, y_volts=0.60 * fs), name
+
+        # 2. Voltage-mode ISRC restriction (A and A-B only).
+        assert len(module.ISRC_LABELS) == 4, name
+        assert module.VOLTAGE_ISRC_LABELS == ["A", "A-B"], name
+
+        # 3. settle_seconds scales with low-frequency AC cycles.
+        assert abs(module.settle_seconds(9, 3, frequency_hz=0.1) - 30.0) < 1e-12, name
+        assert abs(module.settle_seconds(9, 3, 1.0, frequency_hz=0.1) - 31.0) < 1e-12, name
+        assert abs(module.settle_seconds(9, 3, frequency_hz=100.0) - 3.0) < 1e-12, name
+        assert abs(module.settle_seconds(9, 3, frequency_hz=None) - 3.0) < 1e-12, name
+
+        # 4. SR830Lockin rejects ISRC 2/3 and polls *STB? on APHS/AGAN.
+        session = _PollingSR830()
+        saved_visa, saved_flag = module.pyvisa, module.PYVISA_AVAILABLE
+        module.pyvisa = _StubVisa(session)
+        module.PYVISA_AVAILABLE = True
+        try:
+            lockin = module.SR830Lockin("GPIB0::8::INSTR")
+            for bad_isrc in (2, 3, True):
+                session.writes.clear()
+                try:
+                    lockin.configure_for_external_reference(
+                        1, 0.0, bad_isrc, 0, 0, 3, 1, 20, 9, 3, 1)
+                except ValueError:
+                    assert session.writes == [], name
+                else:
+                    raise AssertionError("%s accepted ISRC %r" % (name, bad_isrc))
+            session.writes.clear()
+            session.queries.clear()
+            assert abs(lockin.auto_phase(timeout_s=1.0, poll_s=0.0) - 21.75) < 1e-12, name
+            assert session.writes == ["APHS"], name
+            assert session.queries == ["*STB?", "*STB?", "PHAS?"], name
+            session.writes.clear()
+            session.queries.clear()
+            assert lockin.auto_gain(timeout_s=1.0, poll_s=0.0) == 19, name
+            assert session.writes == ["AGAN"], name
+            assert session.queries == ["*STB?", "*STB?", "SENS?"], name
+        finally:
+            module.pyvisa, module.PYVISA_AVAILABLE = saved_visa, saved_flag
+
+
 # -----------------------------------------------------------------------------
 # Keithley 197A: no reference, so every check is made of the numbers
 # -----------------------------------------------------------------------------
