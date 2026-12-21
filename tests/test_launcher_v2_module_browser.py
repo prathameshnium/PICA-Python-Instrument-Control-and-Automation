@@ -65,11 +65,16 @@ def test_the_controller_comes_from_the_instruments_not_the_label():
 
 
 def test_ccr_programs_join_their_measurement_under_a_ccr_tag():
-    row = _row(_cat("Low Resistance"), "Delta Mode R vs. T")
+    row = _row(_cat("Delta Mode"), "Delta Mode R vs. T")
     groups = [(mode, [mi.edition_button_text(e) for e in eds])
               for mode, eds in mi.edition_groups(row['editions'])]
     assert groups[-1] == ('ccr', ["Heating ↑", "Passive"])
     assert mi.MODE_TAGS['ccr'] == "CCR"
+    # Non-Delta K6221 + K2182 CCR twins also fold under a CCR tag.
+    nd_row = _row(_cat("Ultra-Low Resistance"), "R vs. T")
+    nd_groups = [(mode, [mi.edition_button_text(e) for e in eds])
+                 for mode, eds in mi.edition_groups(nd_row['editions'])]
+    assert nd_groups[-1] == ('ccr', ["Heating ↑", "Passive"])
     temp = _cat("Temperature Utilities")
     assert "Lakeshore CCR Temp Control" in [
         e['key'] for e in _row(temp, "Temperature Ramp")['editions']]
@@ -87,7 +92,7 @@ def test_every_two_controller_ccr_program_is_listed_as_ccr():
 
 
 def test_ccr_grid_columns_keep_heating_and_passive_apart():
-    cols = mi.grid_columns(mi.measurement_rows(_cat("Low Resistance")))
+    cols = mi.grid_columns(mi.measurement_rows(_cat("Delta Mode")))
     assert ('ccr', 'L350+L340', 'heating') in cols
     assert ('ccr', 'L350+L340', 'passive') in cols
 
@@ -130,7 +135,7 @@ def test_the_filter_matches_words_controllers_and_roles():
 
 
 def test_a_pair_edition_passes_for_either_controller():
-    cat = _cat("Low Resistance")
+    cat = _cat("Delta Mode")
     ed = next(e for e in _row(cat, "Delta Mode R vs. T")['editions']
               if e['key'] == "Delta Mode R-T (CCR)")
     assert mi.edition_passes(cat, ed, controllers=("L340",))
@@ -142,8 +147,8 @@ def test_hide_experimental_rules_out_the_whole_suite():
     cat = _cat("Lock-in")
     ed = mi.measurement_rows(cat)[0]['editions'][0]
     assert not mi.edition_passes(cat, ed, hide_experimental=True)
-    assert mi.edition_passes(_cat("Low Resistance"),
-                             mi.measurement_rows(_cat("Low Resistance"))[0]['editions'][0],
+    assert mi.edition_passes(_cat("Delta Mode"),
+                             mi.measurement_rows(_cat("Delta Mode"))[0]['editions'][0],
                              hide_experimental=True)
 
 
@@ -220,7 +225,7 @@ def test_the_filter_box_forgives_typos_and_squashed_names():
 def test_the_filter_box_takes_lab_words_literally():
     assert sorted(_ranked("ccr cooling")) == sorted(
         ["Delta Mode R-T (T_Sensing, CCR)", "Lakeshore CCR Temp Monitor",
-         "K6517B R-T (T_Sensing, CCR)",
+         "K6221_2182 R-T (T_Sensing, CCR)", "K6517B R-T (T_Sensing, CCR)",
          "K2400 R-T (T_Sensing, CCR)", "K2400_2182 R-T (T_Sensing, CCR)",
          "LCR Temp. Scan (T_Sensing, CCR)", "Alpha-AN Temp. Scan (T_Sensing, CCR)"])
     ls340 = _ranked("ls340")

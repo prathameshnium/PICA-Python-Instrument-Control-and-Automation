@@ -156,6 +156,48 @@ for _key, _t in (("Delta Mode R-T (T_Sensing)", _L350),
          "sample name; applied current (A); compliance (V); " + _VISA +
          ("; sensor input channel" if _t != _L350 else ""))
 
+# ---- Non-Delta (separate GPIB): Keithley 6221 + 2182 -----------------------
+_K6221_2182 = ("Keithley 6221 (current source, GPIB), Keithley 2182 "
+               "(nanovoltmeter, GPIB)")
+_K6221_2182_WHAT = ("Separate-GPIB DC mode (not Delta mode): the 6221 sources "
+                    "DC current and the 2182 reads voltage directly over "
+                    "GPIB using polled readings. ")
+
+_add("K6221_2182 I-V",
+     "I-V sweep at a fixed temperature: " + _K6221_2182_WHAT +
+     "Supports -Max to Max, linear, 0 to Max, loop and custom current lists.",
+     _K6221_2182,
+     "sample name; terminals (Rear or Front); sweep type; current range or "
+     "list; compliance (V); step delay (s); 6221 and 2182 VISA addresses")
+
+_add("K6221_2182 R vs Time",
+     "Resistance against elapsed time at a fixed DC current with an "
+     "on-screen running average (display only; raw values saved to CSV). "
+     "No temperature control; optional read-only Lakeshore 350 temperature "
+     "column. " + _K6221_2182_WHAT,
+     _K6221_2182 + "; optional Lakeshore 350 (read only)",
+     "sample name; apply current (A); compliance (V); read delay (s); "
+     "averaging points; duration limit; 6221 and 2182 VISA addresses")
+
+for _key, _t in (("K6221_2182 R-T", _L350),
+                 ("K6221_2182 R-T (L340)", _L340)):
+    _add(_key,
+         "Resistance against temperature. " + _K6221_2182_WHAT + _t_control(_t),
+         _K6221_2182 + ", " + _t,
+         "sample name; " + _RAMP_INPUTS + "; source current (A); terminals "
+         "(Rear or Front); compliance (V); logging delay (s); " + _VISA +
+         ("; Lakeshore input channel" if _t == _L340 else ""))
+
+for _key, _t in (("K6221_2182 R-T (T_Sensing)", _L350),
+                 ("K6221_2182 R-T (T_Sensing, L340)", _L340),
+                 ("K6221_2182 R-T (T_Sensing, CC34)", _CC34)):
+    _add(_key,
+         "Resistance against temperature. " + _K6221_2182_WHAT + _t_sensing(_t),
+         _K6221_2182 + ", " + _t,
+         "sample name; source current (A); terminals (Rear or Front); "
+         "compliance (V); logging delay (s); " + _VISA +
+         ("; sensor input channel" if _t != _L350 else ""))
+
 # ---- Keithley 2400 alone ----------------------------------------------------
 _K2400 = "Keithley 2400 SourceMeter"
 _add("K2400 I-V",
@@ -360,6 +402,22 @@ _add("Delta Mode R-T (T_Sensing, CCR)",
      _DELTA + ", " + _CCR_PAIR_SHORT,
      "sample name; apply current (A); compliance (V); read delay (s); " +
      _VISA + "; Lakeshore 340 channel labels; heater-off at start")
+
+_add("K6221_2182 R-T (CCR)",
+     "Resistance against temperature on a CCR warming ramp. " +
+     _K6221_2182_WHAT + _CCR_HANDOVER,
+     _K6221_2182 + ", " + _CCR_PAIR_SHORT,
+     "sample name; source current (A); terminals (Rear or Front); compliance "
+     "(V); target temperature (K); ramp rate (K/min); safety cutoff (K); read "
+     "delay (s); zone preset; " + _VISA + "; Lakeshore 340 channel labels")
+
+_add("K6221_2182 R-T (T_Sensing, CCR)",
+     "Resistance against temperature during a CCR cooldown. " +
+     _K6221_2182_WHAT + _CCR_PASSIVE,
+     _K6221_2182 + ", " + _CCR_PAIR_SHORT,
+     "sample name; source current (A); terminals (Rear or Front); compliance "
+     "(V); read delay (s); " + _VISA + "; Lakeshore 340 channel labels; "
+     "heater-off at start")
 
 _add("K6517B R-T (CCR)",
      "Resistance against temperature for high-resistance samples on a CCR "
@@ -1070,6 +1128,14 @@ _add("GPIB Scanner",
      "Scan the VISA / GPIB bus, send *IDN? to every address and list what "
      "answers, with the address guide. Also a place to send SCPI by hand.",
      "every instrument on the bus (read only)", "nothing; press Scan")
+_add("VISA Instrument Scanner",
+     "Standalone read-only VISA / GPIB bus diagnostics scanner with live "
+     "row-by-row status, secondary-address filtering, protected-address "
+     "awareness, optional needed-instrument highlighting and a read-only "
+     "temperature and pressure snapshot. Exports scan logs as JSON or CSV.",
+     "every instrument on the bus (read only)",
+     "optional skip secondary / ASRL toggles; protected address list; "
+     "press Scan")
 _add("GPIB Scanner (32-bit)",
      "The bus scanner for a 32-bit NI-488.2 install where VISA cannot load: "
      "drives the GPIB card directly through a 32-bit Python.",
@@ -2207,6 +2273,8 @@ MODE_ORDER = ('sensing', 'control', 'master', 'ccr', None)
 CCR_EDITIONS = {
     "Delta Mode R-T (CCR)": ("Delta Mode R vs. T", 'heating'),
     "Delta Mode R-T (T_Sensing, CCR)": ("Delta Mode R vs. T", 'passive'),
+    "K6221_2182 R-T (CCR)": ("R vs. T", 'heating'),
+    "K6221_2182 R-T (T_Sensing, CCR)": ("R vs. T", 'passive'),
     "K6517B R-T (CCR)": ("R vs. T", 'heating'),
     "K6517B R-T (T_Sensing, CCR)": ("R vs. T", 'passive'),
     "K2400 R-T (CCR)": ("R vs. T", 'heating'),
@@ -2404,6 +2472,7 @@ MEASURE_KINDS = (
     ('diagnostics', "Diagnostics"),
 )
 _KIND_OF_CATEGORY = (
+    ("Delta Mode", 'resistance'), ("Ultra-Low Resistance", 'resistance'),
     ("Low Resistance", 'resistance'), ("Mid Resistance", 'resistance'),
     ("High Resistance", 'resistance'), ("Lock-in Amplifier", 'resistance'),
     ("AC Transport", 'resistance'),

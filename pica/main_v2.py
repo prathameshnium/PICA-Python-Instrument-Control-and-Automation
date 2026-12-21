@@ -71,6 +71,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import platform
 import shlex
 import shutil
@@ -97,6 +98,7 @@ if _REPO_ROOT not in sys.path:
 from pica.main import (
     resource_path,
     GPIB_SCANNER_PATH,
+    VISA_SCANNER_PATH,
     PLOTTER_PATH,
     UTILS_AVAILABLE,
     PICALauncherApp,
@@ -147,11 +149,26 @@ def launch_gpib_scanner():
     if not UTILS_AVAILABLE or not os.path.exists(GPIB_SCANNER_PATH):
         messagebox.showerror("File Not Found",
                              f"Scanner not found at:\n{GPIB_SCANNER_PATH}")
-        return
+        return None
     try:
-        _spawn_module(GPIB_SCANNER_PATH)
+        return _spawn_module(GPIB_SCANNER_PATH)
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
+        return None
+
+
+def launch_visa_scanner():
+    """The standalone live-status VISA Instrument Scanner in its own process."""
+    if not os.path.exists(VISA_SCANNER_PATH):
+        messagebox.showerror("File Not Found",
+                             f"VISA Instrument Scanner not found at:\n{VISA_SCANNER_PATH}")
+        return None
+    try:
+        return _spawn_module(VISA_SCANNER_PATH)
+    except Exception as e:
+        messagebox.showerror("Launch Error",
+                             f"Failed to launch VISA Instrument Scanner: {e}")
+        return None
 
 
 def launch_plotter_utility():
@@ -159,11 +176,71 @@ def launch_plotter_utility():
     if not UTILS_AVAILABLE or not os.path.exists(PLOTTER_PATH):
         messagebox.showerror("File Not Found",
                              f"Plotter not found at:\n{PLOTTER_PATH}")
-        return
+        return None
     try:
-        _spawn_module(PLOTTER_PATH)
+        return _spawn_module(PLOTTER_PATH)
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch Plotter Utility: {e}")
+        return None
+
+
+def _is_proc_alive(proc):
+    """True if a multiprocessing.Process or subprocess.Popen handle is alive."""
+    if proc is None:
+        return False
+    try:
+        if hasattr(proc, 'is_alive'):
+            return bool(proc.is_alive())
+        if hasattr(proc, 'poll'):
+            return proc.poll() is None
+    except Exception:
+        return False
+    return False
+
+
+def check_relaunch_blockers(launched_processes):
+    """Inspect tracked child processes before relaunching PICA.
+
+    Prunes dead processes and returns (alive_procs, measurement_labels,
+    utility_labels). Measurement windows (and Legacy Launcher, which can
+    spawn untracked measurements) strictly block relaunch so a live
+    experiment is never disturbed.
+    """
+    alive = []
+    measurements = []
+    utilities = []
+    for p in (launched_processes or ()):
+        if not _is_proc_alive(p):
+            continue
+        alive.append(p)
+        label = (getattr(p, 'pica_label', None)
+                 or getattr(p, 'pica_script_key', None)
+                 or "Child process")
+        if getattr(p, 'pica_is_utility', False):
+            utilities.append(label)
+        else:
+            measurements.append(label)
+    return alive, measurements, utilities
+
+
+def _parse_launch_mode(argv=None, default_advanced=False):
+    """Resolve advanced=True/False from CLI flags (--advanced / --home)."""
+    args = sys.argv[1:] if argv is None else argv
+    if "--advanced" in args:
+        return True
+    if "--home" in args:
+        return False
+    return bool(default_advanced)
+
+
+def _relaunch_command(advanced=False):
+    """Build (argv, cwd) to start a fresh detached PICA Launcher process."""
+    if getattr(sys, 'frozen', False):
+        cmd = [sys.executable, "--advanced" if advanced else "--home"]
+        return cmd, os.path.dirname(os.path.abspath(sys.executable))
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    expr = f"from pica.main_v2 import main; main(advanced={bool(advanced)})"
+    return [sys.executable, "-c", expr], repo_root
 # What each program measures, which instruments it opens and what it asks
 # for -- the text behind the hover card in Advanced Options and the corpus
 # the Ctrl+F search ranks. Tk-free, so it is tested on its own.
@@ -300,12 +377,18 @@ NEVER_PROBED_INSTRUMENTS = []
 # in-source override; PROTECTED_ADDRESS_FILE below is the persistent one.
 SKIP_GPIB_ADDRESSES = set()
 
+LOCAL_DATA_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "local_data")
+
 # Persistent, hand-edited list of addresses that must not be probed:
 #     {"skip_addresses": [5, 20]}
 # Older launchers wrote the Alpha's address here automatically. A lab PC
 # that still lists it keeps skipping the Alpha until the entry is removed.
+# Synced with VISA_Instrument_Scanner_GUI.py across both paths.
 PROTECTED_ADDRESS_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "launcher_protected_gpib.json")
+LOCAL_PROTECTED_ADDRESS_FILE = os.path.join(
+    LOCAL_DATA_DIR, "launcher_protected_gpib.json")
 
 # VISA resource kinds that are safe to probe. ASRL (serial) is deliberately
 # excluded: on a Windows rack ASRL1 is as likely to be a UPS, a Bluetooth port
@@ -349,14 +432,8 @@ def _is_probeable(resource):
     return resource.upper().startswith(PROBE_RESOURCE_PREFIXES)
 
 
-def load_protected_addresses(path=None):
-    """Read the persistent protected-address list. Never raises.
-
-    A missing, empty or corrupt file simply means "nothing extra protected".
-    A launcher that refused to start because a cache file was malformed would
-    be worse than one that falls back to the in-source skip list.
-    """
-    path = path or PROTECTED_ADDRESS_FILE
+def _read_protected_file(path):
+    """Read one protected-address JSON file. Never raises."""
     try:
         with open(path, 'r', encoding='utf-8') as fh:
             data = json.load(fh)
@@ -368,30 +445,83 @@ def load_protected_addresses(path=None):
     out = set()
     for item in addresses:
         try:
-            out.add(int(item))
+            addr = int(item)
+            if 0 <= addr <= 30:
+                out.add(addr)
         except (TypeError, ValueError):
             continue
     return out
 
 
-def save_protected_addresses(addresses, path=None):
-    """Persist the protected-address list. Returns True on success.
+def load_protected_addresses(path=None):
+    """Read the persistent protected-address list. Never raises.
 
-    Never raises: an installed copy may sit in a read-only folder, and losing
-    the persistence is not a reason to fail a scan -- the in-memory skip set
-    still holds for the rest of the session.
+    When ``path`` is supplied explicitly, only that file is read.
+    When ``path`` is None, returns the union of
+    ``pica/local_data/launcher_protected_gpib.json`` and
+    ``pica/launcher_protected_gpib.json`` so the launcher stays in sync
+    with ``VISA_Instrument_Scanner_GUI.py``.
     """
-    path = path or PROTECTED_ADDRESS_FILE
+    if path is not None:
+        return _read_protected_file(path)
+    out = set()
+    for candidate in (LOCAL_PROTECTED_ADDRESS_FILE, PROTECTED_ADDRESS_FILE):
+        if os.path.exists(candidate):
+            out |= _read_protected_file(candidate)
+    return out
+
+
+def save_protected_addresses(addresses, path=None):
+    """Persist the protected-address list atomically. Returns True on success.
+
+    When ``path`` is None, writes both
+    ``pica/local_data/launcher_protected_gpib.json`` and
+    ``pica/launcher_protected_gpib.json`` via temp file + ``os.replace()``
+    so entries stay synchronized with ``VISA_Instrument_Scanner_GUI.py``.
+    Never raises.
+    """
     try:
-        with open(path, 'w', encoding='utf-8') as fh:
-            json.dump({
-                "_comment": "GPIB primary addresses the PICA launcher must "
-                            "never probe.",
-                "skip_addresses": sorted(int(a) for a in addresses),
-            }, fh, indent=2)
-        return True
-    except Exception:
+        items = list(addresses or ())
+    except TypeError:
         return False
+    cleaned = set()
+    for item in items:
+        try:
+            addr = int(item)
+            if 0 <= addr <= 30:
+                cleaned.add(addr)
+        except (TypeError, ValueError):
+            continue
+    payload = {
+        "_comment": "GPIB primary addresses the PICA launcher must never probe.",
+        "skip_addresses": sorted(cleaned),
+    }
+    targets = ([path] if path is not None
+               else [LOCAL_PROTECTED_ADDRESS_FILE, PROTECTED_ADDRESS_FILE])
+    ok = True
+    for target in targets:
+        tmp_path = None
+        try:
+            parent = os.path.dirname(os.path.abspath(target))
+            if path is None and parent:
+                os.makedirs(parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".tmp_protected_", suffix=".json", dir=parent)
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                json.dump(payload, fh, indent=2, ensure_ascii=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+        except Exception:
+            ok = False
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    return ok
 
 
 # -----------------------------------------------------------------------------
@@ -1098,6 +1228,7 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
 #
 # Each entry: (menu label, SCRIPT_PATHS key).
 DIAGNOSTIC_TOOLS = [
+    ("VISA Instrument Scanner (Live Status)", "VISA Instrument Scanner"),
     ("Cryocon 34 Diagnostics (read-only survey)…", "Cryocon Diagnostics"),
     ("Python Environment Check (packages, 32/64-bit)…",
      "Python Environment Diagnostics"),
@@ -1119,9 +1250,9 @@ DIAGNOSTIC_TOOLS = [
 # | 'master' | None. script_key must exist in PICALauncherApp.SCRIPT_PATHS.
 CATALOG = [
     {
-        'category': "Low Resistance (10 nΩ – 100 MΩ)",
+        'category': "Delta Mode (10 nΩ – 100 MΩ)",
         'type': "Current Driven",
-        'instruments': "K6221 · K2182 · Lakeshore 350 / 340 or Cryocon 34",
+        'instruments': "K6221 (RS-232) · K2182 · Lakeshore 350 / 340 or Cryocon 34",
         'modules': [
             ("Sweep Mode I-V", "K6221 + 2182A DC Sweep I-V", None),
             ("Delta Mode R vs. T (T Control)", "Delta Mode R-T", "control"),
@@ -1132,6 +1263,22 @@ CATALOG = [
             ("Delta Mode R vs. T (CCR Heating, L350 + L340)", "Delta Mode R-T (CCR)", "control"),
             ("Delta Mode R vs. T (CCR Passive, L350 + L340)", "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
             ("Delta Mode R vs. Time", "Delta Mode vs Time", None),
+        ],
+    },
+    {
+        'category': "Ultra-Low Resistance · Normal (K6221 + K2182)",
+        'type': "Current Driven",
+        'instruments': "K6221 (GPIB) · K2182 (GPIB) · Lakeshore 350 / 340 or Cryocon 34",
+        'modules': [
+            ("I-V Sweep", "K6221_2182 I-V", None),
+            ("R vs. T (T Control)", "K6221_2182 R-T", "control"),
+            ("R vs. T (T Sensing, L350)", "K6221_2182 R-T (T_Sensing)", "sensing"),
+            ("R vs. T (T Control, L340)", "K6221_2182 R-T (L340)", "control"),
+            ("R vs. T (T Sensing, L340)", "K6221_2182 R-T (T_Sensing, L340)", "sensing"),
+            ("R vs. T (T Sensing, Cryocon 34)", "K6221_2182 R-T (T_Sensing, CC34)", "sensing"),
+            ("R vs. T (CCR Heating, L350 + L340)", "K6221_2182 R-T (CCR)", "control"),
+            ("R vs. T (CCR Passive, L350 + L340)", "K6221_2182 R-T (T_Sensing, CCR)", "sensing"),
+            ("R vs. Time", "K6221_2182 R vs Time", None),
         ],
     },
     {
@@ -1379,10 +1526,10 @@ CATALOG = [
 # strip then shows only those chips.
 #
 # Deliberate differences from CATALOG:
-#   * "Ultra Low Resistance" and "Low Resistance" are two entries that resolve
-#     to the SAME delta-mode scripts. They are split because a user thinks in
-#     terms of the sample, not the instrument pair: 10 nOhm of contact
-#     resistance and a 10 mOhm film feel like different measurements.
+#   * Under DC Resistance, "Delta Mode (10 nΩ – 100 MΩ)" holds the linked
+#     RS-232 current-reversal protocols (plus linked Sweep Mode I-V), while
+#     "Ultra-Low Resistance · Normal (K6221 + K2182)" is a separate entry
+#     for the separate-GPIB DC protocols (non-Delta polled readings).
 #   * Every temperature-controller variant of a measurement is listed next to
 #     the Lakeshore 350 one: Lakeshore 340 T Control / T Sensing (CCR and LN2
 #     probe, plus passive T Sensing and PPMS sequences on MFP / PPMS) and
@@ -1433,13 +1580,13 @@ QUICK_CATALOG = [
         # where each instrument pair is comfortable, not hard limits.
         'modules': [
             {
-                'name': "Ultra Low Resistance (~10 nΩ – 1 µΩ)",
-                'desc': "Keithley 6221 current source with a Keithley 2182 "
-                        "nanovoltmeter in delta mode. The current is reversed "
-                        "at every point and the two readings are averaged, "
-                        "which cancels the thermal EMFs in the leads and "
-                        "contacts. For superconductors, metallic films and "
-                        "contact resistance.",
+                'name': "Delta Mode (10 nΩ – 100 MΩ)",
+                'desc': "Linked Keithley 6221 current source with a Keithley "
+                        "2182 nanovoltmeter (RS-232 link) in delta mode. The "
+                        "current is reversed at every point and the two "
+                        "readings are averaged, which cancels thermal EMFs "
+                        "in the leads and contacts. For superconductors, "
+                        "metallic films and ultra-low contact resistance.",
                 'instruments': ["Keithley 6221", "Keithley 2182",
                                 "Lakeshore 350", "Lakeshore 340",
                                 "Cryocon 34"],
@@ -1503,72 +1650,68 @@ QUICK_CATALOG = [
                 ],
             },
             {
-                'name': "Low Resistance (above ~1 µΩ)",
-                # Same scripts as the entry above -- see the note at the head
-                # of QUICK_CATALOG for why the range is split in two.
-                'desc': "The same Keithley 6221 and Keithley 2182 delta-mode "
-                        "pair, for samples above a microohm. Current reversal "
-                        "still removes thermal offsets and drift that a "
-                        "single-polarity reading would include.",
+                'name': "Ultra-Low Resistance · Normal (K6221 + K2182)",
+                'desc': "Separate-GPIB Keithley 6221 current source and "
+                        "Keithley 2182 nanovoltmeter (non-Delta DC mode). "
+                        "Both instruments are addressed directly over GPIB "
+                        "with polled nanovoltmeter readings, without the "
+                        "RS-232 Delta-mode link.",
                 'instruments': ["Keithley 6221", "Keithley 2182",
                                 "Lakeshore 350", "Lakeshore 340",
                                 "Cryocon 34"],
                 'protocols': [
-                    {'label': "K6221 + 2182A DC Sweep I-V",
-                     'key': "K6221 + 2182A DC Sweep I-V", 'family': None,
-                     'desc': "Current sweep at a fixed temperature, recording "
-                             "V against I."},
+                    {'label': "I-V Sweep",
+                     'key': "K6221_2182 I-V", 'family': None,
+                     'desc': "DC current sweep at a fixed temperature over "
+                             "separate GPIB addresses, recording V against I."},
                     {'label': "R vs. T (T Control, Lakeshore 350)",
-                     'key': "Delta Mode R-T", 'family': 'control',
-                     'desc': "Resistance against temperature. The module sets "
-                             "each Lakeshore 350 setpoint and waits for it to "
-                             "settle before reading."},
+                     'key': "K6221_2182 R-T", 'family': 'control',
+                     'desc': "Resistance against temperature in normal "
+                             "(non-Delta) mode. The module drives the "
+                             "Lakeshore 350."},
                     {'label': "R vs. T (T Sensing, Lakeshore 350)",
-                     'key': "Delta Mode R-T (T_Sensing)", 'family': 'sensing',
+                     'key': "K6221_2182 R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "Resistance against temperature while an "
                              "external system drives the temperature. The "
                              "Lakeshore 350 is only read."},
                     {'label': "R vs. T (T Control, Lakeshore 340)",
-                     'key': "Delta Mode R-T (L340)", 'family': 'control',
+                     'key': "K6221_2182 R-T (L340)", 'family': 'control',
                      'systems': ('ccr', 'ln2'),
                      'desc': "The same setpoint-by-setpoint scan on the CCR "
                              "or LN2 probe, with the module driving a "
                              "Lakeshore 340."},
                     {'label': "R vs. T (T Sensing, Lakeshore 340)",
-                     'key': "Delta Mode R-T (T_Sensing, L340)",
+                     'key': "K6221_2182 R-T (T_Sensing, L340)",
                      'family': 'sensing',
                      'desc': "Resistance against temperature while an "
                              "external system or ramp drives T. The Lakeshore "
                              "340 is only read."},
                     {'label': "R vs. T (T Sensing, Cryocon 34)",
-                     'key': "Delta Mode R-T (T_Sensing, CC34)",
+                     'key': "K6221_2182 R-T (T_Sensing, CC34)",
                      'family': 'sensing', 'systems': ('mfp', 'ln2'),
                      'desc': "Resistance against temperature while the PPMS "
                              "or a manual warm-up drives the temperature, "
                              "with the Cryo-con 34 as the thermometer."},
                     {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "Delta Mode R-T (CCR)", 'family': 'control',
+                     'key': "K6221_2182 R-T (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
+                     'desc': "Slow warming ramp on the CCR with separate-GPIB "
+                             "Keithley 6221 and 2182. The Lakeshore 350 heats "
+                             "with Output 2 at low temperature and hands over "
+                             "to Output 1; the Lakeshore 340 logs A and B."},
                     {'label': "R vs. T (CCR Passive, Lakeshore 350 + 340)",
-                     'key': "Delta Mode R-T (T_Sensing, CCR)",
+                     'key': "K6221_2182 R-T (T_Sensing, CCR)",
                      'family': 'sensing',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Resistance during a passive CCR cooldown. No "
-                             "heater is used; the Lakeshore 350 reads the "
-                             "sample and the Lakeshore 340 logs sensors A "
-                             "and B."},
+                     'desc': "Resistance during a passive CCR cooldown with "
+                             "separate-GPIB Keithley 6221 and 2182. No heater "
+                             "is used; Lakeshore 340 logs sensors A and B."},
                     {'label': "R vs. Time (fixed current)",
-                     'key': "Delta Mode vs Time", 'family': None,
-                     'desc': "Delta-mode resistance against elapsed time at "
-                             "a fixed current, with an on-screen running "
-                             "average. No temperature control; an optional "
-                             "read-only Lakeshore 350 temperature column. "
-                             "Experimental, not yet run on the hardware."},
+                     'key': "K6221_2182 R vs Time", 'family': None,
+                     'desc': "Non-Delta resistance against elapsed time at a "
+                             "fixed DC current with an on-screen running "
+                             "average and optional read-only Lakeshore 350 "
+                             "temperature column."},
                 ],
             },
             {
@@ -2374,8 +2517,6 @@ def save_system_selection(system_id, controller=None, path=None):
 # the launch itself never fails because of it. Writes go to a temporary file
 # that then replaces the old one, so a crash mid-save cannot leave half a
 # file behind.
-LOCAL_DATA_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "local_data")
 RECENT_FILE = os.path.join(LOCAL_DATA_DIR, "recent_modules.json")
 RECENT_KEEP = 8         # entries kept in the file
 RECENT_SHOWN = 8        # entries shown in the scrollable rail list
@@ -3156,6 +3297,242 @@ class _ScrollViewport(tk.Frame):
         self._apply_offset(self._offset + delta)
 
 
+class _SearchRowList(_ScrollViewport):
+    """Scrollable row-frame results list for the Ctrl+F search overlay.
+
+    Each row carries a clickable module name on the left and a subtle
+    outlined Folder button on the right that opens the containing directory
+    without launching the module.
+    """
+
+    def __init__(self, parent, *, bg, row_alt, fg, select_bg, select_fg,
+                 row_font, folder_icon, icon_font, strip_font,
+                 border_color, hover_bg, accent_color,
+                 on_select, on_launch, on_folder, on_tooltip,
+                 script_paths=None,
+                 yscrollcommand=None, max_rows=10, row_height=28):
+        super().__init__(parent, bg=bg, step=row_height,
+                         yscrollcommand=yscrollcommand)
+        self._bg = bg
+        self._row_alt = row_alt
+        self._fg = fg
+        self._select_bg = select_bg
+        self._select_fg = select_fg
+        self._row_font = row_font
+        self._folder_icon = folder_icon
+        self._icon_font = icon_font
+        self._strip_font = strip_font
+        self._border_color = border_color
+        self._hover_bg = hover_bg
+        self._accent_color = accent_color
+        self._on_select = on_select
+        self._on_launch = on_launch
+        self._on_folder = on_folder
+        self._on_tooltip = on_tooltip
+        self._script_paths = script_paths if script_paths is not None else {}
+        self._max_rows = max_rows
+        self._row_h = row_height
+        self.records = []
+        self.row_widgets = []
+        self.name_labels = []
+        self.folder_buttons = []
+        self._sel = -1
+        self._max_req_w = 0
+
+    def _heights(self):
+        vh = self.winfo_height()
+        if vh <= 1:
+            vh = max(1, self.winfo_reqheight())
+        ch = max(1, self.content.winfo_reqheight(), self.content.winfo_height())
+        return vh, ch
+
+    def clear(self):
+        for child in list(self.content.winfo_children()):
+            try:
+                child.destroy()
+            except tk.TclError:
+                pass
+        self.records = []
+        self.row_widgets = []
+        self.name_labels = []
+        self.folder_buttons = []
+        self._sel = -1
+        self._max_req_w = 0
+        self._offset = 0
+        try:
+            self.content.place_configure(y=0)
+        except tk.TclError:
+            pass
+        self.sync()
+
+    def set_records(self, records):
+        self.clear()
+        self.records = list(records)
+        if not self.records:
+            return
+        for idx, rec in enumerate(self.records):
+            row = tk.Frame(self.content, bg=self._bg, height=self._row_h)
+            row.pack(fill='x', expand=False)
+            row.pack_propagate(False)
+
+            name_lbl = tk.Label(
+                row, text=f" {rec['name']}", bg=self._bg, fg=self._fg,
+                font=self._row_font, anchor='w', padx=4, cursor='hand2')
+            name_lbl.pack(side='left', fill='both', expand=True)
+
+            def _click_row(_e, i=idx):
+                self._on_select(i)
+                return "break"
+
+            def _dbl_row(_e, i=idx):
+                self._on_select(i)
+                self._on_launch()
+                return "break"
+
+            def _wheel(event):
+                if getattr(event, 'num', None) == 4:
+                    delta = -2
+                elif getattr(event, 'num', None) == 5:
+                    delta = 2
+                else:
+                    delta = -2 if event.delta > 0 else 2 if event.delta < 0 else 0
+                if delta:
+                    self.yview_scroll(delta, 'units')
+                return "break"
+
+            for w in (row, name_lbl):
+                w.bind("<Button-1>", _click_row)
+                w.bind("<Double-Button-1>", _dbl_row)
+                w.bind("<MouseWheel>", _wheel, add='+')
+                w.bind("<Button-4>", _wheel, add='+')
+                w.bind("<Button-5>", _wheel, add='+')
+
+            # Omit Folder button for setting dialogs / entries without a script.
+            has_folder = (not rec.get('setting')) and (rec['key'] in self._script_paths)
+            fbtn = None
+            if has_folder:
+                # Outlined Folder pill button (muted cream/border, never terracotta).
+                fbtn = tk.Frame(
+                    row, bg=self._row_alt, highlightthickness=1,
+                    highlightbackground=self._border_color, cursor='hand2')
+                fbtn.pack(side='right', padx=(6, 6), pady=3)
+                ficon = tk.Label(
+                    fbtn, text=self._folder_icon, bg=self._row_alt,
+                    fg=self._fg, font=self._icon_font, cursor='hand2', padx=2)
+                ficon.pack(side='left', padx=(4, 0), pady=0)
+                ftext = tk.Label(
+                    fbtn, text="Folder", bg=self._row_alt, fg=self._fg,
+                    font=self._strip_font, cursor='hand2', padx=2)
+                ftext.pack(side='left', padx=(0, 5), pady=0)
+
+                def _click_folder(_e, k=rec['key']):
+                    self._on_folder(k)
+                    return "break"
+
+                def _folder_hover(on, f=fbtn, ic=ficon, tx=ftext):
+                    bg = self._hover_bg if on else self._row_alt
+                    bd = self._accent_color if on else self._border_color
+                    try:
+                        f.configure(bg=bg, highlightbackground=bd)
+                        ic.configure(bg=bg)
+                        tx.configure(bg=bg)
+                    except tk.TclError:
+                        pass
+
+                for w in (fbtn, ficon, ftext):
+                    w.bind("<Button-1>", _click_folder)
+                    w.bind("<Enter>", lambda _e, fn=_folder_hover: fn(True), add='+')
+                    w.bind("<Leave>", lambda _e, fn=_folder_hover: fn(False), add='+')
+                    w.bind("<MouseWheel>", _wheel, add='+')
+                    w.bind("<Button-4>", _wheel, add='+')
+                    w.bind("<Button-5>", _wheel, add='+')
+                # Attach tooltip only to the outer pill frame to prevent flicker.
+                if self._on_tooltip is not None:
+                    self._on_tooltip(fbtn, "Open containing folder")
+
+            self.row_widgets.append(row)
+            self.name_labels.append(name_lbl)
+            self.folder_buttons.append(fbtn)
+
+        # Single layout flush after building all rows.
+        self.content.update_idletasks()
+        max_w = 0
+        for name_lbl, fbtn in zip(self.name_labels, self.folder_buttons):
+            req = name_lbl.winfo_reqwidth() + (fbtn.winfo_reqwidth() if fbtn is not None else 0) + 26
+            if req > max_w:
+                max_w = req
+
+        self._max_req_w = max_w
+        want_rows = max(1, min(self._max_rows, len(self.records)))
+        self.configure(height=want_rows * self._row_h,
+                       width=max(320, max_w))
+        self.sync()
+
+    def max_row_reqwidth(self):
+        return self._max_req_w
+
+    def _paint_row(self, index, selected):
+        if not (0 <= index < len(self.row_widgets)):
+            return
+        bg = self._select_bg if selected else self._bg
+        fg = self._select_fg if selected else self._fg
+        try:
+            self.row_widgets[index].configure(bg=bg)
+            self.name_labels[index].configure(bg=bg, fg=fg)
+        except tk.TclError:
+            pass
+
+    def selection_clear(self, *_args):
+        if 0 <= self._sel < len(self.row_widgets):
+            self._paint_row(self._sel, False)
+        self._sel = -1
+
+    def selection_set(self, index):
+        if not self.records:
+            return
+        index = max(0, min(len(self.records) - 1, int(index)))
+        if self._sel == index:
+            return
+        if 0 <= self._sel < len(self.row_widgets):
+            self._paint_row(self._sel, False)
+        self._sel = index
+        self._paint_row(index, True)
+
+    def activate(self, index):
+        return None
+
+    def curselection(self):
+        if 0 <= self._sel < len(self.records):
+            return (self._sel,)
+        return ()
+
+    def see(self, index):
+        if not (0 <= index < len(self.records)):
+            return
+        vh, _ch = self._heights()
+        if vh <= 1:
+            vh = max(self._row_h, self.winfo_reqheight())
+        top = index * self._row_h
+        bottom = top + self._row_h
+        if top < self._offset or self._row_h >= vh:
+            self._apply_offset(top)
+        elif bottom > self._offset + vh:
+            self._apply_offset(bottom - vh)
+
+    def bbox(self, index):
+        if not (0 <= index < len(self.row_widgets)):
+            return None
+        y = index * self._row_h - self._offset
+        w = max(1, self.winfo_width())
+        return (0, y, w, self._row_h)
+
+    def get(self, index):
+        return self.records[int(index)]['name']
+
+    def size(self):
+        return len(self.records)
+
+
 class PICALauncherV2:
     PROGRAM_VERSION = "2.1.0"
 
@@ -3206,6 +3583,8 @@ class PICALauncherV2:
     ICONS = {
         'plotter': ('', '∿'),   # area chart
         'scanner': ('', '⌁'),   # devices
+        'visa_scanner': ('\uE950', '⚡'),   # Diagnostic pulse (live scanner)
+        'relaunch': ('\uE72C', '↻'),       # Refresh / Relaunch
         'search': ('', '⌕'),    # magnifier
         'folder': ('', '▤'),    # open folder
         'home': ('', '⌂'),    # house
@@ -3248,6 +3627,7 @@ class PICALauncherV2:
     SCRIPT_PATHS = PICALauncherApp.SCRIPT_PATHS
     LOGO_FILE = resource_path("assets/LOGO/UGC_DAE_CSR_NBG.png")
     LOGO_SIZE = PICALauncherApp.LOGO_SIZE                    # 140, as in v1
+    RAIL_LOGO_SIZE = 104        # compact rail logo so Recent shows 3-5 items
     ADV_LOGO_SIZE = 32          # compact header badge in Advanced Options
     RAIL_WIDTH = 300
     # Card grid reflows with the window: a maximised 1920 px screen fits four
@@ -3670,6 +4050,10 @@ class PICALauncherV2:
         file_menu.add_command(label="Reload Instrument Status", command=self.start_scan)
         file_menu.add_command(label="Refresh Module List", command=self._rebuild_browse)
         file_menu.add_separator()
+        file_menu.add_command(label="Relaunch PICA",
+                              command=lambda w=win: self.relaunch_pica(
+                                  advanced=(w is not self.root)))
+        file_menu.add_separator()
         file_menu.add_command(label="Exit", accelerator="Alt+F4", command=self.root.destroy)
         menubar.add_cascade(label="File", menu=file_menu)
 
@@ -3693,12 +4077,14 @@ class PICALauncherV2:
 
         tools_menu = tk.Menu(menubar, tearoff=0, font=self.FONT_MENU)
         tools_menu.add_command(label="GPIB / VISA Scanner", command=self._launch_gpib_scanner)
+        tools_menu.add_command(label="VISA Instrument Scanner (Live Status)",
+                               command=self._launch_visa_scanner)
         tools_menu.add_command(label="GPIB Scanner (32-bit, no VISA)",
                                command=lambda: self.launch_script("GPIB Scanner (32-bit)"))
         tools_menu.add_command(label="SCPI Console", command=lambda: self.launch_script("SCPI Console"))
         tools_menu.add_command(label="PICA Console (CCR commands)",
                                command=lambda: self.launch_script("PICA Console"))
-        tools_menu.add_command(label="Plotter Utility", command=launch_plotter_utility)
+        tools_menu.add_command(label="Plotter Utility", command=self._launch_plotter_utility)
         tools_menu.add_command(label="Data Stitching",
                                command=lambda: self.launch_script("Data Stitching"))
         tools_menu.add_separator()
@@ -4297,11 +4683,25 @@ class PICALauncherV2:
         return self.root
 
     def _focus_main(self):
-        """Bring the main (Quick Select) window back to the front."""
+        """Bring the main (Quick Select) window back to the front.
+
+        Only zooms when restoring from withdrawn/iconic so shortcuts like
+        Ctrl+F never maximize an intentionally un-maximized Home window.
+        """
+        try:
+            was_hidden = self.root.state() in ('withdrawn', 'iconic')
+        except tk.TclError:
+            was_hidden = False
         self.root.deiconify()
+        if was_hidden:
+            try:
+                self.root.state('zoomed')
+            except tk.TclError:
+                pass
         self._reveal()
         self.root.lift()
         self.root.focus_force()
+        self.root.after_idle(self._fit_recent)
 
     def _build_toolbar(self, parent):
         """Top-right icon buttons, carried over from the v1 launcher.
@@ -4314,9 +4714,15 @@ class PICALauncherV2:
         toolbar = ttk.Frame(parent)
         toolbar.grid(row=0, column=0, sticky='e', pady=(0, 4))
 
+        relaunch_button = ttk.Button(
+            toolbar, text="↻ Relaunch", style='Aux.TButton',
+            command=lambda: self.relaunch_pica(advanced=False))
+        relaunch_button.pack(side='right', padx=(6, 0))
+        self._add_tooltip(relaunch_button, "Relaunch PICA (Home)")
+
         plotter_button = ttk.Button(toolbar, text=self._icon('plotter'), width=3,
                                     style='Icon.TButton',
-                                    command=launch_plotter_utility)
+                                    command=self._launch_plotter_utility)
         plotter_button.pack(side='right', padx=(2, 0))
         self._add_tooltip(plotter_button, "Plotter Utility")
 
@@ -4325,6 +4731,12 @@ class PICALauncherV2:
                                  command=self._launch_gpib_scanner)
         gpib_button.pack(side='right', padx=(0, 2))
         self._add_tooltip(gpib_button, "VISA/GPIB Scanner")
+
+        visa_button = ttk.Button(toolbar, text=self._icon('visa_scanner'), width=3,
+                                 style='Icon.TButton',
+                                 command=self._launch_visa_scanner)
+        visa_button.pack(side='right', padx=(0, 2))
+        self._add_tooltip(visa_button, "VISA Instrument Scanner (Live Status)")
 
         cite_button = ttk.Button(toolbar, text=self._icon('cite'), width=3,
                                  style='Icon.TButton',
@@ -4523,30 +4935,32 @@ class PICALauncherV2:
         body = tk.Frame(frame, bg=self.CLR_PANEL)
         left = tk.Frame(body, bg=self.CLR_PANEL)
         left.pack(side='left', fill='y', padx=(10, 0), pady=(0, 6))
-        # Wide enough for the longest name in the index: a row is never cut.
-        longest = max((len(rec['name']) for rec in self._search_index),
-                      default=40)
-        listbox = tk.Listbox(left, height=self.SEARCH_ROWS, width=longest + 2,
-                             font=self.FONT_MOD, bd=0, highlightthickness=0,
-                             activestyle='none', takefocus=0,
-                             bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                             selectbackground=self.CLR_ACCENT,
-                             selectforeground=self.CLR_TEXT_LIGHT,
-                             exportselection=False)
-        scroll = ttk.Scrollbar(left, orient='vertical', command=listbox.yview)
-        listbox.configure(yscrollcommand=scroll.set)
-        listbox.pack(side='left', fill='y')
+        scroll = ttk.Scrollbar(left, orient='vertical')
+        row_list = _SearchRowList(
+            left,
+            bg=self.CLR_PANEL,
+            row_alt=self.CLR_PANEL2,
+            fg=self.CLR_TEXT,
+            select_bg=self.CLR_ACCENT,
+            select_fg=self.CLR_TEXT_LIGHT,
+            row_font=self.FONT_MOD,
+            folder_icon=self._icon('folder'),
+            icon_font=(self._icon_family, self.FONT_SIZE_BASE - 3),
+            strip_font=self.FONT_STRIP,
+            border_color=self.CLR_BORDER_STRONG,
+            hover_bg=self.CLR_ACCENT_SOFT,
+            accent_color=self.CLR_ACCENT,
+            on_select=self._search_select,
+            on_launch=self._search_launch,
+            on_folder=self._search_open_folder,
+            on_tooltip=self._add_tooltip,
+            script_paths=self.SCRIPT_PATHS,
+            yscrollcommand=scroll.set,
+            max_rows=self.SEARCH_ROWS,
+        )
+        scroll.configure(command=row_list.yview)
+        row_list.pack(side='left', fill='y')
         scroll.pack(side='left', fill='y')
-
-        # A click picks the row without taking the keyboard focus from the
-        # entry, so Up / Down / Enter keep working after a click.
-        def pick(event):
-            if not self._search_results:
-                return "break"
-            self._search_select(listbox.nearest(event.y))
-            return "break"
-        listbox.bind("<Button-1>", pick)
-        listbox.bind("<Double-Button-1>", lambda _e: self._search_launch())
 
         tk.Frame(body, bg=self.CLR_BORDER, width=1).pack(side='left', fill='y',
                                                          pady=(0, 6))
@@ -4554,8 +4968,8 @@ class PICALauncherV2:
         card.pack(side='left', fill='both', expand=True, padx=(0, 10),
                   pady=(0, 6))
 
-        keys = tk.Label(frame, text="Up / Down choose   ·   Enter launches   ·   "
-                                    "double-click launches   ·   Esc closes",
+        keys = tk.Label(frame, text="Up / Down choose   ·   Enter / double-click launches   ·   "
+                                    "Folder opens directory   ·   Esc closes",
                         bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
                         font=self.FONT_STRIP, anchor='w')
 
@@ -4580,7 +4994,7 @@ class PICALauncherV2:
 
         panel = {'frame': frame, 'entry': entry, 'status': status,
                  'hint': hint, 'empty': empty, 'body': body, 'keys': keys,
-                 'list': listbox, 'card': card, 'return_focus': None,
+                 'list': row_list, 'card': card, 'return_focus': None,
                  '_mode': None, '_last_keys': None, '_last_height': None,
                  '_placed': False}
         self._search_panels[key] = panel
@@ -4641,7 +5055,10 @@ class PICALauncherV2:
             # but never wider than the window (or SEARCH_WIDTH).
             need = self.SEARCH_WIDTH
             if panel is not None:
-                need = lb_req + 20 + self.INFO_WRAP + 70
+                lb = panel['list']
+                if hasattr(lb, 'max_row_reqwidth') and lb.max_row_reqwidth() > 0:
+                    lb_req = lb.max_row_reqwidth()
+                need = lb_req + 36 + self.INFO_WRAP + 70
             width = min(need, self.SEARCH_WIDTH, max(320, win_w - 40))
             if panel is not None and panel.get('_last_wrap') != width - 40:
                 panel['_last_wrap'] = width - 40
@@ -4762,15 +5179,13 @@ class PICALauncherV2:
             self._set_search_status(
                 panel, f"{n} match{'es' if n != 1 else ''}  ·  Esc closes")
             new_keys = tuple(rec['key'] for rec in results)
-            listbox = panel['list']
+            row_list = panel['list']
             if panel.get('_last_keys') != new_keys:
                 panel['_last_keys'] = new_keys
-                listbox.delete(0, 'end')
-                listbox.insert('end', *[f" {rec['name']}" for rec in results])
-                want_h = min(self.SEARCH_ROWS, n)
-                if panel.get('_last_height') != want_h:
-                    panel['_last_height'] = want_h
-                    listbox.configure(height=want_h)
+                row_list.set_records(results)
+                panel['_last_height'] = min(self.SEARCH_ROWS, n)
+                if panel.get('_placed'):
+                    self._place_search_panel()
             self._set_search_mode(panel, 'results')
             self._search_select(0)
         entry._search_shown = query
@@ -4842,6 +5257,11 @@ class PICALauncherV2:
     def _open_setting(self, key):
         """Open the dialog behind a settings key (search record or card row)."""
         {"Pressure Gauge Setup": self.open_pressure_gauge_dialog}[key]()
+
+    def _search_open_folder(self, key):
+        """Open a search result's containing directory without launching."""
+        self.open_script_folder(key)
+        return "break"
 
     def _search_launch(self):
         rec = self._search_selected()
@@ -5089,14 +5509,15 @@ class PICALauncherV2:
                 tip['win'].destroy()
                 tip['win'] = None
 
-        widget.bind("<Enter>", show)
-        widget.bind("<Leave>", hide)
+        widget.bind("<Enter>", show, add='+')
+        widget.bind("<Leave>", hide, add='+')
         # A tooltip left parented to a destroyed button would linger on top of
         # every other window, so it is torn down with the button itself.
-        widget.bind("<Destroy>", hide)
+        widget.bind("<Destroy>", hide, add='+')
 
     def _build_rail(self, parent):
-        # Rail is wide enough for the 140 px logo plus the v1-scale title type.
+        # Compact rail header so "Recently used" shows 3–5 entries cleanly
+        # at 1280×720, 1366×768 and 1536×810 (1080p @ 125% DPI).
         rail = tk.Frame(parent, bg=self.CLR_PANEL, width=self.RAIL_WIDTH,
                         highlightthickness=1, highlightbackground=self.CLR_BORDER)
         rail.grid(row=0, column=0, sticky='nsew', padx=12, pady=12)
@@ -5106,13 +5527,14 @@ class PICALauncherV2:
         rail.pack_propagate(False)
 
         pad = tk.Frame(rail, bg=self.CLR_PANEL)
-        pad.pack(fill='both', expand=True, padx=16, pady=16)
+        pad.pack(fill='both', expand=True, padx=14, pady=10)
 
         # UGC-DAE CSR logo (loaded after the window draws, like the v1 launcher)
         self.logo_image = None
-        self.logo_canvas = tk.Canvas(pad, width=self.LOGO_SIZE, height=self.LOGO_SIZE,
+        logo_sz = self.RAIL_LOGO_SIZE
+        self.logo_canvas = tk.Canvas(pad, width=logo_sz, height=logo_sz,
                                      bg=self.CLR_PANEL, highlightthickness=0)
-        self.logo_canvas.pack(anchor='center', pady=(0, 12))
+        self.logo_canvas.pack(anchor='center', pady=(0, 6))
         # Loaded once the canvas has first been painted, not on a timer: the
         # window takes ~0.4 s to map maximised, and a timer fires inside that
         # gap and holds back the first paint by the cost of loading Pillow.
@@ -5122,50 +5544,52 @@ class PICALauncherV2:
             self.root.after_idle(self._reveal)
         bind_id = self.logo_canvas.bind('<Expose>', _first_paint)
 
-        # Wraps to the rail width rather than at hardcoded newlines, so the
-        # institute name can carry a larger size without overflowing.
-        # A size under the old FONT_INSTITUTE: three lines instead of five,
-        # which is what leaves the Recently used list room on a 1080p screen.
-        ttk.Label(pad, text="UGC-DAE Consortium for Scientific Research, Mumbai Centre",
-                  style='RailInstitute.TLabel', justify='left',
-                  wraplength=self.RAIL_WIDTH - 32).pack(anchor='w', pady=(0, 8))
-        # Wordmark carries the largest type (v1 title size); the expansion sits
-        # under it as a subtitle -- the acronym is what the eye lands on first.
-        ttk.Label(pad, text="PICA", background=self.CLR_PANEL,
-                  foreground=self.CLR_ACCENT, font=self.FONT_WORDMARK).pack(anchor='w')
-        ttk.Label(pad, text="Python Instrument\nControl & Automation",
-                  style='CardTitle.TLabel', justify='left').pack(anchor='w', pady=(0, 12))
-        # Name and role stacked tight, a size under the old credit lines:
-        # the room they give back is what the Recently used list uses.
+        tk.Label(pad, text="UGC-DAE Consortium for Scientific Research, Mumbai Centre",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                 font=('Segoe UI', self.FONT_SIZE_BASE - 3, 'bold'),
+                 justify='left', anchor='w',
+                 wraplength=self.RAIL_WIDTH - 28).pack(fill='x', pady=(0, 4))
+        # Wordmark carries the largest type; the expansion sits under it as a
+        # compact subtitle so the acronym is what the eye lands on first.
+        tk.Label(pad, text="PICA", bg=self.CLR_PANEL,
+                 fg=self.CLR_ACCENT,
+                 font=('Segoe UI', self.FONT_SIZE_BASE + 7, 'bold'),
+                 anchor='w').pack(fill='x')
+        tk.Label(pad, text="Python Instrument Control & Automation",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                 font=('Segoe UI', self.FONT_SIZE_BASE - 3, 'bold'),
+                 justify='left', anchor='w',
+                 wraplength=self.RAIL_WIDTH - 28).pack(fill='x', pady=(0, 5))
         for name, role in (("Prathamesh Deshmukh", "Development"),
                            ("Dr. Sudip Mukherjee", "Vision & Guidance")):
-            tk.Label(pad, text=name, bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                     font=(self.FONT_SMALL[0], self.FONT_SMALL[1], 'bold'),
-                     anchor='w', pady=0).pack(fill='x')
-            tk.Label(pad, text=role, bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                     font=self.FONT_STRIP, anchor='w', pady=0
-                     ).pack(fill='x', pady=(0, 4))
+            line = tk.Frame(pad, bg=self.CLR_PANEL)
+            line.pack(fill='x', pady=(0, 1))
+            tk.Label(line, text=name, bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+                     font=('Segoe UI', self.FONT_SIZE_BASE - 4, 'bold'),
+                     anchor='w').pack(side='left')
+            tk.Label(line, text=f" · {role}", bg=self.CLR_PANEL,
+                     fg=self.CLR_TEXT_DIM,
+                     font=('Segoe UI', self.FONT_SIZE_BASE - 5),
+                     anchor='w').pack(side='left')
 
-        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=6)
+        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=(5, 4))
 
         links = tk.Frame(pad, bg=self.CLR_PANEL)
-        links.pack(side='bottom', fill='x', pady=(6, 10))
+        links.pack(side='bottom', fill='x', pady=(4, 2))
         ttk.Label(links, text=f"Version {self.PROGRAM_VERSION}",
-                  style='Faint.TLabel').pack(anchor='w', pady=(0, 4))
-        link_font = font.Font(family='Segoe UI', size=self.FONT_SIZE_BASE - 2, underline=True)
+                  style='Faint.TLabel').pack(anchor='w', pady=(0, 2))
+        link_font = font.Font(family='Segoe UI', size=self.FONT_SIZE_BASE - 3, underline=True)
         for text, action in [("Change Log", lambda: self.open_doc("changelog")),
                              ("User Manual", lambda: self.open_doc("manual")),
                              ("GitHub", lambda: webbrowser.open(self.REPO_URL))]:
             lnk = tk.Label(links, text=text, bg=self.CLR_PANEL, fg=self.CLR_ACCENT,
                            font=link_font, cursor="hand2")
-            lnk.pack(side='left', padx=(0, 12))
+            lnk.pack(side='left', padx=(0, 10))
             lnk.bind("<Button-1>", lambda _e, a=action: a())
 
-        # Recently used: the last few programs launched on this PC, in the
-        # rail's empty middle with its own vertical scrollbar so entries are
-        # never cut off or hidden on shorter screens, while the footer links
-        # stay anchored at the bottom. Empty -- no file, or nothing launched
-        # yet -- it shows nothing at all.
+        # Recently used (Home only): the last few programs launched on this PC,
+        # in the rail's middle with its own vertical scrollbar. Empty -- no
+        # file, or nothing launched yet -- it shows nothing at all.
         self._recent_box = tk.Frame(pad, bg=self.CLR_PANEL)
         self._recent_box.pack(fill='both', expand=True, anchor='n')
         self._recent_editions = catalog_editions()
@@ -5244,12 +5668,12 @@ class PICALauncherV2:
         for i, entry in enumerate(entries):
             cat, ed = known[entry['key']]
             item = tk.Frame(content, bg=self.CLR_PANEL2)
-            item.pack(fill='x', pady=(0, 3))
+            item.pack(fill='x', pady=(0, 2))
             self._recent_items.append(item)
             tk.Frame(item, bg=self.CLR_ACCENT if i == 0 else self.CLR_PANEL2,
                      width=3).pack(side='left', fill='y')
             body = tk.Frame(item, bg=self.CLR_PANEL2)
-            body.pack(side='left', fill='x', expand=True, padx=(6, 6), pady=3)
+            body.pack(side='left', fill='x', expand=True, padx=(5, 5), pady=2)
             line1 = tk.Frame(body, bg=self.CLR_PANEL2)
             line1.pack(fill='x')
             tk.Label(line1, text=recent_when(entry['time'], now),
@@ -5390,11 +5814,12 @@ class PICALauncherV2:
 
     def _load_logo(self):
         """Load the institute logo into the rail canvas (deferred, like v1)."""
-        photo = self._logo_photo(self.LOGO_SIZE)
+        logo_sz = self.RAIL_LOGO_SIZE
+        photo = self._logo_photo(logo_sz)
         if photo is None:
             return
         self.logo_image = photo  # keep a reference
-        self.logo_canvas.create_image(self.LOGO_SIZE / 2, self.LOGO_SIZE / 2,
+        self.logo_canvas.create_image(logo_sz / 2, logo_sz / 2,
                                       image=self.logo_image)
 
     # ---------------------------------------------------- Browse (all modules)
@@ -6048,7 +6473,9 @@ class PICALauncherV2:
         side.pack(side='left', fill='y', padx=(12, 0), pady=(6, 6))
         side.pack_propagate(False)
 
-        short = {"Broadband Dielectric Spectroscopy": "Broadband Dielectric",
+        short = {"Delta Mode": "Delta Mode (RS-232)",
+                 "Ultra-Low Resistance · Normal": "Ultra-Low · Normal (GPIB)",
+                 "Broadband Dielectric Spectroscopy": "Broadband Dielectric",
                  "AC Transport without a Lock-in": "AC Transport (no lock-in)",
                  "Pyroelectric Measurement": "Pyroelectric",
                  "Bench Multimeter Logging": "Bench Multimeter",
@@ -7618,9 +8045,14 @@ class PICALauncherV2:
         # corner, in the same order with the same tooltips.
         adv_tools = tk.Frame(topbar, bg=self.CLR_APP)
         adv_tools.pack(side='right', padx=(10, 0))
+        adv_relaunch = ttk.Button(
+            adv_tools, text="↻ Relaunch", style='Aux.TButton',
+            command=lambda: self.relaunch_pica(advanced=True))
+        adv_relaunch.pack(side='right', padx=(6, 0))
+        self._add_tooltip(adv_relaunch, "Relaunch PICA (Advanced Options)")
         adv_plotter = ttk.Button(adv_tools, text=self._icon('plotter'), width=3,
                                  style='Icon.TButton',
-                                 command=launch_plotter_utility)
+                                 command=self._launch_plotter_utility)
         adv_plotter.pack(side='right', padx=(2, 0))
         self._add_tooltip(adv_plotter, "Plotter Utility")
         adv_scanner = ttk.Button(adv_tools, text=self._icon('scanner'), width=3,
@@ -7628,6 +8060,11 @@ class PICALauncherV2:
                                  command=self._launch_gpib_scanner)
         adv_scanner.pack(side='right', padx=(0, 2))
         self._add_tooltip(adv_scanner, "VISA/GPIB Scanner")
+        adv_visa = ttk.Button(adv_tools, text=self._icon('visa_scanner'), width=3,
+                              style='Icon.TButton',
+                              command=self._launch_visa_scanner)
+        adv_visa.pack(side='right', padx=(0, 2))
+        self._add_tooltip(adv_visa, "VISA Instrument Scanner (Live Status)")
         adv_home = ttk.Button(adv_tools, text=self._icon('home'), width=3,
                               style='Icon.TButton', command=self._focus_main)
         adv_home.pack(side='right', padx=(0, 6))
@@ -8038,8 +8475,12 @@ class PICALauncherV2:
         if lg['busy'] or self._scanning:
             return
         lg['busy'] = True
-        self.launched_processes = [p for p in self.launched_processes if p.is_alive()]
-        read_t = not self.launched_processes
+        self.launched_processes = [
+            p for p in self.launched_processes if _is_proc_alive(p)]
+        active_measurements = [
+            p for p in self.launched_processes
+            if not getattr(p, 'pica_is_utility', False)]
+        read_t = not active_measurements
         detected = dict((self._last_scan or {}).get('detected') or {})
         gauge = load_pressure_gauge()
         threading.Thread(target=self._tplog_worker,
@@ -8104,8 +8545,13 @@ class PICALauncherV2:
         if self._scanning:
             return
         # Guard: never scan the bus while a launched measurement is still running.
-        self.launched_processes = [p for p in self.launched_processes if p.is_alive()]
-        if self.launched_processes:
+        # Utility/diagnostic windows (e.g. Plotter Utility) do not block Reload.
+        self.launched_processes = [
+            p for p in self.launched_processes if _is_proc_alive(p)]
+        active_measurements = [
+            p for p in self.launched_processes
+            if not getattr(p, 'pica_is_utility', False)]
+        if active_measurements:
             proceed = messagebox.askyesno(
                 "Measurement in progress",
                 "A measurement launched from this window is still running.\n\n"
@@ -8359,6 +8805,100 @@ class PICALauncherV2:
         self.log(f"Launch of '{script_key}' skipped: a copy is already running.")
         return False
 
+    def _track_process(self, proc, label, is_utility=False, script_key=None):
+        """Attach metadata and record a spawned child process."""
+        if proc is None:
+            return None
+        try:
+            if script_key is not None:
+                proc.pica_script_key = script_key
+            proc.pica_label = label
+            proc.pica_is_utility = bool(is_utility)
+        except AttributeError:
+            pass
+        self.launched_processes.append(proc)
+        return proc
+
+    def relaunch_pica(self, advanced=None):
+        """Safely relaunch PICA if no scan or measurement window is active."""
+        parent = self._dialog_master() if hasattr(self, '_dialog_master') else self.root
+
+        if getattr(self, '_scanning', False):
+            messagebox.showwarning(
+                "Scan in Progress",
+                "A VISA / GPIB bus scan is currently in progress.\n\n"
+                "Please wait a moment for the scan to finish and retry relaunching PICA.",
+                parent=parent)
+            self.log("Relaunch blocked — bus scan in progress.")
+            return False
+
+        alive, measurements, utilities = check_relaunch_blockers(
+            getattr(self, 'launched_processes', []))
+        self.launched_processes = alive
+
+        if measurements:
+            listing = "\n".join(f"  • {name}" for name in measurements)
+            messagebox.showwarning(
+                "Cannot Relaunch PICA",
+                "The following measurement module window(s) are still open:\n\n"
+                f"{listing}\n\n"
+                "Please stop any running measurement and close those windows "
+                "before relaunching PICA.",
+                parent=parent)
+            self.log("Relaunch blocked — measurement window(s) still open: "
+                     + ", ".join(measurements))
+            return False
+
+        if utilities:
+            listing = "\n".join(f"  • {name}" for name in utilities)
+            proceed = messagebox.askyesno(
+                "Utility Windows Open",
+                "The following utility window(s) are still open:\n\n"
+                f"{listing}\n\n"
+                "The new launcher runs a startup GPIB bus scan, which can "
+                "interfere with an open utility using the bus. It is "
+                "recommended to close them first.\n\n"
+                "Relaunch PICA anyway?",
+                icon='warning', default='no', parent=parent)
+            if not proceed:
+                self.log("Relaunch cancelled — utility window(s) still open.")
+                return False
+
+        if advanced is None:
+            adv_win = getattr(self, '_adv_win', None)
+            advanced = bool(adv_win is not None and self._alive(adv_win))
+
+        cmd, cwd = _relaunch_command(advanced=bool(advanced))
+        try:
+            popen_kw = {'cwd': cwd, 'close_fds': True}
+            if sys.platform == 'win32':
+                flags = (getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                         | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+                if flags:
+                    popen_kw['creationflags'] = flags
+            else:
+                popen_kw['start_new_session'] = True
+            subprocess.Popen(cmd, **popen_kw)
+        except Exception as e:
+            self.log(f"ERROR: Failed to relaunch PICA: {e}")
+            messagebox.showerror("Relaunch Error",
+                                 f"Could not relaunch PICA:\n\n{e}",
+                                 parent=parent)
+            return False
+
+        global _warm_spare, _warm_spare_root
+        if _warm_spare is not None:
+            try:
+                _warm_spare.shutdown()
+            except Exception:
+                pass
+            _warm_spare = None
+            _warm_spare_root = None
+
+        self.log(f"Relaunching PICA ({'Advanced' if advanced else 'Home'})…")
+        self.root.destroy()
+        return True
+
     def launch_script(self, script_key, argv=None):
         script_key = canonical_key(script_key)   # old names of renamed modules
         script_path = self.SCRIPT_PATHS.get(script_key)
@@ -8373,13 +8913,13 @@ class PICALauncherV2:
             return
         if not self._confirm_second_copy(script_key):
             return
+        utility_keys = ({k for _l, k, _g in UTILITY_TOOLS}
+                        | {k for _l, k in DIAGNOSTIC_TOOLS})
         try:
             proc = _spawn_module(abs_path, argv)
-            try:
-                proc.pica_script_key = script_key   # for the double-click guard
-            except AttributeError:
-                pass
-            self.launched_processes.append(proc)
+            self._track_process(proc, script_key,
+                                is_utility=(script_key in utility_keys),
+                                script_key=script_key)
             self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
             self._remember_launch(script_key)
         except Exception as e:
@@ -8745,7 +9285,11 @@ class PICALauncherV2:
 
     def open_legacy_launcher(self):
         try:
-            Process(target=_run_legacy_launcher).start()
+            proc = Process(target=_run_legacy_launcher)
+            proc.start()
+            # Legacy Launcher can spawn untracked measurements, so block relaunch while open.
+            self._track_process(proc, "Legacy Launcher (v1)", is_utility=False,
+                                script_key="Legacy Launcher")
             self.log("Opened the legacy (v1) launcher.")
         except Exception as e:
             messagebox.showerror("Error", f"Could not open the legacy launcher:\n\n{e}")
@@ -8784,7 +9328,9 @@ class PICALauncherV2:
             return
         try:
             flags = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)
-            subprocess.Popen(argv, cwd=cwd, creationflags=flags)
+            proc = subprocess.Popen(argv, cwd=cwd, creationflags=flags)
+            self._track_process(proc, "PICA CLI (Terminal)", is_utility=True,
+                                script_key="PICA CLI")
             self.log("Opened the PICA CLI in a terminal window.")
         except Exception as e:
             self.log(f"ERROR: could not open the PICA CLI. {e}")
@@ -8795,7 +9341,24 @@ class PICALauncherV2:
             messagebox.showerror("Dependency Missing",
                                  "The 'pyvisa' library is required.\n\npip install pyvisa pyvisa-py")
             return
-        launch_gpib_scanner()
+        proc = launch_gpib_scanner()
+        self._track_process(proc, "GPIB / VISA Scanner", is_utility=True,
+                            script_key="GPIB Scanner")
+
+    def _launch_visa_scanner(self):
+        if not PYVISA_AVAILABLE:
+            messagebox.showerror("Dependency Missing",
+                                 "The 'pyvisa' library is required.\n\npip install pyvisa pyvisa-py")
+            return
+        proc = launch_visa_scanner()
+        self._track_process(proc, "VISA Instrument Scanner (Live Status)",
+                            is_utility=True,
+                            script_key="VISA Instrument Scanner")
+
+    def _launch_plotter_utility(self):
+        proc = launch_plotter_utility()
+        self._track_process(proc, "Plotter Utility", is_utility=True,
+                            script_key="Plotter Utility")
 
     def _build_secondary_toggle(self, parent):
         """A Show | Hide segmented switch bound to self._skip_secondary."""
@@ -8867,7 +9430,11 @@ class PICALauncherV2:
             return
         self.log("Auto-launching the VISA/GPIB scanner…")
         try:
-            launch_gpib_scanner()
+            proc = launch_gpib_scanner()
+            if proc is not None and hasattr(self, 'launched_processes'):
+                self._track_process(proc, "GPIB / VISA Scanner",
+                                    is_utility=True,
+                                    script_key="GPIB Scanner")
         except Exception as e:
             self.log(f"ERROR: could not auto-open the VISA/GPIB scanner. {e}")
 
@@ -8877,7 +9444,7 @@ class PICALauncherV2:
     # tool needs the dedicated launcher with its own dependency check.
     def _utils_groups(self):
         return [
-            ("Plotting", [("Plotter Utility", launch_plotter_utility),
+            ("Plotting", [("Plotter Utility", self._launch_plotter_utility),
                           ("PPMS Plotter Utility", "PPMS Plotter Utility"),
                           ("P-E Plotter", "PE Plotter"),
                           ("Memristor Analysis", "Memristor Analysis"),
@@ -8886,6 +9453,7 @@ class PICALauncherV2:
                                 ("PPMS Time Estimator", "PPMS Time Estimator"),
                                 ("MD Ratio Calculator", "MD Ratio Calculator")]),
             ("Communication", [("GPIB / VISA Scanner", self._launch_gpib_scanner),
+                               ("VISA Instrument Scanner (Live Status)", self._launch_visa_scanner),
                                ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
                                ("SCPI Console", "SCPI Console"),
                                ("PICA Console (CCR commands)", "PICA Console")]),
@@ -9510,4 +10078,4 @@ def main_advanced():
 if __name__ == '__main__':
     multiprocessing.set_start_method('spawn', force=True)
     multiprocessing.freeze_support()
-    main()
+    main(advanced=_parse_launch_mode(default_advanced=False))

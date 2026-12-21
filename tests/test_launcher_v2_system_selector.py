@@ -276,22 +276,39 @@ def test_ccr_defaults_to_ls350_and_ls340_both_and_excludes_ppms_and_cc34():
 
 def test_ccr_places_ccr_protocols_right_below_fixed_t_iv():
     view = _view("ccr")
-    for mod_name in ("Ultra Low Resistance (~10 nΩ – 1 µΩ)",
-                     "Low Resistance (above ~1 µΩ)"):
-        labels = [p["label"] for p in _module(view, "DC Resistance", mod_name)["protocols"]]
-        # fixed-T measurements (I-V, R vs. time) first, then the CCR protocols
-        assert labels[:4] == [
-            "K6221 + 2182A DC Sweep I-V",
-            "R vs. Time (fixed current)",
-            "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-            "R vs. T (CCR Passive, Lakeshore 350 + 340)",
-        ], (mod_name, labels)
-        assert labels[4:] == [
-            "R vs. T (T Control, Lakeshore 350)",
-            "R vs. T (T Sensing, Lakeshore 350)",
-            "R vs. T (T Control, Lakeshore 340)",
-            "R vs. T (T Sensing, Lakeshore 340)",
-        ], (mod_name, labels)
+    delta_labels = [
+        p["label"] for p in _module(
+            view, "DC Resistance", "Delta Mode (10 nΩ – 100 MΩ)")["protocols"]]
+    # fixed-T measurements (I-V, R vs. time) first, then the CCR protocols
+    assert delta_labels[:4] == [
+        "K6221 + 2182A DC Sweep I-V",
+        "R vs. Time (fixed current)",
+        "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+        "R vs. T (CCR Passive, Lakeshore 350 + 340)",
+    ], delta_labels
+    assert delta_labels[4:] == [
+        "R vs. T (T Control, Lakeshore 350)",
+        "R vs. T (T Sensing, Lakeshore 350)",
+        "R vs. T (T Control, Lakeshore 340)",
+        "R vs. T (T Sensing, Lakeshore 340)",
+    ], delta_labels
+
+    normal_labels = [
+        p["label"] for p in _module(
+            view, "DC Resistance",
+            "Ultra-Low Resistance · Normal (K6221 + K2182)")["protocols"]]
+    assert normal_labels[:4] == [
+        "I-V Sweep",
+        "R vs. Time (fixed current)",
+        "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+        "R vs. T (CCR Passive, Lakeshore 350 + 340)",
+    ], normal_labels
+    assert normal_labels[4:] == [
+        "R vs. T (T Control, Lakeshore 350)",
+        "R vs. T (T Sensing, Lakeshore 350)",
+        "R vs. T (T Control, Lakeshore 340)",
+        "R vs. T (T Sensing, Lakeshore 340)",
+    ], normal_labels
 
 
 def test_mfp_defaults_to_cc34_and_supports_all_three_controllers():

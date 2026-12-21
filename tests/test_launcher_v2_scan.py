@@ -100,21 +100,26 @@ class _Patch:
         self._old_visa = launcher.pyvisa
         self._old_flag = launcher.PYVISA_AVAILABLE
         self._old_file = launcher.PROTECTED_ADDRESS_FILE
+        self._old_local_file = launcher.LOCAL_PROTECTED_ADDRESS_FILE
 
         class _FakeVisa:
             ResourceManager = staticmethod(lambda: self.rm)
 
         launcher.pyvisa = _FakeVisa
         launcher.PYVISA_AVAILABLE = self.available
-        # Never let a test read or write the real launcher config file.
+        # Never let a test read or write the real launcher config files.
+        tmp_dir = tempfile.mkdtemp()
         launcher.PROTECTED_ADDRESS_FILE = os.path.join(
-            tempfile.mkdtemp(), "launcher_protected_gpib.json")
+            tmp_dir, "launcher_protected_gpib.json")
+        launcher.LOCAL_PROTECTED_ADDRESS_FILE = os.path.join(
+            tmp_dir, "local_data", "launcher_protected_gpib.json")
         return self
 
     def __exit__(self, *exc):
         launcher.pyvisa = self._old_visa
         launcher.PYVISA_AVAILABLE = self._old_flag
         launcher.PROTECTED_ADDRESS_FILE = self._old_file
+        launcher.LOCAL_PROTECTED_ADDRESS_FILE = self._old_local_file
         return False
 
 

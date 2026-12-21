@@ -50,6 +50,7 @@ except ImportError:
 # every spawned module process, which re-imports this file) for nothing.
 _UTILS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "utils")
 GPIB_SCANNER_PATH = os.path.join(_UTILS_DIR, "GPIB_Instrument_Scanner_GUI.py")
+VISA_SCANNER_PATH = os.path.join(_UTILS_DIR, "VISA_Instrument_Scanner_GUI.py")
 PLOTTER_PATH = os.path.join(_UTILS_DIR, "PlotterUtil_GUI.py")
 UTILS_AVAILABLE = (os.path.exists(GPIB_SCANNER_PATH)
                    and os.path.exists(PLOTTER_PATH))
@@ -234,6 +235,16 @@ class PICALauncherApp:
         "Delta Mode R-T": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_L350_T_Control_GUI.py"),
         "Delta Mode R-T (T_Sensing)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py"),
         "Delta Mode R-T (T_Sensing, CC34)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CC34_Sensing_GUI.py"),
+        # Non-Delta (separate GPIB) K6221 + K2182/2182A modules.
+        "K6221_2182 I-V": resource_path("keithley/k6221_2182/IV_K6221_K2182_GUI.py"),
+        "K6221_2182 R-T": resource_path("keithley/k6221_2182/RT_K6221_K2182_L350_T_Control_GUI.py"),
+        "K6221_2182 R-T (T_Sensing)": resource_path("keithley/k6221_2182/RT_K6221_K2182_L350_T_Sensing_GUI.py"),
+        "K6221_2182 R-T (L340)": resource_path("keithley/k6221_2182/RT_K6221_K2182_L340_T_Control_GUI.py"),
+        "K6221_2182 R-T (T_Sensing, L340)": resource_path("keithley/k6221_2182/RT_K6221_K2182_L340_T_Sensing_GUI.py"),
+        "K6221_2182 R-T (T_Sensing, CC34)": resource_path("keithley/k6221_2182/RT_K6221_K2182_CC34_T_Sensing_GUI.py"),
+        "K6221_2182 R-T (CCR)": resource_path("keithley/k6221_2182/RT_K6221_K2182_CCR_T_Control_GUI.py"),
+        "K6221_2182 R-T (T_Sensing, CCR)": resource_path("keithley/k6221_2182/RT_K6221_K2182_CCR_T_Sensing_GUI.py"),
+        "K6221_2182 R vs Time": resource_path("keithley/k6221_2182/R_vs_Time_K6221_K2182_GUI.py"),
         "K2400 I-V": resource_path("keithley/k2400/IV_K2400_GUI.py"),
         "K2400 Direct Control": resource_path("keithley/k2400/K2400_DirectControl_GUI.py"),
         "K2400 Memristor Sweep": resource_path("keithley/k2400/Memristor_Sweep_K2400_GUI.py"),
@@ -390,6 +401,7 @@ class PICALauncherApp:
         "PPMS Plotter Utility": resource_path("PPMS/PPMS_Plotter_GUI.py"),
         "GPIB Scanner": resource_path("utils/GPIB_Instrument_Scanner_GUI.py"),
         "GPIB Scanner (32-bit)": resource_path("utils/GPIB_Scanner_32bit_GUI.py"),
+        "VISA Instrument Scanner": resource_path("utils/VISA_Instrument_Scanner_GUI.py"),
         "SCPI Console": resource_path("utils/SCPI_Console_GUI.py"),
         "PICA Console": resource_path("utils/PICA_Console_GUI.py"),
         "Data Stitching": resource_path("utils/Data_Stitching_GUI.py"),
@@ -1370,6 +1382,7 @@ class PICALauncherApp:
         tool_groups = [
             ("Communication", [
                 ("GPIB Scanner", "GPIB Scanner"),
+                ("VISA Instrument Scanner (Live Status)", "VISA Instrument Scanner"),
                 ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
                 ("SCPI Console", "SCPI Console"),
                 ("PICA Console (CCR commands)", "PICA Console"),

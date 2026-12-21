@@ -719,8 +719,7 @@ def test_clicking_a_result_selects_it_and_keeps_the_panel(app):
     _settle_search(app)
     lb = app._search_list
     want = app._search_results[2]["key"]
-    bbox = lb.bbox(2)
-    lb.event_generate("<Button-1>", x=bbox[0] + 5, y=bbox[1] + 2)
+    lb.name_labels[2].event_generate("<Button-1>")
     app.root.update()
     assert app._search_win is not None
     assert app._search_selected()["key"] == want
@@ -731,32 +730,38 @@ def test_clicking_a_result_selects_it_and_keeps_the_panel(app):
 
 
 def test_double_click_launches_the_result(app):
-    """A double-click on a result launches that result.
-
-    Tk decides what counts as a double-click from the timestamps of real
-    pointer events; synthetic presses carry made-up times, and whether Tk
-    pairs them differs between machines. So the two halves are tested
-    exactly: the binding is on the list, and what it runs launches the
-    clicked row.
-    """
+    """A double-click on a result row launches that result."""
     import inspect
     entry = _ctrl_f(app, app.cat_combo)
     _type(app, entry, "plotter")
     _settle_search(app)
     lb = app._search_list
-    assert lb.bind("<Double-Button-1>"), "no double-click binding on the list"
+    assert lb.name_labels[1].bind("<Double-Button-1>"), "no double-click binding on the row"
     want = app._search_results[1]["key"]
-    bbox = lb.bbox(1)
-    lb.event_generate("<Button-1>", x=bbox[0] + 5, y=bbox[1] + 2)
+    lb.name_labels[1].event_generate("<Button-1>")
     app.root.update()
     assert app._search_selected()["key"] == want
     panel_source = inspect.getsource(V2._search_panel_for)
-    assert ('listbox.bind("<Double-Button-1>", lambda _e: self._search_launch())'
-            in panel_source)
+    assert "on_launch=self._search_launch" in panel_source
     app._search_launch()
     app.root.update()
     assert app.launched == [want]
     assert app._search_win is None
+
+
+def test_search_folder_button_opens_folder_without_launching(app):
+    opened = []
+    app.open_script_folder = lambda key: opened.append(key)
+    entry = _ctrl_f(app, app.cat_combo)
+    _type(app, entry, "k2400 rt")
+    _settle_search(app)
+    lb = app._search_list
+    want = app._search_results[0]["key"]
+    lb.folder_buttons[0].event_generate("<Button-1>")
+    app.root.update()
+    assert opened == [want]
+    assert app.launched == []
+    assert app._search_win is not None
 
 
 def test_a_click_elsewhere_closes_the_panel(app):
