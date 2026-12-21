@@ -400,12 +400,14 @@ def test_save_result_overwrite_guard_is_case_insensitive():
         gui.result = {"T": np.array([20.0])}
         gui.log = lambda msg: None
         upper_src = os.path.join(work, "SAMPLE-1000HZ.TXT")
-        with patch.object(m.filedialog, "asksaveasfilename", return_value=upper_src), \
+        # Simulate Windows case-insensitive normcase so this test exercises the
+        # guard cleanly on both Windows and POSIX CI runners.
+        with patch.object(os.path, "normcase", side_effect=lambda p: p.lower()), \
+             patch.object(m.filedialog, "asksaveasfilename", return_value=upper_src), \
              patch.object(m.messagebox, "showerror") as showerr:
             gui._save_result()
-        if os.name == "nt":
-            showerr.assert_called_once()
-            assert open(src, "r", encoding="utf-8").read() == "original"
+        showerr.assert_called_once()
+        assert open(src, "r", encoding="utf-8").read() == "original"
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
