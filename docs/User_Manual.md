@@ -438,7 +438,7 @@ python -B -m pytest -p no:cacheprovider
 
 ### 5.1 VISA Instrument Scanner
 
-*File Reference: `pica/utils/GPIB_Instrument_Scanner_GUI.py`*
+*File Reference: `pica/utils/VISA_Instrument_Scanner_GUI.py` (live-streaming) and `pica/utils/GPIB_Instrument_Scanner_GUI.py` (classic)*
 
 Reachable from the launcher's toolbar and Tools menu and from the modules, this utility scans for connected hardware. It uses `ResourceManager.list_resources()` to find devices and sends a standard `*IDN?` query to verify communication. This allows users to verify their hardware configuration before starting any experiment. The VISA scanner also includes an address guide (a reference table kept in the script, which a lab can edit to match its rack).
 
@@ -511,13 +511,10 @@ person naturally thinks about a measurement:
 1. **Category** — *DC Resistance*, *AC Resistance*, *Impedance Spectroscopy*
    or *Pyroelectric*.
 2. **Module** — the resistance range or the measurement style. Under DC
-   Resistance: *Ultra Low Resistance* (10 nΩ – 1 µΩ), *Low Resistance* (above
-   1 µΩ), *Resistance, High Precision* (1 µΩ – 100 MΩ), *Normal Resistance*
-   (100 µΩ – 200 MΩ) and *High Resistance* (1 Ω – 10 PΩ). All of these ranges
-   are approximate. Ultra Low and Low
-   run the same delta-mode scripts; they are listed separately because a
-   10 nΩ contact and a 10 mΩ film are different measurements to the person
-   making them, whatever the instrument pair.
+   Resistance: *Delta Mode* (10 nΩ – 100 MΩ, RS-232 linked), *Ultra-Low
+   Resistance · Normal (K6221 + K2182)* (separate GPIB), *Resistance, High
+   Precision* (1 µΩ – 100 MΩ), *Normal Resistance* (100 µΩ – 200 MΩ) and
+   *High Resistance* (1 Ω – 10 PΩ). All of these ranges are approximate.
 3. **Protocol** — the individual measurement, e.g. an I–V sweep, an R vs. T
    where PICA drives the temperature, or an R vs. T where PICA only reads it.
 
@@ -645,7 +642,11 @@ asks for. So
 that field, and a misspelt `resistence` still finds the resistance modules.
 The rack's shorthand is understood (`lcr`, `iv`, `rt`, `l340`, `lockin`,
 `passive`), and the PICA Utils — plotters, scanners, SCPI console,
-calculators — are in the list as well.
+calculators — are in the list as well. Each module row also includes a
+**Folder** button to open its directory.
+
+**Relaunch PICA** (toolbar and File menu) restarts the launcher and is blocked
+while measurement windows are open.
 
 **Console.** Everything the launcher does is logged, whether or not anything
 is showing it. Quick Select keeps it behind the **Console** button on the
@@ -783,6 +784,8 @@ impedance analyzer enables the characterization of dielectric anomalies over the
   * **Scientific Objective:** Ideal for superconductors, metallic films, and low-impedance devices. It actively cancels thermal offsets (Seebeck EMFs) generated in leads and contacts.
   * **Principle:** Uses the Keithley **Delta mode** (current reversal).
   * **Delta Mode R vs. Time** *(experimental)*: a fixed current, R plotted against elapsed time with a display-only running average, until Stop or an optional duration limit. An optional Lake Shore 350 column logs temperature read only; no temperature is controlled.
+  * **Separate-GPIB K6221 + 2182 (non-Delta):** 9 modules in `pica/keithley/k6221_2182/` (I-V, R vs. Time, L350/L340/CCR T-Control and T-Sensing, and CC34 T-Sensing) for instruments wired over separate GPIB addresses.
+  * **Delta Mode filter controls:** pre-start check, logging, and checkboxes for 2182 Analog (`LPAS`, default OFF), 2182 Digital (`DFIL`, default ON), and 6221 Averaging (`SENS1:AVER`, default OFF). `Diagnostics_K6221_Compliance_GUI.py` probes these commands without enabling output.
 
 :::{note}
 **Understanding "Delta Mode":** The term "Delta Mode" refers specifically to a technique used by Keithley Models 6220 and 6221 Current Sources in conjunction with the Model 2182/2182A Nanovoltmeter for very low resistance measurements. This method is described in detail in the [Keithley Low Level Measurements Handbook](https://www.tek.com/en/documents/product-article/keithley-low-level-measurements-handbook---7th-edition). In this documentation, "Ultra Low Resistance Measurements" is used as the general scientific term, while "Delta Mode" may appear when specifically referencing the Keithley-specific method or program files.
@@ -1528,6 +1531,7 @@ PICA (Root Directory)/
                 RT_K2400_K2182_T_Control_GUI.py
                 Instrument_Control/
                     IV_K2400_K2182_Instrument_Control.py
+            k6221_2182/         <-- Ultra low resistance, separate GPIB (non-Delta, 9 GUIs)
             k6221_k197a/        <-- AC transport with a DMM (K6221 + K197A)
                 Frequency_Scan_K6221_K197A_GUI.py
                 IV_AC_K6221_K197A_GUI.py
@@ -1646,6 +1650,7 @@ PICA (Root Directory)/
             SCPI_Console_GUI.py
             Time_Utility_GUI.py
             Unit_Converter_GUI.py
+            VISA_Instrument_Scanner_GUI.py
             parser.py
     tests/                      <-- Automated test suite (pytest, mocked VISA)
         conftest.py

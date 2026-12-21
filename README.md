@@ -161,7 +161,7 @@ These modules drive the following hardware. The ranges are those of the instrume
 
 | Module | Configuration / Instrument | Use Case | Range |
 | :--- | :--- | :--- | :--- |
-| **Ultra Low Resistance Measurements** | **Keithley 6221** + **K2182** + Lakeshore 350/340 | Superconductors & metallic films; cancels thermal EMFs by current reversal (Keithley Delta mode). CCR editions drive both Lakeshore 350 heaters and log the Lakeshore 340. | 10 nΩ - 100 MΩ |
+| **Ultra Low Resistance Measurements** | **Keithley 6221** + **K2182** + Lakeshore 350/340 | Superconductors & metallic films; cancels thermal EMFs by current reversal (RS-232 linked Delta mode) or separate-GPIB K6221 + 2182. CCR editions drive both Lakeshore 350 heaters and log the Lakeshore 340. | 10 nΩ - 100 MΩ |
 | **Mid-Resistance (Standard)** | **Keithley 2400** SourceMeter + Lakeshore 350/340 | Semiconductors, oxides, general transport. | 100 µΩ - 200 MΩ |
 | **Mid-Resistance (High-Precision)** | **Keithley 2400** + **K2182** + Lakeshore 350/340 | Detecting subtle phase transitions. | 1 µΩ - 100 MΩ |
 | **High-Resistance** | **Keithley 6517B** Electrometer + Lakeshore 350/340 | High bandgap materials, polymers, & ceramics. | 1 Ω - 10 PΩ |
@@ -209,7 +209,7 @@ The combined dielectric-scan program `pica/keysight/Step_Frequency_Scan_E4980A_G
 
 Beyond the measurement modules, PICA ships a growing set of standalone laboratory utilities, all accessible from the launcher:
 
-* **VISA Instrument Scanner** — queries the GPIB/USB/Ethernet bus (`*IDN?`) to map connected instrument addresses.
+* **VISA Instrument Scanner** — live-streaming GPIB/USB/Ethernet (`*IDN?`) scanner, kept alongside the classic GPIB scanner.
 * **PICA Plotter Utility** — multi-file data plotting for comparison and analysis during or after measurements.
 * **SCPI Console** *(v1.0.6)* — interactive terminal for sending raw SCPI commands to any VISA instrument.
 * **Diagnostic Tools** — read-only checks of the Python environment, system drivers, communication interfaces, connected USB / COM / LAN devices *(v1.0.8)*, the Cryo-con 34 and the Novocontrol Alpha-AN, from the Launcher v2 Tools menu.
@@ -439,7 +439,10 @@ pica-gui
     **Search** works from either window and matches names, instruments,
     descriptions and input fields: try `k2400 rt`, `cc34`, `butterfly`, or
     even a misspelt `resistence`. Results list instruments first
-    (*Keithley 2400 — I-V Sweep*); press `Enter` to launch.
+    (*Keithley 2400 — I-V Sweep*); press `Enter` to launch or click
+    **Folder** to open its directory. Launcher v2 separates **Ultra-Low ·
+    Normal (GPIB)** from **Delta Mode (RS-232)** and includes safe
+    **Relaunch PICA** (blocked while measurement windows are open).
 
 2.  **Command Line Interface (CLI)**
     For headless operation, without the GUI.
