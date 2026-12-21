@@ -1032,12 +1032,12 @@ class TimeScan_Dielectric_GUI:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
             SCRIPT_DIR, "..", "..", "..", "assets", "LOGO",
-            "UGC_DAE_CSR_NBG.jpeg")
+            "UGC_DAE_CSR_NBG.png")
         if not os.path.exists(LOGO_FILE_PATH):
             LOGO_FILE_PATH = os.path.join(
-                SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+                SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Theme constants (identical to the T-scan programs) ---
     CLR_BG_DARK     = '#B8A392'
@@ -1716,7 +1716,7 @@ class TimeScan_Dielectric_GUI:
                          self.line_spec_prev, self.line_spec_cur):
                 line.set_data([], [])
             self._set_main_title()
-            self.canvas.draw()
+            self.canvas.draw_idle()
 
             # Fresh queue AND fresh Event per run: an old worker keeps
             # its own (already set) Event and can never be revived.

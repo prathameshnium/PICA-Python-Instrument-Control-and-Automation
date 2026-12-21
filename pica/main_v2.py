@@ -104,6 +104,7 @@ from pica.main import (
 # The spawn target comes from a Tk-free module so a launched program does not
 # import tkinter, PIL and pica.main just to unpickle it (pica/spawn_target.py).
 from pica.spawn_target import (run_script_process, use_pica_icon,
+                                optimize_tk_responsiveness,
                                 WarmSpare, warm_spare_enabled,
                                 allow_foreground)
 
@@ -174,7 +175,6 @@ from pica.module_info import (
     edition_column,
     edition_groups,
     edition_passes,
-    MEASURE_KINDS,
     measure_kind,
     edition_text,
     grid_columns,
@@ -3246,7 +3246,7 @@ class PICALauncherV2:
     FONT_CARD_META = ('Consolas', FONT_SIZE_BASE - 5)            # 9, instrument line
 
     SCRIPT_PATHS = PICALauncherApp.SCRIPT_PATHS
-    LOGO_FILE = resource_path("assets/LOGO/UGC_DAE_CSR_NBG.jpeg")
+    LOGO_FILE = resource_path("assets/LOGO/UGC_DAE_CSR_NBG.png")
     LOGO_SIZE = PICALauncherApp.LOGO_SIZE                    # 140, as in v1
     ADV_LOGO_SIZE = 32          # compact header badge in Advanced Options
     RAIL_WIDTH = 300
@@ -5485,7 +5485,7 @@ class PICALauncherV2:
         return st
 
     def _build_browse(self, parent):
-        st = self._adv_state()
+        self._adv_state()
         self._adv_items = []        # one per launch button, for the filter
         self._adv_items_by_key = {}
         self._adv_best_item = None
@@ -9483,6 +9483,7 @@ def main(advanced=False):
     except RuntimeError:
         pass
     use_pica_icon()
+    optimize_tk_responsiveness()
     root = tk.Tk()
     app = PICALauncherV2(root)
     if advanced:

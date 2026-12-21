@@ -1948,10 +1948,10 @@ class LCR_Freq_GUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"
         )
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Theme Colours ---
     CLR_BG_DARK = "#B8A392"
@@ -2880,7 +2880,7 @@ class LCR_Freq_GUI:
         self.line_cp.set_data([], [])
         self.line_g.set_data([], [])
         self._decade_ylims.clear()  # fresh dataset re-snaps decades
-        self.canvas.draw()
+        self.canvas.draw_idle()
 
         self.sweep_index = 0
         self.progress_bar["value"] = 0

@@ -417,7 +417,7 @@ class TempControlGUI:
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             logo_path = os.path.join(
-                script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"
+                script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"
             )
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
@@ -1061,7 +1061,7 @@ class TempControlGUI:
         self.line_temp.set_data([], [])
         self.line_heater.set_data([], [])
         self.xmin_var.set("0")
-        self.canvas.draw()
+        self.canvas.draw_idle()
 
         self.start_time = time.time()
         self.proceed_event.clear()

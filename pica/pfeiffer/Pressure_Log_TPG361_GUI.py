@@ -531,9 +531,9 @@ class PressureMonitorGUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Modern Dark Theme (PICA Standard) ---
     CLR_BG_DARK = '#B8A392'
@@ -577,6 +577,9 @@ class PressureMonitorGUI:
         self.data_queue = queue.Queue()
         self.measurement_thread = None
         self._poll_id = None        # the drain's pending root.after() id
+        self._redraw_interval = 0.25
+        self._last_plot_draw = 0.0
+        self._plot_dirty = False
 
         self.setup_styles()
         self.create_widgets()
@@ -1078,7 +1081,9 @@ class PressureMonitorGUI:
             self.ax_main.set_ylabel(f"Pressure ({self.unit})")
             self.ax_main.set_title(
                 f"Pressure Log: {params['sample_name']}", fontweight='bold')
-            self.canvas.draw()
+            self._last_plot_draw = 0.0
+            self._plot_dirty = False
+            self.canvas.draw_idle()
 
             self._set_keep_awake(True)   # a pump-down log may run for days
             self.log("Starting pressure logging...")
@@ -1114,6 +1119,8 @@ class PressureMonitorGUI:
         # Readings already queued belong in the file; status chatter from a
         # worker that is now winding down does not belong on the banner.
         self._process_data_queue(final=True)
+        if getattr(self, '_plot_dirty', False):
+            self._refresh_plot(force=True)
         self.log("Logging stopped. Data file is complete on disk.")
         self.start_button.config(state='normal')
         self.stop_button.config(state='disabled')
@@ -1245,12 +1252,22 @@ class PressureMonitorGUI:
         if status == 0:
             self.data_storage['time'].append(elapsed)
             self.data_storage['pressure'].append(value)
-            self.line_main.set_data(self.data_storage['time'],
-                                    self.data_storage['pressure'])
-            self.ax_main.relim()
-            self.ax_main.autoscale_view()
-            self.figure.tight_layout(pad=3.0)
-            self.canvas.draw_idle()
+            self._refresh_plot()
+
+    def _refresh_plot(self, force=False):
+        now = time.monotonic()
+        last = getattr(self, '_last_plot_draw', 0.0)
+        interval = getattr(self, '_redraw_interval', 0.25)
+        if not force and last != 0.0 and (now - last) < interval:
+            self._plot_dirty = True
+            return
+        self.line_main.set_data(self.data_storage['time'],
+                                self.data_storage['pressure'])
+        self.ax_main.relim()
+        self.ax_main.autoscale_view()
+        self.canvas.draw_idle()
+        self._last_plot_draw = now
+        self._plot_dirty = False
 
     def _unit_changed(self, elapsed, unit):
         """The gauge came back from a reconnect in another display unit.

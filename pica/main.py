@@ -75,9 +75,11 @@ def run_script_process(script_path, argv=None):
     pre-load); it is placed in sys.argv exactly as a shell invocation would.
     """
     # PICA icon on the module's windows (shared helper, Tk-free to import).
-    from pica.spawn_target import use_pica_icon, bring_to_front_once
+    from pica.spawn_target import (use_pica_icon, bring_to_front_once,
+                                   optimize_tk_responsiveness)
     use_pica_icon()
     bring_to_front_once()     # open in front of the launcher, not behind it
+    optimize_tk_responsiveness()
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
@@ -144,12 +146,17 @@ def resource_path(relative_path):
         return os.path.join(base_path, relative_path)
     except Exception:
         script_dir = os.path.dirname(os.path.abspath(__file__))
-
         installed_path = os.path.join(script_dir, relative_path)
+        dev_path = os.path.join(script_dir, '..', relative_path)
+
+        # In a source checkout, prefer the repo root over stale copies left
+        # inside pica/ by a prior wheel build (setup.py build_py).
+        if os.path.exists(os.path.join(script_dir, '..', 'pyproject.toml')) and os.path.exists(dev_path):
+            return dev_path
+
         if os.path.exists(installed_path):
             return installed_path
 
-        dev_path = os.path.join(script_dir, '..', relative_path)
         if os.path.exists(dev_path):
             return dev_path
 
@@ -209,7 +216,7 @@ class PICALauncherApp:
     FONT_INFO = ('Segoe UI', FONT_SIZE_BASE)
     FONT_INFO_ITALIC = ('Segoe UI', FONT_SIZE_BASE, 'italic')
     
-    LOGO_FILE = resource_path("assets/LOGO/UGC_DAE_CSR_NBG.jpeg")
+    LOGO_FILE = resource_path("assets/LOGO/UGC_DAE_CSR_NBG.png")
     MANUAL_FILE = resource_path("docs/User_Manual.md")
     README_FILE = resource_path("README.md")
     LICENSE_FILE = resource_path("LICENSE")
@@ -1617,8 +1624,9 @@ class PICALauncherApp:
 
 def main():
     """Initializes and runs the main application."""
-    from pica.spawn_target import use_pica_icon
+    from pica.spawn_target import use_pica_icon, optimize_tk_responsiveness
     use_pica_icon()
+    optimize_tk_responsiveness()
     root = tk.Tk()
     PICALauncherApp(root)
     root.mainloop()

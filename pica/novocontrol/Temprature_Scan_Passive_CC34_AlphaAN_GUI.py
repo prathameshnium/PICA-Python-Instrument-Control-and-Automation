@@ -1979,7 +1979,7 @@ class Integrated_CT_GUI:
 
     # Resolved wherever the file happens to live; '' when the package is
     # not reachable, which the header code treats as "draw the placeholder".
-    LOGO_FILE_PATH = pica_asset("LOGO", "UGC_DAE_CSR_NBG.jpeg")
+    LOGO_FILE_PATH = pica_asset("LOGO", "UGC_DAE_CSR_NBG.png")
 
     # --- Theme constants (identical to both source programs) ---
     CLR_BG_DARK     = '#B8A392'
@@ -2949,7 +2949,7 @@ class Integrated_CT_GUI:
 
             for line in (self.line_main, self.line_sub1, self.line_sub2):
                 line.set_data([], [])
-            self.canvas.draw()
+            self.canvas.draw_idle()
 
             # --- Reset state ---
             # Connect and initialise run on the worker (the Alpha *RST
@@ -3822,7 +3822,7 @@ class Integrated_CT_GUI:
         self._populate_plot_freq_dropdown()
         self.ax_main.set_title(
             f"Cp vs. T @ {freq_tag(self.plot_freq)} Hz", fontweight='bold')
-        self.canvas.draw()
+        self.canvas.draw_idle()
 
         # Passive: no stabilization phase, the run starts at once.
         self.is_stabilizing, self.is_running = False, True

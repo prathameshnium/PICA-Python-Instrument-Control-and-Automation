@@ -661,6 +661,9 @@ class RT_GUI_Passive:
             'temperature': [],
             'voltage': [],
             'resistance': []}
+        self._redraw_interval = 0.25
+        self._last_plot_draw = 0.0
+        self._plot_dirty = False
         self.setup_styles()
         self.create_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -871,7 +874,7 @@ class RT_GUI_Passive:
                 "..",
                 "assets",
                 "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")  # This path is correct
+                "UGC_DAE_CSR_NBG.png")  # This path is correct
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)
@@ -1096,7 +1099,7 @@ class RT_GUI_Passive:
                             if text else self._base_title)
             self.ax_main.set_title(
                 text if text else f"R-T Curve: {self.params['name']}")
-            self.canvas.draw()
+            self.canvas.draw_idle()
         except Exception:
             pass
 
@@ -1188,6 +1191,8 @@ class RT_GUI_Passive:
             for key in self.data_storage:
                 self.data_storage[key].clear()
             self.line_main.set_data([], [])
+            self._last_plot_draw = 0.0
+            self._plot_dirty = False
             # Window and plot title back to normal after a previous run.
             self._set_banner("")
             self.log("Starting passive logging...")
@@ -1221,6 +1226,8 @@ class RT_GUI_Passive:
         self.backend.shutdown()
         self._set_keep_awake(False)  # allow system sleep again
         self.set_ui_state(running=False)
+        if getattr(self, '_plot_dirty', False):
+            self._refresh_plot(force=True)
         self._set_banner("Logging stopped.")   # window and plot title
         if reason:
             # UNATTENDED POLICY: no message box -- log, title and a beep.
@@ -1264,12 +1271,7 @@ class RT_GUI_Passive:
                             f"{resistance:.6e}", f"{elapsed:.2f}"]) + "\r\n"
             self._flush_pending_rows()
             self._write_or_buffer(self.data_filepath, row)
-            self.line_main.set_data(
-                self.data_storage['temperature'],
-                self.data_storage['resistance'])
-            self.ax_main.relim()
-            self.ax_main.autoscale_view()
-            self.canvas.draw()
+            self._refresh_plot()
         except Exception:
             # A plot or log fault is not a comm fault: no reconnect, the
             # run carries on (as the reference's GUI-side handler does).
@@ -1277,6 +1279,22 @@ class RT_GUI_Passive:
                      f"{traceback.format_exc(limit=3)}")
         self._schedule(int(self.params['delay_s'] * 1000),
                        self._experiment_loop)
+
+    def _refresh_plot(self, force=False):
+        now = time.monotonic()
+        last = getattr(self, '_last_plot_draw', 0.0)
+        interval = getattr(self, '_redraw_interval', 0.25)
+        if not force and last != 0.0 and (now - last) < interval:
+            self._plot_dirty = True
+            return
+        self.line_main.set_data(
+            self.data_storage['temperature'],
+            self.data_storage['resistance'])
+        self.ax_main.relim()
+        self.ax_main.autoscale_view()
+        self.canvas.draw_idle()
+        self._last_plot_draw = now
+        self._plot_dirty = False
 
     def _on_comm_error(self):
         """Called from inside the except block of a failed tick."""

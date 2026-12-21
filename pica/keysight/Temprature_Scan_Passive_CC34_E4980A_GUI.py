@@ -1084,7 +1084,7 @@ class Integrated_CT_GUI:
 
     # Resolved wherever the file happens to live; '' when the package is
     # not reachable, which the header code treats as "draw the placeholder".
-    LOGO_FILE_PATH = pica_asset("LOGO", "UGC_DAE_CSR_NBG.jpeg")
+    LOGO_FILE_PATH = pica_asset("LOGO", "UGC_DAE_CSR_NBG.png")
 
     # --- Theme constants (identical to both source programs) ---
     CLR_BG_DARK     = '#B8A392'
@@ -1887,7 +1887,7 @@ class Integrated_CT_GUI:
                 line.set_data([], [])
             self.ax_main.set_title(
                 f"Cp vs. T @ {int(self.plot_freq)} Hz", fontweight='bold')
-            self.canvas.draw()
+            self.canvas.draw_idle()
 
             self.stop_event.clear()
             self._set_keep_awake(True)   # multi-day run: no system sleep

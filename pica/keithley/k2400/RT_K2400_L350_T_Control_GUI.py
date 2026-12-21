@@ -502,7 +502,7 @@ class RT_GUI_Active:
                 "..",
                 "assets",
                 "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")  # This path is correct
+                "UGC_DAE_CSR_NBG.png")  # This path is correct
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)
@@ -750,7 +750,7 @@ class RT_GUI_Active:
         # Final flush: state is already 'idle', so this won't reschedule.
         self._refresh_plot()
         self.ax_main.set_title("Experiment stopped.")
-        self.canvas.draw()
+        self.canvas.draw_idle()
         if reason:
             messagebox.showinfo("Experiment Finished", f"Reason: {reason}")
 

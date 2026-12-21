@@ -24,7 +24,7 @@ v1.7 (09 Oct 2026) - custom list + zero fixes
 """
 
 import tkinter as tk
-from tkinter import ttk, Label, Entry, LabelFrame, Button, filedialog, messagebox, scrolledtext, Canvas
+from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
 import numpy as np
 import os
 import sys
@@ -319,7 +319,7 @@ class Passthrough_IV_GUI:
     PROGRAM_VERSION = "1.7"
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500  # default sash position so the left panel starts fully visible
-    LOGO_FILE_PATH = resource_path("../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg") # Path to your logo image
+    LOGO_FILE_PATH = resource_path("../../assets/LOGO/UGC_DAE_CSR_NBG.png") # Path to your logo image
     CLR_BG_DARK = '#B8A392'; CLR_HEADER = '#E5DCD3'; CLR_FG_LIGHT = '#2C2825'; CLR_TEXT_DARK = '#1A1A1A' # Base colors
     CLR_ACCENT_GOLD = '#BA6B5E'; CLR_ACCENT_GREEN = '#B68B6E'; CLR_ACCENT_RED = '#BA6B5E' # Accent colors
     CLR_CONSOLE_BG = '#E5DCD3'; CLR_GRAPH_BG = '#F4EFEA' # Specific component colors
@@ -331,6 +331,7 @@ class Passthrough_IV_GUI:
         self.is_running = False; self.sweep_thread = None; self.logo_image = None
         self.save_path = None
         self.backend = Backend_Passthrough(); self.data_storage = {'current': [], 'voltage': [], 'resistance': []}
+        self._redraw_interval = 0.25; self._last_plot_draw = 0.0; self._plot_dirty = False
         self.setup_styles(); self.create_widgets(); self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
 
     def setup_styles(self):
@@ -644,12 +645,17 @@ class Passthrough_IV_GUI:
             self.log(f"Data file: {self.data_filepath}")
             self.log(f"Sweep: {ascii_label(self.params['sweep_type'])}, {len(points)} points, "
                      f"|I|max = {self.params['max_abs_current_A']:.4e} A")
-            self.start_button.config(state='disabled'); self.stop_button.config(state='normal'); self.is_running = True; [self.data_storage[key].clear() for key in self.data_storage]; [line.set_data([], []) for line in [self.line_main, self.line_sub]]; self.ax_main.set_title(f"I-V Curve: {self.params['name']}"); self.canvas.draw()
+            self.start_button.config(state='disabled'); self.stop_button.config(state='normal'); self.is_running = True; [self.data_storage[key].clear() for key in self.data_storage]; [line.set_data([], []) for line in [self.line_main, self.line_sub]]; self.ax_main.set_title(f"I-V Curve: {self.params['name']}"); self._last_plot_draw = 0.0; self._plot_dirty = False; self.canvas.draw_idle()
             self.sweep_thread = threading.Thread(target=self._sweep_worker, args=(self.params, points), daemon=True); self.sweep_thread.start()
         except Exception as e:
             self.log(f"ERROR on startup: {traceback.format_exc()}"); messagebox.showerror("Startup Error", f"{e}")
     def stop_sweep(self):
-        if self.is_running: self.is_running = False; self.log("Stop command received..."); self.stop_button.config(state='disabled')
+        if self.is_running:
+            self.is_running = False
+            if getattr(self, '_plot_dirty', False):
+                self._refresh_plot(force=True)
+            self.log("Stop command received...")
+            self.stop_button.config(state='disabled')
     def _sweep_worker(self, params, current_points):
         try:
             self.backend.connect(params['k6221_visa']); self.backend.configure_instruments(params['compliance'])
@@ -666,7 +672,7 @@ class Passthrough_IV_GUI:
                 voltage = self.backend.read_voltage()
                 self.root.after(0, self._update_ui_with_point, current, voltage)
             else: self.log("Sweep completed successfully.")
-        except Exception as e:
+        except Exception:
             self.log(f"RUNTIME ERROR: {traceback.format_exc()}")
         finally:
             self.is_running = False; self.backend.close(); self.root.after(0, self._sweep_cleanup_ui)
@@ -678,12 +684,26 @@ class Passthrough_IV_GUI:
             self._append_row(current, voltage, resistance)
         except Exception as e:
             self.log(f"ERROR writing data file: {e}")
+        self._refresh_plot()
+
+    def _refresh_plot(self, force=False):
+        now = time.monotonic()
+        last = getattr(self, '_last_plot_draw', 0.0)
+        interval = getattr(self, '_redraw_interval', 0.25)
+        if not force and last != 0.0 and (now - last) < interval:
+            self._plot_dirty = True
+            return
         c = np.array(self.data_storage['current'], dtype=float); v = np.array(self.data_storage['voltage'], dtype=float); r = np.array(self.data_storage['resistance'], dtype=float)
         ok_v = np.isfinite(c) & np.isfinite(v); ok_r = ok_v & np.isfinite(r)
         self.line_main.set_data(c[ok_v], v[ok_v]); self.line_sub.set_data(c[ok_r], r[ok_r])
         for ax in [self.ax_main, self.ax_sub]: ax.relim(); ax.autoscale_view(True)
-        self.figure.tight_layout(pad=3.0); self.canvas.draw_idle()
+        self.canvas.draw_idle()
+        self._last_plot_draw = now
+        self._plot_dirty = False
+
     def _sweep_cleanup_ui(self):
+        if getattr(self, '_plot_dirty', False):
+            self._refresh_plot(force=True)
         self.start_button.config(state='normal'); self.stop_button.config(state='disabled'); self.log("Ready for next sweep.")
 
     def start_visa_scan(self):
@@ -726,7 +746,7 @@ class Passthrough_IV_GUI:
 
 def main():
     root = tk.Tk()
-    app = Passthrough_IV_GUI(root)
+    Passthrough_IV_GUI(root)
     root.mainloop()
 
 if __name__ == '__main__':

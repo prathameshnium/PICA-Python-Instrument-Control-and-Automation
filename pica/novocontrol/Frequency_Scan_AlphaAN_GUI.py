@@ -1398,10 +1398,10 @@ class AlphaAN_FreqScan_GUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"
         )
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Theme Colours ---
     CLR_BG_DARK = "#B8A392"
@@ -2735,7 +2735,7 @@ class AlphaAN_FreqScan_GUI:
                 self.line_eps1.set_data([], [])
                 self.line_tand.set_data([], [])
                 self._decade_ylims.clear()
-                self.canvas.draw()
+                self.canvas.draw_idle()
 
                 self.sweep_index = 0
                 self.sweep_frequencies = params["frequencies"]

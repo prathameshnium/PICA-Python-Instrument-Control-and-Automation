@@ -267,6 +267,9 @@ class RT_GUI_Passive:
             'temperature': [],
             'voltage': [],
             'resistance': []}
+        self._redraw_interval = 0.25
+        self._last_plot_draw = 0.0
+        self._plot_dirty = False
         self.setup_styles()
         self.create_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -477,7 +480,7 @@ class RT_GUI_Passive:
                 "..",
                 "assets",
                 "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")  # This path is correct
+                "UGC_DAE_CSR_NBG.png")  # This path is correct
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)
@@ -693,7 +696,9 @@ class RT_GUI_Passive:
                 self.data_storage[key].clear()
             self.line_main.set_data([], [])
             self.ax_main.set_title(f"R-T Curve: {self.params['name']}")
-            self.canvas.draw()
+            self._last_plot_draw = 0.0
+            self._plot_dirty = False
+            self.canvas.draw_idle()
             self.log("Starting passive logging...")
             self.start_time = time.time()
             self.root.after(100, self._experiment_loop)
@@ -710,8 +715,10 @@ class RT_GUI_Passive:
         self.is_running = False
         self.backend.shutdown()
         self.set_ui_state(running=False)
+        if getattr(self, '_plot_dirty', False):
+            self._refresh_plot(force=True)
         self.ax_main.set_title("Logging stopped.")
-        self.canvas.draw()
+        self.canvas.draw_idle()
         if reason:
             messagebox.showinfo("Experiment Finished", f"Reason: {reason}")
 
@@ -739,12 +746,7 @@ class RT_GUI_Passive:
             with open(self.data_filepath, 'a', newline='') as f:
                 csv.writer(f).writerow(
                     [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}"])
-            self.line_main.set_data(
-                self.data_storage['temperature'],
-                self.data_storage['resistance'])
-            self.ax_main.relim()
-            self.ax_main.autoscale_view()
-            self.canvas.draw()
+            self._refresh_plot()
 
             self.root.after(
                 int(self.params['delay_s'] * 1000), self._experiment_loop)
@@ -753,6 +755,22 @@ class RT_GUI_Passive:
             self.log(f"CRITICAL ERROR: {traceback.format_exc()}")
             messagebox.showerror("Runtime Error", f"{e}")
             self.stop_experiment("Runtime Error")
+
+    def _refresh_plot(self, force=False):
+        now = time.monotonic()
+        last = getattr(self, '_last_plot_draw', 0.0)
+        interval = getattr(self, '_redraw_interval', 0.25)
+        if not force and last != 0.0 and (now - last) < interval:
+            self._plot_dirty = True
+            return
+        self.line_main.set_data(
+            self.data_storage['temperature'],
+            self.data_storage['resistance'])
+        self.ax_main.relim()
+        self.ax_main.autoscale_view()
+        self.canvas.draw_idle()
+        self._last_plot_draw = now
+        self._plot_dirty = False
 
     def _validate_and_get_params(self):
         try:

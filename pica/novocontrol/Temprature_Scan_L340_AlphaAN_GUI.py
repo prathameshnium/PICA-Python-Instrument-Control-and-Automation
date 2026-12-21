@@ -1557,13 +1557,13 @@ class Integrated_CT_GUI:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         # Try going up 3 levels first (as in R-T template)
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            SCRIPT_DIR, "..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
         if not os.path.exists(LOGO_FILE_PATH):
             # Fallback to 1 level up (as in Freq-scan template)
             LOGO_FILE_PATH = os.path.join(
-                SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+                SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Theme constants (identical to both source programs) ---
     CLR_BG_DARK     = '#B8A392'
@@ -2471,7 +2471,7 @@ class Integrated_CT_GUI:
 
             for line in (self.line_main, self.line_sub1, self.line_sub2):
                 line.set_data([], [])
-            self.canvas.draw()
+            self.canvas.draw_idle()
 
             # --- Reset state ---
             # Connect and initialise run on the worker (the *RST rejoin
@@ -3264,7 +3264,7 @@ class Integrated_CT_GUI:
         self._populate_plot_freq_dropdown()
         self.ax_main.set_title(
             f"Cp vs. T @ {freq_tag(self.plot_freq)} Hz", fontweight='bold')
-        self.canvas.draw()
+        self.canvas.draw_idle()
 
         self.log("Starting stabilization process...")
         self.status_var.set("Running.")

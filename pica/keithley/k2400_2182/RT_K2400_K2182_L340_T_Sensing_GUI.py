@@ -598,7 +598,7 @@ class VT_GUI_Passive:
                 "..",
                 "assets",
                 "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")
+                "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)
@@ -827,7 +827,7 @@ class VT_GUI_Passive:
                 self.data_storage[key].clear()
             self.line_main.set_data([], [])
             self.ax_main.set_title(f"R-T Curve: {self.params['name']}")
-            self.canvas.draw()
+            self.canvas.draw_idle()
             self.log("Starting passive logging...")
             self.start_time = time.time()
             self.root.after(100, self._experiment_loop)

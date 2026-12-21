@@ -1567,8 +1567,8 @@ class CalibrationGUI:
         if not PIL_AVAILABLE:
             return
         here = os.path.dirname(os.path.abspath(__file__))
-        for rel in (("..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"),
-                    ("..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")):
+        for rel in (("..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"),
+                    ("..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")):
             p = os.path.join(here, *rel)
             if os.path.exists(p):
                 try:
@@ -2563,7 +2563,6 @@ class CalibrationGUI:
                            color=self.CLR_ACCENT_GOLD, ms=3)
             self.ax_g.plot(f, [max(abs(r["g"]), 1e-18) for r in rows], 'o-',
                            color=self.CLR_ACCENT_GOLD, ms=3)
-        self.fig.tight_layout()
         self.canvas.draw_idle()
 
     # ------------------------------------------------------------ step 6

@@ -1195,6 +1195,9 @@ class _Recorder:
     def draw(self):
         pass
 
+    def draw_idle(self):
+        pass
+
 
 class _FakeThread:
     """threading.Thread stand-in: records the target, never runs it."""

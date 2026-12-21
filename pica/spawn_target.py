@@ -193,6 +193,174 @@ def bring_to_front_once():
         pass
 
 
+# -------------------------------------------------- UI responsiveness tweaks
+# Global, zero-risk Tk responsiveness improvements applied before any window
+# is shown (in the launchers and in every launched module):
+#   1. Default tk.PanedWindow opaqueresize=False so dragging a splitter draws
+#      an outline and redraws embedded Matplotlib figures once on release.
+#   2. Debounce Matplotlib FigureCanvasTkAgg.resize() (~50 ms) without ever
+#      importing matplotlib eagerly.
+# Opt out by setting PICA_NO_TK_OPT=1.
+
+TK_OPT_ENV = "PICA_NO_TK_OPT"
+MPL_RESIZE_DEBOUNCE_MS = 50
+
+
+def tk_opt_enabled():
+    return os.environ.get(TK_OPT_ENV, "").strip().lower() not in (
+        "1", "true", "yes", "on")
+
+
+def _patch_mpl_tk_resize():
+    """Debounce FigureCanvasTkAgg.resize() if matplotlib's TkAgg backend is
+    already imported. Never imports matplotlib itself."""
+    mod = sys.modules.get("matplotlib.backends.backend_tkagg")
+    if mod is None:
+        return False
+    cls = getattr(mod, "FigureCanvasTkAgg", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_pica_debounced_resize", False):
+        return True
+    try:
+        import tkinter
+        tcl_error = getattr(tkinter, "TclError", Exception)
+    except Exception:
+        tcl_error = Exception
+    orig_resize = cls.resize
+
+    def debounced_resize(self, event):
+        try:
+            size = (event.width, event.height)
+        except Exception:
+            return orig_resize(self, event)
+
+        # Initial map: draw immediately so there is no delay or flash.
+        if not getattr(self, "_pica_first_resize_done", False):
+            self._pica_first_resize_done = True
+            self._pica_last_size = size
+            self._pica_resize_after = None
+            self._pica_pending_size = None
+            return orig_resize(self, event)
+
+        tkcanvas = getattr(self, "_tkcanvas", None)
+        if tkcanvas is None or not hasattr(tkcanvas, "after"):
+            self._pica_last_size = size
+            return orig_resize(self, event)
+
+        pending = getattr(self, "_pica_resize_after", None)
+        if size == getattr(self, "_pica_last_size", None):
+            if pending is not None:
+                try:
+                    tkcanvas.after_cancel(pending)
+                except Exception:
+                    pass
+                self._pica_resize_after = None
+                self._pica_pending_size = None
+            return
+
+        if pending is not None:
+            if size == getattr(self, "_pica_pending_size", None):
+                return
+            try:
+                tkcanvas.after_cancel(pending)
+            except Exception:
+                pass
+            self._pica_resize_after = None
+
+        self._pica_pending_size = size
+        saved_event = event
+
+        def _apply():
+            self._pica_resize_after = None
+            self._pica_pending_size = None
+            self._pica_last_size = size
+            try:
+                orig_resize(self, saved_event)
+            except tcl_error:
+                pass
+
+        try:
+            self._pica_resize_after = tkcanvas.after(
+                MPL_RESIZE_DEBOUNCE_MS, _apply)
+        except tcl_error:
+            self._pica_resize_after = None
+            self._pica_pending_size = None
+        except Exception:
+            self._pica_resize_after = None
+            self._pica_pending_size = None
+            self._pica_last_size = size
+            return orig_resize(self, event)
+
+    cls.resize = debounced_resize
+    cls._pica_debounced_resize = True
+    return True
+
+
+def optimize_tk_responsiveness():
+    """Install low-risk global Tk responsiveness patches.
+
+    Safe to call multiple times (idempotent), never raises on headless or
+    mocked environments, and respects PICA_NO_TK_OPT=1. tkinter is imported
+    lazily so importing pica.spawn_target stays Tk-free and matplotlib-free.
+    """
+    if not tk_opt_enabled():
+        return
+    try:
+        import tkinter
+    except Exception:
+        return
+
+    # A. Default tk.PanedWindow opaqueresize=False (ttk.PanedWindow does not
+    # have an opaqueresize option, so only tk.PanedWindow is wrapped).
+    try:
+        paned_cls = getattr(tkinter, "PanedWindow", None)
+        if paned_cls is not None and not getattr(
+                paned_cls, "_pica_opaque_false", False):
+            original_paned_init = paned_cls.__init__
+
+            def init_paned(self, *args, **kwargs):
+                has_cnf_opt = (len(args) >= 2 and isinstance(args[1], dict)
+                               and "opaqueresize" in args[1])
+                if "opaqueresize" not in kwargs and not has_cnf_opt:
+                    kwargs["opaqueresize"] = False
+                return original_paned_init(self, *args, **kwargs)
+
+            paned_cls.__init__ = init_paned
+            paned_cls._pica_opaque_false = True
+    except Exception:
+        pass
+
+    # B. Debounce Matplotlib FigureCanvasTkAgg.resize() without importing it.
+    try:
+        _patch_mpl_tk_resize()
+        tk_cls = getattr(tkinter, "Tk", None)
+        if tk_cls is not None and not getattr(tk_cls, "_pica_tk_opt", False):
+            original_init = tk_cls.__init__
+            state = {"hooked": False}
+
+            def _on_map_patch_mpl(_event):
+                _patch_mpl_tk_resize()
+
+            def init_with_opt(self, *args, **kwargs):
+                original_init(self, *args, **kwargs)
+                if state["hooked"]:
+                    return
+                state["hooked"] = True
+                try:
+                    for cls in ('Tk', 'Toplevel'):
+                        self.bind_class(cls, '<Map>', _on_map_patch_mpl,
+                                        add='+')
+                except Exception:
+                    pass
+                _patch_mpl_tk_resize()
+
+            tk_cls.__init__ = init_with_opt
+            tk_cls._pica_tk_opt = True
+    except Exception:
+        pass
+
+
 def run_script_process(script_path, argv=None):
     """
     Execute a script with runpy, from its own directory, as __main__.
@@ -204,6 +372,7 @@ def run_script_process(script_path, argv=None):
     """
     use_pica_icon()
     bring_to_front_once()
+    optimize_tk_responsiveness()
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
