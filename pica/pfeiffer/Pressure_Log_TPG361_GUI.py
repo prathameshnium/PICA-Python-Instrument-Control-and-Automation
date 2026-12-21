@@ -1260,6 +1260,13 @@ class PressureMonitorGUI:
         interval = getattr(self, '_redraw_interval', 0.25)
         if not force and last != 0.0 and (now - last) < interval:
             self._plot_dirty = True
+            if not getattr(self, '_plot_flush_id', None) and hasattr(self, 'root'):
+                delay_ms = max(1, int((interval - (now - last)) * 1000) + 5)
+                try:
+                    self._plot_flush_id = self.root.after(
+                        delay_ms, self._flush_pending_plot)
+                except Exception:
+                    pass
             return
         self.line_main.set_data(self.data_storage['time'],
                                 self.data_storage['pressure'])
@@ -1268,6 +1275,12 @@ class PressureMonitorGUI:
         self.canvas.draw_idle()
         self._last_plot_draw = now
         self._plot_dirty = False
+        self._plot_flush_id = None
+
+    def _flush_pending_plot(self):
+        self._plot_flush_id = None
+        if getattr(self, '_plot_dirty', False):
+            self._refresh_plot(force=True)
 
     def _unit_changed(self, elapsed, unit):
         """The gauge came back from a reconnect in another display unit.

@@ -3657,9 +3657,6 @@ class DielectricCCRBase(AnalyzerPanel):
             self.console.insert('end', f"[{ts}] {message}\n", tag)
         else:
             self.console.insert('end', f"[{ts}] {message}\n")
-        lines = int(self.console.index('end-1c').split('.')[0])
-        if lines > self.CONSOLE_MAX_LINES:
-            self.console.delete('1.0', f"{lines - self.CONSOLE_MAX_LINES}.0")
         self.console.see('end')
         self.console.config(state='disabled')
 
