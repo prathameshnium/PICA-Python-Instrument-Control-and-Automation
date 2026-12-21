@@ -304,5 +304,137 @@ def test_runners_and_launchers_call_optimize_tk_responsiveness():
     for src in (_source("spawn_target.py"), _source("main.py")):
         body = src.split("def run_script_process", 1)[1].split("\ndef ", 1)[0]
         assert "optimize_tk_responsiveness()" in body
+        assert "maximize_first_window_once()" in body
     assert _source("main.py").count("optimize_tk_responsiveness()") >= 2
     assert "optimize_tk_responsiveness()" in _source("main_v2.py")
+
+
+# ------------------------------------------- auto-maximize launched modules
+def test_maximize_window_zooms_resizable_and_skips_fixed(monkeypatch):
+    class _FakeWin:
+        def __init__(self, resizable=(True, True)):
+            self._resizable = resizable
+            self.states = []
+            self.attrs = []
+
+        def resizable(self):
+            return self._resizable
+
+        def state(self, s):
+            self.states.append(s)
+
+        def attributes(self, k, v):
+            self.attrs.append((k, v))
+
+    monkeypatch.setattr(spawn_target.sys, "platform", "win32")
+    w = _FakeWin((True, True))
+    spawn_target._maximize_window(w)
+    assert w.states == ["zoomed"]
+
+    fixed = _FakeWin((False, False))
+    spawn_target._maximize_window(fixed)
+    assert fixed.states == [] and fixed.attrs == []
+
+    monkeypatch.setattr(spawn_target.sys, "platform", "linux")
+    w_x11 = _FakeWin((True, True))
+    spawn_target._maximize_window(w_x11)
+    assert w_x11.attrs == [("-zoomed", True)]
+
+
+def test_maximize_first_window_once_fires_once_and_respects_env(monkeypatch):
+    fake_tk, handlers = _fake_tkinter(monkeypatch)
+    monkeypatch.setenv(spawn_target.AUTO_MAXIMIZE_ENV, "1")
+    spawn_target.maximize_first_window_once()
+    assert not getattr(fake_tk.Tk, "_pica_auto_max", False)
+
+    monkeypatch.delenv(spawn_target.AUTO_MAXIMIZE_ENV, raising=False)
+    monkeypatch.setattr(spawn_target.sys, "platform", "win32")
+    spawn_target.maximize_first_window_once()
+    assert getattr(fake_tk.Tk, "_pica_auto_max", False)
+
+    root = fake_tk.Tk()
+    states = []
+    root.resizable = lambda: (True, True)
+    root.winfo_toplevel = lambda: root
+    root.state = lambda s: states.append(s)
+    root.after_idle = lambda fn, *a: fn(*a)
+
+    map_cb = [cb for cls, seq, cb, _add in handlers
+              if cls == "Tk" and seq == "<Map>"][0]
+    ev = types.SimpleNamespace(widget=root)
+    map_cb(ev)
+    map_cb(ev)  # second Map must be ignored
+    assert states == ["zoomed"]
+
+
+# ----------------------------------- global Matplotlib fast rcParams & draw_idle
+def test_apply_mpl_fast_rcparams_lazy(monkeypatch):
+    monkeypatch.delitem(sys.modules, "matplotlib", raising=False)
+    assert spawn_target._apply_mpl_fast_rcparams() is False
+
+    fake_mpl = types.ModuleType("matplotlib")
+    fake_mpl.rcParams = {
+        "path.simplify": False,
+        "path.simplify_threshold": 0.111,
+        "agg.path.chunksize": 0,
+    }
+    monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
+    assert spawn_target._apply_mpl_fast_rcparams() is True
+    assert fake_mpl.rcParams["path.simplify"] is True
+    assert fake_mpl.rcParams["path.simplify_threshold"] == 1.0
+    assert fake_mpl.rcParams["agg.path.chunksize"] == 10000
+
+
+def test_patch_mpl_draw_idle_coalesces_bursts(monkeypatch):
+    draws = []
+
+    class _FakeCanvas:
+        def __init__(self, tkcanvas):
+            self._tkcanvas = tkcanvas
+            self._idle_draw_id = None
+
+        def draw(self):
+            draws.append(1)
+
+        def draw_idle(self):
+            self.draw()
+
+    class _FakeTkCanvas:
+        def __init__(self):
+            self.idle_cbs = []
+            self.after_cbs = []
+            self._tok = 0
+
+        def after_idle(self, cb):
+            self._tok += 1
+            self.idle_cbs.append(cb)
+            return f"idle_{self._tok}"
+
+        def after(self, ms, cb):
+            self._tok += 1
+            self.after_cbs.append((ms, cb))
+            return f"after_{self._tok}"
+
+    fake_mod = types.ModuleType("matplotlib.backends.backend_tkagg")
+    fake_mod.FigureCanvasTkAgg = _FakeCanvas
+    monkeypatch.setitem(sys.modules, "matplotlib.backends.backend_tkagg",
+                        fake_mod)
+    assert spawn_target._patch_mpl_draw_idle() is True
+
+    host = _FakeTkCanvas()
+    c = _FakeCanvas(host)
+    # First draw_idle schedules immediately via after_idle
+    c.draw_idle()
+    c.draw_idle()  # ignored while pending
+    assert len(host.idle_cbs) == 1 and len(host.after_cbs) == 0
+    host.idle_cbs.pop(0)()
+    assert len(draws) == 1
+
+    # Immediate follow-up within 33 ms coalesces via after(delay_ms)
+    c.draw_idle()
+    c.draw_idle()
+    assert len(host.after_cbs) == 1
+    ms, cb = host.after_cbs.pop(0)
+    assert 1 <= ms <= spawn_target.MPL_DRAW_IDLE_MIN_MS
+    cb()
+    assert len(draws) == 2

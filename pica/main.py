@@ -76,9 +76,11 @@ def run_script_process(script_path, argv=None):
     """
     # PICA icon on the module's windows (shared helper, Tk-free to import).
     from pica.spawn_target import (use_pica_icon, bring_to_front_once,
+                                   maximize_first_window_once,
                                    optimize_tk_responsiveness)
     use_pica_icon()
     bring_to_front_once()     # open in front of the launcher, not behind it
+    maximize_first_window_once()
     optimize_tk_responsiveness()
     try:
         os.chdir(os.path.dirname(script_path))

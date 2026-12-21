@@ -193,22 +193,181 @@ def bring_to_front_once():
         pass
 
 
-# -------------------------------------------------- UI responsiveness tweaks
-# Global, zero-risk Tk responsiveness improvements applied before any window
-# is shown (in the launchers and in every launched module):
-#   1. Default tk.PanedWindow opaqueresize=False so dragging a splitter draws
-#      an outline and redraws embedded Matplotlib figures once on release.
+# --------------------------------------------------- auto-maximize on launch
+# Every experiment module launched from the main or advanced launcher opens
+# maximized (Windows state('zoomed'), X11 attributes('-zoomed', True)) so plots
+# and controls fill the display without hiding the title bar or taskbar. Fixed
+# compact utility windows that declare resizable(False, False) are left alone.
+# Opt out by setting PICA_NO_AUTO_MAXIMIZE=1.
+
+AUTO_MAXIMIZE_ENV = "PICA_NO_AUTO_MAXIMIZE"
+
+
+def auto_maximize_enabled():
+    return os.environ.get(AUTO_MAXIMIZE_ENV, "").strip().lower() not in (
+        "1", "true", "yes", "on")
+
+
+def _maximize_window(widget):
+    """Maximize a resizable top-level Tk window safely (Windows + X11)."""
+    try:
+        rw, rh = widget.resizable()
+        if not (bool(rw) and bool(rh)):
+            return
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            widget.state("zoomed")
+            return
+    except Exception:
+        pass
+    try:
+        widget.attributes("-zoomed", True)
+        return
+    except Exception:
+        pass
+    try:
+        widget.state("zoomed")
+    except Exception:
+        pass
+
+
+def maximize_first_window_once():
+    """Child side: maximize the first resizable window this process shows, once.
+
+    Hooks tkinter.Tk.__init__ (like bring_to_front_once) so launched modules
+    from either launcher open full-screen/maximized without modifying each GUI
+    or affecting the launcher itself or later pop-up dialogs.
+    """
+    if not auto_maximize_enabled():
+        return
+    try:
+        import tkinter
+        if getattr(tkinter.Tk, "_pica_auto_max", False):
+            return
+        original_init = tkinter.Tk.__init__
+        state = {"hooked": False, "done": False}
+
+        def on_map(event):
+            if state["done"]:
+                return
+            widget = event.widget
+            try:
+                if widget.winfo_toplevel() is not widget:
+                    return      # a child widget mapping, not a top-level window
+            except Exception:
+                return
+            state["done"] = True
+            try:
+                widget.after_idle(_maximize_window, widget)
+            except Exception:
+                _maximize_window(widget)
+
+        def init_then_maximize(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            if state["hooked"]:
+                return
+            state["hooked"] = True
+            try:
+                for cls in ('Tk', 'Toplevel'):
+                    self.bind_class(cls, '<Map>', on_map, add='+')
+            except Exception:
+                pass
+        tkinter.Tk.__init__ = init_then_maximize
+        tkinter.Tk._pica_auto_max = True
+    except Exception:
+        pass
+
+
+# -------------------------------------------- global Tk / Matplotlib tuning
+# Low-risk global patches applied once per process without modifying each GUI:
+#   1. Default tk.PanedWindow(opaqueresize=False) so sash dragging does not
+#      re-render embedded Matplotlib figures on every pixel of drag.
 #   2. Debounce Matplotlib FigureCanvasTkAgg.resize() (~50 ms) without ever
 #      importing matplotlib eagerly.
+#   3. Apply Matplotlib's built-in 'fast' engine rcParams (path.simplify,
+#      simplify_threshold=1.0, agg.path.chunksize=10000) lazily when
+#      matplotlib is loaded.
+#   4. Coalesce rapid FigureCanvasTkAgg.draw_idle() bursts (33 ms floor) so
+#      pan/zoom storms never starve Tk clicks or scrolling.
 # Opt out by setting PICA_NO_TK_OPT=1.
 
 TK_OPT_ENV = "PICA_NO_TK_OPT"
 MPL_RESIZE_DEBOUNCE_MS = 50
+MPL_DRAW_IDLE_MIN_MS = 33
 
 
 def tk_opt_enabled():
     return os.environ.get(TK_OPT_ENV, "").strip().lower() not in (
         "1", "true", "yes", "on")
+
+
+def _apply_mpl_fast_rcparams():
+    """Apply Matplotlib's 'fast' engine rcParams if matplotlib is loaded."""
+    mpl = sys.modules.get("matplotlib")
+    if mpl is None:
+        return False
+    if getattr(mpl, "_pica_fast_rcparams", False):
+        return True
+    try:
+        rc = getattr(mpl, "rcParams", None)
+        if rc is None:
+            return False
+        rc["path.simplify"] = True
+        rc["path.simplify_threshold"] = 1.0
+        rc["agg.path.chunksize"] = 10000
+        mpl._pica_fast_rcparams = True
+        return True
+    except Exception:
+        return False
+
+
+def _patch_mpl_draw_idle():
+    """Coalesce rapid FigureCanvasTkAgg.draw_idle() calls (33 ms floor) if
+    matplotlib's TkAgg backend is already imported. Never imports matplotlib."""
+    mod = sys.modules.get("matplotlib.backends.backend_tkagg")
+    if mod is None:
+        return False
+    cls = getattr(mod, "FigureCanvasTkAgg", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_pica_coalesced_draw_idle", False):
+        return True
+    orig_draw_idle = getattr(cls, "draw_idle", None)
+    if orig_draw_idle is None:
+        return False
+    import time
+    min_interval_s = MPL_DRAW_IDLE_MIN_MS / 1000.0
+
+    def coalesced_draw_idle(self):
+        if getattr(self, "_idle_draw_id", None):
+            return
+        tkcanvas = getattr(self, "_tkcanvas", None)
+        if tkcanvas is None or not (
+                hasattr(tkcanvas, "after_idle") and hasattr(tkcanvas, "after")):
+            return orig_draw_idle(self)
+
+        now = time.monotonic()
+        last = getattr(self, "_pica_last_idle_draw", 0.0)
+        elapsed = now - last
+
+        def _run_idle_draw(*_args):
+            try:
+                self._pica_last_idle_draw = time.monotonic()
+                self.draw()
+            finally:
+                self._idle_draw_id = None
+
+        if last == 0.0 or elapsed >= min_interval_s:
+            self._idle_draw_id = tkcanvas.after_idle(_run_idle_draw)
+        else:
+            delay_ms = max(1, int((min_interval_s - elapsed) * 1000.0))
+            self._idle_draw_id = tkcanvas.after(delay_ms, _run_idle_draw)
+
+    cls.draw_idle = coalesced_draw_idle
+    cls._pica_coalesced_draw_idle = True
+    return True
 
 
 def _patch_mpl_tk_resize():
@@ -331,16 +490,22 @@ def optimize_tk_responsiveness():
     except Exception:
         pass
 
-    # B. Debounce Matplotlib FigureCanvasTkAgg.resize() without importing it.
-    try:
+    # B. Debounce Matplotlib resize + apply 'fast' rcParams + coalesce draw_idle
+    # without ever importing matplotlib eagerly.
+    def _patch_mpl_all():
+        _apply_mpl_fast_rcparams()
         _patch_mpl_tk_resize()
+        _patch_mpl_draw_idle()
+
+    try:
+        _patch_mpl_all()
         tk_cls = getattr(tkinter, "Tk", None)
         if tk_cls is not None and not getattr(tk_cls, "_pica_tk_opt", False):
             original_init = tk_cls.__init__
             state = {"hooked": False}
 
             def _on_map_patch_mpl(_event):
-                _patch_mpl_tk_resize()
+                _patch_mpl_all()
 
             def init_with_opt(self, *args, **kwargs):
                 original_init(self, *args, **kwargs)
@@ -353,7 +518,7 @@ def optimize_tk_responsiveness():
                                         add='+')
                 except Exception:
                     pass
-                _patch_mpl_tk_resize()
+                _patch_mpl_all()
 
             tk_cls.__init__ = init_with_opt
             tk_cls._pica_tk_opt = True
@@ -372,6 +537,7 @@ def run_script_process(script_path, argv=None):
     """
     use_pica_icon()
     bring_to_front_once()
+    maximize_first_window_once()
     optimize_tk_responsiveness()
     try:
         os.chdir(os.path.dirname(script_path))
