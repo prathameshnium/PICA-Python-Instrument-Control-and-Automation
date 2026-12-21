@@ -5520,21 +5520,21 @@ class PICALauncherV2:
         # at 1280×720, 1366×768 and 1536×810 (1080p @ 125% DPI).
         rail = tk.Frame(parent, bg=self.CLR_PANEL, width=self.RAIL_WIDTH,
                         highlightthickness=1, highlightbackground=self.CLR_BORDER)
-        rail.grid(row=0, column=0, sticky='nsew', padx=12, pady=12)
+        rail.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         # The rail's children are packed, so pack_propagate is what pins the
         # width -- grid_propagate does nothing here and the rail was growing to
         # whatever the console asked for (~600 px), eating the module area.
         rail.pack_propagate(False)
 
         pad = tk.Frame(rail, bg=self.CLR_PANEL)
-        pad.pack(fill='both', expand=True, padx=14, pady=10)
+        pad.pack(fill='both', expand=True, padx=14, pady=8)
 
         # UGC-DAE CSR logo (loaded after the window draws, like the v1 launcher)
         self.logo_image = None
         logo_sz = self.RAIL_LOGO_SIZE
         self.logo_canvas = tk.Canvas(pad, width=logo_sz, height=logo_sz,
                                      bg=self.CLR_PANEL, highlightthickness=0)
-        self.logo_canvas.pack(anchor='center', pady=(0, 6))
+        self.logo_canvas.pack(anchor='center', pady=(0, 3))
         # Loaded once the canvas has first been painted, not on a timer: the
         # window takes ~0.4 s to map maximised, and a timer fires inside that
         # gap and holds back the first paint by the cost of loading Pillow.
@@ -5572,7 +5572,7 @@ class PICALauncherV2:
                      font=('Segoe UI', self.FONT_SIZE_BASE - 5),
                      anchor='w').pack(side='left')
 
-        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=(5, 4))
+        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=(4, 3))
 
         links = tk.Frame(pad, bg=self.CLR_PANEL)
         links.pack(side='bottom', fill='x', pady=(4, 2))
