@@ -2300,12 +2300,12 @@ class PPMSMasterGUI:
         self.ax_a.tick_params(axis="x", which="both", labelbottom=False)
         self.line_b, = self.ax_b.plot([], [], color=self.CLR_MEAS,
                                       marker="s", ms=3, ls="-")
-        self.ax_b.set_xlabel("Frequency (Hz) / Temperature (K)")
+        self.ax_b.set_xlabel("Frequency (Hz) / Temp (K)")
         self.ax_b.set_ylabel("G (S)")
         self.ax_b.grid(True, ls="--", alpha=0.7)
 
-        self.fig.subplots_adjust(left=0.09, right=0.98, top=0.93,
-                                 bottom=0.08, hspace=0.15, wspace=0.28)
+        self.fig.subplots_adjust(left=0.17, right=0.97, top=0.93,
+                                 bottom=0.10, hspace=0.20, wspace=0.45)
 
         scale_bar = ttk.Frame(parent)
         scale_bar.pack(side="top", anchor="w", padx=5, pady=(5, 0))
@@ -3799,6 +3799,19 @@ class PPMSMasterGUI:
 
                 # --- One measurement cycle: T is read INSIDE the loop so
                 # every point is bound to its own temperature. ---
+                try:
+                    ensure_rx = getattr(
+                        self.lcr_backend, "ensure_rx_mode", None)
+                    if callable(ensure_rx) and ensure_rx():
+                        self._put_gui_msg("log",
+                            text=f"Tscan {label}: E4980A mode was not RX "
+                                 "(possible power-cycle) — reconnected "
+                                 "E4980A.")
+                except Exception as e:
+                    self._put_gui_msg("log",
+                        text=f"⚠️ Tscan {label}: E4980A RX-mode check/"
+                             f"reconnect failed ({e}) — continuing to "
+                             "retry loop.")
                 cycle_points = []
                 temp = float("nan")
                 for f in cfg["tscan_freqs"]:
@@ -4408,6 +4421,20 @@ class PPMSMasterGUI:
             + LCR_Backend.FSCAN_DATA_HEADER + "\n")
         self._worker_phase = "SCAN"
         n_freqs = len(self.sweep_frequencies)
+        if self.is_running and n_freqs > 0:
+            try:
+                ensure_rx = getattr(
+                    self.lcr_backend, "ensure_rx_mode", None)
+                if callable(ensure_rx) and ensure_rx():
+                    self._put_gui_msg("log",
+                        text=f"Fscan @ {target_temp} K: E4980A mode was not "
+                             "RX (possible power-cycle) — reconnected "
+                             "E4980A.")
+            except Exception as e:
+                self._put_gui_msg("log",
+                    text=f"⚠️ Fscan @ {target_temp} K: E4980A RX-mode check/"
+                         f"reconnect failed ({e}) — continuing to retry "
+                         "loop.")
         for i, freq in enumerate(self.sweep_frequencies):
             if not self.is_running:
                 break

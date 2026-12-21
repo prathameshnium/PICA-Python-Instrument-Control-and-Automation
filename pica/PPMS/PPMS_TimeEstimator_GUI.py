@@ -259,7 +259,57 @@ class TimeEstimatorGUI:
         main_pane.add(self._create_right_panel(main_pane), weight=3)
 
     def _create_left_panel(self, parent):
-        panel = ttk.Frame(parent, width=480, style='Outer.TFrame')
+        outer = ttk.Frame(parent, width=490, style='Outer.TFrame')
+        canvas = tk.Canvas(
+            outer, bg=self.CLR_BG, highlightthickness=0, bd=0, width=470)
+        vsb = ttk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        vsb.pack(side='right', fill='y')
+
+        panel = ttk.Frame(canvas, style='Outer.TFrame')
+        win_id = canvas.create_window((0, 0), window=panel, anchor='nw')
+        panel.bind(
+            '<Configure>',
+            lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind(
+            '<Configure>',
+            lambda e: canvas.itemconfig(win_id, width=e.width))
+
+        def _on_mousewheel(event):
+            try:
+                if getattr(event, 'num', None) == 4:
+                    canvas.yview_scroll(-1, 'units')
+                elif getattr(event, 'num', None) == 5:
+                    canvas.yview_scroll(1, 'units')
+                elif event.delta:
+                    if abs(event.delta) >= 120:
+                        canvas.yview_scroll(
+                            int(-1 * (event.delta / 120)), 'units')
+                    else:
+                        canvas.yview_scroll(
+                            -1 if event.delta > 0 else 1, 'units')
+            except tk.TclError:
+                pass
+
+        def _bind_wheel(_event):
+            try:
+                canvas.bind_all('<MouseWheel>', _on_mousewheel)
+                canvas.bind_all('<Button-4>', _on_mousewheel)
+                canvas.bind_all('<Button-5>', _on_mousewheel)
+            except tk.TclError:
+                pass
+
+        def _unbind_wheel(_event):
+            try:
+                canvas.unbind_all('<MouseWheel>')
+                canvas.unbind_all('<Button-4>')
+                canvas.unbind_all('<Button-5>')
+            except tk.TclError:
+                pass
+
+        outer.bind('<Enter>', _bind_wheel)
+        outer.bind('<Leave>', _unbind_wheel)
 
         # ---------------- what to measure ----------------
         what = ttk.LabelFrame(panel, text="1 ·  What will you measure?")
@@ -451,7 +501,7 @@ class TimeEstimatorGUI:
             cons, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG,
             font=('Consolas', 9), wrap='word', borderwidth=0, height=3)
         self.console.pack(fill='both', expand=True, padx=5, pady=5)
-        return panel
+        return outer
 
     def _toggle_advanced(self):
         if self.adv_open.get():

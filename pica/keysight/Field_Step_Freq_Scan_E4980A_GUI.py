@@ -822,6 +822,22 @@ class LCR_Backend:
         reply = self.instrument.query(":FETC?")
         return parse_fetch_reply(reply)
 
+    def ensure_rx_mode(self):
+        """Query :FUNC:IMP? and reconnect() if the E4980A explicitly
+        reports a non-RX mode (e.g. CPD after a silent power-cycle).
+        Returns True if a reconnect was performed."""
+        inst = self.instrument
+        if inst is None or not hasattr(inst, "query"):
+            return False
+        try:
+            mode = str(inst.query(":FUNC:IMP?")).strip().upper()
+        except Exception:
+            return False
+        if not (mode.isascii() and mode.isalpha()) or mode == "RX":
+            return False
+        self.reconnect()
+        return True
+
     def close_instrument(self):
         if not self.instrument:
             return
@@ -2275,6 +2291,19 @@ class FieldStepFreqScanGUI:
         last_T_poll = time.time()
         idx = 0
         status_word = "complete"
+        if not self.stop_event.is_set() and freqs:
+            try:
+                ensure_rx = getattr(self.lcr, "ensure_rx_mode", None)
+                if callable(ensure_rx) and ensure_rx():
+                    self.log(
+                        f"WARNING: H = {format_field(field)} Oe: E4980A "
+                        "mode was not RX (possible power-cycle) — "
+                        "reconnected E4980A.")
+            except Exception as e:
+                self.log(
+                    f"WARNING: H = {format_field(field)} Oe: E4980A "
+                    f"RX-mode check/reconnect failed ({e}) — continuing "
+                    "to retry loop.")
         with open(path, "a", encoding="ascii", errors="replace") as fh:
             while idx < len(freqs):
                 if self.stop_event.is_set():
@@ -2288,7 +2317,7 @@ class FieldStepFreqScanGUI:
                         continue                       # retry this point
                     status_word = f"stopped during reconnect after {idx} points"
                     break
-                if (st in (-1, 1)
+                if (st in (-1, 1, 2)
                         or not math.isfinite(R) or not math.isfinite(X)
                         or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
                     self.log(f"WARNING: f={f:g} Hz overload/invalid reading "

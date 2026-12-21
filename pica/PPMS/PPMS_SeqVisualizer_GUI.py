@@ -125,24 +125,24 @@ class SeqVisualizerGUI:
 
         # --- Source & timing ---
         src = ttk.LabelFrame(top, text="Sequence Source & Timing")
-        src.grid(row=0, column=0, sticky='new', pady=5)
+        src.grid(row=0, column=0, sticky='new', pady=3)
         src.grid_columnconfigure(1, weight=1)
 
         ttk.Button(src, text="Select .seq File...",
                    command=self.browse_file).grid(row=0, column=0,
                                                   columnspan=2, sticky='ew',
-                                                  padx=10, pady=(8, 4))
+                                                  padx=10, pady=(6, 3))
         self.file_var = tk.StringVar(value="(no file selected)")
         ttk.Label(src, textvariable=self.file_var, wraplength=380,
                   font=('Segoe UI', 9, 'italic')).grid(
             row=1, column=0, columnspan=2, sticky='w', padx=10)
 
         ttk.Label(src, text="Start Time:").grid(row=2, column=0, sticky='w',
-                                                padx=10, pady=4)
+                                                padx=10, pady=2)
         self.start_time_var = tk.StringVar(
             value=datetime.now().strftime("%Y-%m-%d %H:%M"))
         ttk.Entry(src, textvariable=self.start_time_var).grid(
-            row=2, column=1, sticky='ew', padx=10, pady=4)
+            row=2, column=1, sticky='ew', padx=10, pady=2)
 
         ttk.Label(src, text="Initial Temp (K):").grid(row=3, column=0,
                                                       sticky='w', padx=10)
@@ -176,17 +176,17 @@ class SeqVisualizerGUI:
 
         ttk.Button(src, text="Parse & Visualize", style='Plot.TButton',
                    command=self.parse_and_plot).grid(
-            row=8, column=0, columnspan=2, sticky='ew', padx=10, pady=10)
+            row=8, column=0, columnspan=2, sticky='ew', padx=10, pady=6)
 
         # --- Plain-language summary ---
         summ = ttk.LabelFrame(top, text="At a Glance")
-        summ.grid(row=1, column=0, sticky='new', pady=5)
+        summ.grid(row=1, column=0, sticky='new', pady=3)
         self.summary_var = tk.StringVar(
             value="Load a sequence to see what it does and how long "
                   "it will take.")
         ttk.Label(summ, textvariable=self.summary_var, wraplength=400,
                   justify='left', font=('Segoe UI', 10)).pack(
-            fill='x', padx=10, pady=6)
+            fill='x', padx=10, pady=4)
 
         panel.add(top, weight=0)
 
@@ -196,7 +196,7 @@ class SeqVisualizerGUI:
                                     "highlight it on the plot)")
         steps.grid_columnconfigure(0, weight=1)
         steps.grid_rowconfigure(0, weight=1)
-        panel.add(steps, weight=4)
+        panel.add(steps, weight=3)
         view_bar = tk.Frame(steps, bg=self.CLR_FRAME_BG)
         view_bar.grid(row=1, column=0, columnspan=2, sticky='w',
                       padx=5, pady=(0, 5))
@@ -212,7 +212,7 @@ class SeqVisualizerGUI:
                 side='left', padx=(10, 0))
         cols = ('n', 'cmd', 'desc', 'start', 'end', 'dur')
         self.tree = ttk.Treeview(steps, columns=cols, show='headings',
-                                 height=14)
+                                 height=7)
         for c, w, t in [('n', 30, '#'), ('cmd', 60, 'Cmd'),
                         ('desc', 260, 'Description'), ('start', 60, 'Start'),
                         ('end', 60, 'End'), ('dur', 65, 'Duration')]:
@@ -237,7 +237,7 @@ class SeqVisualizerGUI:
         panel.add(cons, weight=1)
         self.console = scrolledtext.ScrolledText(
             cons, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG,
-            font=('Consolas', 9), wrap='word', borderwidth=0, height=4)
+            font=('Consolas', 9), wrap='word', borderwidth=0, height=5)
         self.console.pack(fill='both', expand=True, padx=5, pady=5)
         return panel
 
