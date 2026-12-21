@@ -2465,7 +2465,7 @@ class PPMSMasterGUI:
         sf.grid_columnconfigure(0, weight=1)
         self.lbl_status = tk.Label(sf, text="READY — CONFIGURE PROTOCOL, "
                                             "THEN START",
-                                   font=("Segoe UI", 15, "bold"),
+                                   font=("Segoe UI", 12, "bold"),
                                    bg=self.CLR_FRAME_BG, fg=self.CLR_TEXT_DARK,
                                    pady=8)
         self.lbl_status.grid(row=0, column=0, sticky="ew")

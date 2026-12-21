@@ -1761,7 +1761,7 @@ class LCR_Freq_GUI:
         self.ax_g.grid(True, linestyle="--", alpha=0.7)
 
         self.figure.subplots_adjust(
-            left=0.08, right=0.98, top=0.98, bottom=0.07, hspace=0.15
+            left=0.13, right=0.97, top=0.95, bottom=0.10, hspace=0.18
         )
 
         scale_bar = ttk.Frame(parent)

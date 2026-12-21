@@ -1386,7 +1386,7 @@ class FieldStepFreqScanGUI:
             ax.tick_params(axis="x", which="major", labelsize=self.FONT_SIZE_BASE + 1)
             ax.grid(True, which="major", axis="x", linestyle="-", linewidth=1.0, alpha=0.8)
         self.ax_cp.set_title("No scan yet")
-        self.figure.subplots_adjust(left=0.08, right=0.98, top=0.94, bottom=0.09, hspace=0.24)
+        self.figure.subplots_adjust(left=0.13, right=0.97, top=0.93, bottom=0.16, hspace=0.28)
 
         bar = ttk.Frame(parent)
         bar.pack(anchor="w", padx=5, pady=(5, 0))

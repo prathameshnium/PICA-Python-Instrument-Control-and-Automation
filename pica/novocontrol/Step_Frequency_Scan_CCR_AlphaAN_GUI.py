@@ -6704,6 +6704,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         if sp['target'] is not None:
             what = "Last sweep" if sp['done'] else "Sweep"
             self.ax_main.set_title(f"{what}: Cp vs. frequency at {sp['target']:g} K", fontweight='bold')
+        else:
+            self.ax_main.set_title("Cp vs. Frequency (waiting for sweep)", fontweight='bold')
         self.ax_main.set_xlabel("Frequency (Hz)")
         self._autoscale_logx(self.ax_main, sp['f'], sp['cp'], log_y=self.log_scale_var.get())
         f = self._plot_freq()

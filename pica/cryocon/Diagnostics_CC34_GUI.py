@@ -1979,7 +1979,7 @@ class DiagnosticsGUI:
         self.root = root
         self.root.title(f"{self.PROGRAM_NAME} v{self.PROGRAM_VERSION} "
                         "(read-only)")
-        self.root.geometry("1040x760")
+        self.root.geometry("1200x780")
         self.root.minsize(820, 560)
         self.root.configure(bg=self.CLR_BG_DARK)
 
