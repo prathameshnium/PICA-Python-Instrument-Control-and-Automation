@@ -39,16 +39,20 @@ DIELECTRIC_FILES = [  # modules with impedance_to_dielectric (WinDETA columns)
     ("Frequency_Scan_AlphaAN_32bit_GUI.py", ""),
     ("Step_Frequency_Scan_AlphaAN_GUI.py", ""),
     ("Step_Frequency_Scan_L340_AlphaAN_GUI.py", ""),
+    ("Step_Frequency_Scan_CCR_AlphaAN_GUI.py", ""),
     ("AlphaAN_FreqScan_Instrument_Control.py", "Instrument_Control"),
 ]
 DERIVED_FILES = [  # modules with the 18 LCR-style columns (Q, D, G, B, Cp ...)
     "Temprature_Scan_AlphaAN_GUI.py",
     "Temprature_Scan_L340_AlphaAN_GUI.py",
+    "Temprature_Scan_CCR_AlphaAN_GUI.py",
     "Temprature_Scan_Passive_AlphaAN_GUI.py",
     "Temprature_Scan_Passive_L340_AlphaAN_GUI.py",
     "Temprature_Scan_Passive_CC34_AlphaAN_GUI.py",
+    "Temprature_Scan_Passive_CCR_AlphaAN_GUI.py",
     "Step_Frequency_Scan_AlphaAN_GUI.py",
     "Step_Frequency_Scan_L340_AlphaAN_GUI.py",
+    "Step_Frequency_Scan_CCR_AlphaAN_GUI.py",
     "CV_AlphaAN_GUI.py",
     "Frequency_Scan_AlphaAN_GUI.py",        # PICA .dat, no T_set column
     "Frequency_Scan_AlphaAN_32bit_GUI.py",
@@ -70,6 +74,8 @@ def _derive(file_name):
     mod = _module(file_name)
     if hasattr(mod, "derived_columns"):
         return mod.derived_columns
+    if hasattr(mod, "calculate_impedance_parameters"):
+        return mod.calculate_impedance_parameters
     for obj in vars(mod).values():
         if isinstance(obj, type) and hasattr(obj, "calculate_impedance_parameters"):
             return lambda f, R, X, cls=obj: cls.calculate_impedance_parameters(None, f, R, X)

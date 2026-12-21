@@ -69,6 +69,7 @@ except ImportError:
 # tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
 import json  # noqa: E402  (stdlib; the per-run metadata file, Issue #53 M)
+import threading as _ccr_threading  # noqa: E402
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple  # noqa: E402
@@ -261,9 +262,9 @@ def output_from_watts(watts: float, range_power_w: float, display_is_power: bool
 
 
 def bumpless_p(p: float, from_range: int, to_range: int, display_is_power: bool = False) -> float:
-    """Same-output P scaling across decade range steps (identical to v9.1)."""
+    """Same-output P scaling across decade range steps, clamped to [0.1, 1000.0]."""
     step = 10.0 if display_is_power else RANGE_STEP_CURRENT
-    return float(p) * step ** (int(from_range) - int(to_range))
+    return max(0.1, min(1000.0, float(p) * step ** (int(from_range) - int(to_range))))
 
 
 def cross_bumpless_p(
@@ -487,9 +488,9 @@ def validate_keithley_idn(idn: str) -> None:
 
 def validate_delta_params(current_a: float, compliance_v: float) -> None:
     """Validate Keithley 6221 Delta Mode current and compliance limits."""
-    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+    if not math.isfinite(current_a) or not (0 < current_a <= 0.105):
         raise ValueError(
-            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+            f"Apply Current must be positive and at most 0.105 A (105 mA) for K6221, got {current_a:g} A."
         )
     if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
         raise ValueError(
@@ -819,6 +820,8 @@ def handover_decision(
 
         # Check return to Output 2 (cooling / low-T return) with strict hysteresis + power check
         if desired_outs == (2,):
+            if state.out2_latched_off:
+                return None
             bound = desired_zone[0]
             pfs1 = range_power(r1, out1_full_w)
             r2_target = int(desired_zone[3][4])
@@ -854,7 +857,6 @@ def handover_decision(
             elif (now - state.out1_sat_since) >= sat_upshift_s:
                 state.out1_sat_since = None
                 next_r = min(5, int(r1) + 1)
-                state.forced_range_override[1] = next_r
                 return {
                     "action": "upshift",
                     "output": 1,
@@ -1448,12 +1450,21 @@ class LS340Reader:
     BACKOFF_MAX_S = 300.0
     FAIL_LIMIT = 3
 
-    def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
+    def __init__(
+        self,
+        resource_manager=None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        async_recovery: bool = False,
+    ):
         self.instrument = None
         self.idn = ""
         self.address = ""
         self.timeout_ms = 2000
         self._sleep = sleep_fn
+        self._async_recovery = bool(async_recovery)
+        self._recover_lock = _ccr_threading.Lock()
+        self._events_lock = _ccr_threading.Lock()
+        self._recovering = False
         self.consecutive_errors = 0
         self._next_retry_at = 0.0
         self._backoff_s = self.BACKOFF_S
@@ -1575,9 +1586,30 @@ class LS340Reader:
 
     def pop_events(self) -> List[str]:
         """Recovery messages queued since the last call (for the console)."""
-        out = list(self._events)
-        self._events.clear()
+        with self._events_lock:
+            out = list(self._events)
+            self._events.clear()
         return out
+
+    def _push_event(self, msg: str) -> None:
+        with self._events_lock:
+            self._events.append(msg)
+
+    def _start_async_recovery(self, now: float) -> None:
+        """Run recover() on a background daemon thread so Tk stays responsive."""
+        with self._recover_lock:
+            if self._recovering:
+                return
+            self._recovering = True
+
+        def _worker() -> None:
+            try:
+                self.recover(now)
+            finally:
+                with self._recover_lock:
+                    self._recovering = False
+
+        _ccr_threading.Thread(target=_worker, daemon=True).start()
 
     def recover(self, now: Optional[float] = None) -> bool:
         """LS340 dropout recovery without a power cycle.  Never raises.
@@ -1631,25 +1663,35 @@ class LS340Reader:
             if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
                 self.address = ""          # wrong instrument: never retry it
             self._next_retry_at = now + wait
-            self._events.append(
+            self._push_event(
                 f"LS340 recovery {self.recoveries} ({', '.join(steps) or 'no session'}) "
                 f"could not reopen: {e}. Next try in {wait:.0f} s; rows keep LS340 = NaN.")
             return False
         self._next_retry_at = now + wait   # connect() cleared it; keep the rate limit
         steps.append("session reopened")
-        self._events.append(
+        self._push_event(
             f"LS340 recovery {self.recoveries}: {', '.join(steps)} ({self.idn}).")
         return True
 
     def read_ab(self, now: Optional[float] = None) -> Tuple[float, float, str, str]:
         """Read Sensor A & B plus RDGST? A/B.  Never raises."""
         now = time.monotonic() if now is None else float(now)
+        if self._async_recovery:
+            with self._recover_lock:
+                if self._recovering:
+                    self.dropout = True
+                    return math.nan, math.nan, "recovering", "recovering"
         if not self.instrument:
             if not self.address:
                 self.dropout = False
                 return math.nan, math.nan, "disconnected", "disconnected"
             self.dropout = True
-            if now < self._next_retry_at or not self.recover(now):
+            if now < self._next_retry_at:
+                return math.nan, math.nan, "no response", "no response"
+            if self._async_recovery:
+                self._start_async_recovery(now)
+                return math.nan, math.nan, "recovering", "recovering"
+            if not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
             ta = float(self.instrument.query("KRDG? A").strip())
@@ -1667,7 +1709,10 @@ class LS340Reader:
             self.dropout = True
             if self.consecutive_errors >= self.FAIL_LIMIT:
                 if now >= self._next_retry_at:
-                    self.recover(now)
+                    if self._async_recovery:
+                        self._start_async_recovery(now)
+                    else:
+                        self.recover(now)
                 else:
                     self._drop_session()
             tag = "timeout" if "TMO" in str(e).upper() else f"err:{type(e).__name__}"
@@ -2141,7 +2186,10 @@ def setup_keithley_delta(keithley, current_a, compliance_v, log_fn=None):
 
 def read_keithley_delta_voltage(keithley):
     raw = keithley.query("SENSe:DATA:FRESh?").strip()
-    return float(raw.split(",")[0])
+    v = float(raw.split(",")[0])
+    if not math.isfinite(v) or abs(v) >= 9.0e37:
+        return math.nan
+    return v
 
 
 class _ToolTip:
@@ -2458,7 +2506,7 @@ class DeltaCCRTControlGUI:
         logo_canvas.grid(row=0, column=0, rowspan=3, padx=8, pady=5)
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
-            logo_path = os.path.join(script_dir, "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            logo_path = os.path.join(script_dir, "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize((logo_size, logo_size), Image.Resampling.LANCZOS)
                 self.logo_image = ImageTk.PhotoImage(img)
@@ -3476,6 +3524,7 @@ class DeltaCCRTControlGUI:
             t_start = time.time()
             k_misses = 0
             ls350_misses = 0
+            ls350_invalid = 0
             ls340_last_err = 0
             last_htr_err = {1: 0, 2: 0}
             stable_since = None
@@ -3569,8 +3618,14 @@ class DeltaCCRTControlGUI:
                     except Exception:
                         pass
 
-                cutoff_hit = (not rdgst350 and t_after >= cfg['cutoff'])
-                if not rdgst350 and not cutoff_hit:
+                t_valid = (not rdgst350) and math.isfinite(t_after)
+                if t_valid:
+                    ls350_invalid = 0
+                else:
+                    ls350_invalid += 1
+                    event_parts.append(f"ls350_invalid_{ls350_invalid}")
+                cutoff_hit = (t_valid and t_after >= cfg['cutoff'])
+                if t_valid and not cutoff_hit:
                     # Pin idle output
                     if hstate.active_output in (1, 2):
                         idle_out = 2 if hstate.active_output == 1 else 1
@@ -3623,7 +3678,7 @@ class DeltaCCRTControlGUI:
                                 from_output=f_out, to_output=t_out, control_input=inp,
                                 pid=action["pid"], mout_to=action["mout"], range_to=action["range"],
                                 target_k=cfg['target_t'], rate_k_min=rate,
-                                current_temp=t_after, carry_sp=sp, ramping=(not reached),
+                                current_temp=t_after, carry_sp=sp, ramping=(not reached and not lag_wd.paused),
                             )
                             hstate.active_zone = action["zone_idx"]
                             hstate.active_output = t_out
@@ -3655,6 +3710,7 @@ class DeltaCCRTControlGUI:
                                 display_is_power=disp1,
                             )
                             ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
+                            hstate.forced_range_override[1] = r_new
                             hstate.active_range[1] = r_new
                             hstate.active_mout[1] = m_new
                             if 1 in hstate.mout_bleed:
@@ -3753,9 +3809,14 @@ class DeltaCCRTControlGUI:
                     self.data_queue.put(("log", f"SAFETY CUTOFF REACHED at {t_after:.3f} K!"))
                     self.data_queue.put(("status", (f"SAFETY CUTOFF AT {t_after:.2f} K", self.CLR_ACCENT_RED)))
                     break
+                if not t_valid and ls350_invalid >= 10:
+                    bad_reason = rdgst350 or f"non-finite T={t_after}"
+                    self.data_queue.put(("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!"))
+                    self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
+                    break
 
                 # Direction-safe tolerance + dwell arrival check
-                if not rdgst350:
+                if t_valid:
                     if abs(t_after - cfg['target_t']) <= cfg['tol']:
                         if stable_since is None:
                             stable_since = time.monotonic()

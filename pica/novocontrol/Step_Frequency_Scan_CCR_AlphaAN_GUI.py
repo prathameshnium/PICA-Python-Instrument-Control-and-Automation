@@ -148,6 +148,7 @@ except ImportError:
 # tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
 import json  # noqa: E402  (stdlib; the per-run metadata file, Issue #53 M)
+import threading as _ccr_threading  # noqa: E402
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple  # noqa: E402
@@ -340,9 +341,9 @@ def output_from_watts(watts: float, range_power_w: float, display_is_power: bool
 
 
 def bumpless_p(p: float, from_range: int, to_range: int, display_is_power: bool = False) -> float:
-    """Same-output P scaling across decade range steps (identical to v9.1)."""
+    """Same-output P scaling across decade range steps, clamped to [0.1, 1000.0]."""
     step = 10.0 if display_is_power else RANGE_STEP_CURRENT
-    return float(p) * step ** (int(from_range) - int(to_range))
+    return max(0.1, min(1000.0, float(p) * step ** (int(from_range) - int(to_range))))
 
 
 def cross_bumpless_p(
@@ -566,9 +567,9 @@ def validate_keithley_idn(idn: str) -> None:
 
 def validate_delta_params(current_a: float, compliance_v: float) -> None:
     """Validate Keithley 6221 Delta Mode current and compliance limits."""
-    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+    if not math.isfinite(current_a) or not (0 < current_a <= 0.105):
         raise ValueError(
-            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+            f"Apply Current must be positive and at most 0.105 A (105 mA) for K6221, got {current_a:g} A."
         )
     if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
         raise ValueError(
@@ -898,6 +899,8 @@ def handover_decision(
 
         # Check return to Output 2 (cooling / low-T return) with strict hysteresis + power check
         if desired_outs == (2,):
+            if state.out2_latched_off:
+                return None
             bound = desired_zone[0]
             pfs1 = range_power(r1, out1_full_w)
             r2_target = int(desired_zone[3][4])
@@ -933,7 +936,6 @@ def handover_decision(
             elif (now - state.out1_sat_since) >= sat_upshift_s:
                 state.out1_sat_since = None
                 next_r = min(5, int(r1) + 1)
-                state.forced_range_override[1] = next_r
                 return {
                     "action": "upshift",
                     "output": 1,
@@ -1527,12 +1529,21 @@ class LS340Reader:
     BACKOFF_MAX_S = 300.0
     FAIL_LIMIT = 3
 
-    def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
+    def __init__(
+        self,
+        resource_manager=None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        async_recovery: bool = False,
+    ):
         self.instrument = None
         self.idn = ""
         self.address = ""
         self.timeout_ms = 2000
         self._sleep = sleep_fn
+        self._async_recovery = bool(async_recovery)
+        self._recover_lock = _ccr_threading.Lock()
+        self._events_lock = _ccr_threading.Lock()
+        self._recovering = False
         self.consecutive_errors = 0
         self._next_retry_at = 0.0
         self._backoff_s = self.BACKOFF_S
@@ -1654,9 +1665,30 @@ class LS340Reader:
 
     def pop_events(self) -> List[str]:
         """Recovery messages queued since the last call (for the console)."""
-        out = list(self._events)
-        self._events.clear()
+        with self._events_lock:
+            out = list(self._events)
+            self._events.clear()
         return out
+
+    def _push_event(self, msg: str) -> None:
+        with self._events_lock:
+            self._events.append(msg)
+
+    def _start_async_recovery(self, now: float) -> None:
+        """Run recover() on a background daemon thread so Tk stays responsive."""
+        with self._recover_lock:
+            if self._recovering:
+                return
+            self._recovering = True
+
+        def _worker() -> None:
+            try:
+                self.recover(now)
+            finally:
+                with self._recover_lock:
+                    self._recovering = False
+
+        _ccr_threading.Thread(target=_worker, daemon=True).start()
 
     def recover(self, now: Optional[float] = None) -> bool:
         """LS340 dropout recovery without a power cycle.  Never raises.
@@ -1710,25 +1742,35 @@ class LS340Reader:
             if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
                 self.address = ""          # wrong instrument: never retry it
             self._next_retry_at = now + wait
-            self._events.append(
+            self._push_event(
                 f"LS340 recovery {self.recoveries} ({', '.join(steps) or 'no session'}) "
                 f"could not reopen: {e}. Next try in {wait:.0f} s; rows keep LS340 = NaN.")
             return False
         self._next_retry_at = now + wait   # connect() cleared it; keep the rate limit
         steps.append("session reopened")
-        self._events.append(
+        self._push_event(
             f"LS340 recovery {self.recoveries}: {', '.join(steps)} ({self.idn}).")
         return True
 
     def read_ab(self, now: Optional[float] = None) -> Tuple[float, float, str, str]:
         """Read Sensor A & B plus RDGST? A/B.  Never raises."""
         now = time.monotonic() if now is None else float(now)
+        if self._async_recovery:
+            with self._recover_lock:
+                if self._recovering:
+                    self.dropout = True
+                    return math.nan, math.nan, "recovering", "recovering"
         if not self.instrument:
             if not self.address:
                 self.dropout = False
                 return math.nan, math.nan, "disconnected", "disconnected"
             self.dropout = True
-            if now < self._next_retry_at or not self.recover(now):
+            if now < self._next_retry_at:
+                return math.nan, math.nan, "no response", "no response"
+            if self._async_recovery:
+                self._start_async_recovery(now)
+                return math.nan, math.nan, "recovering", "recovering"
+            if not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
             ta = float(self.instrument.query("KRDG? A").strip())
@@ -1746,7 +1788,10 @@ class LS340Reader:
             self.dropout = True
             if self.consecutive_errors >= self.FAIL_LIMIT:
                 if now >= self._next_retry_at:
-                    self.recover(now)
+                    if self._async_recovery:
+                        self._start_async_recovery(now)
+                    else:
+                        self.recover(now)
                 else:
                     self._drop_session()
             tag = "timeout" if "TMO" in str(e).upper() else f"err:{type(e).__name__}"
@@ -2460,7 +2505,7 @@ def dat_metadata_lines(params, c0_farads, freq_hz, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{params['wire_mode']} Wire"
     return [
         f"# Sample: {params['sample_name']} | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -3293,7 +3338,7 @@ def fscan_dat_metadata_lines(params, c0_farads, target_temp, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{params['wire_mode']} Wire"
     return [
         f"# Sample: {params['sample_name']} | T_set = {target_temp} K | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -4180,7 +4225,7 @@ class DielectricCCRBase(AnalyzerPanel):
         logo_canvas.grid(row=0, column=0, rowspan=3, padx=8, pady=5)
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
-            logo_path = os.path.join(script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            logo_path = os.path.join(script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize((logo_size, logo_size), Image.Resampling.LANCZOS)
                 self.logo_image = ImageTk.PhotoImage(img)
@@ -5886,8 +5931,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 zones=zones, run_outputs=run_outputs, hstate=HandoverState(),
                 out1_full_w=out1_full_w, out2_full_w=out2_full_w, disp1=disp1, disp2=disp2,
                 main=main_f, diag=diag, meta=meta, summary=summ_f, t_start=time.time(),
-                ls350_misses=0, state340={}, last_htr_err={1: 0, 2: 0}, events=[],
-                step_idx=0, target=t0, ramp_goal=t0, ramp_rate=1.0, ramping=False,
+                ls350_misses=0, ls350_invalid=0, state340={}, last_htr_err={1: 0, 2: 0}, events=[],
+                step_idx=0, target=t0, ramp_goal=t0, ramp_rate=1.0, ramping=False, held_sp=None,
                 phase="START", paused=False, skip=False, window_reset=False,
                 last_status=0.0, n_points=0,
             )
@@ -6086,11 +6131,14 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             outs = self._active_outputs(run)
             sp = run.ls350.get_setpoint(outs[0])
             if hold:
+                run.held_sp = sp
                 run.ls350.pin_setpoints(outs, sp)
             elif run.ramping:
+                run.held_sp = None
                 for n in outs:
                     run.ls350.start_ramp_single(n, run.ramp_goal, run.ramp_rate, sp)
             else:
+                run.held_sp = None
                 run.ls350.pin_setpoints(outs, run.ramp_goal)
         except Exception as e:
             self._put("log", f"WARN: {'pause' if hold else 'resume'} setpoint write failed ({e}).")
@@ -6151,8 +6199,13 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                         self._put("log", f"LS350 Out {n} heater fault cleared.")
             except Exception:
                 pass
-        if not rdgst:
+        t_valid = (not rdgst) and math.isfinite(t)
+        if t_valid:
+            run.ls350_invalid = 0
             self._heater_logic(run, t, sp, htr, rng, events)
+        else:
+            run.ls350_invalid = getattr(run, "ls350_invalid", 0) + 1
+            events.append(f"ls350_invalid_{run.ls350_invalid}")
         dropout = run.ls340.dropout            # Issue #53 I: NaN + flag, run goes on
         if dropout:
             events.append("ls340_dropout")
@@ -6197,10 +6250,15 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             'time': elapsed, 'temp': t, 'sp': sp, 'target': run.target, 'ta': ta, 'tb': tb,
             'sa': sa, 'sb': sb, 'h1': htr[1], 'h2': htr[2], 'rng': rng, 'w1': w1, 'w2': w2,
         })
-        if not rdgst and t >= cfg['cutoff']:
+        if t_valid and t >= cfg['cutoff']:
             raise SafetyCutoffReached(f"LS350 sample at {t:.3f} K >= {cfg['cutoff']:g} K.")
+        if not t_valid and getattr(run, "ls350_invalid", 0) >= 10:
+            raise SafetyCutoffReached(
+                f"LS350 invalid reading limit ({run.ls350_invalid} consecutive: "
+                f"{rdgst or f'non-finite T={t}'})."
+            )
         act_out = hs.active_output or 1
-        return t, htr.get(act_out, 0.0), bool(rdgst)
+        return t, htr.get(act_out, 0.0), not t_valid
 
     def _heater_logic(self, run, t_after, sp, htr, rng, event_parts):
         """Dual-heater logic of the CCR heating T-scan, once per reading:
@@ -6270,6 +6328,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                  range_power(r_new, run.out1_full_w),
                                  display_is_power=run.disp1)
             ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
+            hs.forced_range_override[1] = r_new
             hs.active_range[1] = r_new
             hs.active_mout[1] = m_new
             if 1 in hs.mout_bleed:
@@ -6380,7 +6439,9 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 last = now_m
                 window.clear()
                 self._tick(run)
-                self._put("status", (f"PAUSED (holding, setpoint {target:g} K)", self.CLR_ACCENT_GOLD))
+                held_sp = getattr(run, "held_sp", None)
+                held_sp = target if held_sp is None else held_sp
+                self._put("status", (f"PAUSED (holding, setpoint {held_sp:g} K)", self.CLR_ACCENT_GOLD))
                 self._wait_or_stop(cfg['poll'])
                 continue
             last = now_m

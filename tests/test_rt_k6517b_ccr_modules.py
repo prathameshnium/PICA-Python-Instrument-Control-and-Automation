@@ -132,11 +132,18 @@ def test_setup_sequence_matches_pymeasure_modules():
     M.setup_keithley_6517b(k, 10.0, sleep_fn=sleeps.append)
     w = [c for c in k.writes if not c.endswith("?")]
     assert w[0].startswith("*RST")
-    assert w.index(":SYST:ZCH ON") < w.index(":SYST:ZCOR:ACQ") \
-        < w.index(":SYST:ZCH OFF") < w.index(":SYST:ZCOR ON")
+    assert (
+        w.index(":SYST:ZCH ON")
+        < w.index(":SYST:ZCOR OFF")
+        < w.index(":INIT")
+        < w.index(":SYST:ZCOR:ACQ")
+        < w.index(":SYST:ZCH OFF")
+        < w.index(":SYST:ZCOR ON")
+    )
+    assert ":SENS:CURR:NPLC 1" not in w
     assert w.index(":SYST:ZCOR ON") < w.index(":SOUR:VOLT:LEV 10") < w.index("OUTP ON")
     assert w[-1] == "OUTP ON"
-    assert sleeps == [2, 3, 1, 1]
+    assert sleeps == [2, 1, 3, 1, 1]
 
 
 def test_parse_reading():

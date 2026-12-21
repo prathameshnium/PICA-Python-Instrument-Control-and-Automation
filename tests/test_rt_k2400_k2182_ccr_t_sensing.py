@@ -89,6 +89,12 @@ def test_empty_2182_trace_logs_a_nan_row():
     assert len(data) == 3 and all(r[6] == "NaN" for r in data)
 
 
+def test_overflow_2182_reading_returns_nan():
+    rig, cfg, msgs = _run(k2182_kwargs={"volts": (9.91e37, 9.91e37)})
+    data = S.read_csv(cfg['filepath'])[5:]
+    assert len(data) == 3 and all(r[6] == "NaN" for r in data)
+
+
 def test_stop_rule_follows_the_passive_mode():
     S.check_stop_direction(M, GUI, k2182=True)
 

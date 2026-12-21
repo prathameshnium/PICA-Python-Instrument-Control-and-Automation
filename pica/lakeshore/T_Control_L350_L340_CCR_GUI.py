@@ -78,6 +78,7 @@ except ImportError:
 # tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
 import json  # noqa: E402  (stdlib; the per-run metadata file, Issue #53 M)
+import threading as _ccr_threading  # noqa: E402
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple  # noqa: E402
@@ -270,9 +271,9 @@ def output_from_watts(watts: float, range_power_w: float, display_is_power: bool
 
 
 def bumpless_p(p: float, from_range: int, to_range: int, display_is_power: bool = False) -> float:
-    """Same-output P scaling across decade range steps (identical to v9.1)."""
+    """Same-output P scaling across decade range steps, clamped to [0.1, 1000.0]."""
     step = 10.0 if display_is_power else RANGE_STEP_CURRENT
-    return float(p) * step ** (int(from_range) - int(to_range))
+    return max(0.1, min(1000.0, float(p) * step ** (int(from_range) - int(to_range))))
 
 
 def cross_bumpless_p(
@@ -496,9 +497,9 @@ def validate_keithley_idn(idn: str) -> None:
 
 def validate_delta_params(current_a: float, compliance_v: float) -> None:
     """Validate Keithley 6221 Delta Mode current and compliance limits."""
-    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+    if not math.isfinite(current_a) or not (0 < current_a <= 0.105):
         raise ValueError(
-            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+            f"Apply Current must be positive and at most 0.105 A (105 mA) for K6221, got {current_a:g} A."
         )
     if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
         raise ValueError(
@@ -828,6 +829,8 @@ def handover_decision(
 
         # Check return to Output 2 (cooling / low-T return) with strict hysteresis + power check
         if desired_outs == (2,):
+            if state.out2_latched_off:
+                return None
             bound = desired_zone[0]
             pfs1 = range_power(r1, out1_full_w)
             r2_target = int(desired_zone[3][4])
@@ -863,7 +866,6 @@ def handover_decision(
             elif (now - state.out1_sat_since) >= sat_upshift_s:
                 state.out1_sat_since = None
                 next_r = min(5, int(r1) + 1)
-                state.forced_range_override[1] = next_r
                 return {
                     "action": "upshift",
                     "output": 1,
@@ -1457,12 +1459,21 @@ class LS340Reader:
     BACKOFF_MAX_S = 300.0
     FAIL_LIMIT = 3
 
-    def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
+    def __init__(
+        self,
+        resource_manager=None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        async_recovery: bool = False,
+    ):
         self.instrument = None
         self.idn = ""
         self.address = ""
         self.timeout_ms = 2000
         self._sleep = sleep_fn
+        self._async_recovery = bool(async_recovery)
+        self._recover_lock = _ccr_threading.Lock()
+        self._events_lock = _ccr_threading.Lock()
+        self._recovering = False
         self.consecutive_errors = 0
         self._next_retry_at = 0.0
         self._backoff_s = self.BACKOFF_S
@@ -1584,9 +1595,30 @@ class LS340Reader:
 
     def pop_events(self) -> List[str]:
         """Recovery messages queued since the last call (for the console)."""
-        out = list(self._events)
-        self._events.clear()
+        with self._events_lock:
+            out = list(self._events)
+            self._events.clear()
         return out
+
+    def _push_event(self, msg: str) -> None:
+        with self._events_lock:
+            self._events.append(msg)
+
+    def _start_async_recovery(self, now: float) -> None:
+        """Run recover() on a background daemon thread so Tk stays responsive."""
+        with self._recover_lock:
+            if self._recovering:
+                return
+            self._recovering = True
+
+        def _worker() -> None:
+            try:
+                self.recover(now)
+            finally:
+                with self._recover_lock:
+                    self._recovering = False
+
+        _ccr_threading.Thread(target=_worker, daemon=True).start()
 
     def recover(self, now: Optional[float] = None) -> bool:
         """LS340 dropout recovery without a power cycle.  Never raises.
@@ -1640,25 +1672,35 @@ class LS340Reader:
             if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
                 self.address = ""          # wrong instrument: never retry it
             self._next_retry_at = now + wait
-            self._events.append(
+            self._push_event(
                 f"LS340 recovery {self.recoveries} ({', '.join(steps) or 'no session'}) "
                 f"could not reopen: {e}. Next try in {wait:.0f} s; rows keep LS340 = NaN.")
             return False
         self._next_retry_at = now + wait   # connect() cleared it; keep the rate limit
         steps.append("session reopened")
-        self._events.append(
+        self._push_event(
             f"LS340 recovery {self.recoveries}: {', '.join(steps)} ({self.idn}).")
         return True
 
     def read_ab(self, now: Optional[float] = None) -> Tuple[float, float, str, str]:
         """Read Sensor A & B plus RDGST? A/B.  Never raises."""
         now = time.monotonic() if now is None else float(now)
+        if self._async_recovery:
+            with self._recover_lock:
+                if self._recovering:
+                    self.dropout = True
+                    return math.nan, math.nan, "recovering", "recovering"
         if not self.instrument:
             if not self.address:
                 self.dropout = False
                 return math.nan, math.nan, "disconnected", "disconnected"
             self.dropout = True
-            if now < self._next_retry_at or not self.recover(now):
+            if now < self._next_retry_at:
+                return math.nan, math.nan, "no response", "no response"
+            if self._async_recovery:
+                self._start_async_recovery(now)
+                return math.nan, math.nan, "recovering", "recovering"
+            if not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
             ta = float(self.instrument.query("KRDG? A").strip())
@@ -1676,7 +1718,10 @@ class LS340Reader:
             self.dropout = True
             if self.consecutive_errors >= self.FAIL_LIMIT:
                 if now >= self._next_retry_at:
-                    self.recover(now)
+                    if self._async_recovery:
+                        self._start_async_recovery(now)
+                    else:
+                        self.recover(now)
                 else:
                     self._drop_session()
             tag = "timeout" if "TMO" in str(e).upper() else f"err:{type(e).__name__}"
@@ -2186,6 +2231,7 @@ class CCRTempControlGUI:
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
+    MAX_LS350_INVALID = 10
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -2233,7 +2279,8 @@ class CCRTempControlGUI:
         self.is_running = False
         self.logo_image = None
         self.ls350 = LS350Control()
-        self.ls340 = LS340Reader(resource_manager=self.ls350.rm)
+        self.ls340 = LS340Reader(resource_manager=self.ls350.rm, async_recovery=True)
+        self.ls350_invalid = 0
         self.handover_state = HandoverState()
         self.lag_watchdog = LagWatchdog(enabled=False)
 
@@ -2484,7 +2531,7 @@ class CCRTempControlGUI:
         logo_canvas.grid(row=0, column=0, rowspan=3, padx=8, pady=6)
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
-            logo_path = os.path.join(script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            logo_path = os.path.join(script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize((logo_size, logo_size), Image.Resampling.LANCZOS)
                 self.logo_image = ImageTk.PhotoImage(img)
@@ -2500,7 +2547,7 @@ class CCRTempControlGUI:
         ).grid(row=1, column=1, padx=8, sticky='w')
         ttk.Label(
             frame,
-            text="LS340 faults never disturb the run (separate CSV). Presets are starting points.",
+            text="LS340 faults never disturb the run (logged in main CSV + _diagnostics.csv). Presets are starting points.",
             style='Muted.TLabel', wraplength=480, justify='left',
         ).grid(row=2, column=1, padx=8, pady=(0, 6), sticky='w')
 
@@ -3559,6 +3606,15 @@ class CCRTempControlGUI:
         except Exception as e:
             self.log(f"ERROR in zone table: {e}")
             return False
+        if self.is_running:
+            needed = {n for z in zones for n in HEATER_OUTPUTS[z[1]]}
+            extra = sorted(needed - set(self.run_outputs))
+            if extra:
+                self.log(
+                    f"WARN: Output(s) {extra} were not configured at Start "
+                    f"(run uses {list(self.run_outputs)}). Stop and Start to use them."
+                )
+                return False
         self.zones = zones
         self.handover_state.active_zone = None
         self.handover_state.forced_range_override.clear()
@@ -3875,12 +3931,19 @@ class CCRTempControlGUI:
         self.root.after(100, self._poll_visa_queue)
 
     def _identify_worker(self, addrs):
+        probe = None
         try:
             probe = LS350Control()
             replies = probe.identify_resources(addrs)
             self._visa_queue.put(("idn", replies))
         except Exception as e:
             self._visa_queue.put(("err", str(e)))
+        finally:
+            if probe is not None and probe.rm is not None:
+                try:
+                    probe.rm.close()
+                except Exception:
+                    pass
 
     def _poll_visa_queue(self):
         try:
@@ -3906,7 +3969,7 @@ class CCRTempControlGUI:
                     up = rep.upper().replace(" ", "")
                     if "MODEL350" in up and pick350 is None:
                         pick350 = lbl
-                    if "MODEL340" in up and pick340 is None:
+                    if "MODEL340" in up and (pick340 is None or _is_gpib_address(addr, LAKESHORE340_ADDRESS_HINT)):
                         pick340 = lbl
                 self.resource_labels[lbl] = addr
                 labeled.append(lbl)
@@ -4145,6 +4208,7 @@ class CCRTempControlGUI:
             self.sat_since = None
             self.sat_warned = set()
             self.ls350_misses = 0
+            self.ls350_invalid = 0
             self.ls340_high_warned = False
             self._pending_csv_rows.clear()
             self.start_time = time.time()
@@ -4349,7 +4413,20 @@ class CCRTempControlGUI:
                 self.ls340_last_logged_err = 0
 
         # Pin idle output setpoint to T_meas so its integrator cannot wind up
-        if not rdgst350 and self.params['mode'] == 'zones' and self.handover_state.active_output in (1, 2):
+        t_valid = (not rdgst350) and math.isfinite(temp)
+        if t_valid:
+            self.ls350_invalid = 0
+        else:
+            self.ls350_invalid = getattr(self, "ls350_invalid", 0) + 1
+            bad_reason = rdgst350 or f"non-finite T={temp}"
+            if self.ls350_invalid >= self.MAX_LS350_INVALID:
+                self._csv_row(elapsed, sp, temp, ta, tb, bad_reason, sa, sb, htr, rng, "LS350 invalid reading limit")
+                self.log(f"CRITICAL LS350 READING ERROR ({self.ls350_invalid} consecutive invalid: {bad_reason}) - turning heaters OFF.")
+                self._beep()
+                self.stop_ramp(reason=f"LS350 invalid readings ({bad_reason})", turn_off=True, banner_color=self.CLR_ACCENT_RED)
+                return
+
+        if t_valid and self.params['mode'] == 'zones' and self.handover_state.active_output in (1, 2):
             idle_out = 2 if self.handover_state.active_output == 1 else 1
             if idle_out in self.run_outputs:
                 try:
@@ -4359,7 +4436,7 @@ class CCRTempControlGUI:
 
         # Safety cutoff check (LS350 valid reading only; LS340 never stops the run)
         max_t = self.params['max_temp']
-        if not rdgst350 and temp >= max_t:
+        if t_valid and temp >= max_t:
             self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "safety cutoff")
             self.log(f"SAFETY CUTOFF: LS350 T={temp:.3f} K >= {max_t:g} K!")
             self._beep()
@@ -4372,8 +4449,8 @@ class CCRTempControlGUI:
                     self.log(f"WARN: LS340 {ch_name}={ch_val:.2f} K is above {max_t + 15:g} K "
                              "(logged only; the run is controlled from the LS350).")
 
-        if rdgst350:
-            note_parts.append(f"LS350 RDGST: {rdgst350}")
+        if not t_valid:
+            note_parts.append(f"LS350 RDGST: {rdgst350 or f'non-finite T={temp}'}")
         else:
             # Optional lag watchdog (opt-in)
             lag_act = self.lag_watchdog.check(temp, sp, self.params['rate'])
@@ -4518,7 +4595,7 @@ class CCRTempControlGUI:
                     rate_k_min=self.params['rate'],
                     current_temp=temp,
                     carry_sp=sp,
-                    ramping=(not self.reached),
+                    ramping=(not self.reached and not self.lag_watchdog.paused),
                 )
                 self.handover_state.active_zone = action["zone_idx"]
                 self.handover_state.active_output = t_out
@@ -4557,6 +4634,7 @@ class CCRTempControlGUI:
                 pfs_new = range_power(r_new, self._out_full_power(1))
                 m_new = rescale_mout(m_old, pfs_old, pfs_new, display_is_power=disp1)
                 self.ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
+                self.handover_state.forced_range_override[1] = r_new
                 self.handover_state.active_range[1] = r_new
                 self.handover_state.active_mout[1] = m_new
                 if 1 in self.handover_state.mout_bleed:

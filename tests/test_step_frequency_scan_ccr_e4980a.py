@@ -103,5 +103,32 @@ def test_gui_source_rules():
     st.check_gui_source(REL)
 
 
+def test_overflow_and_opt001_validation():
+    import math
+    import tempfile
+    d = MOD.E4980ADielectric()
+    with tempfile.TemporaryDirectory() as tmp:
+        d.open_files(tmp, "ovf", [1000.0], {})
+        assert d.write_point(1000.0, 300.0, 9.9e37, -100.0, 0, 1000.0) is None
+        assert d.write_point(1000.0, 300.0, 100.0, -100.0, 1, 1000.0) is None
+        rows = sup.read_lines(d.paths[1000.0])[1:]
+        assert len(rows) == 2
+        for row in rows:
+            vals = [float(v) for v in row.split("\t")[1:]]
+            assert all(math.isnan(v) for v in vals)
+        d.open_sweep_files(tmp, "sw", 300.0, {"sample_name": "s", "ac_bias": 1, "dc_bias": 0, "aper": "MED"})
+        assert d.write_sweep_point(100.0, -100.0, -1, 1000.0, 300.0) is None
+        srow = sup.read_lines(d.sweep_paths["pica"])[-1].split("\t")
+        assert all(math.isnan(float(v)) for v in srow[1:-1])
+    g = object.__new__(MOD.StepFreqScanCCRGUI)
+    assert all(math.isnan(v) for v in g._point_values(1000.0, 100.0, -100.0, 1000.0, status=1))
+    assert all(math.isnan(v) for v in g._point_values(1000.0, 9.1e37, -100.0, 1000.0, status=0))
+    # CCR-10: non-Option-001 DC bias check happens BEFORE *RST, and VDC comment is present
+    with open(os.path.join(sup.ROOT, REL), encoding="utf-8") as f:
+        src = f.read()
+    assert src.index("Without Option 001, DC bias must be 0, 1.5 or 2 V.") < src.index('inst.write("*RST; *CLS")')
+    assert "# NOTE: VDC/IDC monitors require Option 001" in src
+
+
 if __name__ == "__main__":
     sys.exit(sup.run_tests(dict(globals())))

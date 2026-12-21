@@ -205,6 +205,8 @@ def test_power_tables_25_ohm():
 
 def test_bumpless_helpers():
     assert math.isclose(M.bumpless_p(2.0, 5, 4), 2.0 * 10 ** 0.5)
+    assert M.bumpless_p(500.0, 5, 1) == 1000.0            # CCR-1: clamped high
+    assert M.bumpless_p(0.2, 1, 5) == 0.1                 # CCR-1: clamped low
     # Current display both sides: P scales by sqrt(Pfs_from / Pfs_to)
     assert math.isclose(M.cross_bumpless_p(6.3, 7.5, 0.25), round(6.3 * math.sqrt(30), 3))
     # MOUT seed matches watts and leaves headroom
@@ -322,6 +324,79 @@ def test_out1_upshift_when_saturated_below_r5():
     act = M.handover_decision(st, M.ZONES_CCR_DUAL, 10.0, 15.0, htr, now=31.0, **args)
     assert act == {"action": "upshift", "output": 1, "from_range": 4, "to_range": 5,
                    "reason": act["reason"]}
+    # CCR-1: must not mutate forced_range_override before hardware write succeeds
+    assert 1 not in st.forced_range_override
+
+
+def test_out2_latched_off_prevents_return_handover():
+    # CCR-5: once Out 2 was latched off after saturation, Case B must not flip back
+    st = M.HandoverState()
+    st.active_zone, st.active_output = 1, 1
+    st.active_range = {1: 4, 2: 0}
+    st.out2_latched_off = False
+    args = dict(out1_full_w=75.0, out2_full_w=0.25, now=0.0)
+    act = M.handover_decision(st, M.ZONES_CCR_DUAL, 4.0, 4.0, {1: 1.0, 2: 0.0}, **args)
+    assert act is not None and act["action"] == "handover" and act["to_output"] == 2
+    st.out2_latched_off = True
+    assert M.handover_decision(st, M.ZONES_CCR_DUAL, 4.0, 4.0, {1: 1.0, 2: 0.0}, **args) is None
+
+
+def test_ls340_async_recovery_is_non_blocking():
+    import threading
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingRM:
+        def open_resource(self, addr):
+            started.set()
+            release.wait(timeout=2.0)
+            raise RuntimeError("VI_ERROR_TMO")
+
+    r = M.LS340Reader(resource_manager=BlockingRM(), sleep_fn=lambda s: None, async_recovery=True)
+    r.address = "GPIB0::19::INSTR"
+    ta, tb, sa, sb = r.read_ab(now=0.0)
+    assert math.isnan(ta) and math.isnan(tb) and sa == "recovering" and sb == "recovering"
+    assert started.wait(timeout=1.0)
+    ta2, _, sa2, _ = r.read_ab(now=0.1)
+    assert math.isnan(ta2) and sa2 == "recovering"
+    release.set()
+    for _ in range(100):
+        with r._recover_lock:
+            if not r._recovering:
+                break
+        M.time.sleep(0.01)
+    assert r.recoveries == 1
+    assert any("could not reopen" in e for e in r.pop_events())
+
+
+def test_apply_zone_table_rejects_unconfigured_outputs_when_running():
+    g = object.__new__(M.CCRTempControlGUI)
+    g.is_running = True
+    g.run_outputs = (1,)
+    g.zones = [M.ZONES_CCR_DUAL[1]]
+    g.handover_state = M.HandoverState()
+    g.logged = []
+    g.log = g.logged.append
+    g._collect_zones = lambda: list(M.ZONES_CCR_DUAL)
+    assert g._apply_zone_table() is False
+    assert g.zones == [M.ZONES_CCR_DUAL[1]]
+    assert any("were not configured at Start" in m for m in g.logged)
+
+
+def test_passive_enforce_guard_checks_analog_outputs():
+    for rel in PASSIVE_FILES:
+        gui = _read(rel).split(END, 1)[1]
+        idx = gui.index('if mode.startswith("Enforce"):')
+        enforce_block = gui[idx:gui.index("\n        else:", idx)]
+        assert "check_analog_outputs_active()" in enforce_block, rel
+
+
+def test_lakeshore_modules_close_identify_rm_and_prefer_340_hint():
+    for rel in CCR_FILES[:2]:
+        gui = _read(rel).split(END, 1)[1]
+        assert "probe.rm.close()" in gui, rel
+        assert '_is_gpib_address(addr, LAKESHORE340_ADDRESS_HINT)' in gui, rel
+    assert "main CSV + _diagnostics.csv" in _read(CCR_FILES[0])
 
 
 def test_ls350_handover_turns_old_heater_off_before_new_on():
@@ -701,8 +776,9 @@ def test_keithley_idn_and_delta_param_validation():
         else:
             raise AssertionError(f"Accepted non-6221 IDN: {bad}")
     M.validate_delta_params(1e-6, 10.0)
-    M.validate_delta_params(-0.1, 105.0)
-    for cur, comp in ((0.0, 10.0), (0.2, 10.0), (1e-6, 0.05), (1e-6, 120.0)):
+    M.validate_delta_params(0.105, 105.0)
+    for cur, comp in ((0.0, 10.0), (-0.1, 105.0), (-1e-6, 10.0), (0.106, 10.0),
+                      (0.2, 10.0), (1e-6, 0.05), (1e-6, 120.0)):
         try:
             M.validate_delta_params(cur, comp)
         except ValueError:

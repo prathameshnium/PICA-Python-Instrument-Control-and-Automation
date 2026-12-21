@@ -90,6 +90,7 @@ except ImportError:
 # tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
 import json  # noqa: E402  (stdlib; the per-run metadata file, Issue #53 M)
+import threading as _ccr_threading  # noqa: E402
 from collections import deque  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple  # noqa: E402
@@ -282,9 +283,9 @@ def output_from_watts(watts: float, range_power_w: float, display_is_power: bool
 
 
 def bumpless_p(p: float, from_range: int, to_range: int, display_is_power: bool = False) -> float:
-    """Same-output P scaling across decade range steps (identical to v9.1)."""
+    """Same-output P scaling across decade range steps, clamped to [0.1, 1000.0]."""
     step = 10.0 if display_is_power else RANGE_STEP_CURRENT
-    return float(p) * step ** (int(from_range) - int(to_range))
+    return max(0.1, min(1000.0, float(p) * step ** (int(from_range) - int(to_range))))
 
 
 def cross_bumpless_p(
@@ -508,9 +509,9 @@ def validate_keithley_idn(idn: str) -> None:
 
 def validate_delta_params(current_a: float, compliance_v: float) -> None:
     """Validate Keithley 6221 Delta Mode current and compliance limits."""
-    if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > 0.105:
+    if not math.isfinite(current_a) or not (0 < current_a <= 0.105):
         raise ValueError(
-            f"Apply Current must be non-zero and within +/-0.105 A (105 mA) for K6221, got {current_a:g} A."
+            f"Apply Current must be positive and at most 0.105 A (105 mA) for K6221, got {current_a:g} A."
         )
     if not math.isfinite(compliance_v) or not (0.1 <= compliance_v <= 105.0):
         raise ValueError(
@@ -840,6 +841,8 @@ def handover_decision(
 
         # Check return to Output 2 (cooling / low-T return) with strict hysteresis + power check
         if desired_outs == (2,):
+            if state.out2_latched_off:
+                return None
             bound = desired_zone[0]
             pfs1 = range_power(r1, out1_full_w)
             r2_target = int(desired_zone[3][4])
@@ -875,7 +878,6 @@ def handover_decision(
             elif (now - state.out1_sat_since) >= sat_upshift_s:
                 state.out1_sat_since = None
                 next_r = min(5, int(r1) + 1)
-                state.forced_range_override[1] = next_r
                 return {
                     "action": "upshift",
                     "output": 1,
@@ -1469,12 +1471,21 @@ class LS340Reader:
     BACKOFF_MAX_S = 300.0
     FAIL_LIMIT = 3
 
-    def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
+    def __init__(
+        self,
+        resource_manager=None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        async_recovery: bool = False,
+    ):
         self.instrument = None
         self.idn = ""
         self.address = ""
         self.timeout_ms = 2000
         self._sleep = sleep_fn
+        self._async_recovery = bool(async_recovery)
+        self._recover_lock = _ccr_threading.Lock()
+        self._events_lock = _ccr_threading.Lock()
+        self._recovering = False
         self.consecutive_errors = 0
         self._next_retry_at = 0.0
         self._backoff_s = self.BACKOFF_S
@@ -1596,9 +1607,30 @@ class LS340Reader:
 
     def pop_events(self) -> List[str]:
         """Recovery messages queued since the last call (for the console)."""
-        out = list(self._events)
-        self._events.clear()
+        with self._events_lock:
+            out = list(self._events)
+            self._events.clear()
         return out
+
+    def _push_event(self, msg: str) -> None:
+        with self._events_lock:
+            self._events.append(msg)
+
+    def _start_async_recovery(self, now: float) -> None:
+        """Run recover() on a background daemon thread so Tk stays responsive."""
+        with self._recover_lock:
+            if self._recovering:
+                return
+            self._recovering = True
+
+        def _worker() -> None:
+            try:
+                self.recover(now)
+            finally:
+                with self._recover_lock:
+                    self._recovering = False
+
+        _ccr_threading.Thread(target=_worker, daemon=True).start()
 
     def recover(self, now: Optional[float] = None) -> bool:
         """LS340 dropout recovery without a power cycle.  Never raises.
@@ -1652,25 +1684,35 @@ class LS340Reader:
             if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
                 self.address = ""          # wrong instrument: never retry it
             self._next_retry_at = now + wait
-            self._events.append(
+            self._push_event(
                 f"LS340 recovery {self.recoveries} ({', '.join(steps) or 'no session'}) "
                 f"could not reopen: {e}. Next try in {wait:.0f} s; rows keep LS340 = NaN.")
             return False
         self._next_retry_at = now + wait   # connect() cleared it; keep the rate limit
         steps.append("session reopened")
-        self._events.append(
+        self._push_event(
             f"LS340 recovery {self.recoveries}: {', '.join(steps)} ({self.idn}).")
         return True
 
     def read_ab(self, now: Optional[float] = None) -> Tuple[float, float, str, str]:
         """Read Sensor A & B plus RDGST? A/B.  Never raises."""
         now = time.monotonic() if now is None else float(now)
+        if self._async_recovery:
+            with self._recover_lock:
+                if self._recovering:
+                    self.dropout = True
+                    return math.nan, math.nan, "recovering", "recovering"
         if not self.instrument:
             if not self.address:
                 self.dropout = False
                 return math.nan, math.nan, "disconnected", "disconnected"
             self.dropout = True
-            if now < self._next_retry_at or not self.recover(now):
+            if now < self._next_retry_at:
+                return math.nan, math.nan, "no response", "no response"
+            if self._async_recovery:
+                self._start_async_recovery(now)
+                return math.nan, math.nan, "recovering", "recovering"
+            if not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
             ta = float(self.instrument.query("KRDG? A").strip())
@@ -1688,7 +1730,10 @@ class LS340Reader:
             self.dropout = True
             if self.consecutive_errors >= self.FAIL_LIMIT:
                 if now >= self._next_retry_at:
-                    self.recover(now)
+                    if self._async_recovery:
+                        self._start_async_recovery(now)
+                    else:
+                        self.recover(now)
                 else:
                     self._drop_session()
             tag = "timeout" if "TMO" in str(e).upper() else f"err:{type(e).__name__}"
@@ -2165,6 +2210,9 @@ class LCR_Backend:
 
         if abs(p["dc_bias"]) > v_bias_max:
             raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
+        if not self.has_opt001 and abs(p["dc_bias"]) >= 1e-9 and p["dc_bias"] not in (1.5, 2.0):
+            raise ValueError(
+                "Without Option 001, DC bias must be 0, 1.5 or 2 V.")
         if not (0 < p["ac_bias"] <= v_ac_max):
             raise ValueError(
                 f"AC level outside 0-{v_ac_max} Vrms safety limit.")
@@ -2184,6 +2232,7 @@ class LCR_Backend:
 
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
+        # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units (lab unit has Option 001).
         inst.write(":FUNC:SMON:VDC OFF")
         inst.write(":FUNC:SMON:IDC OFF")
         time.sleep(0.2)
@@ -2222,9 +2271,6 @@ class LCR_Backend:
                 print(f"  Ramping DC Bias to {p['dc_bias']} V...")
                 self.safe_ramp_dc_bias(p["dc_bias"])
             else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V.")
                 inst.write(f":BIAS:VOLT {p['dc_bias']}")
                 time.sleep(1.0)
 
@@ -2494,10 +2540,18 @@ class E4980ADielectric:
 
     def write_point(self, f, temp, R, X, status, f_act):
         """Write one row (T + 18 columns, %.6E). Returns a warning or None."""
-        try:
-            calc = calculate_impedance_parameters(f_act, R, X)
-        except Exception:
+        if (
+            status in (-1, 1)
+            or not (math.isfinite(R) and math.isfinite(X))
+            or abs(R) >= 9.0e37
+            or abs(X) >= 9.0e37
+        ):
             calc = [float('nan')] * 18
+        else:
+            try:
+                calc = calculate_impedance_parameters(f_act, R, X)
+            except Exception:
+                calc = [float('nan')] * 18
         row = "\t".join("{:.6E}".format(v) for v in [temp] + calc)
         return self.files.write(self.paths[f], row + "\n")
 
@@ -2963,7 +3017,7 @@ class DielectricCCRBase(AnalyzerPanel):
         logo_canvas.grid(row=0, column=0, rowspan=3, padx=8, pady=5)
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
-            logo_path = os.path.join(script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            logo_path = os.path.join(script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize((logo_size, logo_size), Image.Resampling.LANCZOS)
                 self.logo_image = ImageTk.PhotoImage(img)
@@ -3829,7 +3883,14 @@ class DielectricCCRBase(AnalyzerPanel):
             except Exception:
                 pass
 
-    def _point_values(self, f, R, X, f_act):
+    def _point_values(self, f, R, X, f_act, status=0):
+        if (
+            status in (-1, 1)
+            or not (math.isfinite(R) and math.isfinite(X))
+            or abs(R) >= 9.0e37
+            or abs(X) >= 9.0e37
+        ):
+            return math.nan, math.nan
         try:
             calc = calculate_impedance_parameters(f_act, R, X)
             return calc[4], calc[1]          # Cp, D
@@ -4049,6 +4110,9 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                     if rng != 0:
                         notes.append(f"LS350 Out{n} forced OFF (was R{rng})")
             r1, r2 = 0, 0
+            analog = ls350.check_analog_outputs_active()
+            if analog:
+                notes.append(f"WARN LS350 analog out {analog} active")
             if ls340.is_connected:
                 try:
                     r340 = ls340.get_heater_range()
@@ -4211,7 +4275,7 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                     elapsed = time.time() - t_start
                     dtdt = tracker.update(elapsed, t_mean) if not rdgst350 else math.nan
                     stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    cp, dval = self._point_values(f, R, X, f_act)
+                    cp, dval = self._point_values(f, R, X, f_act, status=status)
                     warn = diag.write({
                         'stamp': stamp, 'elapsed': elapsed, 't350': t_after,
                         'st350': rdgst350 or "OK",
