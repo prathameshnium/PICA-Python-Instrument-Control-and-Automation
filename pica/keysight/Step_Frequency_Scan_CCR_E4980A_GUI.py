@@ -2624,7 +2624,7 @@ class E4980ADielectric:
     def write_point(self, f, temp, R, X, status, f_act):
         """Write one row (T + 18 columns, %.6E). Returns a warning or None."""
         if (
-            status in (-1, 1)
+            status in (-1, 1, 2)
             or not (math.isfinite(R) and math.isfinite(X))
             or abs(R) >= 9.0e37
             or abs(X) >= 9.0e37
@@ -2660,7 +2660,7 @@ class E4980ADielectric:
     def write_sweep_point(self, R, X, status, f_act, t_set):
         """One sweep row (f, 18 columns, T_set; %.6E). -> warning or None."""
         if (
-            status in (-1, 1)
+            status in (-1, 1, 2)
             or not (math.isfinite(R) and math.isfinite(X))
             or abs(R) >= 9.0e37
             or abs(X) >= 9.0e37
@@ -3187,7 +3187,7 @@ class DielectricCCRBase(AnalyzerPanel):
         ttk.Label(r3, text="LS340 A:").pack(side='left')
         self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 11)
         ttk.Label(r3, text="LS340 B:").pack(side='left', padx=(4, 0))
-        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 11)
+        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 14)
         self.ls340_label_a.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         btn_swap = ttk.Button(r3, text="Swap A/B", command=self._swap_ls340_labels)
@@ -3990,7 +3990,7 @@ class DielectricCCRBase(AnalyzerPanel):
 
     def _point_values(self, f, R, X, f_act, status=0):
         if (
-            status in (-1, 1)
+            status in (-1, 1, 2)
             or not (math.isfinite(R) and math.isfinite(X))
             or abs(R) >= 9.0e37
             or abs(X) >= 9.0e37

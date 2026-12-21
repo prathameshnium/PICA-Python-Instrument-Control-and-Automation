@@ -2404,6 +2404,7 @@ class K6517BCCRTControlGUI:
         self._plot_dirty = False
         self._closing_pending = False
         self._close_deadline = 0.0
+        self._terminal_status = None
 
         self.stop_event = threading.Event()
         self.cmd_queue = queue.Queue()
@@ -2653,9 +2654,9 @@ class K6517BCCRTControlGUI:
         r3 = ttk.Frame(frame, style='Card.TFrame')
         r3.grid(row=3, column=0, sticky='w', padx=8, pady=2)
         ttk.Label(r3, text="LS340 A:").pack(side='left')
-        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 11)
+        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 14)
         ttk.Label(r3, text="LS340 B:").pack(side='left', padx=(4, 0))
-        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 11)
+        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 14)
         self.ls340_label_a.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         btn_swap = ttk.Button(r3, text="Swap A/B", command=self._swap_ls340_labels)
@@ -3415,6 +3416,7 @@ class K6517BCCRTControlGUI:
                 self.data_queue.get_nowait()
 
             self.is_running = True
+            self._terminal_status = None
             self.lbl_status.config(text=f"RUNNING HIGH-R R-T -> {target_t:g} K @ {rate:g} K/min",
                                    bg=self.CLR_OK_GREEN)
             self._refresh_states()
@@ -3931,6 +3933,10 @@ class K6517BCCRTControlGUI:
             self.data_queue.put(("error", str(exc)))
         finally:
             set_keep_awake(False)
+            probs = safe_shutdown(
+                ls350=ls350, ls340=ls340, keithley=None,
+                turn_off_ls350=True, turn_off_ls340=False, close_sessions=False,
+            )
             if k_sourcing:
                 k_probs = shutdown_6517b(keithley, cfg['source_v'])
             else:
@@ -3941,11 +3947,17 @@ class K6517BCCRTControlGUI:
                     except Exception as e:
                         k_probs.append(f"6517B close failed: {e}")
             keithley = None
-            probs = safe_shutdown(
-                ls350=ls350, ls340=ls340, keithley=None,
-                turn_off_ls350=True, turn_off_ls340=False, close_sessions=True,
-            )
-            probs = k_probs + probs
+            if ls350 is not None:
+                try:
+                    ls350.close()
+                except Exception as e:
+                    probs.append(f"LS350 close failed: {e}")
+            if ls340 is not None:
+                try:
+                    ls340.close()
+                except Exception as e:
+                    probs.append(f"LS340 close failed: {e}")
+            probs = probs + k_probs
             if probs:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
@@ -3971,7 +3983,6 @@ class K6517BCCRTControlGUI:
 
     def _process_data_queue(self):
         done = False
-        final_status = None
         try:
             while not self.data_queue.empty():
                 kind, payload = self.data_queue.get_nowait()
@@ -3980,12 +3991,14 @@ class K6517BCCRTControlGUI:
                 elif kind == "error":
                     self.log(f"RUNTIME ERROR: {payload}")
                     self._beep()
-                    final_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self._terminal_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
                 elif kind == "zone":
                     self.lbl_zone_status.config(text=payload)
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    final_status = payload
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                        self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
                 elif kind == "done":
@@ -3997,7 +4010,9 @@ class K6517BCCRTControlGUI:
             self.is_running = False
             self._redraw_plots()
             self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
-            if final_status is None:
+            if self._terminal_status is not None:
+                self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
+            else:
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:

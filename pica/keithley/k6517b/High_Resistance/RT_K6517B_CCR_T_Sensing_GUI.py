@@ -2419,6 +2419,7 @@ class K6517BCCRSensingGUI:
         self._plot_dirty = False
         self._closing_pending = False
         self._close_deadline = 0.0
+        self._terminal_status = None
 
         self.stop_event = threading.Event()
         self.data_queue = queue.Queue()
@@ -2662,9 +2663,9 @@ class K6517BCCRSensingGUI:
         r3 = ttk.Frame(frame, style='Card.TFrame')
         r3.grid(row=3, column=0, sticky='w', padx=8, pady=2)
         ttk.Label(r3, text="LS340 A:").pack(side='left')
-        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 11)
+        self.ls340_label_a = self._inline_entry(r3, DEFAULT_LS340_LABEL_A, 14)
         ttk.Label(r3, text="LS340 B:").pack(side='left', padx=(4, 0))
-        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 11)
+        self.ls340_label_b = self._inline_entry(r3, DEFAULT_LS340_LABEL_B, 14)
         self.ls340_label_a.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         self.ls340_label_b.bind('<KeyRelease>', lambda e: self._refresh_channel_titles())
         btn_swap = ttk.Button(r3, text="Swap A/B", command=self._swap_ls340_labels)
@@ -3230,6 +3231,7 @@ class K6517BCCRSensingGUI:
                 self.data_queue.get_nowait()
 
             self.is_running = True
+            self._terminal_status = None
             self.lbl_status.config(text=f"PASSIVE {self._passive_word('upper')} HIGH-R R-T - ACQUIRING", bg=self.CLR_COOL_BANNER)
             self._refresh_states()
 
@@ -3540,7 +3542,6 @@ class K6517BCCRSensingGUI:
 
     def _process_data_queue(self):
         done = False
-        final_status = None
         try:
             while not self.data_queue.empty():
                 kind, payload = self.data_queue.get_nowait()
@@ -3549,12 +3550,14 @@ class K6517BCCRSensingGUI:
                 elif kind == "error":
                     self.log(f"RUNTIME ERROR: {payload}")
                     self._beep()
-                    final_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self._terminal_status = (f"ERROR: {payload[:60]}", self.CLR_ACCENT_RED)
+                    self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
                 elif kind == "heaters":
                     self._update_heater_indicator(payload[0], payload[1])
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    final_status = payload
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                        self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
                 elif kind == "done":
@@ -3565,7 +3568,9 @@ class K6517BCCRSensingGUI:
         if done:
             self.is_running = False
             self._redraw_plots()
-            if final_status is None:
+            if self._terminal_status is not None:
+                self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
+            else:
                 self.lbl_status.config(text=f"{self._passive_word('upper')} HIGH-R R-T STOPPED", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
