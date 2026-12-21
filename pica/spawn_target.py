@@ -334,9 +334,11 @@ TEXT_NEAR_BOTTOM_FRAC = 0.999
 
 _TEXT_FLUSH_BEFORE_METHODS = (
     "get", "delete", "replace", "index", "compare", "count", "search", "dump",
-    "bbox", "dlineinfo", "tag_add", "tag_remove", "tag_ranges",
+    "bbox", "dlineinfo", "yview", "yview_moveto", "yview_scroll",
+    "yview_pickplace", "tag_add", "tag_remove", "tag_ranges",
     "tag_nextrange", "tag_prevrange", "tag_names", "mark_set", "mark_unset",
-    "mark_names", "edit_modified", "edit_reset", "edit_undo", "edit_redo",
+    "mark_names", "edit_modified", "edit_reset", "edit_separator",
+    "edit_undo", "edit_redo",
 )
 
 
@@ -346,7 +348,11 @@ def tk_opt_enabled():
 
 
 def _apply_mpl_fast_rcparams():
-    """Apply Matplotlib's 'fast' engine rcParams if matplotlib is loaded."""
+    """Apply safe Matplotlib rendering rcParams if matplotlib is loaded.
+
+    Preserves Matplotlib's default path.simplify_threshold (1/9) so exported
+    vector PDF/EPS figures never undergo unexpected point thinning.
+    """
     mpl = sys.modules.get("matplotlib")
     if mpl is None:
         return False
@@ -357,7 +363,6 @@ def _apply_mpl_fast_rcparams():
         if rc is None:
             return False
         rc["path.simplify"] = True
-        rc["path.simplify_threshold"] = 1.0
         rc["agg.path.chunksize"] = 10000
         mpl._pica_fast_rcparams = True
         return True
@@ -379,16 +384,21 @@ def _patch_mpl_draw_idle():
     orig_draw_idle = getattr(cls, "draw_idle", None)
     if orig_draw_idle is None:
         return False
+    try:
+        import tkinter
+        tcl_error = getattr(tkinter, "TclError", Exception)
+    except Exception:
+        tcl_error = Exception
     import time
     min_interval_s = MPL_DRAW_IDLE_MIN_MS / 1000.0
 
-    def coalesced_draw_idle(self):
+    def coalesced_draw_idle(self, *args, **kwargs):
         if getattr(self, "_idle_draw_id", None):
             return
         tkcanvas = getattr(self, "_tkcanvas", None)
         if tkcanvas is None or not (
                 hasattr(tkcanvas, "after_idle") and hasattr(tkcanvas, "after")):
-            return orig_draw_idle(self)
+            return orig_draw_idle(self, *args, **kwargs)
 
         now = time.monotonic()
         last = getattr(self, "_pica_last_idle_draw", 0.0)
@@ -398,6 +408,8 @@ def _patch_mpl_draw_idle():
             try:
                 self._pica_last_idle_draw = time.monotonic()
                 self.draw()
+            except tcl_error:
+                pass
             finally:
                 self._idle_draw_id = None
 
@@ -499,52 +511,59 @@ def _patch_mpl_tk_resize():
 
 
 def _wrap_canvas_child_configure(widget, func, tcl_error):
-    """Debounce <Configure> callbacks on frames embedded inside a tk.Canvas.
+    """Throttle <Configure> callbacks on frames embedded inside a tk.Canvas.
 
-    The first <Configure> runs immediately so initial scrollregion sizing has
-    zero flash or delay; duplicate unchanged sizes are skipped; rapid resize
-    bursts coalesce to one call after CANVAS_SCROLLREGION_DEBOUNCE_MS.
+    Uses a leading-edge throttle with trailing coalesce:
+    - When at least CANVAS_SCROLLREGION_DEBOUNCE_MS has elapsed since the last
+      run (including the first Configure and isolated dynamic row additions
+      such as Quick_Calc_GUI's Enter -> after_idle(yview_moveto(1.0))), runs
+      immediately so scrollregion is up to date before any after_idle scroll.
+    - Duplicate unchanged (width, height) events are skipped.
+    - Rapid resize bursts within the throttle window coalesce to one trailing
+      call with the latest event.
     """
+    import time
+    min_interval_s = CANVAS_SCROLLREGION_DEBOUNCE_MS / 1000.0
     state = {
-        "first_done": False,
+        "last_run": 0.0,
         "last_size": None,
         "pending_size": None,
         "after_id": None,
     }
+
+    def _cancel_pending():
+        pending = state["after_id"]
+        if pending is not None:
+            state["after_id"] = None
+            state["pending_size"] = None
+            try:
+                widget.after_cancel(pending)
+            except Exception:
+                pass
 
     def debounced_configure(event):
         w = getattr(event, "width", None)
         h = getattr(event, "height", None)
         size = (w, h) if (w is not None and h is not None) else None
 
-        if not state["first_done"]:
-            state["first_done"] = True
-            state["last_size"] = size
-            return func(event)
+        if size is not None and size == state["last_size"]:
+            _cancel_pending()
+            return
 
-        if not hasattr(widget, "after"):
+        now = time.monotonic()
+        elapsed = now - state["last_run"]
+        if (state["last_run"] == 0.0 or elapsed >= min_interval_s
+                or not hasattr(widget, "after")):
+            _cancel_pending()
+            state["last_run"] = now
             state["last_size"] = size
             return func(event)
 
         pending = state["after_id"]
-        if size is not None and size == state["last_size"]:
-            if pending is not None:
-                try:
-                    widget.after_cancel(pending)
-                except Exception:
-                    pass
-                state["after_id"] = None
-                state["pending_size"] = None
-            return
-
         if pending is not None:
             if size is not None and size == state["pending_size"]:
                 return
-            try:
-                widget.after_cancel(pending)
-            except Exception:
-                pass
-            state["after_id"] = None
+            _cancel_pending()
 
         state["pending_size"] = size
         saved_event = event
@@ -552,29 +571,32 @@ def _wrap_canvas_child_configure(widget, func, tcl_error):
         def _apply():
             state["after_id"] = None
             state["pending_size"] = None
+            state["last_run"] = time.monotonic()
             state["last_size"] = size
             try:
                 func(saved_event)
             except tcl_error:
                 pass
 
+        delay_ms = max(1, int((min_interval_s - elapsed) * 1000.0))
         try:
-            state["after_id"] = widget.after(
-                CANVAS_SCROLLREGION_DEBOUNCE_MS, _apply)
+            state["after_id"] = widget.after(delay_ms, _apply)
         except tcl_error:
             state["after_id"] = None
             state["pending_size"] = None
         except Exception:
             state["after_id"] = None
             state["pending_size"] = None
+            state["last_run"] = now
             state["last_size"] = size
             return func(event)
 
+    debounced_configure._pica_cancel = _cancel_pending
     return debounced_configure
 
 
 def _patch_canvas_child_configure(tkinter):
-    """Debounce scrollable-panel inner-frame <Configure> bindings globally."""
+    """Throttle scrollable-panel inner-frame <Configure> bindings globally."""
     misc_cls = getattr(tkinter, "Misc", None)
     canvas_cls = getattr(tkinter, "Canvas", None)
     if misc_cls is None or canvas_cls is None:
@@ -590,7 +612,19 @@ def _patch_canvas_child_configure(tkinter):
         if (sequence == "<Configure>" and callable(func)
                 and not isinstance(self, canvas_cls)
                 and isinstance(getattr(self, "master", None), canvas_cls)):
-            func = _wrap_canvas_child_configure(self, func, tcl_error)
+            if add not in ("+", True):
+                prev_cancels = getattr(self, "_pica_canvas_cfg_cancels", None)
+                if prev_cancels:
+                    for cancel_fn in prev_cancels:
+                        cancel_fn()
+                    prev_cancels.clear()
+            wrapped = _wrap_canvas_child_configure(self, func, tcl_error)
+            cancels = getattr(self, "_pica_canvas_cfg_cancels", None)
+            if cancels is None:
+                cancels = []
+                self._pica_canvas_cfg_cancels = cancels
+            cancels.append(wrapped._pica_cancel)
+            func = wrapped
         return orig_bind(self, sequence, func, add)
 
     misc_cls.bind = debounced_bind
@@ -716,8 +750,8 @@ def _patch_text_batched_flush(tkinter):
                     pass
             return
 
-        chunks = list(queue)
-        queue.clear()
+        chunks = queue[:]
+        del queue[:len(chunks)]
 
         want_see = (pending_see and allow_see
                     and _is_text_near_bottom(widget))

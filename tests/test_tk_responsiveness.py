@@ -419,7 +419,8 @@ def test_apply_mpl_fast_rcparams_lazy(monkeypatch):
     monkeypatch.setitem(sys.modules, "matplotlib", fake_mpl)
     assert spawn_target._apply_mpl_fast_rcparams() is True
     assert fake_mpl.rcParams["path.simplify"] is True
-    assert fake_mpl.rcParams["path.simplify_threshold"] == 1.0
+    # Must NOT raise simplify_threshold (would silently thin saved PDF/EPS)
+    assert fake_mpl.rcParams["path.simplify_threshold"] == 0.111
     assert fake_mpl.rcParams["agg.path.chunksize"] == 10000
 
 
@@ -469,7 +470,8 @@ def test_patch_mpl_draw_idle_coalesces_bursts(monkeypatch):
     assert len(draws) == 1
 
     # Immediate follow-up within 33 ms coalesces via after(delay_ms)
-    c.draw_idle()
+    # and accepts optional *args, **kwargs just like FigureCanvasBase.draw_idle.
+    c.draw_idle("extra_arg", foo=1)
     c.draw_idle()
     assert len(host.after_cbs) == 1
     ms, cb = host.after_cbs.pop(0)
@@ -746,12 +748,12 @@ def test_canvas_child_configure_debounces_and_runs_first_immediately(
     assert seen == [(320, 800)]
     assert inner.after_calls == []
 
-    # 3. 10 rapid Configure events coalesce to 1 debounced call.
+    # 3. 10 rapid Configure events within the 40 ms window coalesce to 1 call.
     for i in range(1, 11):
         cb(_ev(320 + i, 800 + i * 2))
     assert seen == [(320, 800)]
     assert len(inner.after_calls) == 10
-    assert all(ms == spawn_target.CANVAS_SCROLLREGION_DEBOUNCE_MS
+    assert all(1 <= ms <= spawn_target.CANVAS_SCROLLREGION_DEBOUNCE_MS
                for ms, _ in inner.after_calls)
     assert len(inner.cancelled) == 9
 
@@ -763,6 +765,23 @@ def test_canvas_child_configure_debounces_and_runs_first_immediately(
     cb(_ev(330, 820))
     inner.fire_timers()
     assert seen == [(320, 800), (330, 820)]
+
+    # 5. Replacing a <Configure> binding cancels pending timer from old one.
+    cb(_ev(360, 860))
+    seen2 = []
+    inner.bind("<Configure>", lambda e: seen2.append((e.width, e.height)))
+    inner.fire_timers()
+    assert seen == [(320, 800), (330, 820)]
+    assert seen2 == []
+
+    # 6. Leading-edge: after >= 40 ms quiet interval (e.g. Quick_Calc Enter),
+    # next Configure runs immediately so after_idle(yview_moveto(1.0)) works.
+    import time
+    time.sleep((spawn_target.CANVAS_SCROLLREGION_DEBOUNCE_MS + 10) / 1000.0)
+    cb2 = inner._bindings[-1][1]
+    cb2(_ev(360, 900))
+    assert seen2 == [(360, 900)]
+    assert inner._timers == {}
 
 
 def test_canvas_configure_only_wraps_canvas_children(monkeypatch):
@@ -841,7 +860,9 @@ lines2 = st.get("1.0", "end-1c").splitlines()
 assert len(lines2) == 320, f"expected 320 lines, got {len(lines2)}"
 assert st.yview()[0] < 0.05, f"viewport snapped down: {st.yview()}"
 
-# 2. Real Canvas + inner ttk.Frame <Configure> scrollregion update
+# 2. Real Canvas + inner ttk.Frame <Configure> scrollregion update + Quick_Calc
+# pattern: adding rows after >= 40 ms quiet interval + after_idle(yview_moveto(1.0))
+import time
 c = tk.Canvas(root, width=200, height=100)
 inner = ttk.Frame(c)
 hits = []
@@ -855,6 +876,15 @@ root.update()
 assert len(hits) >= 1
 sr = c.cget("scrollregion")
 assert sr and len(str(sr).split()) == 4
+
+# Add 10 new rows spaced > 45 ms apart with after_idle(yview_moveto(1.0));
+# every single addition must scroll all the way to the new bottom (yview[1]==1.0).
+for j in range(10):
+    time.sleep(0.05)
+    ttk.Label(inner, text=f"Extra {j}").pack()
+    root.after_idle(lambda: c.yview_moveto(1.0))
+    root.update()
+    assert c.yview()[1] >= 0.999, f"row {j} hidden: yview={c.yview()}"
 
 root.destroy()
 print("REAL_TK_OK")
