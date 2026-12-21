@@ -312,9 +312,9 @@ def maximize_first_window_once():
 #      re-render embedded Matplotlib figures on every pixel of drag.
 #   2. Debounce Matplotlib FigureCanvasTkAgg.resize() (~50 ms) without ever
 #      importing matplotlib eagerly.
-#   3. Apply Matplotlib's built-in 'fast' engine rcParams (path.simplify,
-#      simplify_threshold=1.0, agg.path.chunksize=10000) lazily when
-#      matplotlib is loaded.
+#   3. Apply Matplotlib's built-in 'fast' engine rcParams (path.simplify and
+#      agg.path.chunksize=10000, preserving Matplotlib's default
+#      path.simplify_threshold) lazily when matplotlib is loaded.
 #   4. Coalesce rapid FigureCanvasTkAgg.draw_idle() bursts (33 ms floor) so
 #      pan/zoom storms never starve Tk clicks or scrolling.
 #   5. Batch tk.Text / ScrolledText append-at-END console writes into a single
@@ -413,11 +413,14 @@ def _patch_mpl_draw_idle():
             finally:
                 self._idle_draw_id = None
 
-        if last == 0.0 or elapsed >= min_interval_s:
-            self._idle_draw_id = tkcanvas.after_idle(_run_idle_draw)
-        else:
-            delay_ms = max(1, int((min_interval_s - elapsed) * 1000.0))
-            self._idle_draw_id = tkcanvas.after(delay_ms, _run_idle_draw)
+        try:
+            if last == 0.0 or elapsed >= min_interval_s:
+                self._idle_draw_id = tkcanvas.after_idle(_run_idle_draw)
+            else:
+                delay_ms = max(1, int((min_interval_s - elapsed) * 1000.0))
+                self._idle_draw_id = tkcanvas.after(delay_ms, _run_idle_draw)
+        except tcl_error:
+            self._idle_draw_id = None
 
     cls.draw_idle = coalesced_draw_idle
     cls._pica_coalesced_draw_idle = True
