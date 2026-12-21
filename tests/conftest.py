@@ -118,6 +118,7 @@ def mock_tkinter():
     import pyvisa.errors as real_pyvisa_errors
     mock_pyvisa = MagicMock()
     mock_pyvisa.errors = real_pyvisa_errors
+    mock_pyvisa.VisaIOError = real_pyvisa_errors.VisaIOError
 
     # Mock libraries that would otherwise create windows or require hardware
     mocked_modules = {

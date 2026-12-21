@@ -18,7 +18,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import types
 from unittest.mock import MagicMock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -59,5 +59,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='pica/assets/LOGO/PICA_LOGO.ico',
+    icon='pica/assets/LOGO/PICA_LOGO_ICON.ico',
 )

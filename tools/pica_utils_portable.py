@@ -50,7 +50,7 @@ if not FROZEN and REPO_ROOT not in sys.path:
 # When frozen, PyInstaller unpacks the bundle here; the logo the tool scripts
 # look for (../assets/LOGO/...) lives under it.
 BUNDLE_DIR = getattr(sys, '_MEIPASS', REPO_ROOT)
-ICON_FILE = os.path.join(BUNDLE_DIR, 'pica', 'assets', 'LOGO', 'PICA_LOGO.ico')
+ICON_FILE = os.path.join(BUNDLE_DIR, 'pica', 'assets', 'LOGO', 'PICA_LOGO_ICON.ico')
 
 
 # -----------------------------------------------------------------------------

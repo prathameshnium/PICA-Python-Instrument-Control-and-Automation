@@ -78,6 +78,11 @@ def deep_mock_gui_env():
     canvas_instance_mock.tk.call.return_value = ".dummy.widget.path"
     mock_tk_app.Canvas.return_value = canvas_instance_mock
 
+    import pyvisa.errors as real_pyvisa_errors
+    mock_pyvisa = MagicMock()
+    mock_pyvisa.errors = real_pyvisa_errors
+    mock_pyvisa.VisaIOError = real_pyvisa_errors.VisaIOError
+
     mocked_modules = {
         "_tkinter": MagicMock(),
         "tkinter": mock_tk_app,
@@ -90,7 +95,8 @@ def deep_mock_gui_env():
         "tkinter.scrolledtext": MagicMock(),
         "matplotlib.backends.backend_tkagg": MagicMock(),
         "matplotlib.backends._backend_tk": MagicMock(),
-        "pyvisa": MagicMock(),
+        "pyvisa": mock_pyvisa,
+        "pyvisa.errors": real_pyvisa_errors,
         "pymeasure": mock_pymeasure,
         "pymeasure.instruments": mock_pymeasure.instruments,
         "pymeasure.instruments.keithley": mock_pymeasure.instruments.keithley,

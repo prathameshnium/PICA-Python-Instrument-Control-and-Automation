@@ -1,4 +1,4 @@
-﻿# tests/test_plot_refresh.py
+# tests/test_plot_refresh.py
 """Behavioral regression tests for the non-blitted plot refresh pattern.
 
 Each fixed GUI decouples data acquisition from drawing: the acquisition

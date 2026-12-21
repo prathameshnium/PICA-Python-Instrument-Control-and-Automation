@@ -71,7 +71,6 @@ import os
 import queue
 import re
 import statistics
-import sys
 import threading
 import time
 import tkinter as tk

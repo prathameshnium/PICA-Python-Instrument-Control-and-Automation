@@ -9,7 +9,6 @@ Covers:
 import ast
 import importlib.util
 import math
-import os
 import pathlib
 import queue
 import sys

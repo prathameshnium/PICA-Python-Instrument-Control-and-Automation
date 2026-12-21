@@ -88,7 +88,7 @@ html_short_title = 'PICA Documentation'
 
 # Sidebar branding (paths relative to this conf.py; copied into _static)
 html_logo = '../pica/assets/LOGO/PICA_LOGO_NBG.png'
-html_favicon = '../pica/assets/LOGO/PICA_LOGO.ico'
+html_favicon = '../pica/assets/LOGO/PICA_LOGO_ICON.ico'
 
 # Show the full section tree in the sidebar from the landing page onwards,
 # instead of collapsing navigation to top-level entries only

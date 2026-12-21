@@ -83,6 +83,7 @@ def main():
 
 
     ani = FuncAnimation(plt.gcf(), animate, interval=1000, cache_frame_data=False)
+    fig._pica_ani = ani
 
     plt.tight_layout()
     plt.show()
