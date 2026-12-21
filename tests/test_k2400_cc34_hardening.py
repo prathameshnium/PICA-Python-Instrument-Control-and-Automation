@@ -555,7 +555,14 @@ def test_backend_reconnect_rebuilds_every_session_from_the_start_settings():
             assert len(k2182s) == 2, key
             assert k2182s[0].closed, key
             assert backend.k2182 is k2182s[1], key
-            assert k2182s[1].writes == ["*rst; status:preset; *cls"], key
+            assert k2182s[1].writes == [
+                "*RST", "*CLS", ":INIT:CONT OFF; :ABOR",
+                ":SENS:FUNC 'VOLT:DC'", ":SENS:CHAN 1",
+                ":SENS:VOLT:CHAN1:RANG:AUTO ON", ":FORM:ELEM READ",
+                ":TRIG:SOUR IMM", ":TRIG:COUN 1", ":TRIG:DEL 0.1",
+                ":SAMP:COUN 2",
+            ], key
+            assert k2182s[1].timeout == 15000, key
 
 
 # --------------------------- 3. comm errors never end a run (GUI side)

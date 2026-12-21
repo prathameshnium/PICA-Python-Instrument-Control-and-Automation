@@ -41,12 +41,25 @@ def test_no_delta_leftovers_and_k2400_shutdown():
 def test_k2182_read_sequence_is_the_sibling_code():
     sib = S.read_text(SIBLING)
     gui = S.gui_part(REL)
-    for line in ('write("status:measurement:enable 512; *sre 1")',
-                 'write("sample:count 2")', 'write("trigger:delay 0.1")',
-                 'query_ascii_values("trace:data?")',
-                 'write("*rst; status:preset; *cls")'):
+    for line in ('write("*RST")',
+                 'query("*OPC?")',
+                 'write("*CLS")',
+                 'write(":INIT:CONT OFF; :ABOR")',
+                 'write(":SENS:FUNC \'VOLT:DC\'")',
+                 'write(":SENS:CHAN 1")',
+                 'write(":SENS:VOLT:CHAN1:RANG:AUTO ON")',
+                 'write(":FORM:ELEM READ")',
+                 'write(":TRIG:SOUR IMM")',
+                 'write(":TRIG:COUN 1")',
+                 'write(":TRIG:DEL 0.1")',
+                 'write(":SAMP:COUN 2")',
+                 'write(":TRAC:CLE")',
+                 'query_ascii_values(":READ?")',
+                 ':SYST:ERR?'):
         assert line in sib and line in gui, line
-    assert "wait_for_srq(timeout=10000)" in gui
+    assert "wait_for_srq" not in gui
+    assert "assert_trigger" not in gui
+    assert "timeout = 15000" in gui
 
 
 def test_setup_is_terminals_only_and_output_last():
@@ -57,12 +70,13 @@ def test_setup_is_terminals_only_and_output_last():
     assert n.index("use_front_terminals") < n.index("enable_source")
     assert "wires" not in n and "measure_voltage" not in n
     M.validate_k2182_idn(S.K2182_IDN)
+    M.validate_k2182_idn("KEITHLEY INSTRUMENTS INC.,MODEL 2182,1234567,A01")
     try:
         M.validate_k2182_idn(S.K2400_IDN)
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        assert "Keithley 2182/2182A nanovoltmeter" in str(exc)
     else:
-        raise AssertionError("2400 accepted as 2182A")
+        raise AssertionError("2400 accepted as 2182/2182A")
 
 
 def test_worker_run_header_columns_and_shutdown():
@@ -71,10 +85,19 @@ def test_worker_run_header_columns_and_shutdown():
     n = rig.k2400.names()
     assert n.index("use_rear_terminals") < n.index("enable_source")
     assert n[-1] == "shutdown" and rig.k2400.adapter.closed
-    # 2182A: reset at setup, read, reset + close at shutdown
+    # 2182/2182A: polled :READ? setup (no SRQ), reset + close at shutdown
     w = rig.k2182.writes
-    assert w[0] == "*rst; status:preset; *cls" and w[-1] == "*rst" and rig.k2182.closed
-    assert "<GET>" in w and "<SRQ>" in w
+    assert rig.k2182.timeout == 15000
+    assert w[:11] == [
+        "*RST", "*CLS", ":INIT:CONT OFF; :ABOR", ":SENS:FUNC 'VOLT:DC'",
+        ":SENS:CHAN 1", ":SENS:VOLT:CHAN1:RANG:AUTO ON", ":FORM:ELEM READ",
+        ":TRIG:SOUR IMM", ":TRIG:COUN 1", ":TRIG:DEL 0.1", ":SAMP:COUN 2",
+    ], w
+    assert "*OPC?" in rig.k2182.queries
+    assert ":READ?" in rig.k2182.queries
+    assert ":TRAC:CLE" in w
+    assert w[-1] == "*rst" and rig.k2182.closed
+    assert "<GET>" not in w and "<SRQ>" not in w
     assert "RANGE 1,0" in rig.ls350.writes[-12:] and "RANGE 2,0" in rig.ls350.writes[-12:]
 
     rows = S.read_csv(cfg['filepath'])
@@ -91,7 +114,7 @@ def test_worker_run_header_columns_and_shutdown():
 
 def test_wrong_2182_address_stops_before_any_write():
     rig, cfg, msgs = _run(k2182_kwargs={"idn": S.LS350_IDN})
-    assert any("not a Keithley 2182A" in e for e in S.errors(msgs))
+    assert any("not a Keithley 2182/2182A" in e for e in S.errors(msgs))
     assert rig.k2182.writes == [] and rig.k2182.closed
     assert "enable_source" not in rig.k2400.names()
     assert rig.k2400.names()[-1] == "shutdown"       # safe shutdown still ran

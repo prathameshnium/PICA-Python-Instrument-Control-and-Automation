@@ -131,13 +131,16 @@ def test_identify_picks_by_idn_and_keeps_user_choice():
     g = S.visa_gui(M, "DielectricCCRHeatingGUI")
     S.run_identify(M, g, BUS)
     assert g._selected_addr(g.lcr_cb) == ALPHA
-    assert g._selected_addr(g.ls350_cb) == "GPIB0::5::INSTR"    # first MODEL350
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::12::INSTR"   # priority hint probed first
     assert g._selected_addr(g.ls340_cb) == "GPIB0::19::INSTR"   # MODEL340 at the lab hint
-    lbl = next(v for v in g.ls350_cb['values'] if v.startswith("GPIB0::12::"))
+    # Priority hints + early-stop skip unhinted duplicate LS350/LS340,
+    # keeping them visible as [not probed] so they remain selectable.
+    assert any(v.startswith("GPIB0::5::") and "[not probed]" in v for v in g.ls350_cb['values'])
+    lbl = next(v for v in g.ls350_cb['values'] if v.startswith("GPIB0::19::"))
     S.user_picks(g, g.ls350_cb, lbl)
     S.run_identify(M, g, BUS)
     S.run_scan(M, g, BUS)
-    assert g._selected_addr(g.ls350_cb) == "GPIB0::12::INSTR"
+    assert g._selected_addr(g.ls350_cb) == "GPIB0::19::INSTR"
 
 
 def test_scan_clears_a_stale_address_and_keeps_a_present_hand_pick():

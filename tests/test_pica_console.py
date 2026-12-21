@@ -63,7 +63,7 @@ def test_console_has_no_instrument_code():
 
 def test_every_listed_module_exists_and_has_the_block():
     c = console()
-    assert len(c.CCR_MODULES) == len(sup.CCR_FILES) == 16
+    assert len(c.CCR_MODULES) == len(sup.CCR_FILES) == 18
     for stem in c.CCR_MODULES:
         path = c.module_path(stem)
         assert os.path.isfile(path), path

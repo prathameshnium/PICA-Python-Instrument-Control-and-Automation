@@ -169,6 +169,72 @@ MOUT_BLEED_MIN_STEP = 0.5           # % per write (limits GPIB traffic)
 
 # Only probe real instrument buses during *IDN? discovery (never touch ASRL COM ports)
 PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
+PROBE_IDN_TIMEOUT_MS = 900
+
+
+def _is_secondary_gpib(addr: str) -> bool:
+    """True for GPIB secondary-address resources (e.g. GPIB1::12::0::INSTR or GPIB1::12::5)."""
+    parts = [p.strip() for p in str(addr or "").strip().split("::")]
+    if len(parts) < 3 or not parts[0].upper().startswith("GPIB"):
+        return False
+    return parts[1].isdigit() and parts[2].isdigit()
+
+
+def _is_probeable_visa_addr(addr: str) -> bool:
+    """True when addr is a primary GPIB/USB/TCPIP instrument safe to query with *IDN?."""
+    text = str(addr or "").strip()
+    up = text.upper()
+    if not up.startswith(PROBE_RESOURCE_PREFIXES):
+        return False
+    if up.startswith("ASRL") or "::INTFC" in up or "::BACKPLANE" in up:
+        return False
+    if _is_secondary_gpib(text):
+        return False
+    return True
+
+
+def _idn_model_field(idn: str) -> str:
+    """Return the normalized IEEE-488.2 model field (2nd comma token), or whole reply."""
+    text = str(idn or "")
+    part = text.split(",", 1)[1].split(",", 1)[0] if "," in text else text
+    return part.upper().replace(" ", "")
+
+
+def _order_probe_addresses(addresses: Iterable[str], priority_hints: Optional[Iterable[str]] = None) -> List[str]:
+    """Deduplicate, filter to probeable addresses, and rank by priority_hints index."""
+    seen = set()
+    candidates: List[str] = []
+    for addr in addresses:
+        if not _is_probeable_visa_addr(addr):
+            continue
+        key = str(addr).strip().upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(addr)
+    hints = [str(h).upper() for h in (priority_hints or ()) if h]
+    if not hints:
+        return candidates
+
+    def _rank(addr: str) -> int:
+        up = str(addr).upper()
+        for idx, hint in enumerate(hints):
+            if hint in up:
+                return idx
+        return len(hints)
+
+    return sorted(candidates, key=_rank)
+
+
+def _no_reply_text(exc: Optional[BaseException] = None) -> str:
+    """Neutral unresponsive probe label; never contains the substring 'ERROR'."""
+    if exc is None:
+        return "[no reply]"
+    msg = str(exc).upper()
+    name = type(exc).__name__.upper()
+    if "TMO" in msg or "TIMEOUT" in msg or "TIMEOUT" in name:
+        return "[no reply (timeout)]"
+    return "[no reply]"
 
 # Lab GPIB address hints (hints only; *IDN? always decides)
 LAKESHORE350_ADDRESS_HINT = "::12::"
@@ -1024,23 +1090,41 @@ class LS350Control:
     def clear_status(self) -> None:
         self._write("*CLS")
 
-    def identify_resources(self, addresses: Iterable[str], timeout_ms: int = 2000) -> Dict[str, str]:
-        """Probe GPIB/USB/TCPIP VISA resources with *IDN? (skips ASRL ports)."""
+    def identify_resources(
+        self,
+        addresses: Iterable[str],
+        timeout_ms: int = PROBE_IDN_TIMEOUT_MS,
+        priority_hints: Optional[Iterable[str]] = None,
+        on_result: Optional[Callable[[int, int, str, str, Optional[str]], None]] = None,
+        required_matchers: Optional[Dict[str, Callable[[str], bool]]] = None,
+    ) -> Dict[str, str]:
+        """Probe primary GPIB/USB/TCPIP VISA resources with *IDN?.
+
+        Skips ASRL ports, ::INTFC/::BACKPLANE entries, and secondary GPIB
+        addresses. Probes priority_hints matches first, streams each probe via
+        on_result(idx, total, addr, reply, matched_slot), and stops early once
+        every slot in required_matchers has matched. Unresponsive probes return
+        '[no reply]' (never containing 'ERROR').
+        """
         out: Dict[str, str] = {}
         if not self.rm:
             return out
-        for addr in addresses:
-            if not str(addr).upper().startswith(PROBE_RESOURCE_PREFIXES):
-                continue
+        ordered = _order_probe_addresses(addresses, priority_hints)
+        total = len(ordered)
+        matchers = dict(required_matchers or {})
+        matched_slots = set()
+        for idx, addr in enumerate(ordered, 1):
             inst = None
+            reply = "[no reply]"
             try:
                 inst = self.rm.open_resource(addr)
                 inst.timeout = timeout_ms
                 inst.read_termination = '\n'
                 inst.write_termination = '\n'
-                out[addr] = inst.query("*IDN?").strip()
+                raw = inst.query("*IDN?").strip()
+                reply = raw if raw else "[no reply]"
             except Exception as e:
-                out[addr] = f"ERROR: {e}"
+                reply = _no_reply_text(e)
             finally:
                 if inst is not None:
                     try:
@@ -1048,6 +1132,26 @@ class LS350Control:
                     except Exception:
                         pass
                     self._sleep(0.05)
+            out[addr] = reply
+            matched_slot: Optional[str] = None
+            if reply and not reply.startswith("[no reply"):
+                for slot, fn in matchers.items():
+                    if slot in matched_slots:
+                        continue
+                    try:
+                        if fn(reply):
+                            matched_slots.add(slot)
+                            matched_slot = slot
+                            break
+                    except Exception:
+                        continue
+            if on_result is not None:
+                try:
+                    on_result(idx, total, addr, reply, matched_slot)
+                except Exception:
+                    pass
+            if matchers and len(matched_slots) >= len(matchers):
+                break
         return out
 
     # -- Control loop & verified writes --
@@ -2171,9 +2275,12 @@ def _is_gpib_address(resource, hint):
             and parts[1:2] == want)
 
 
-def run_script_process(script_path):
+def run_script_process(script_path, argv=None):
     try:
         os.chdir(os.path.dirname(script_path))
+        if argv is not None:
+            import sys as _sys
+            _sys.argv = [script_path] + list(argv)
         runpy.run_path(script_path, run_name="__main__")
     except Exception as e:
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
@@ -2203,6 +2310,19 @@ def launch_gpib_scanner():
         Process(target=run_script_process, args=(scanner_path,)).start()
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
+
+
+def launch_visa_scanner(needed=None):
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        scanner_path = os.path.join(script_dir, "..", "..", "utils", "VISA_Instrument_Scanner_GUI.py")
+        if not os.path.exists(scanner_path):
+            messagebox.showerror("File Not Found", f"VISA Instrument Scanner not found:\n{scanner_path}")
+            return
+        argv = ["--needed", ",".join(needed)] if needed else []
+        Process(target=run_script_process, args=(scanner_path, argv)).start()
+    except Exception as e:
+        messagebox.showerror("Launch Error", f"Failed to launch VISA Instrument Scanner: {e}")
 
 
 # -----------------------------------------------------------------------------
@@ -2301,15 +2421,15 @@ def validate_k2182_idn(idn: str) -> None:
     up = str(idn or "").upper().replace(" ", "")
     if "2182" not in up:
         raise RuntimeError(
-            f"'{idn}' is not a Keithley 2182A nanovoltmeter. "
+            f"'{idn}' is not a Keithley 2182/2182A nanovoltmeter. "
             "Check that the VISA addresses are not swapped."
         )
 
 
 def connect_k2182(rm, address: str):
-    """Open the 2182A and check *IDN? before anything is written to it."""
+    """Open the 2182/2182A and check *IDN? before anything is written to it."""
     dev = rm.open_resource(address)
-    dev.timeout = 5000
+    dev.timeout = 15000  # 15 s (PyVISA takes milliseconds)
     try:
         idn = dev.query("*IDN?").strip()
         validate_k2182_idn(idn)
@@ -2323,25 +2443,66 @@ def connect_k2182(rm, address: str):
 
 
 def setup_k2182(k2182) -> None:
-    """Sibling configure_instruments(), K2182 part."""
-    k2182.write("*rst; status:preset; *cls")
-    time.sleep(1)
+    """Configure Keithley 2182/2182A for polled DC voltage readings (no SRQ)."""
+    k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
+    k2182.write("*RST")
+    try:
+        k2182.query("*OPC?")  # Manual p. 12-12: wait for *RST completion
+    except Exception:
+        if hasattr(k2182, "clear"):
+            try:
+                k2182.clear()
+            except Exception:
+                pass
+        time.sleep(1.0)
+    k2182.write("*CLS")
+    k2182.write(":INIT:CONT OFF; :ABOR")
+    k2182.write(":SENS:FUNC 'VOLT:DC'")
+    k2182.write(":SENS:CHAN 1")
+    k2182.write(":SENS:VOLT:CHAN1:RANG:AUTO ON")
+    k2182.write(":FORM:ELEM READ")
+    k2182.write(":TRIG:SOUR IMM")
+    k2182.write(":TRIG:COUN 1")
+    k2182.write(":TRIG:DEL 0.1")
+    k2182.write(":SAMP:COUN 2")
+    for _ in range(10):
+        try:
+            _err = str(k2182.query(":SYST:ERR?")).strip()
+        except Exception:
+            break
+        if not _err or _err.startswith("0") or "no error" in _err.lower():
+            break
 
 
 def read_k2182_voltage(k2182) -> float:
-    """Sibling get_measurement(), K2182 part: two bus-triggered samples, mean."""
-    k2182.write("status:measurement:enable 512; *sre 1")
-    k2182.write("sample:count 2")
-    k2182.write("trigger:source bus")
-    k2182.write("trigger:delay 0.1")
-    k2182.write("trace:points 2")
-    k2182.write("trace:feed sense1; feed:control next")
-    k2182.write("initiate")
-    k2182.assert_trigger()
-    k2182.wait_for_srq(timeout=10000)  # 10 s (PyVISA takes milliseconds)
-    voltages = k2182.query_ascii_values("trace:data?")
-    k2182.query("status:measurement?")
-    k2182.write("trace:clear; feed:control next")
+    """Take two immediately-triggered DCV samples via :READ? and return their mean."""
+    try:
+        k2182.write(":TRAC:CLE")
+        voltages = k2182.query_ascii_values(":READ?")
+    except Exception as exc:
+        if hasattr(k2182, "clear"):
+            try:
+                k2182.clear()
+            except Exception:
+                pass
+        try:
+            k2182.write(":ABOR")
+        except Exception:
+            pass
+        err_detail = ""
+        prev_timeout = getattr(k2182, "timeout", None)
+        try:
+            k2182.timeout = 2000
+            err_detail = f" (K2182 :SYST:ERR?: {k2182.query(':SYST:ERR?').strip()})"
+        except Exception:
+            pass
+        finally:
+            if prev_timeout is not None:
+                try:
+                    k2182.timeout = prev_timeout
+                except Exception:
+                    pass
+        raise RuntimeError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
     if not voltages or any((not math.isfinite(v) or abs(v) >= K2400_OVERFLOW) for v in voltages):
         return float('nan')
     return sum(voltages) / len(voltages)
@@ -2395,7 +2556,7 @@ def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None, k2182=None,
         try:
             k2182.write("*rst")
         except Exception as e:
-            problems.append(f"K2182A reset failed: {e}")
+            problems.append(f"K2182/2182A reset failed: {e}")
     if close_sessions:
         if k2400 is not None:
             close_k2400(k2400)
@@ -2481,6 +2642,8 @@ class K2400K2182CCRTControlGUI:
     CLR_FG_LIGHT = '#2C2825'
     CLR_FRAME_BG = '#E5DCD3'
     CLR_CARD_BG = '#F4EFEA'
+    CLR_CONFIRMED_BG = '#E3F2E8'
+    VISA_SCANNER_NEEDED = ("Keithley 2400", "Keithley 2182", "Lakeshore 350", "Lakeshore 340")
     CLR_CARD_BORDER = '#C4B3A3'
     CLR_TEXT_DARK = '#1A1A1A'
     CLR_MUTED = '#665A52'
@@ -2524,6 +2687,11 @@ class K2400K2182CCRTControlGUI:
         self.save_dir = ""
         self.resource_labels = {}
         self._visa_busy = False
+        self._addr_slot_widgets = {}
+        self._confirmed_slots = set()
+        self._idn_live_items = []
+        self._idn_live_matches = {}
+        self._scanned_resources = []
         self._plot_dirty = False
         self._closing_pending = False
         self._close_deadline = 0.0
@@ -2544,6 +2712,9 @@ class K2400K2182CCRTControlGUI:
             'heater1': [], 'heater2': [],
             'watts1': [], 'watts2': [],
         }
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
         self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
         self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
@@ -2618,6 +2789,13 @@ class K2400K2182CCRTControlGUI:
         style.map('TCombobox',
                   fieldbackground=[('disabled', '#DDD3CA'), ('readonly', self.CLR_CARD_BG)],
                   foreground=[('disabled', '#8F837A')])
+        style.configure('ConfirmedAddr.TFrame', background=self.CLR_CONFIRMED_BG)
+        style.configure('ConfirmedAddr.TLabel', background=self.CLR_CONFIRMED_BG, foreground='#1D5B34')
+        style.configure('ConfirmedAddr.TCheckbutton', background=self.CLR_CONFIRMED_BG, foreground='#1D5B34')
+        style.configure('ConfirmedAddr.TCombobox', fieldbackground=self.CLR_CONFIRMED_BG, foreground=self.CLR_TEXT_DARK)
+        style.map('ConfirmedAddr.TCombobox',
+                  fieldbackground=[('disabled', '#DDD3CA'), ('readonly', self.CLR_CONFIRMED_BG)],
+                  foreground=[('disabled', '#8F837A')])
         mpl.rcParams.update({'font.family': 'Segoe UI', 'font.size': 10.5,
                              'axes.titlesize': 12, 'axes.labelsize': 10.5})
 
@@ -2631,12 +2809,16 @@ class K2400K2182CCRTControlGUI:
             style='Header.TLabel', font=('Segoe UI', 14, 'bold'),
             foreground=self.CLR_ACCENT_GOLD,
         ).pack(side='left', padx=14, pady=7)
-        btn_plot = ttk.Button(header, text="📈", command=launch_plotter_utility, width=3)
-        btn_plot.pack(side='right', padx=(4, 10), pady=5)
-        _ToolTip(btn_plot, "Open PICA Plotter Utility to inspect saved R-T CSV files.")
-        btn_gpib = ttk.Button(header, text="📟", command=launch_gpib_scanner, width=3)
-        btn_gpib.pack(side='right', padx=4, pady=5)
-        _ToolTip(btn_gpib, "Open GPIB Instrument Scanner to list connected instruments.")
+        self.btn_plot = ttk.Button(header, text="📈", command=launch_plotter_utility, width=3)
+        self.btn_plot.pack(side='right', padx=(4, 10), pady=5)
+        _ToolTip(self.btn_plot, "Open PICA Plotter Utility to inspect saved R-T CSV files.")
+        self.btn_gpib = ttk.Button(header, text="📟", command=self._on_open_gpib_scanner, width=3)
+        self.btn_gpib.pack(side='right', padx=4, pady=5)
+        _ToolTip(self.btn_gpib, "Open GPIB Instrument Scanner to list connected instruments.")
+        _vs_icon, _vs_style = self._visa_scanner_icon_style()
+        self.btn_visa_scanner = ttk.Button(header, text=_vs_icon, style=_vs_style, command=self._on_open_visa_scanner, width=3)
+        self.btn_visa_scanner.pack(side='right', padx=4, pady=5)
+        _ToolTip(self.btn_visa_scanner, "Open VISA Instrument Scanner (Live Status & Known Instruments)")
         self.lbl_elapsed = tk.Label(
             header, text="00:00:00", bg=self.CLR_CARD_BG, fg=self.CLR_FG_LIGHT,
             font=('Consolas', 11, 'bold'), padx=8, pady=3,
@@ -2751,12 +2933,14 @@ class K2400K2182CCRTControlGUI:
         r0.grid(row=0, column=0, sticky='ew', padx=8, pady=2)
         r0a = ttk.Frame(r0, style='Card.TFrame')
         r0a.pack(side='top', fill='x')
-        ttk.Label(r0a, text="K2400:", width=9).pack(side='left')
+        lbl_s0 = ttk.Label(r0a, text="K2400:", width=9)
+        lbl_s0.pack(side='left')
         self.keithley_cb = ttk.Combobox(r0a, font=self.FONT_BASE, state='readonly', width=30)
         self.keithley_cb.pack(side='left', fill='x', expand=True, padx=4)
         r0b = ttk.Frame(r0, style='Card.TFrame')
         r0b.pack(side='top', fill='x', pady=(2, 0))
-        ttk.Label(r0b, text="K2182A:", width=9).pack(side='left')
+        lbl_s1 = ttk.Label(r0b, text="K2182A:", width=9)
+        lbl_s1.pack(side='left')
         self.k2182_cb = ttk.Combobox(r0b, font=self.FONT_BASE, state='readonly', width=30)
         self.k2182_cb.pack(side='left', fill='x', expand=True, padx=4)
         r0c = ttk.Frame(r0, style='Card.TFrame')
@@ -2773,10 +2957,12 @@ class K2400K2182CCRTControlGUI:
 
         r1 = ttk.Frame(frame, style='Card.TFrame')
         r1.grid(row=1, column=0, sticky='ew', padx=8, pady=2)
-        ttk.Label(r1, text="LS350:", width=9).pack(side='left')
+        lbl_ls350 = ttk.Label(r1, text="LS350:", width=9)
+        lbl_ls350.pack(side='left')
         self.ls350_cb = ttk.Combobox(r1, font=self.FONT_BASE, state='readonly', width=24)
         self.ls350_cb.pack(side='left', fill='x', expand=True, padx=4)
-        ttk.Label(r1, text="LS350 Input:").pack(side='left')
+        lbl_ls350_inp = ttk.Label(r1, text="LS350 Input:")
+        lbl_ls350_inp.pack(side='left')
         self.input_var = tk.StringVar(value='A')
         self.input_cb = ttk.Combobox(r1, textvariable=self.input_var, font=self.FONT_BASE,
                                      values=['A', 'B', 'C', 'D'], state='readonly', width=3)
@@ -2786,9 +2972,10 @@ class K2400K2182CCRTControlGUI:
         r2.grid(row=2, column=0, sticky='ew', padx=8, pady=2)
         self.use_ls340_var = tk.BooleanVar(value=True)
         self.use_ls340_cb = ttk.Checkbutton(r2, text="Use LS340", variable=self.use_ls340_var,
-                                            command=self._refresh_states)
+                                            command=self._on_use_ls340_changed)
         self.use_ls340_cb.pack(side='left')
-        ttk.Label(r2, text="LS340 Address:").pack(side='left', padx=(4, 0))
+        lbl_ls340_addr = ttk.Label(r2, text="LS340 Address:")
+        lbl_ls340_addr.pack(side='left', padx=(4, 0))
         self.ls340_cb = ttk.Combobox(r2, font=self.FONT_BASE, state='readonly', width=28)
         self.ls340_cb.pack(side='left', fill='x', expand=True, padx=4)
 
@@ -2823,6 +3010,12 @@ class K2400K2182CCRTControlGUI:
             style='Muted.TLabel',
         )
         self.lbl_conn.grid(row=5, column=0, sticky='w', padx=8, pady=(0, 4))
+        self._addr_slot_widgets = {
+            'K2400': (r0a, [lbl_s0], self.keithley_cb, None),
+            'K2182A': (r0b, [lbl_s1], self.k2182_cb, None),
+            'LS350': (r1, [lbl_ls350, lbl_ls350_inp], self.ls350_cb, None),
+            'LS340': (r2, [lbl_ls340_addr], self.ls340_cb, self.use_ls340_cb),
+        }
 
     def _create_params_panel(self, parent, grid_row):
         frame = ttk.LabelFrame(parent, text='2. Sample, K2182A & Ramp')
@@ -3253,7 +3446,8 @@ class K2400K2182CCRTControlGUI:
 
     def _selected_addr(self, cb):
         lbl = cb.get()
-        return self.resource_labels.get(lbl, lbl)
+        addr = self.resource_labels.get(lbl, lbl)
+        return addr.split("  [", 1)[0].strip() if "  [" in str(addr) else str(addr).strip()
 
     def _refresh_states(self):
         if not self._ui_ready:
@@ -3264,10 +3458,14 @@ class K2400K2182CCRTControlGUI:
         self._set_state(self.k2182_cb, idle, readonly_when_on=True)
         self._set_state(self.ls350_cb, idle, readonly_when_on=True)
         self._set_state(self.ls340_cb, idle and self.use_ls340_var.get(), readonly_when_on=True)
-        self._set_state(self.use_ls340_cb, idle)
+        self._set_state(self.use_ls340_cb, idle and not self._visa_busy)
         self._set_state(self.input_cb, idle, readonly_when_on=True)
         for b in (self.scan_btn, self.identify_btn, self.check_btn):
             self._set_state(b, idle and not self._visa_busy)
+        for b_n in ('btn_visa_scanner', 'btn_gpib'):
+            bw = getattr(self, b_n, None)
+            if bw is not None:
+                self._set_state(bw, idle and not self._visa_busy)
         for e in self.entries.values():
             self._set_state(e, idle)
         self._set_state(self.rate_cap_cb, idle)
@@ -3311,9 +3509,138 @@ class K2400K2182CCRTControlGUI:
 
     # ------------------------------------------------------- VISA scan / identify / check
 
+    def _visa_scanner_icon_style(self):
+        """Select Option 3 (Segoe MDL2 Assets \uE950 Diagnostic Pulse) with symbol fallback."""
+        use_mdl2 = False
+        try:
+            from tkinter import font as tkfont
+            if tkfont is not None and "Segoe MDL2 Assets" in tkfont.families():
+                use_mdl2 = True
+        except Exception:
+            use_mdl2 = False
+        if use_mdl2:
+            try:
+                style = ttk.Style()
+                style.configure('VisaScanner.TButton', font=('Segoe MDL2 Assets', 11))
+                return "\uE950", 'VisaScanner.TButton'
+            except Exception:
+                pass
+        return "\u26A1", 'TButton'
+
+    def _on_open_visa_scanner(self):
+        if self.is_running or self._visa_busy:
+            self.log("WARN: Cannot open VISA Instrument Scanner while a measurement or VISA scan is running.")
+            return
+        needed = list(self.VISA_SCANNER_NEEDED)
+        if hasattr(self, 'use_ls340_var') and not self.use_ls340_var.get():
+            needed = [n for n in needed if "340" not in n]
+        launch_visa_scanner(needed=needed)
+
+    def _on_open_gpib_scanner(self):
+        if self.is_running or self._visa_busy:
+            self.log("WARN: Cannot open GPIB Scanner while a measurement or VISA scan is running.")
+            return
+        launch_gpib_scanner()
+
+    def _addr_slot_cbs(self):
+        return {'K2400': getattr(self, 'keithley_cb', None), 'K2182A': getattr(self, 'k2182_cb', None), 'LS350': getattr(self, 'ls350_cb', None), 'LS340': getattr(self, 'ls340_cb', None)}
+
+    def _set_addr_slot_confirmed(self, slot, confirmed):
+        w = getattr(self, '_addr_slot_widgets', {}).get(slot)
+        if not w:
+            return
+        frame, labels, cb, chk = w
+        for obj, st in ((frame, 'ConfirmedAddr.TFrame' if confirmed else 'Card.TFrame'),
+                        (cb, 'ConfirmedAddr.TCombobox' if confirmed else 'TCombobox'),
+                        (chk, 'ConfirmedAddr.TCheckbutton' if confirmed else 'TCheckbutton')):
+            if obj is not None:
+                try: obj.configure(style=st)
+                except Exception: pass
+        for lbl in labels:
+            try: lbl.configure(style='ConfirmedAddr.TLabel' if confirmed else 'TLabel')
+            except Exception: pass
+
+    def _on_use_ls340_changed(self):
+        self._reset_addr_tints()
+        self._refresh_states()
+
+    def _current_addr_hints(self):
+        out = []
+        for cb in self._addr_slot_cbs().values():
+            if cb is not None:
+                a = self._selected_addr(cb)
+                if a and a not in out:
+                    out.append(a)
+        return out
+
+    def _append_unprobed_labels(self, labeled, scanned):
+        existing = {a.strip().upper() for a in self.resource_labels.values() if a}
+        for addr in (scanned or []):
+            key = str(addr).strip().upper()
+            if not key or key in existing or not _is_probeable_visa_addr(addr):
+                continue
+            lbl = f"{addr}  [not probed]"
+            self.resource_labels[lbl] = addr
+            labeled.append(lbl)
+            existing.add(key)
+        return labeled
+
+    def _reset_addr_tints(self):
+        if hasattr(self, '_confirmed_slots'):
+            self._confirmed_slots.clear()
+        for slot in getattr(self, '_addr_slot_widgets', {}):
+            self._set_addr_slot_confirmed(slot, False)
+
+    def _identify_matchers_and_hints(self, include_ls340=True):
+        use_340 = bool(include_ls340)
+        all_matchers = {
+            'K2400': lambda r: "MODEL24" in _idn_model_field(r),
+            'K2182A': lambda r: "MODEL2182" in _idn_model_field(r),
+            'LS350': lambda r: "MODEL350" in _idn_model_field(r),
+            'LS340': lambda r: "MODEL340" in _idn_model_field(r),
+        }
+        req_matchers = {k: v for k, v in all_matchers.items() if k != 'LS340' or use_340}
+        hints = [LAKESHORE350_ADDRESS_HINT]
+        if use_340:
+            hints.append(LAKESHORE340_ADDRESS_HINT)
+        hints.append(KEITHLEY2400_ADDRESS_HINT)
+        hints.append("::7::")
+        return all_matchers, req_matchers, hints
+
+    def _match_idn_slot(self, rep, all_matchers):
+        for slot, fn in all_matchers.items():
+            try:
+                if fn(rep):
+                    return slot
+            except Exception:
+                continue
+        return None
+
+    def _set_identify_btn_text(self, text):
+        btn = getattr(self, 'identify_btn', None)
+        if btn is not None:
+            try: btn.config(text=text)
+            except Exception: pass
+
+    def _finalize_identify(self, matches, req_slots):
+        missing = [s for s in req_slots if not matches.get(s)]
+        if not missing:
+            for slot in req_slots:
+                self._set_addr_slot_confirmed(slot, True)
+            if hasattr(self, '_confirmed_slots'):
+                self._confirmed_slots = set(req_slots)
+            self.log(f"Identify CHECK OK: all required instruments confirmed ({', '.join(req_slots)})")
+        else:
+            self._reset_addr_tints()
+            self.log(f"WARN: Required instrument(s) NOT found during Identify: {', '.join(missing)}")
+        lbl = getattr(self, 'lbl_conn', None)
+        if lbl is not None:
+            lbl.config(text="Identified: " + " | ".join(f"{s}={'OK' if matches.get(s) else '?'}" for s in ['K2400', 'K2182A', 'LS350', 'LS340']))
+
     def start_visa_scan(self):
         if self._visa_busy:
             return
+        self._reset_addr_tints()
         self._visa_busy = True
         self._refresh_states()
         self.log("Scanning VISA instruments...")
@@ -3333,14 +3660,21 @@ class K2400K2182CCRTControlGUI:
     def start_visa_identify(self):
         if self._visa_busy:
             return
-        addrs = list(self.resource_labels.values())
+        use_340 = bool(self.use_ls340_var.get()) if hasattr(self, 'use_ls340_var') else True
+        extra_hints = self._current_addr_hints()
+        self._reset_addr_tints()
+        self._idn_live_items = []
+        self._idn_live_matches = {}
+        self.resource_labels = {}
         self._visa_busy = True
+        self._set_identify_btn_text("Identifying...")
         self._refresh_states()
-        self.log("Identifying VISA resources via *IDN? (background)...")
-        threading.Thread(target=self._visa_identify_worker, args=(addrs,), daemon=True).start()
-        self.root.after(100, self._process_visa_queue)
+        self.log("Identifying VISA resources via *IDN? (background, priority-ordered)...")
+        threading.Thread(target=self._visa_identify_worker, args=(None, use_340, extra_hints), daemon=True).start()
+        self.root.after(60, self._process_visa_queue)
 
-    def _visa_identify_worker(self, addrs):
+    def _visa_identify_worker(self, addrs=None, include_ls340=True, extra_hints=None):
+        probe = None
         try:
             probe = LS350Control()
             if probe.rm is None:
@@ -3348,10 +3682,23 @@ class K2400K2182CCRTControlGUI:
                 return
             if not addrs:
                 addrs = list(probe.rm.list_resources())
-            replies = probe.identify_resources(addrs)
-            self.visa_queue.put(("idn", replies))
+            else:
+                addrs = list(addrs)
+            _all_m, req_matchers, hints = self._identify_matchers_and_hints(include_ls340)
+            combined_hints = list(extra_hints or ()) + [h for h in hints if h not in (extra_hints or ())]
+            req_slots = list(req_matchers.keys())
+
+            def _on_step(idx, total, addr, reply, matched_slot):
+                self.visa_queue.put(("idn_step", (idx, total, addr, reply, matched_slot)))
+
+            replies = probe.identify_resources(addrs, priority_hints=combined_hints, on_result=_on_step, required_matchers=req_matchers)
+            self.visa_queue.put(("idn_done", (replies, req_slots, addrs)))
         except Exception as e:
             self.visa_queue.put(("err", str(e)))
+        finally:
+            if probe is not None and probe.rm is not None:
+                try: probe.rm.close()
+                except Exception: pass
 
     def start_preflight_check(self):
         if self._visa_busy or self.is_running:
@@ -3432,84 +3779,117 @@ class K2400K2182CCRTControlGUI:
 
     def _process_visa_queue(self):
         try:
-            kind, payload = self.visa_queue.get_nowait()
-        except queue.Empty:
+            self._drain_visa_queue()
+        finally:
+            self._refresh_states()
             if self._visa_busy:
-                self.root.after(100, self._process_visa_queue)
-            return
-        self._visa_busy = False
-        if kind == "err":
-            self.log(f"ERROR: {payload}")
-        elif kind == "scan":
-            if payload:
-                self.log(f"Found VISA resources: {payload}")
-                self.resource_labels = {r: r for r in payload}
-                for cb in (self.keithley_cb, self.k2182_cb, self.ls350_cb, self.ls340_cb):
-                    cb['values'] = payload
-                for r in payload:
-                    if _is_gpib_address(r, KEITHLEY2400_ADDRESS_HINT):
-                        self.keithley_cb.set(r)
-                    if _is_gpib_address(r, "::7::"):   # 2182A: reserved address 7, as in the sibling
-                        self.k2182_cb.set(r)
-                    if _is_gpib_address(r, LAKESHORE350_ADDRESS_HINT):
-                        self.ls350_cb.set(r)
-                    if _is_gpib_address(r, LAKESHORE340_ADDRESS_HINT):
-                        self.ls340_cb.set(r)
-            else:
-                self.log("No VISA instruments found.")
-        elif kind == "idn":
-            labeled = []
-            self.resource_labels = {}
-            pk, p350, p340, p2182 = None, None, None, None
-            for addr, rep in payload.items():
-                if rep.startswith("ERROR:"):
-                    lbl = f"{addr}  [no reply]"
-                    self.log(f"  {addr} -> {rep[:80]}")
-                else:
-                    lbl = f"{addr}  [{rep[:32]}]"
-                    self.log(f"  {addr} -> {rep}")
-                    up = rep.upper().replace(" ", "")
-                    if "MODEL24" in up and pk is None:
-                        pk = lbl
-                    if "2182" in up and p2182 is None:
-                        p2182 = lbl
-                    if "MODEL350" in up and p350 is None:
-                        p350 = lbl
-                    if "MODEL340" in up and p340 is None:
-                        p340 = lbl
+                self.root.after(60, self._process_visa_queue)
+
+    def _drain_visa_queue(self):
+        while True:
+            try:
+                kind, payload = self.visa_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "idn_step":
+                idx, total, addr, rep, matched_slot = payload
+                self._set_identify_btn_text(f"Identifying ({idx}/{total})...")
+                all_m, _rm, _h = self._identify_matchers_and_hints(True)
+                is_no = (not rep) or rep.startswith("[no reply") or rep.startswith("ERROR:")
+                lbl = f"{addr}  [no reply]" if is_no else f"{addr}  [{rep[:32]}]"
+                self.log(f"  [{idx}/{total}] {addr} -> {rep or '[no reply]'}")
+                if not hasattr(self, '_idn_live_items'): self._idn_live_items = []
+                if not hasattr(self, '_idn_live_matches'): self._idn_live_matches = {}
                 self.resource_labels[lbl] = addr
-                labeled.append(lbl)
-            if labeled:
-                for cb in (self.keithley_cb, self.k2182_cb, self.ls350_cb, self.ls340_cb):
-                    cb['values'] = labeled
-                if pk:
-                    self.keithley_cb.set(pk)
-                if p350:
-                    self.ls350_cb.set(p350)
-                if p340:
-                    self.ls340_cb.set(p340)
-                if p2182:
-                    self.k2182_cb.set(p2182)
-                self.lbl_conn.config(
-                    text=f"Identified: K2400={'OK' if pk else '?'} | K2182A={'OK' if p2182 else '?'} | "
-                         f"LS350={'OK' if p350 else '?'} | LS340={'OK' if p340 else '?'}"
+                self._idn_live_items.append(lbl)
+                slot_cbs = self._addr_slot_cbs()
+                for cb in slot_cbs.values():
+                    if cb is not None: cb['values'] = list(self._idn_live_items)
+                if not is_no:
+                    slot = matched_slot or self._match_idn_slot(rep, all_m)
+                    if slot and not self._idn_live_matches.get(slot):
+                        self._idn_live_matches[slot] = lbl
+                        if slot_cbs.get(slot) is not None: slot_cbs[slot].set(lbl)
+                continue
+            self._visa_busy = False
+            if kind == "err":
+                self._set_identify_btn_text("Identify (*IDN?)")
+                self.log(f"ERROR: {payload}")
+            elif kind == "scan":
+                self._reset_addr_tints()
+                if payload:
+                    self.log(f"Found VISA resources: {payload}")
+                    self._scanned_resources = list(payload)
+                    self.resource_labels = {r: r for r in payload}
+                    for cb in self._addr_slot_cbs().values():
+                        if cb is not None: cb['values'] = payload
+                    for r in payload:
+                        if _is_gpib_address(r, KEITHLEY2400_ADDRESS_HINT):
+                            self.keithley_cb.set(r)
+                        if _is_gpib_address(r, "::7::"):
+                            self.k2182_cb.set(r)
+                        if _is_gpib_address(r, LAKESHORE350_ADDRESS_HINT):
+                            self.ls350_cb.set(r)
+                        if _is_gpib_address(r, LAKESHORE340_ADDRESS_HINT):
+                            self.ls340_cb.set(r)
+                else:
+                    self.log("No VISA instruments found.")
+            elif kind in ("idn_done", "idn"):
+                self._set_identify_btn_text("Identify (*IDN?)")
+                use_340 = bool(self.use_ls340_var.get()) if hasattr(self, 'use_ls340_var') else True
+                all_m, req_m, _h = self._identify_matchers_and_hints(use_340)
+                scanned = getattr(self, '_scanned_resources', [])
+                if kind == "idn_done":
+                    if len(payload) == 3:
+                        replies, req_slots, scanned = payload
+                        self._scanned_resources = list(scanned)
+                    else:
+                        replies, req_slots = payload
+                    live_items = getattr(self, '_idn_live_items', None)
+                    matches = dict(getattr(self, '_idn_live_matches', {}))
+                else:
+                    replies, req_slots, live_items, matches = payload, list(req_m.keys()), None, {}
+                if not live_items:
+                    labeled = []
+                    self.resource_labels = {}
+                    slot_cbs = self._addr_slot_cbs()
+                    for addr, rep in replies.items():
+                        is_no = (not rep) or rep.startswith("[no reply") or rep.startswith("ERROR:")
+                        lbl = f"{addr}  [no reply]" if is_no else f"{addr}  [{rep[:32]}]"
+                        self.log(f"  {addr} -> {rep or '[no reply]'}")
+                        self.resource_labels[lbl] = addr
+                        labeled.append(lbl)
+                        if not is_no:
+                            slot = self._match_idn_slot(rep, all_m)
+                            if slot and not matches.get(slot): matches[slot] = lbl
+                    if labeled:
+                        for cb in slot_cbs.values():
+                            if cb is not None: cb['values'] = labeled
+                        for slot, lbl in matches.items():
+                            if slot_cbs.get(slot) is not None: slot_cbs[slot].set(lbl)
+                slot_cbs = self._addr_slot_cbs()
+                all_items = list(self._idn_live_items) if live_items else list(self.resource_labels.keys())
+                before_n = len(all_items)
+                all_items = self._append_unprobed_labels(all_items, scanned)
+                if len(all_items) > before_n:
+                    for cb in slot_cbs.values():
+                        if cb is not None: cb['values'] = all_items
+                self._finalize_identify(matches, req_slots)
+            elif kind == "check":
+                self._show_temp('350', payload['temp'])
+                self.present["Setpoint"].config(text=f"{payload['sp']:.3f} K")
+                self.log(
+                    f"Check OK — K2400: {payload['k_idn'][:36]} | "
+                    + (f"K2182A: {payload['k2182_idn'][:30]} | " if 'k2182_idn' in payload else "")
+                    + f"LS350: {payload['temp']:.3f} K ({payload['sensor']}, {payload['units']}, O1=R{payload['r1']}, O2=R{payload['r2']})"
                 )
-        elif kind == "check":
-            self._show_temp('350', payload['temp'])
-            self.present["Setpoint"].config(text=f"{payload['sp']:.3f} K")
-            self.log(
-                f"Check OK — K2400: {payload['k_idn'][:36]} | "
-                + (f"K2182A: {payload['k2182_idn'][:30]} | " if 'k2182_idn' in payload else "")
-                + f"LS350: {payload['temp']:.3f} K ({payload['sensor']}, {payload['units']}, O1=R{payload['r1']}, O2=R{payload['r2']})"
-            )
-            if 'ta' in payload:
-                self._show_temp('A', payload['ta'], f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa'])
-                self._show_temp('B', payload['tb'], f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb'])
-                self.log(f"  LS340: A={payload['ta']:.2f} K ({payload['sa']}), B={payload['tb']:.2f} K ({payload['sb']})")
-            elif 'ls340_err' in payload:
-                self.log(f"WARN: LS340 not answering ({payload['ls340_err']}); run can still proceed.")
-            self.lbl_conn.config(text=f"Check OK: T={payload['temp']:.2f} K ({payload['sensor']})")
-        self._refresh_states()
+                if 'ta' in payload:
+                    self._show_temp('A', payload['ta'], f"{payload['ta']:.2f} K" if math.isfinite(payload['ta']) else payload['sa'])
+                    self._show_temp('B', payload['tb'], f"{payload['tb']:.2f} K" if math.isfinite(payload['tb']) else payload['sb'])
+                    self.log(f"  LS340: A={payload['ta']:.2f} K ({payload['sa']}), B={payload['tb']:.2f} K ({payload['sb']})")
+                elif 'ls340_err' in payload:
+                    self.log(f"WARN: LS340 not answering ({payload['ls340_err']}); run can still proceed.")
+                self.lbl_conn.config(text=f"Check OK: T={payload['temp']:.2f} K ({payload['sensor']})")
 
     # ------------------------------------------------------- start / stop
 
@@ -3821,9 +4201,9 @@ class K2400K2182CCRTControlGUI:
                 except Exception as ke:
                     k_misses += 1
                     voltage, res = math.nan, math.nan
-                    self.data_queue.put(("log", f"WARN K2182A miss {k_misses}/3: {ke}"))
+                    self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}/3: {ke}"))
                     if k_misses >= 3:
-                        raise RuntimeError(f"Keithley 2182A failed 3 consecutive reads: {ke}")
+                        raise RuntimeError(f"Keithley 2182/2182A failed 3 consecutive reads: {ke}")
                 if k_tripped and not k_compliance:
                     self.data_queue.put(("log", (
                         "WARNING: Keithley 2400 voltage compliance tripped! "
@@ -4390,7 +4770,9 @@ class K2400K2182CCRTControlGUI:
         ts = datetime.now().strftime("%H:%M:%S")
         up = str(message).upper()
         tag = None
-        if any(k in up for k in ("ERROR", "CRITICAL", "SAFETY")):
+        if up.startswith("WARN"):
+            tag = 'warn'
+        elif any(k in up for k in ("ERROR", "CRITICAL", "SAFETY")):
             tag = 'err'
         elif "WARN" in up:
             tag = 'warn'

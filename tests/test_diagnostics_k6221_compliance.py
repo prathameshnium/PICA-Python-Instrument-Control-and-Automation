@@ -39,12 +39,27 @@ class MockK6221:
         accept_delt_prot=False,
         output_on=False,
         stuck_error_queue=False,
+        nvpr=1,
+        lpas=False,
+        dfil=True,
+        aver=False,
+        reject_lpas=False,
+        reject_dfil=False,
+        reject_aver=False,
     ):
         self.idn = "KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234567,D03  /700x"
         self.comp_v = float(initial_comp)
         self.accept_delt_prot = accept_delt_prot
         self.output_on = output_on
         self.stuck_error_queue = stuck_error_queue
+        self.nvpr = nvpr
+        self.lpas = bool(lpas)
+        self.dfil = bool(dfil)
+        self.aver = bool(aver)
+        self.reject_lpas = reject_lpas
+        self.reject_dfil = reject_dfil
+        self.reject_aver = reject_aver
+        self._last_ser_reply = ""
         self.error_queue = list(initial_errors or [])
         self.commands = []
         self.closed = False
@@ -61,6 +76,52 @@ class MockK6221:
                 self.error_queue.append('-113,"Undefined header"')
         elif up in ("OUTP OFF", "OUTP:STAT OFF"):
             self.output_on = False
+        elif up == "SENS1:AVER:STAT ON":
+            if self.reject_aver:
+                self.error_queue.append('-113,"Undefined header"')
+            else:
+                self.aver = True
+        elif up == "SENS1:AVER:STAT OFF":
+            if self.reject_aver:
+                self.error_queue.append('-113,"Undefined header"')
+            else:
+                self.aver = False
+        elif up.startswith('SYST:COMM:SER:SEND "') and up.endswith('"'):
+            payload = up[len('SYST:COMM:SER:SEND "'):-1].strip()
+            if payload == ":SENS:VOLT:CHAN1:LPAS?":
+                if self.reject_lpas:
+                    self.error_queue.append('-113,"Undefined header"')
+                    self._last_ser_reply = ""
+                else:
+                    self._last_ser_reply = "1" if self.lpas else "0"
+            elif payload == ":SENS:VOLT:CHAN1:LPAS ON":
+                if self.reject_lpas:
+                    self.error_queue.append('-113,"Undefined header"')
+                else:
+                    self.lpas = True
+            elif payload == ":SENS:VOLT:CHAN1:LPAS OFF":
+                if self.reject_lpas:
+                    self.error_queue.append('-113,"Undefined header"')
+                else:
+                    self.lpas = False
+            elif payload == ":SENS:VOLT:CHAN1:DFIL?":
+                if self.reject_dfil:
+                    self.error_queue.append('-113,"Undefined header"')
+                    self._last_ser_reply = ""
+                else:
+                    self._last_ser_reply = "1" if self.dfil else "0"
+            elif payload == ":SENS:VOLT:CHAN1:DFIL ON":
+                if self.reject_dfil:
+                    self.error_queue.append('-113,"Undefined header"')
+                else:
+                    self.dfil = True
+            elif payload == ":SENS:VOLT:CHAN1:DFIL OFF":
+                if self.reject_dfil:
+                    self.error_queue.append('-113,"Undefined header"')
+                else:
+                    self.dfil = False
+            else:
+                raise AssertionError(f"Unexpected serial passthrough payload: {payload!r}")
         else:
             raise AssertionError(f"Unexpected write command: {cmd!r}")
 
@@ -77,6 +138,23 @@ class MockK6221:
             return "0"
         if up == "SOUR:DELT:CAB?":
             return "0"
+        if up == "SOUR:DELT:NVPR?":
+            return str(self.nvpr)
+        if up == "SYST:COMM:SER:ENT?":
+            reply = self._last_ser_reply
+            self._last_ser_reply = ""
+            return reply
+        if up == "SENS1:AVER:STAT?":
+            if self.reject_aver:
+                self.error_queue.append('-113,"Undefined header"')
+                return ""
+            return "1" if self.aver else "0"
+        if up == "SENS1:AVER:TCON?":
+            return "MOV"
+        if up == "SENS1:AVER:COUN?":
+            return "10"
+        if up == "SENS1:AVER:WIND?":
+            return "1"
         if up == "SOUR:DELT:PROT?":
             if self.accept_delt_prot:
                 return f"{self.comp_v:.6E}"
@@ -117,6 +195,17 @@ class MockK6221:
         ("CAL:PROT:SENS 1", False),
         ("INIT?", True),
         ("SOUR:CURR:COMP 10", True),
+        # Filter / serial passthrough denylist checks
+        ('SYST:COMM:SER:SEND "*RST"', False),
+        ('SYST:COMM:SER:SEND ":SYST:PRES"', False),
+        ('SYST:COMM:SER:SEND ":OUTP ON"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:LPAS ON; *RST"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN2:LPAS ON"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:LPAS 1"', False),
+        ("SYST:COMM:SER:SEND :SENS:VOLT:CHAN1:LPAS?", False),
+        ("SYST:COMM:SER:SEND", False),
+        ("SENS1:AVER:COUN 100", False),
+        ("SENS1:AVER:STAT 1", False),
     ],
 )
 def test_assert_safe_command_blocks_unsafe_commands(cmd, is_query):
@@ -133,12 +222,26 @@ def test_assert_safe_command_blocks_unsafe_commands(cmd, is_query):
         ("SOUR:DELT:PROT?", True),
         ("SOUR:DELT:ARM?", True),
         ("SOUR:DELT:CAB?", True),
+        ("SOUR:DELT:NVPR?", True),
+        ("SYST:COMM:SER:ENT?", True),
+        ("SENS1:AVER:STAT?", True),
+        ("SENS1:AVER:TCON?", True),
+        ("SENS1:AVER:COUN?", True),
+        ("SENS1:AVER:WIND?", True),
         (":SYST:ERR?", True),
         ("OUTP OFF", False),
         ("SOUR:CURR:COMP 10", False),
         ("SOUR:CURR:COMP 5.5", False),
         ("SOUR:DELT:PROT 7", False),
         ("SOUR:DELT:PROT 105", False),
+        ("SENS1:AVER:STAT ON", False),
+        ("SENS1:AVER:STAT OFF", False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:LPAS?"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:LPAS ON"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:LPAS OFF"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:DFIL?"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:DFIL ON"', False),
+        ('SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:DFIL OFF"', False),
     ],
 )
 def test_assert_safe_command_allows_expected_commands(cmd, is_query):
@@ -290,3 +393,183 @@ def test_step_by_step_pause_and_stop():
     assert report["aborted"] is True
     assert pauses == [(1, "output_check"), (2, "baseline_comp")]
     assert len(report["steps"]) == 2
+
+
+def test_filter_probes_succeed_and_restore_non_default_baselines():
+    mock = MockK6221(
+        initial_comp=10.0,
+        nvpr=1,
+        lpas=True,
+        dfil=False,
+        aver=True,
+    )
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+
+    report = runner.run_all()
+    summary = report["summary"]
+    assert summary["k2182_present"] is True
+    assert summary["k2182_lpas_supported"] is True
+    assert summary["k2182_lpas_restored"] is True
+    assert summary["k2182_dfil_supported"] is True
+    assert summary["k2182_dfil_restored"] is True
+    assert summary["k6221_aver_supported"] is True
+    assert summary["k6221_aver_restored"] is True
+
+    # Baselines restored on simulated hardware.
+    assert mock.lpas is True
+    assert mock.dfil is False
+    assert mock.aver is True
+    assert report["filters"]["k2182_lpas_baseline"] is True
+    assert report["filters"]["k2182_lpas_restored"] is True
+    assert report["filters"]["k2182_dfil_baseline"] is False
+    assert report["filters"]["k2182_dfil_restored"] is False
+    assert report["filters"]["k6221_aver_baseline"] is True
+    assert report["filters"]["k6221_aver_restored"] is True
+    assert report["filters"]["k6221_aver_config"] == {
+        "tcon": "MOV",
+        "coun": "10",
+        "wind": "1",
+    }
+
+
+def test_filter_probes_skip_2182_when_nvpr_is_zero():
+    mock = MockK6221(initial_comp=10.0, nvpr=0, aver=False)
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+
+    report = runner.run_all()
+    summary = report["summary"]
+    assert summary["k2182_present"] is False
+    assert summary["k2182_lpas_supported"] is None
+    assert summary["k2182_dfil_supported"] is None
+    assert summary["k6221_aver_supported"] is True
+    assert summary["k6221_aver_restored"] is True
+
+    by_id = {s["id"]: s for s in report["steps"]}
+    for sid in (
+        "k2182_lpas_baseline",
+        "k2182_lpas_on",
+        "k2182_lpas_off",
+        "k2182_lpas_restore",
+        "k2182_dfil_baseline",
+        "k2182_dfil_on",
+        "k2182_dfil_off",
+        "k2182_dfil_restore",
+    ):
+        assert by_id[sid]["status"] == "SKIPPED"
+        assert "2182 not present" in by_id[sid]["reply"]
+
+    # Confirm zero serial passthrough commands were emitted on the bus.
+    assert not any("SYST:COMM:SER" in cmd.upper() for _k, cmd in mock.commands)
+
+
+def test_filter_probes_report_unsupported_on_scpi_error():
+    mock = MockK6221(
+        initial_comp=10.0,
+        nvpr=1,
+        reject_lpas=True,
+        reject_dfil=False,
+        reject_aver=True,
+    )
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+
+    report = runner.run_all()
+    summary = report["summary"]
+    assert summary["k2182_lpas_supported"] is False
+    assert summary["k2182_dfil_supported"] is True
+    assert summary["k6221_aver_supported"] is False
+
+
+def test_filter_probes_reject_dfil_keeps_lpas_and_aver_supported():
+    mock = MockK6221(
+        initial_comp=10.0,
+        nvpr=1,
+        reject_lpas=False,
+        reject_dfil=True,
+        reject_aver=False,
+    )
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+
+    report = runner.run_all()
+    summary = report["summary"]
+    assert summary["k2182_lpas_supported"] is True
+    assert summary["k2182_dfil_supported"] is False
+    assert summary["k6221_aver_supported"] is True
+
+
+def test_assert_safe_command_canonicalizes_ser_send():
+    out = diag.assert_safe_command(
+        'syst:comm:ser:send   ":sens:volt:chan1:lpas   on"', is_query=False
+    )
+    assert out == 'SYST:COMM:SER:SEND ":SENS:VOLT:CHAN1:LPAS ON"'
+
+
+def test_filter_probes_skip_on_off_when_baseline_unknown():
+    mock = MockK6221(initial_comp=10.0, nvpr=1, lpas=False, dfil=True, aver=False)
+    orig_query = mock.query
+
+    def empty_lpas_query(cmd):
+        if cmd.upper() == "SYST:COMM:SER:ENT?" and mock._last_ser_reply in ("0", "1"):
+            mock._last_ser_reply = ""
+            return ""
+        return orig_query(cmd)
+
+    mock.query = empty_lpas_query
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+    report = runner.run_all()
+
+    by_id = {s["id"]: s for s in report["steps"]}
+    for sid in ("k2182_lpas_on", "k2182_lpas_off", "k2182_dfil_on", "k2182_dfil_off"):
+        assert by_id[sid]["status"] == "SKIPPED"
+        assert by_id[sid]["command"] is None
+        assert "Baseline state unknown" in by_id[sid]["reply"]
+    # Confirm no LPAS/DFIL write payload was ever sent.
+    assert not any(
+        "LPAS ON" in cmd.upper() or "LPAS OFF" in cmd.upper()
+        or "DFIL ON" in cmd.upper() or "DFIL OFF" in cmd.upper()
+        for _k, cmd in mock.commands
+    )
+
+
+def test_run_all_restores_modified_filter_baseline_on_mid_run_abort():
+    mock = MockK6221(initial_comp=10.0, nvpr=1, lpas=False, dfil=True, aver=False)
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+
+    def stop_after_lpas_on(record, _idx, _total):
+        return record["id"] != "k2182_lpas_on"
+
+    report = runner.run_all(wait_next=stop_after_lpas_on)
+    assert report["aborted"] is True
+    assert mock.lpas is False  # auto-restored from ON back to baseline OFF
+    by_id = {s["id"]: s for s in report["steps"]}
+    assert "k2182_lpas_restore" in by_id
+    assert by_id["k2182_lpas_restore"]["status"] == "OK"
+
+
+def test_skipped_steps_do_not_prompt_wait_next():
+    mock = MockK6221(initial_comp=10.0, nvpr=0, aver=False)
+    session = diag.SafeKeithley6221Session(mock, command_delay_s=0.0)
+    runner = diag.ComplianceDiagnosticRunner(session, visa_address="MOCK", idn=mock.idn)
+    prompted = []
+
+    def wait_next(record, _idx, _total):
+        prompted.append(record["id"])
+        return True
+
+    report = runner.run_all(wait_next=wait_next)
+    assert report["aborted"] is False
+    for sid in (
+        "k2182_lpas_baseline", "k2182_lpas_on", "k2182_lpas_off", "k2182_lpas_restore",
+        "k2182_dfil_baseline", "k2182_dfil_on", "k2182_dfil_off", "k2182_dfil_restore",
+    ):
+        assert sid not in prompted
+        step = next(s for s in report["steps"] if s["id"] == sid)
+        assert step["status"] == "SKIPPED"
+        assert step["command"] is None
+
+

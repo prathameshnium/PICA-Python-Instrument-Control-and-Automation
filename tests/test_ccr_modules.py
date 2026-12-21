@@ -53,6 +53,8 @@ CCR_FILES = (
     "pica/keithley/k2400/RT_K2400_CCR_T_Sensing_GUI.py",
     "pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py",
     "pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py",
+    "pica/keithley/k6221_2182/RT_K6221_K2182_CCR_T_Control_GUI.py",
+    "pica/keithley/k6221_2182/RT_K6221_K2182_CCR_T_Sensing_GUI.py",
 )
 # Issue #53 T: CCR step frequency scans. Heating only (no passive twin, so
 # they stay out of the heating/passive pairs above) and not yet in the
@@ -65,10 +67,15 @@ STEP_SCAN_FILES = (
 )
 ALL_CCR_FILES = CCR_FILES + STEP_SCAN_FILES
 # Dielectric modules reset their ANALYZER (E4980A "*RST; *CLS", Alpha-AN
-# "*RST") exactly as the other T-scans do; only their Lake Shore block is
-# held to the no-*RST rule.
-ANALYZER_RST_FILES = tuple(rel for rel in ALL_CCR_FILES
-                           if rel.endswith(("_E4980A_GUI.py", "_AlphaAN_GUI.py")))
+# "*RST") exactly as the other T-scans do, and K2400+K2182 modules reset
+# their Keithley 2182/2182A nanovoltmeter ("*RST" followed by "*OPC?"); only
+# their Lake Shore block is held to the no-*RST rule.
+ANALYZER_RST_FILES = tuple(
+    rel for rel in ALL_CCR_FILES
+    if rel.endswith(("_E4980A_GUI.py", "_AlphaAN_GUI.py"))
+    or "/k2400_2182/" in rel
+    or "/k6221_2182/" in rel
+)
 HEATING_FILES = CCR_FILES[0::2]
 PASSIVE_FILES = CCR_FILES[1::2]
 START = "# CCR COMMON BLOCK"
@@ -189,7 +196,8 @@ def test_registered_in_launchers():
                 "LCR Temp. Scan (CCR)", "LCR Temp. Scan (T_Sensing, CCR)",
                 "Alpha-AN Temp. Scan (CCR)", "Alpha-AN Temp. Scan (T_Sensing, CCR)",
                 "K2400 R-T (CCR)", "K2400 R-T (T_Sensing, CCR)",
-                "K2400_2182 R-T (CCR)", "K2400_2182 R-T (T_Sensing, CCR)"):
+                "K2400_2182 R-T (CCR)", "K2400_2182 R-T (T_Sensing, CCR)",
+                "K6221_2182 R-T (CCR)", "K6221_2182 R-T (T_Sensing, CCR)"):
         assert key in module_info.MODULE_INFO, key
 
 
@@ -870,6 +878,332 @@ def test_identify_resources_skips_serial_ports():
     replies = ctl.identify_resources(["ASRL1::INSTR", "GPIB0::12::INSTR", "USB0::1::INSTR"])
     assert opened == ["GPIB0::12::INSTR", "USB0::1::INSTR"]
     assert "ASRL1::INSTR" not in replies and len(replies) == 2
+
+
+def test_identify_resources_fast_streaming_and_early_stop():
+    assert M.PROBE_IDN_TIMEOUT_MS == 900
+    assert M._is_secondary_gpib("GPIB1::12::0::INSTR") is True
+    assert M._is_secondary_gpib("GPIB1::12::30::INSTR") is True
+    assert M._is_secondary_gpib("GPIB1::12::5") is True
+    assert M._is_secondary_gpib("GPIB0::12::INSTR") is False
+
+    seen = []
+    timeouts = []
+    streamed = []
+
+    class BusRM:
+        def open_resource(self, addr):
+            seen.append(addr)
+            idn_map = {
+                "GPIB0::12::INSTR": "LSCI,MODEL350,123,1.0",
+                "GPIB0::19::INSTR": "LSCI,MODEL340,456,1.0",
+                "GPIB0::13::INSTR": "KEITHLEY INSTRUMENTS INC.,MODEL 6221,789,D04",
+            }
+
+            class _Inst:
+                def __init__(self, a):
+                    self.a = a
+                    self._t = None
+
+                @property
+                def timeout(self):
+                    return self._t
+
+                @timeout.setter
+                def timeout(self, v):
+                    self._t = v
+                    timeouts.append(v)
+
+                def query(self, cmd):
+                    if self.a not in idn_map:
+                        raise RuntimeError("VI_ERROR_TMO (-1073807339): Timeout")
+                    return idn_map[self.a]
+
+                def close(self):
+                    pass
+
+            return _Inst(addr)
+
+    addrs = [
+        "ASRL1::INSTR",
+        "GPIB0::INTFC",
+        "GPIB0::1::BACKPLANE",
+        "GPIB1::12::0::INSTR",
+        "GPIB1::12::15::INSTR",
+        "GPIB1::12::30::INSTR",
+        "GPIB1::12::5",
+        "GPIB0::9::INSTR",
+        "GPIB0::13::INSTR",
+        "GPIB0::12::INSTR",
+        "GPIB0::19::INSTR",
+        "GPIB0::29::INSTR",
+    ]
+    ctl = M.LS350Control(resource_manager=BusRM(), sleep_fn=lambda s: None)
+    replies = ctl.identify_resources(
+        addrs,
+        priority_hints=["::12::", "::19::", "::13::"],
+        on_result=lambda idx, total, addr, rep, slot: streamed.append((idx, total, addr, rep, slot)),
+        required_matchers={
+            "LS350": lambda r: "MODEL350" in r.upper(),
+            "LS340": lambda r: "MODEL340" in r.upper(),
+            "K6221": lambda r: "6221" in r.upper(),
+        },
+    )
+    # Priority hints probed in hint-rank order, secondary/ASRL/INTFC/BACKPLANE skipped, and early-stopped before 9 & 29!
+    assert seen == ["GPIB0::12::INSTR", "GPIB0::19::INSTR", "GPIB0::13::INSTR"], seen
+    assert all(t == 900 for t in timeouts)
+    assert len(streamed) == 3 and streamed[0][1] == 5
+    assert set(replies.keys()) == set(seen)
+    assert {s[4] for s in streamed} == {"K6221", "LS350", "LS340"}
+
+    # Timeout/failure must return neutral '[no reply...]' NEVER containing 'ERROR'
+    ctl2 = M.LS350Control(resource_manager=BusRM(), sleep_fn=lambda s: None)
+    tmo = ctl2.identify_resources(["GPIB0::9::INSTR", "GPIB0::29::INSTR"])
+    for val in tmo.values():
+        assert val.startswith("[no reply"), val
+        assert "ERROR" not in val.upper(), val
+
+
+def test_dielectric_secondary_identify_fast_and_no_error():
+    diel_files = [rel for rel in ALL_CCR_FILES if rel.endswith(("_E4980A_GUI.py", "_AlphaAN_GUI.py"))]
+    assert len(diel_files) == 6
+    for rel in diel_files:
+        mod = _load(rel)
+        cls = _gui_class(mod).ADAPTER
+        opened = []
+        timeouts = []
+        streamed = []
+
+        class _RM:
+            def open_resource(self, addr):
+                opened.append(addr)
+
+                class _Dev:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                    @property
+                    def timeout(self):
+                        return None
+
+                    @timeout.setter
+                    def timeout(self, v):
+                        timeouts.append(v)
+
+                    def query(self, cmd):
+                        if addr == "GPIB0::9::INSTR":
+                            raise RuntimeError("VI_ERROR_TMO: Timeout")
+                        if addr == "GPIB0::12::INSTR":
+                            return "LSCI,MODEL350,1,1"
+                        return "LSCI,MODEL340,2,1"
+
+                    def close(self):
+                        pass
+
+                return _Dev()
+
+        res = cls.identify(
+            _RM(),
+            ["ASRL1::INSTR", "GPIB0::INTFC", "GPIB1::12::0::INSTR", "GPIB1::12::5",
+             "GPIB0::9::INSTR", "GPIB0::12::INSTR", "GPIB0::19::INSTR", "GPIB0::29::INSTR"],
+            priority_hints=["::12::", "::19::"],
+            on_result=lambda idx, total, addr, rep, slot: streamed.append((idx, total, addr, rep, slot)),
+            required_matchers={
+                "LS350": lambda r: "MODEL350" in r.upper(),
+                "LS340": lambda r: "MODEL340" in r.upper(),
+            },
+        )
+        assert opened == ["GPIB0::12::INSTR", "GPIB0::19::INSTR"], (rel, opened)
+        assert all(t == 900 for t in timeouts), rel
+        assert len(streamed) == 2 and res["GPIB0::12::INSTR"].startswith("LSCI,MODEL350")
+        tmo = cls.identify(_RM(), ["GPIB0::9::INSTR"])
+        assert tmo["GPIB0::9::INSTR"].startswith("[no reply"), (rel, tmo)
+        assert "ERROR" not in tmo["GPIB0::9::INSTR"].upper(), (rel, tmo)
+
+
+def test_all_ccr_have_visa_scanner_button_and_bus_safety():
+    assert len(ALL_CCR_FILES) == 18
+    for rel in ALL_CCR_FILES:
+        text = _read(rel)
+        assert "def launch_visa_scanner(" in text, rel
+        assert "btn_visa_scanner" in text, rel
+        assert "\\uE950" in text, rel
+        assert "Open VISA Instrument Scanner (Live Status & Known Instruments)" in text, rel
+        assert "'btn_visa_scanner', 'btn_gpib'" in text, rel
+        open_src = _method_source(rel, "_on_open_visa_scanner")
+        assert "self.is_running" in open_src, rel
+        if rel.startswith("pica/lakeshore/"):
+            assert "self._idn_busy" in open_src and "self.ls350.is_connected" in open_src, rel
+            ref_src = _method_source(rel, "_refresh_states")
+            assert "idle and not connected and not self._idn_busy" in ref_src, rel
+        else:
+            assert "self._visa_busy" in open_src, rel
+            ref_src = (_method_source(rel, "_refresh_common_states")
+                       or _method_source(rel, "_refresh_states"))
+            assert "idle and not self._visa_busy" in ref_src, rel
+        # Verify relative path resolves to the real VISA_Instrument_Scanner_GUI.py
+        vs_body = text[text.index("def launch_visa_scanner("):]
+        m = re.search(r'scanner_path\s*=\s*os\.path\.join\(script_dir,\s*(.+?)\)', vs_body)
+        assert m, rel
+        parts = re.findall(r'"([^"]+)"', m.group(1))
+        assert parts[-1] == "VISA_Instrument_Scanner_GUI.py", (rel, parts)
+        resolved = os.path.normpath(os.path.join(ROOT, os.path.dirname(rel), *parts))
+        assert os.path.exists(resolved), f"{rel} -> {resolved}"
+
+
+def test_order_probe_addresses_deduplicates_and_ranks():
+    addrs = [
+        "ASRL1::INSTR",
+        "GPIB0::9::INSTR",
+        "GPIB0::19::INSTR",
+        "GPIB0::12::INSTR",
+        "gpib0::12::instr",
+        "GPIB1::12::5::INSTR",
+        "GPIB0::13::INSTR",
+        "GPIB0::19::INSTR",
+        "GPIB0::INTFC",
+    ]
+    ordered = M._order_probe_addresses(addrs, priority_hints=["::12::", "::13::", "::19::"])
+    assert ordered == [
+        "GPIB0::12::INSTR",
+        "GPIB0::13::INSTR",
+        "GPIB0::19::INSTR",
+        "GPIB0::9::INSTR",
+    ], ordered
+
+
+def test_keithley_idn_model_field_matching_and_no_serial_false_match():
+    assert M._idn_model_field("KEITHLEY INSTRUMENTS INC.,MODEL 2410,4024001,C32") == "MODEL2410"
+    assert M._idn_model_field("KEITHLEY,MODEL 2182A,4024001,C01") == "MODEL2182A"
+    assert M._idn_model_field("LSCI,MODEL350,6221001,1.0") == "MODEL350"
+
+    cases = (
+        ("pica/keithley/k2400/RT_K2400_CCR_T_Control_GUI.py", "K2400",
+         "KEITHLEY INSTRUMENTS INC.,MODEL 2410,1234567,C32",
+         "KEITHLEY,MODEL 2182A,4024001,C01"),
+        ("pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py", "K6221",
+         "KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234567,D04",
+         "LSCI,MODEL350,6221001,1.0"),
+        ("pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py", "K2182A",
+         "KEITHLEY INSTRUMENTS INC.,MODEL 2182A,1234567,C01",
+         "LSCI,MODEL340,2182001,1.0"),
+        ("pica/keithley/k6221_2182/RT_K6221_K2182_CCR_T_Control_GUI.py", "K6221",
+         "KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234567,D04",
+         "LSCI,MODEL350,6221001,1.0"),
+        ("pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py", "K6517B",
+         "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1234567,A13",
+         "LSCI,MODEL350,6517001,1.0"),
+    )
+    for rel, slot, good_idn, spoof_serial_idn in cases:
+        mod = _load(rel)
+        g = object.__new__(_gui_class(mod))
+        all_m, _req_m, _hints = g._identify_matchers_and_hints(True)
+        assert all_m[slot](good_idn) is True, (rel, slot, good_idn)
+        assert all_m[slot](spoof_serial_idn) is False, (rel, slot, spoof_serial_idn)
+
+
+def test_second_identify_after_early_stop_finds_newly_enabled_ls340():
+    import queue as _q
+    rel = "pica/keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py"
+    mod = _load(rel)
+    g = object.__new__(_gui_class(mod))
+    g.visa_queue = _q.Queue()
+    g.resource_labels = {}
+    g._scanned_resources = []
+    g._idn_live_items = []
+    g._idn_live_matches = {}
+    g._confirmed_slots = set()
+    g._addr_slot_widgets = {}
+    g.logged = []
+    g.log = g.logged.append
+    g._refresh_states = lambda: None
+    g.is_running = False
+    g._visa_busy = False
+
+    class _CB(dict):
+        def __init__(self):
+            super().__init__(values=[])
+            self.val = ""
+
+        def get(self):
+            return self.val
+
+        def set(self, v):
+            self.val = v
+
+    g.keithley_cb, g.ls350_cb, g.ls340_cb = _CB(), _CB(), _CB()
+    bus = {
+        "GPIB0::13::INSTR": "KEITHLEY,MODEL 6221,1,D04",
+        "GPIB0::12::INSTR": "LSCI,MODEL350,2,1.0",
+        "GPIB0::19::INSTR": "LSCI,MODEL340,3,1.0",
+        "GPIB0::29::INSTR": "AGILENT,34401A,4,1.0",
+    }
+
+    class _RM:
+        def list_resources(self):
+            return list(bus.keys())
+
+        def open_resource(self, addr):
+            return FakeInst(bus[addr])
+
+        def close(self):
+            pass
+
+    class _FakeCtl:
+        def __init__(self):
+            self.rm = _RM()
+
+        def identify_resources(self, addrs, **kw):
+            return M.LS350Control(resource_manager=self.rm, sleep_fn=lambda s: None).identify_resources(addrs, **kw)
+
+    orig_ctl = mod.LS350Control
+    mod.LS350Control = _FakeCtl
+    try:
+        # First Identify with LS340 unchecked -> early-stops after K6221 + LS350,
+        # and keeps LS340 (::19::) + ::29:: visible as [not probed].
+        g._visa_identify_worker(addrs=None, include_ls340=False)
+        g._process_visa_queue()
+        assert any("::19::" in v and "[not probed]" in v for v in g.ls340_cb["values"])
+        assert g._selected_addr(g.ls340_cb) == ""
+
+        # Second Identify with LS340 newly enabled -> refreshes list_resources() and finds LS340!
+        g._idn_live_items = []
+        g._idn_live_matches = {}
+        g._visa_identify_worker(addrs=None, include_ls340=True)
+        g._process_visa_queue()
+        assert g._selected_addr(g.ls340_cb) == "GPIB0::19::INSTR"
+        assert g._confirmed_slots == {"K6221", "LS350", "LS340"}
+    finally:
+        mod.LS350Control = orig_ctl
+
+
+def test_user_edit_and_use_ls340_toggle_clear_green_tint():
+    for rel in ALL_CCR_FILES:
+        text = _read(rel)
+        assert "def _on_use_ls340_changed(" in text, rel
+        assert "command=self._on_use_ls340_changed" in text, rel
+        assert "_reset_addr_tints()" in _method_source(rel, "_on_use_ls340_changed"), rel
+        assert "lambda e: self._reset_addr_tints(), add='+'" in text, rel
+        assert "use_ls340_cb" in text and "not self._visa_busy" in text or "not self._idn_busy" in text, rel
+        # _process_visa_queue / _poll_visa_queue must call _refresh_states inside finally:
+        q_fn = _method_source(rel, "_process_visa_queue") or _method_source(rel, "_poll_visa_queue")
+        assert "finally:" in q_fn and "self._refresh_states()" in q_fn, rel
+
+
+def test_all_ccr_have_green_tint_and_missing_warn_and_warn_first_log():
+    for rel in ALL_CCR_FILES:
+        text = _read(rel)
+        assert "#E3F2E8" in text, rel
+        assert "ConfirmedAddr.TFrame" in text, rel
+        assert "Identify CHECK OK:" in text, rel
+        assert "WARN: Required instrument(s) NOT found during Identify:" in text, rel
+        log_src = _method_source(rel, "log")
+        assert 'if up.startswith("WARN"):' in log_src, rel
+        assert log_src.index('if up.startswith("WARN"):') < log_src.index("ERROR"), rel
+        assert '"CHECK OK"' in log_src, rel
 
 
 def test_pin_setpoints_turns_ramp_off_and_pins():

@@ -179,6 +179,239 @@ def describe_reading_status(status):
 LAKESHORE340_ADDRESS_HINT = "::19::"
 
 
+def _parse_filter_bool(raw):
+    """Parse a SCPI boolean reply ('0'/'1'/'OFF'/'ON') -> False/True/None."""
+    text = str(raw if raw is not None else "").strip().upper()
+    if text in ("1", "ON", "+1"):
+        return True
+    if text in ("0", "OFF", "+0"):
+        return False
+    try:
+        v = float(text)
+        if v == 1.0:
+            return True
+        if v == 0.0:
+            return False
+    except ValueError:
+        pass
+    return None
+
+
+def _fmt_filter_state(val):
+    if val is True:
+        return "ON"
+    if val is False:
+        return "OFF"
+    return str(val)
+
+
+def configure_delta_filters(
+    keithley,
+    nvpr,
+    *,
+    enable_2182_analog_filter=False,
+    enable_2182_digital_filter=True,
+    enable_6221_avg_filter=False,
+    log_fn=None,
+    ser_wait_s=0.2,
+):
+    """Query, log, and reconcile Keithley 2182 (LPAS/DFIL) and 6221 (SENS1:AVER) filters.
+
+    Runs BEFORE SOUR:DELT:ARM. 2182 RS-232 passthrough commands are only sent
+    when SOUR:DELT:NVPR? replied 1. Never raises on filter query/write timeout.
+    """
+    _log = log_fn if callable(log_fn) else print
+    results = {
+        "k2182_lpas_initial": "unknown",
+        "k2182_lpas_final": "unknown",
+        "k2182_dfil_initial": "unknown",
+        "k2182_dfil_final": "unknown",
+        "k6221_aver_initial": "unknown",
+        "k6221_aver_final": "unknown",
+        "k2182_lpas_requested": bool(enable_2182_analog_filter),
+        "k2182_dfil_requested": bool(enable_2182_digital_filter),
+        "k6221_aver_requested": bool(enable_6221_avg_filter),
+    }
+
+    def _ser_query(payload, max_polls=3):
+        keithley.write(f'SYST:COMM:SER:SEND "{payload}"')
+        if ser_wait_s:
+            time.sleep(ser_wait_s)
+        reply = ""
+        for attempt in range(max(1, int(max_polls))):
+            reply = str(keithley.query("SYST:COMM:SER:ENT?")).strip()
+            if reply:
+                return reply
+            if attempt + 1 < max_polls and ser_wait_s:
+                time.sleep(ser_wait_s)
+        return reply
+
+    def _ser_write(payload):
+        keithley.write(f'SYST:COMM:SER:SEND "{payload}"')
+        if ser_wait_s:
+            time.sleep(ser_wait_s)
+
+    if nvpr == 1:
+        for tag, label, desired, key_prefix in (
+            ("LPAS", "K2182 Analog Filter (LPAS)", bool(enable_2182_analog_filter), "k2182_lpas"),
+            ("DFIL", "K2182 Digital Filter (DFIL)", bool(enable_2182_digital_filter), "k2182_dfil"),
+        ):
+            q_cmd = f":SENS:VOLT:CHAN1:{tag}?"
+            try:
+                raw = _ser_query(q_cmd)
+                if not raw:
+                    _log(f"WARN: {label} query returned empty reply (serial timeout?); skipping update.")
+                    continue
+                cur = _parse_filter_bool(raw)
+                if cur is None:
+                    _log(f"WARN: {label} returned unparseable reply (raw={raw!r}); skipping update.")
+                    continue
+                results[f"{key_prefix}_initial"] = _fmt_filter_state(cur)
+                results[f"{key_prefix}_final"] = _fmt_filter_state(cur)
+                _log(f"{label} initial state: {_fmt_filter_state(cur)} (raw={raw!r})")
+                if cur != desired:
+                    target = _fmt_filter_state(desired)
+                    results[f"{key_prefix}_final"] = "unknown"
+                    _log(f"{label} changing {_fmt_filter_state(cur)} -> {target}...")
+                    _ser_write(f":SENS:VOLT:CHAN1:{tag} {target}")
+                    rb_raw = _ser_query(q_cmd)
+                    rb_val = _parse_filter_bool(rb_raw)
+                    if rb_val is not None:
+                        results[f"{key_prefix}_final"] = _fmt_filter_state(rb_val)
+                        if rb_val == desired:
+                            _log(f"{label} confirmed: {_fmt_filter_state(rb_val)} (raw={rb_raw!r})")
+                        else:
+                            _log(
+                                f"WARN: {label} readback mismatch "
+                                f"(requested {target}, read {_fmt_filter_state(rb_val)}, raw={rb_raw!r})."
+                            )
+                    else:
+                        _log(f"WARN: {label} readback empty/unparseable (raw={rb_raw!r}).")
+                else:
+                    _log(f"{label} already matches requested state ({_fmt_filter_state(desired)}).")
+            except Exception as exc:
+                _log(f"WARN: {label} check failed ({type(exc).__name__}: {exc}).")
+    else:
+        _log(
+            f"2182 RS-232 link not detected (SOUR:DELT:NVPR? = {nvpr}); "
+            "skipping K2182 LPAS/DFIL filter check."
+        )
+        results["k2182_lpas_initial"] = "skipped"
+        results["k2182_lpas_final"] = "skipped"
+        results["k2182_dfil_initial"] = "skipped"
+        results["k2182_dfil_final"] = "skipped"
+
+    try:
+        raw = str(keithley.query("SENS1:AVER:STAT?")).strip()
+        if not raw:
+            _log("WARN: K6221 Avg Filter (SENS1:AVER) query returned empty reply; skipping update.")
+        else:
+            cur = _parse_filter_bool(raw)
+            if cur is None:
+                _log(f"WARN: K6221 Avg Filter (SENS1:AVER) unparseable reply (raw={raw!r}); skipping update.")
+            else:
+                desired = bool(enable_6221_avg_filter)
+                results["k6221_aver_initial"] = _fmt_filter_state(cur)
+                results["k6221_aver_final"] = _fmt_filter_state(cur)
+                _log(f"K6221 Avg Filter (SENS1:AVER) initial state: {_fmt_filter_state(cur)} (raw={raw!r})")
+                if cur != desired:
+                    target = _fmt_filter_state(desired)
+                    results["k6221_aver_final"] = "unknown"
+                    _log(f"K6221 Avg Filter (SENS1:AVER) changing {_fmt_filter_state(cur)} -> {target}...")
+                    keithley.write(f"SENS1:AVER:STAT {target}")
+                    rb_raw = str(keithley.query("SENS1:AVER:STAT?")).strip()
+                    rb_val = _parse_filter_bool(rb_raw)
+                    if rb_val is not None:
+                        results["k6221_aver_final"] = _fmt_filter_state(rb_val)
+                        if rb_val == desired:
+                            _log(f"K6221 Avg Filter (SENS1:AVER) confirmed: {_fmt_filter_state(rb_val)} (raw={rb_raw!r})")
+                        else:
+                            _log(
+                                f"WARN: K6221 Avg Filter (SENS1:AVER) readback mismatch "
+                                f"(requested {target}, read {_fmt_filter_state(rb_val)}, raw={rb_raw!r})."
+                            )
+                    else:
+                        _log(f"WARN: K6221 Avg Filter (SENS1:AVER) readback empty/unparseable (raw={rb_raw!r}).")
+                else:
+                    _log(f"K6221 Avg Filter (SENS1:AVER) already matches requested state ({_fmt_filter_state(desired)}).")
+    except Exception as exc:
+        _log(f"WARN: K6221 Avg Filter (SENS1:AVER) check failed ({type(exc).__name__}: {exc}).")
+
+    return results
+
+
+def format_filter_header(
+    enable_2182_analog_filter=False,
+    enable_2182_digital_filter=True,
+    enable_6221_avg_filter=False,
+    results=None,
+):
+    """Return an ASCII-safe header summary string for the CSV metadata."""
+    if isinstance(results, dict):
+        lpas = results.get("k2182_lpas_final", _fmt_filter_state(bool(enable_2182_analog_filter)))
+        dfil = results.get("k2182_dfil_final", _fmt_filter_state(bool(enable_2182_digital_filter)))
+        aver = results.get("k6221_aver_final", _fmt_filter_state(bool(enable_6221_avg_filter)))
+    else:
+        lpas = _fmt_filter_state(bool(enable_2182_analog_filter))
+        dfil = _fmt_filter_state(bool(enable_2182_digital_filter))
+        aver = _fmt_filter_state(bool(enable_6221_avg_filter))
+    return f"Filters: 2182_LPAS={lpas}; 2182_DFIL={dfil}; 6221_AVER={aver}"
+
+
+class _ToolTip:
+    """Lightweight hover tooltip for Tkinter/ttk widgets."""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self._tip = None
+        self._after_id = None
+        widget.bind('<Enter>', self._schedule, add='+')
+        widget.bind('<Leave>', self._hide, add='+')
+        widget.bind('<ButtonPress>', self._hide, add='+')
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self._after_id = self.widget.after(450, self._show)
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        if self._tip or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 18
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tw, text=self.text, justify='left', wraplength=320,
+                background='#2C2825', foreground='#FAF7F3',
+                relief='solid', borderwidth=1, padx=8, pady=5,
+                font=('Segoe UI', 9),
+            )
+            lbl.pack()
+            self._tip = tw
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
 class Active_Delta_Backend:
 
     MODEL_TOKENS = ("MODEL340", "MODEL 340")
@@ -303,18 +536,44 @@ class Active_Delta_Backend:
                 'neg_slope': float(parts[2]), 'max_current': int(float(parts[3])),
                 'max_range': int(float(parts[4]))}
 
-    def setup_keithley_delta(self, current, compliance):
+    def setup_keithley_delta(
+        self,
+        current,
+        compliance,
+        check_filters=False,
+        enable_2182_analog_filter=False,
+        enable_2182_digital_filter=True,
+        enable_6221_avg_filter=False,
+        log_fn=None,
+    ):
         """ Configures the Keithley for a Delta Mode measurement. """
         if not self.keithley:
-            return
+            return None
         print("  Configuring Keithley for Delta Mode...")
         self.keithley.write("*rst; status:preset; *cls")
+        filter_results = None
+        if check_filters:
+            nvpr = None
+            try:
+                nvpr = int(float(self.keithley.query("SOUR:DELT:NVPR?").strip()))
+            except Exception:
+                pass
+            filter_results = configure_delta_filters(
+                self.keithley,
+                nvpr,
+                enable_2182_analog_filter=enable_2182_analog_filter,
+                enable_2182_digital_filter=enable_2182_digital_filter,
+                enable_6221_avg_filter=enable_6221_avg_filter,
+                log_fn=log_fn,
+            )
+        self.last_filter_results = filter_results
         self.keithley.write(f"SOUR:DELT:HIGH {current}")
         self.keithley.write(f"SOUR:DELT:PROT {compliance}")
         self.keithley.write("SOUR:DELT:ARM")
         time.sleep(1)
         self.keithley.write("INIT:IMM")
         print("  Keithley Armed for Delta Measurement.")
+        return filter_results
 
     # --- NEW HELPER METHODS to support advanced GUI logic ---
     def set_heater_range(self, heater_range):
@@ -949,13 +1208,34 @@ class Advanced_Delta_GUI:
                   font=self.FONT_SUB_LABEL).grid(
             row=0, column=2, sticky='e', padx=(10, 0))
 
+        flt = ttk.LabelFrame(frame, text="Filter Settings (Checked Pre-Arm)")
+        flt.grid(row=13, column=0, columnspan=2, padx=padx_val, pady=(4, 2), sticky='ew')
+        self.filter_2182_analog_var = tk.BooleanVar(master=self.root, value=False)
+        self.filter_2182_analog_cb = ttk.Checkbutton(
+            flt, text="2182 Analog Filter (LPAS)", variable=self.filter_2182_analog_var)
+        self.filter_2182_analog_cb.pack(anchor='w', padx=6, pady=1)
+        _ToolTip(self.filter_2182_analog_cb,
+                 "2182/2182A analog low-pass filter (default OFF). ~125 ms/ADC settling penalty and 10 mV range AC attenuation.")
+        self.filter_2182_digital_var = tk.BooleanVar(master=self.root, value=True)
+        self.filter_2182_digital_cb = ttk.Checkbutton(
+            flt, text="2182 Digital Filter (DFIL)", variable=self.filter_2182_digital_var)
+        self.filter_2182_digital_cb.pack(anchor='w', padx=6, pady=1)
+        _ToolTip(self.filter_2182_digital_cb,
+                 "2182/2182A digital moving filter (default ON). Smooths voltage noise on channel 1.")
+        self.filter_6221_avg_var = tk.BooleanVar(master=self.root, value=False)
+        self.filter_6221_avg_cb = ttk.Checkbutton(
+            flt, text="6221 Avg Filter (SENS1:AVER)", variable=self.filter_6221_avg_var)
+        self.filter_6221_avg_cb.pack(anchor='w', padx=6, pady=1)
+        _ToolTip(self.filter_6221_avg_cb,
+                 "6221 averaging filter SENS1:AVER:STAT (default OFF). Averages readings on the 6221.")
+
         self.start_button = ttk.Button(
             frame,
             text="Start Measurement",
             command=self.start_measurement,
             style='Start.TButton')
         self.start_button.grid(
-            row=13, column=0, padx=padx_val, pady=(
+            row=14, column=0, padx=padx_val, pady=(
                 10, 10), sticky='ew')
 
         self.stop_button = ttk.Button(
@@ -965,7 +1245,7 @@ class Advanced_Delta_GUI:
             style='Stop.TButton',
             state='disabled')
         self.stop_button.grid(
-            row=13, column=1, padx=padx_val, pady=(
+            row=14, column=1, padx=padx_val, pady=(
                 10, 10), sticky='ew')
 
     def create_console_frame(self, parent):
@@ -1117,8 +1397,15 @@ class Advanced_Delta_GUI:
             self._set_ls_banner(
                 f"Lakeshore 340: connected | loop 1 on "
                 f"{self.params['control_input']} | heater off")
-            self.backend.setup_keithley_delta(
-                self.params['current'], self.params['compliance'])
+            filter_results = self.backend.setup_keithley_delta(
+                self.params['current'],
+                self.params['compliance'],
+                check_filters=True,
+                enable_2182_analog_filter=bool(self.filter_2182_analog_var.get()),
+                enable_2182_digital_filter=bool(self.filter_2182_digital_var.get()),
+                enable_6221_avg_filter=bool(self.filter_6221_avg_var.get()),
+                log_fn=self.log,
+            )
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             file_name = f"{self.params['sample_name']}_{ts}_Delta_RT.dat"
@@ -1126,8 +1413,16 @@ class Advanced_Delta_GUI:
                 self.file_location_path, file_name)
             self.data_file_handle = open(self.data_filepath, 'w', newline='')
             writer = csv.writer(self.data_file_handle)
+            filter_hdr = format_filter_header(
+                enable_2182_analog_filter=bool(self.filter_2182_analog_var.get()),
+                enable_2182_digital_filter=bool(self.filter_2182_digital_var.get()),
+                enable_6221_avg_filter=bool(self.filter_6221_avg_var.get()),
+                results=filter_results,
+            )
             writer.writerow(
-                [f"# Sample: {self.params['sample_name']}", f"Applied Current: {self.params['current']}A"])
+                [f"# Sample: {self.params['sample_name']}",
+                 f"Applied Current: {self.params['current']}A",
+                 filter_hdr])
             writer.writerow(["Timestamp",
                              "Elapsed Time (s)",
                              "Temperature (K)",
@@ -1140,6 +1435,10 @@ class Advanced_Delta_GUI:
             self.is_stabilizing, self.is_running = True, False
             self.start_button.config(state='disabled')
             self.stop_button.config(state='normal')
+            for _cb_name in ('filter_2182_analog_cb', 'filter_2182_digital_cb', 'filter_6221_avg_cb'):
+                _cb = getattr(self, _cb_name, None)
+                if _cb is not None:
+                    _cb.config(state='disabled')
             for key in self.data_storage:
                 self.data_storage[key].clear()
             for line in [self.line_main, self.line_sub1, self.line_sub2]:
@@ -1178,6 +1477,10 @@ class Advanced_Delta_GUI:
                 self.data_file_handle = None
             self.start_button.config(state='normal')
             self.stop_button.config(state='disabled')
+            for _cb_name in ('filter_2182_analog_cb', 'filter_2182_digital_cb', 'filter_6221_avg_cb'):
+                _cb = getattr(self, _cb_name, None)
+                if _cb is not None:
+                    _cb.config(state='normal')
             # Final flush: is_running is already False, so this won't
             # reschedule the timer.
             self._refresh_plot()

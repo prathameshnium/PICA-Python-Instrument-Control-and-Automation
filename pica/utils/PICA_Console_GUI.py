@@ -68,6 +68,10 @@ CCR_MODULES = {
         "keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py", "K2400 + K2182 R-T, CCR heating"),
     "RT_K2400_K2182_CCR_T_Sensing_GUI": (
         "keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py", "K2400 + K2182 R-T, CCR passive"),
+    "RT_K6221_K2182_CCR_T_Control_GUI": (
+        "keithley/k6221_2182/RT_K6221_K2182_CCR_T_Control_GUI.py", "K6221 + K2182 R-T, CCR heating"),
+    "RT_K6221_K2182_CCR_T_Sensing_GUI": (
+        "keithley/k6221_2182/RT_K6221_K2182_CCR_T_Sensing_GUI.py", "K6221 + K2182 R-T, CCR passive"),
     "Step_Frequency_Scan_CCR_E4980A_GUI": (
         "keysight/Step_Frequency_Scan_CCR_E4980A_GUI.py", "E4980A step f-scan, CCR set temperatures"),
     "Step_Frequency_Scan_CCR_AlphaAN_GUI": (

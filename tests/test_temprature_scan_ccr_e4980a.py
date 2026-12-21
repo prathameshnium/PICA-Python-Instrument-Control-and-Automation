@@ -152,8 +152,8 @@ BUS = {
     "ASRL1::INSTR": "never probed",
     "GPIB0::5::INSTR": "LSCI,MODEL350,LSA1,1.0",
     "GPIB0::7::INSTR": "LSCI,MODEL340,340A,1.0",
-    "GPIB0::17::INSTR": "Keysight Technologies,E4980A,MY1,A.02",
     "GPIB0::22::INSTR": "Keysight Technologies,34401A,MY2,1.0",
+    "GPIB0::17::INSTR": "Keysight Technologies,E4980A,MY1,A.02",
 }
 
 

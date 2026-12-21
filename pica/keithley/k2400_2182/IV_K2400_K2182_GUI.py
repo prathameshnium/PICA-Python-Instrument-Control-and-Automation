@@ -48,6 +48,7 @@ from tkinter import Canvas
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 import numpy as np
 import os
+import math
 import time
 import traceback
 import csv
@@ -351,6 +352,7 @@ class IV_Backend:
         self.k2400 = Keithley2400(k2400_visa)
         log(f"  K2400 Connected: {self.k2400.id}")
         self.k2182 = self.rm.open_resource(k2182_visa)
+        self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
         log(f"  K2182 Connected: {self.k2182.query('*IDN?').strip()}")
 
     def configure_instruments(self, compliance_v, current_range_a,
@@ -375,32 +377,74 @@ class IV_Backend:
         self.k2400.source_current = 0
         self.k2400.enable_source()
 
-        # Keithley 2182 setup
-        self.k2182.write("*rst; status:preset; *cls")
-        time.sleep(1)
+        # Keithley 2182/2182A setup (polled :READ?, no SRQ / bus trigger)
+        self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
+        self.k2182.write("*RST")
+        try:
+            self.k2182.query("*OPC?")  # Manual p. 12-12: wait for *RST completion
+        except Exception:
+            if hasattr(self.k2182, "clear"):
+                try:
+                    self.k2182.clear()
+                except Exception:
+                    pass
+            time.sleep(1.0)
+        self.k2182.write("*CLS")
+        self.k2182.write(":INIT:CONT OFF; :ABOR")
+        self.k2182.write(":SENS:FUNC 'VOLT:DC'")
+        self.k2182.write(":SENS:CHAN 1")
+        self.k2182.write(":SENS:VOLT:CHAN1:RANG:AUTO ON")
+        self.k2182.write(":FORM:ELEM READ")
+        self.k2182.write(":TRIG:SOUR IMM")
+        self.k2182.write(":TRIG:COUN 1")
+        self.k2182.write(":TRIG:DEL 0.1")
+        self.k2182.write(":SAMP:COUN 2")
+        for _ in range(10):
+            try:
+                _err = str(self.k2182.query(":SYST:ERR?")).strip()
+            except Exception:
+                break
+            if not _err or _err.startswith("0") or "no error" in _err.lower():
+                break
 
     def set_current(self, current_a):
         self.k2400.ramp_to_current(float(current_a), steps=10, pause=0.05)
 
     def read_voltage(self):
-        """One 2182 reading (mean of 2 samples, bus-triggered, SRQ-paced)
-        plus the 2400 compliance flag. Sequence identical to the R-T
-        modules of this family."""
-        # K2182 measurement sequence
-        self.k2182.write("status:measurement:enable 512; *sre 1")
-        self.k2182.write("sample:count 2")
-        self.k2182.write("trigger:source bus")
-        self.k2182.write("trigger:delay 0.1")
-        self.k2182.write("trace:points 2")
-        self.k2182.write("trace:feed sense1; feed:control next")
-        self.k2182.write("initiate")
-        self.k2182.assert_trigger()
-        self.k2182.wait_for_srq(timeout=10)
-        voltages = self.k2182.query_ascii_values("trace:data?")
-        self.k2182.query("status:measurement?")
-        self.k2182.write("trace:clear; feed:control next")
+        """One 2182/2182A reading (mean of 2 immediately-triggered samples
+        via :READ?, no SRQ) plus the 2400 compliance flag."""
+        try:
+            self.k2182.write(":TRAC:CLE")
+            voltages = self.k2182.query_ascii_values(":READ?")
+        except Exception as exc:
+            if hasattr(self.k2182, "clear"):
+                try:
+                    self.k2182.clear()
+                except Exception:
+                    pass
+            try:
+                self.k2182.write(":ABOR")
+            except Exception:
+                pass
+            err_detail = ""
+            prev_timeout = getattr(self.k2182, "timeout", None)
+            try:
+                self.k2182.timeout = 2000
+                err_detail = f" (K2182 :SYST:ERR?: {self.k2182.query(':SYST:ERR?').strip()})"
+            except Exception:
+                pass
+            finally:
+                if prev_timeout is not None:
+                    try:
+                        self.k2182.timeout = prev_timeout
+                    except Exception:
+                        pass
+            raise RuntimeError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
 
-        voltage = sum(voltages) / len(voltages) if voltages else float('nan')
+        if not voltages or any((not math.isfinite(v) or abs(v) >= 9.9e37) for v in voltages):
+            voltage = float('nan')
+        else:
+            voltage = sum(voltages) / len(voltages)
         tripped = str(self.k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip()
         return float(voltage), tripped.startswith("1")
 
@@ -429,9 +473,13 @@ class IV_Backend:
         if k2182 is not None:
             try:
                 k2182.write("*rst")
-                k2182.close()
             except Exception:
                 pass
+            finally:
+                try:
+                    k2182.close()
+                except Exception:
+                    pass
         if k2400 is not None or k2182 is not None:
             log("  Instruments shut down and disconnected.")
 

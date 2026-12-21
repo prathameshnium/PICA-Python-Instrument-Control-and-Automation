@@ -53,19 +53,23 @@ def _load(name, path):
 iv = _load("iv_k2400_k2182_under_test", MODULE_PATH)
 SOURCE = open(MODULE_PATH, encoding="utf-8").read()
 
+K2182_SETUP_WRITES = [
+    "*RST",
+    "*CLS",
+    ":INIT:CONT OFF; :ABOR",
+    ":SENS:FUNC 'VOLT:DC'",
+    ":SENS:CHAN 1",
+    ":SENS:VOLT:CHAN1:RANG:AUTO ON",
+    ":FORM:ELEM READ",
+    ":TRIG:SOUR IMM",
+    ":TRIG:COUN 1",
+    ":TRIG:DEL 0.1",
+    ":SAMP:COUN 2",
+]
+
 K2182_SEQUENCE = [
-    "status:measurement:enable 512; *sre 1",
-    "sample:count 2",
-    "trigger:source bus",
-    "trigger:delay 0.1",
-    "trace:points 2",
-    "trace:feed sense1; feed:control next",
-    "initiate",
-    "<assert_trigger>",
-    "<wait_for_srq>",
-    "trace:data?",
-    "status:measurement?",
-    "trace:clear; feed:control next",
+    ":TRAC:CLE",
+    ":READ?",
 ]
 
 
@@ -128,6 +132,12 @@ class FakeK2182:
         self.actions = []
         self.samples = [1.0e-3, 1.2e-3]
         self.fail_close = False
+        self.fail_read = None
+        self.syst_err = '0,"No error"'
+        self.timeout = None
+
+    def clear(self):
+        self.actions.append("<clear>")
 
     def write(self, cmd):
         self.actions.append(cmd)
@@ -136,16 +146,18 @@ class FakeK2182:
 
     def query(self, cmd):
         self.actions.append(cmd)
-        return "KEITHLEY INSTRUMENTS INC.,MODEL 2182,1,A01" if "IDN" in cmd else "0"
-
-    def assert_trigger(self):
-        self.actions.append("<assert_trigger>")
-
-    def wait_for_srq(self, timeout=None):
-        self.actions.append("<wait_for_srq>")
+        if "IDN" in cmd:
+            return "KEITHLEY INSTRUMENTS INC.,MODEL 2182,1,A01"
+        if "OPC" in cmd:
+            return "1"
+        if "SYST:ERR" in cmd:
+            return self.syst_err
+        return "0"
 
     def query_ascii_values(self, cmd):
         self.actions.append(cmd)
+        if self.fail_read is not None:
+            raise self.fail_read
         return list(self.samples)
 
     def close(self):
@@ -357,7 +369,8 @@ def test_connect_and_configure_order_and_values():
                      "compliance_voltage", "source_current", "enable_source"], names
     vals = {e[1]: e[2] for e in be.k2400.events if e[0] == "set"}
     assert vals == {"source_current_range": 5e-3, "compliance_voltage": 10.0, "source_current": 0}
-    assert be.rm.k2182.actions[-1] == "*rst; status:preset; *cls"
+    assert be.rm.k2182.timeout == 15000
+    assert be.rm.k2182.actions == ["*IDN?", "*RST", "*OPC?"] + K2182_SETUP_WRITES[1:] + [":SYST:ERR?"]
 
     # Front terminals option works too, and unknown terminals are refused.
     be2 = _real_backend()
@@ -391,6 +404,20 @@ def test_read_voltage_sequence_mean_and_compliance():
     assert math.isnan(v) and tripped is True
     asks = [e for e in be.k2400.events if e[1] == "ask"]
     assert len(asks) == 2 and all("PROT:TRIP?" in e[2][0] for e in asks)
+    be.rm.k2182.actions.clear()
+    be.rm.k2182.syst_err = '-225,"Out of memory"'
+    be.rm.k2182.fail_read = RuntimeError("VI_ERROR_TMO")
+    try:
+        be.read_voltage()
+    except RuntimeError as exc:
+        assert "VI_ERROR_TMO" in str(exc) and ":SYST:ERR?" in str(exc)
+        assert "-225" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError on :READ? failure")
+    assert "<clear>" in be.rm.k2182.actions
+    assert ":ABOR" in be.rm.k2182.actions
+    assert ":SYST:ERR?" in be.rm.k2182.actions
+    assert be.rm.k2182.timeout == 15000
 
 
 def test_measure_ramps_waits_reads_and_honours_stop():
@@ -417,6 +444,7 @@ def test_shutdown_handles_both_instruments_and_failures():
     assert be.k2400 is None and be.k2182 is None
     assert ("call", "write", ("OUTPUT OFF",)) in k2400.events
     assert "*rst" in k2182.actions
+    assert "<close>" in k2182.actions
     assert any("Warning" in m for m in logs)
     be.shutdown(log=logs.append)           # no-op
     assert sum(1 for e in k2400.events if e[1] == "shutdown") == 1

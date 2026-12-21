@@ -46,6 +46,8 @@ CCR_MODULES = (
     ("pica/keithley/k2400/RT_K2400_CCR_T_Sensing_GUI.py", "K2400CCRSensingGUI"),
     ("pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Control_GUI.py", "K2400K2182CCRTControlGUI"),
     ("pica/keithley/k2400_2182/RT_K2400_K2182_CCR_T_Sensing_GUI.py", "K2400K2182CCRSensingGUI"),
+    ("pica/keithley/k6221_2182/RT_K6221_K2182_CCR_T_Control_GUI.py", "K6221K2182CCRTControlGUI"),
+    ("pica/keithley/k6221_2182/RT_K6221_K2182_CCR_T_Sensing_GUI.py", "K6221K2182CCRSensingGUI"),
     ("pica/keysight/Step_Frequency_Scan_CCR_E4980A_GUI.py", "StepFreqScanCCRGUI"),
     ("pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py", "StepFreqScanCCRGUI"),
 )

@@ -337,6 +337,10 @@ APPROVED_REWRITES = {
     # live plot (fresh data queue + run id per Start)
     "keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py":
         "issue #53 H",
+    # issue #53 follow-up (21 Dec 2026): optional 2182 LPAS/DFIL & 6221 AVER
+    # pre-arm filter controls & console logging across all 8 Delta Mode GUIs
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L350_T_Control_GUI.py":
+        "configure_delta_filters",
     # Audit fixes (21 Dec 2026): LS-1 (remove *RST on passive L350 monitor),
     # LS-2 (fix L350 OUTMODE/DISPFLD/INTYPE SCPI syntax), SCI-6 (SR830 R health,
     # voltage-only ISRC, low-frequency cycle settle, APHS/AGAN wait/readback).

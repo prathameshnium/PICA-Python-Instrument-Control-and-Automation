@@ -52,6 +52,7 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext, Canvas
 import sys
 import os
 import re
+import math
 import time
 import traceback
 import ctypes     # stdlib: Windows SetThreadExecutionState keep-awake; the call is a try/except no-op elsewhere
@@ -464,6 +465,7 @@ class VT_Backend_Passive:
         self.k2400 = Keithley2400(k2400_visa)
         print(f"  K2400 Connected: {self.k2400.id}")
         self.k2182 = self.rm.open_resource(k2182_visa)
+        self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
         print(f"  K2182 Connected: {self.k2182.query('*IDN?').strip()}")
         # A settle delay and a retried first '*IDN?': on 28 Aug 2026 the
         # very first query of a session died inside viWrite with
@@ -541,8 +543,35 @@ class VT_Backend_Passive:
         self.k2400.source_current = current_a
         self.last_compliance_tripped = False
         self.k2400.enable_source()
-        self.k2182.write("*rst; status:preset; *cls")
-        time.sleep(1)
+        # Keithley 2182/2182A setup (polled :READ?, no SRQ / bus trigger)
+        self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
+        self.k2182.write("*RST")
+        try:
+            self.k2182.query("*OPC?")  # Manual p. 12-12: wait for *RST completion
+        except Exception:
+            if hasattr(self.k2182, "clear"):
+                try:
+                    self.k2182.clear()
+                except Exception:
+                    pass
+            time.sleep(1.0)
+        self.k2182.write("*CLS")
+        self.k2182.write(":INIT:CONT OFF; :ABOR")
+        self.k2182.write(":SENS:FUNC 'VOLT:DC'")
+        self.k2182.write(":SENS:CHAN 1")
+        self.k2182.write(":SENS:VOLT:CHAN1:RANG:AUTO ON")
+        self.k2182.write(":FORM:ELEM READ")
+        self.k2182.write(":TRIG:SOUR IMM")
+        self.k2182.write(":TRIG:COUN 1")
+        self.k2182.write(":TRIG:DEL 0.1")
+        self.k2182.write(":SAMP:COUN 2")
+        for _ in range(10):
+            try:
+                _err = str(self.k2182.query(":SYST:ERR?")).strip()
+            except Exception:
+                break
+            if not _err or _err.startswith("0") or "no error" in _err.lower():
+                break
 
     def _check_compliance_tripped(self):
         """Query K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?)."""
@@ -554,20 +583,38 @@ class VT_Backend_Passive:
             return False
 
     def get_measurement(self):
-        # K2182 measurement sequence
-        self.k2182.write("status:measurement:enable 512; *sre 1")
-        self.k2182.write("sample:count 2")
-        self.k2182.write("trigger:source bus")
-        self.k2182.write("trigger:delay 0.1")
-        self.k2182.write("trace:points 2")
-        self.k2182.write("trace:feed sense1; feed:control next")
-        self.k2182.write("initiate")
-        self.k2182.assert_trigger()
-        self.k2182.wait_for_srq(timeout=10)
-        voltages = self.k2182.query_ascii_values("trace:data?")
-        self.k2182.query("status:measurement?")
-        self.k2182.write("trace:clear; feed:control next")
-        voltage = sum(voltages) / len(voltages) if voltages else float('nan')
+        # K2182/2182A polled :READ? measurement (mean of 2 samples, no SRQ)
+        try:
+            self.k2182.write(":TRAC:CLE")
+            voltages = self.k2182.query_ascii_values(":READ?")
+        except Exception as exc:
+            if hasattr(self.k2182, "clear"):
+                try:
+                    self.k2182.clear()
+                except Exception:
+                    pass
+            try:
+                self.k2182.write(":ABOR")
+            except Exception:
+                pass
+            err_detail = ""
+            prev_timeout = getattr(self.k2182, "timeout", None)
+            try:
+                self.k2182.timeout = 2000
+                err_detail = f" (K2182 :SYST:ERR?: {self.k2182.query(':SYST:ERR?').strip()})"
+            except Exception:
+                pass
+            finally:
+                if prev_timeout is not None:
+                    try:
+                        self.k2182.timeout = prev_timeout
+                    except Exception:
+                        pass
+            raise RuntimeError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
+        if not voltages or any((not math.isfinite(v) or abs(v) >= 9.9e37) for v in voltages):
+            voltage = float('nan')
+        else:
+            voltage = sum(voltages) / len(voltages)
 
         # Cryocon temperature reading
         temperature = self.read_temperature()
@@ -619,9 +666,13 @@ class VT_Backend_Passive:
         if self.k2182:
             try:
                 self.k2182.write("*rst")
-                self.k2182.close()
-            except BaseException:
+            except Exception:
                 pass
+            finally:
+                try:
+                    self.k2182.close()
+                except Exception:
+                    pass
         if self.cryocon:
             try:
                 # Passive: close the session only. No STOP and no heater or
