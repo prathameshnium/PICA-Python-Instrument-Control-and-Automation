@@ -369,6 +369,55 @@ def test_ls340_async_recovery_is_non_blocking():
     assert any("could not reopen" in e for e in r.pop_events())
 
 
+def test_ls340_close_during_async_recovery_never_resurrects_session():
+    import threading
+    in_connect = threading.Event()
+    release = threading.Event()
+    closed = []
+
+    class LateInst:
+        def __init__(self):
+            self.timeout = 0
+            self.read_termination = '\n'
+            self.write_termination = '\n'
+
+        def clear(self):
+            pass
+
+        def write(self, _cmd):
+            pass
+
+        def query(self, cmd):
+            if cmd == "*IDN?":
+                in_connect.set()
+                release.wait(timeout=2.0)
+                return "LSCI,MODEL340S,123,1.0"
+            return "0"
+
+        def close(self):
+            closed.append(True)
+
+    class LateRM:
+        def open_resource(self, _addr):
+            return LateInst()
+
+    r = M.LS340Reader(resource_manager=LateRM(), sleep_fn=lambda s: None, async_recovery=True)
+    r.address = "GPIB0::19::INSTR"
+    r.read_ab(now=0.0)
+    assert in_connect.wait(timeout=1.5)
+    # User clicks Disconnect while connect() is still blocked on *IDN?
+    r.close()
+    release.set()
+    for _ in range(100):
+        with r._recover_lock:
+            if not r._recovering:
+                break
+        M.time.sleep(0.01)
+    assert r.address == ""
+    assert r.instrument is None
+    assert len(closed) >= 2  # both recover()'s probe session and connect()'s late session closed
+
+
 def test_apply_zone_table_rejects_unconfigured_outputs_when_running():
     g = object.__new__(M.CCRTempControlGUI)
     g.is_running = True

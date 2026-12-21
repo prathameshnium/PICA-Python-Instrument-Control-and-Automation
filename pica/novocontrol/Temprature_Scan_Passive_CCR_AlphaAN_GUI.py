@@ -1488,8 +1488,10 @@ class LS340Reader:
         self._sleep = sleep_fn
         self._async_recovery = bool(async_recovery)
         self._recover_lock = _ccr_threading.Lock()
+        self._state_lock = _ccr_threading.Lock()
         self._events_lock = _ccr_threading.Lock()
         self._recovering = False
+        self._close_gen = 0
         self.consecutive_errors = 0
         self._next_retry_at = 0.0
         self._backoff_s = self.BACKOFF_S
@@ -1537,11 +1539,18 @@ class LS340Reader:
                 self.address = ""      # wrong instrument: never retry it
             return str(e)
 
-    def connect(self, visa_address: str, timeout_ms: int = 2000) -> str:
+    def connect(
+        self,
+        visa_address: str,
+        timeout_ms: int = 2000,
+        _expected_gen: Optional[int] = None,
+    ) -> str:
         if not self.rm:
             raise ConnectionError("PyVISA is not available.")
-        self.address = str(visa_address)
-        self.timeout_ms = int(timeout_ms)
+        with self._state_lock:
+            gen = self._close_gen if _expected_gen is None else _expected_gen
+            if self._close_gen != gen:
+                raise ConnectionError("LS340 closed before connect completed.")
         inst = self.rm.open_resource(visa_address)
         inst.timeout = timeout_ms
         inst.read_termination = '\n'
@@ -1554,11 +1563,20 @@ class LS340Reader:
             except Exception:
                 pass
             raise
-        self.instrument = inst
-        self.idn = idn
-        self.consecutive_errors = 0
-        self._next_retry_at = 0.0
-        self.last_error = ""
+        with self._state_lock:
+            if self._close_gen != gen:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                raise ConnectionError("LS340 closed while connecting.")
+            self.address = str(visa_address)
+            self.timeout_ms = int(timeout_ms)
+            self.instrument = inst
+            self.idn = idn
+            self.consecutive_errors = 0
+            self._next_retry_at = 0.0
+            self.last_error = ""
         if not self.is_model_340():
             self.close()
             raise RuntimeError(
@@ -1652,14 +1670,17 @@ class LS340Reader:
         wait = self._backoff_s
         self._next_retry_at = now + wait
         self._backoff_s = min(self._backoff_s * 2.0, self.BACKOFF_MAX_S)
-        if not self.address:
+        with self._state_lock:
+            gen = self._close_gen
+            addr = self.address
+            inst, self.instrument = self.instrument, None
+        if not addr:
             return False
         self.recoveries += 1
         steps: List[str] = []
-        inst, self.instrument = self.instrument, None
         if inst is None and self.rm is not None:
             try:
-                inst = self.rm.open_resource(self.address)
+                inst = self.rm.open_resource(addr)
                 inst.timeout = self.timeout_ms
                 inst.read_termination = '\n'
                 inst.write_termination = '\n'
@@ -1681,9 +1702,15 @@ class LS340Reader:
                 inst.close()
             except Exception:
                 pass
+        with self._state_lock:
+            if self._close_gen != gen or not self.address:
+                return False
         try:
-            self.connect(self.address, self.timeout_ms)
+            self.connect(addr, self.timeout_ms, _expected_gen=gen)
         except Exception as e:
+            with self._state_lock:
+                if self._close_gen != gen:
+                    return False
             self.last_error = str(e)
             if isinstance(e, RuntimeError) and "not a Lake Shore Model 340" in str(e):
                 self.address = ""          # wrong instrument: never retry it
@@ -1745,8 +1772,10 @@ class LS340Reader:
 
     def close(self) -> None:
         """Close the session and forget the address (no further retries)."""
-        self.address = ""
-        self._drop_session()
+        with self._state_lock:
+            self._close_gen += 1
+            self.address = ""
+            self._drop_session()
 
 
 # -----------------------------------------------------------------------------
