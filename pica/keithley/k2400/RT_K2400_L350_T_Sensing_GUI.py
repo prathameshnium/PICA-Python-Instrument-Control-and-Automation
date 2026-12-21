@@ -762,10 +762,13 @@ class RT_GUI_Passive:
         interval = getattr(self, '_redraw_interval', 0.25)
         if not force and last != 0.0 and (now - last) < interval:
             self._plot_dirty = True
-            if not getattr(self, '_plot_flush_id', None) and hasattr(self, 'root'):
+            tk_w = (self.canvas.get_tk_widget()
+                    if hasattr(self.canvas, 'get_tk_widget') else None)
+            if (not getattr(self, '_plot_flush_id', None)
+                    and tk_w is not None and hasattr(tk_w, 'after')):
                 delay_ms = max(1, int((interval - (now - last)) * 1000) + 5)
                 try:
-                    self._plot_flush_id = self.root.after(
+                    self._plot_flush_id = tk_w.after(
                         delay_ms, self._flush_pending_plot)
                 except Exception:
                     pass
