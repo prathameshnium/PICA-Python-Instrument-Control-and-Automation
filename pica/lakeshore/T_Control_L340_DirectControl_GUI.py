@@ -48,7 +48,6 @@ Model 340 vs Model 350: what changed in this port and why
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
 import os
-import time
 import traceback
 from datetime import datetime
 
@@ -900,7 +899,7 @@ class DirectControlGUI:
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             logo_path = os.path.join(script_dir, "..", "assets", "LOGO",
-                                     "UGC_DAE_CSR_NBG.jpeg")
+                                     "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)

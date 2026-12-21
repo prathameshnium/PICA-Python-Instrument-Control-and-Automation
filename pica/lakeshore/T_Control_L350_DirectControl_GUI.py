@@ -27,7 +27,6 @@ Instrument specs confirmed from manual:
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
 import os
-import time
 import traceback
 from datetime import datetime
 
@@ -150,13 +149,22 @@ class Lakeshore350Backend:
         5: "Capacitance",
     }
 
-    # --- Display units codes for DFLD command ---
+    # --- Display units codes for DISPFLD command (Manual p.145) ---
     DISPLAY_UNITS = {
         1: "Kelvin",
         2: "Celsius",
         3: "Sensor Units",
         4: "Minimum",
         5: "Maximum",
+    }
+
+    # --- Input number codes for OUTMODE / DISPFLD commands ---
+    INPUT_NUMBERS = {
+        'NONE': 0,
+        'A': 1,
+        'B': 2,
+        'C': 3,
+        'D': 4,
     }
 
     # --- Output mode codes for OUTMODE command (Manual Section 6.6.4) ---
@@ -362,38 +370,60 @@ class Lakeshore350Backend:
         """Query heater output percentage for output 1 or 2."""
         return float(self._query(f"HTR? {output}"))
 
-    # -- Display configuration (Manual: DISPLAY / DFLD commands) --
-    # DISPLAY <mode>,<numfields>,<relays>
-    #   mode: 0=all inputs, 1=custom
-    #   numfields: 1-8
-    #   relays: 0=off, 1=on
-    # DFLD <field>,<input>,<units>
+    @classmethod
+    def _input_number(cls, channel):
+        """Map input channel ('None', 'A'-'D', or int 0-4) to Model 350 code."""
+        if isinstance(channel, bool):
+            raise ValueError(f"Invalid input channel: {channel!r}")
+        if isinstance(channel, int):
+            if 0 <= channel <= 4:
+                return channel
+            raise ValueError(
+                f"Input channel number must be 0-4, got {channel}")
+        key = str(channel).strip().upper()
+        if key in cls.INPUT_NUMBERS:
+            return cls.INPUT_NUMBERS[key]
+        if key.isdigit() and 0 <= int(key) <= 4:
+            return int(key)
+        raise ValueError(
+            f"Invalid input channel {channel!r}; expected 'None', 'A'-'D', or 0-4")
+
+    # -- Display configuration (Manual p.145: DISPLAY / DISPFLD commands) --
+    # DISPLAY <mode>,<num fields>,<output>
+    #   mode: 0=Input A, 1=Input B, 2=Input C, 3=Input D,
+    #         4=Custom, 5=Four Loop, 6=All Inputs
+    #   num fields (custom mode): 0=2 large, 1=4 large, 2=8 small
+    #   output: 1-4 (output displayed in bottom-left loop area)
+    # DISPFLD <field>,<input>,<units>
     #   field: 1-8
-    #   input: A-D
+    #   input: 0=None, 1=A, 2=B, 3=C, 4=D
     #   units: 1=K, 2=C, 3=sensor, 4=min, 5=max
 
     def set_display_single(self, channel, units=1):
         """
-        Configure display to show a single input.
-        channel: 'A', 'B', 'C', or 'D'
+        Configure custom display (2 large fields) to show a single input.
+        channel: 'A', 'B', 'C', or 'D' (or integer 0-4)
         units: 1=K, 2=C, 3=sensor units
         """
-        self._write(f"DISPLAY 1,1,0")
-        self._write(f"DFLD 1,{channel},{units}")
-        return f"DISPLAY 1,1,0; DFLD 1,{channel},{units}"
+        inp = self._input_number(channel)
+        self._write("DISPLAY 4,0,1")
+        self._write(f"DISPFLD 1,{inp},{units}")
+        return f"DISPLAY 4,0,1; DISPFLD 1,{inp},{units}"
 
     def set_display_dual(self, ch1, ch2, units1=1, units2=1):
         """
-        Configure display to show two inputs side by side.
-        ch1, ch2: 'A'-'D'
+        Configure custom display (2 large fields) to show two inputs side by side.
+        ch1, ch2: 'A'-'D' (or integer 0-4)
         units1, units2: 1=K, 2=C, 3=sensor units
         """
-        self._write(f"DISPLAY 1,2,0")
-        self._write(f"DFLD 1,{ch1},{units1}")
-        self._write(f"DFLD 2,{ch2},{units2}")
-        return (f"DISPLAY 1,2,0; "
-                f"DFLD 1,{ch1},{units1}; "
-                f"DFLD 2,{ch2},{units2}")
+        inp1 = self._input_number(ch1)
+        inp2 = self._input_number(ch2)
+        self._write("DISPLAY 4,0,1")
+        self._write(f"DISPFLD 1,{inp1},{units1}")
+        self._write(f"DISPFLD 2,{inp2},{units2}")
+        return (f"DISPLAY 4,0,1; "
+                f"DISPFLD 1,{inp1},{units1}; "
+                f"DISPFLD 2,{inp2},{units2}")
 
     def get_display(self):
         """Query current display configuration. Returns raw string."""
@@ -427,17 +457,17 @@ class Lakeshore350Backend:
         """Query input configuration. Returns raw response string."""
         return self._query(f"INTYPE? {channel}")
 
-    # -- Output mode (Manual: OUTMODE command) --
-    # OUTMODE <output>,<mode>,<input>,<powerup>,<polarity>,
-    #         <filter>,<delay>
+    # -- Output mode (Manual p.153: OUTMODE command) --
+    # OUTMODE <output>,<mode>,<input>,<powerup>
     # mode: 0=Off, 1=Closed Loop PID, 2=Zone, 3=Open Loop,
     #       4=Monitor Out, 5=Warmup
+    # input: 0=None, 1=A, 2=B, 3=C, 4=D
+    # powerup: 0=off on powerup, 1=on on powerup
 
-    def set_output_mode(self, output, mode, input_channel='A',
-                        powerup=0, polarity=0, filter_on=0, delay=0):
+    def set_output_mode(self, output, mode, input_channel='A', powerup=0):
         """Configure output control mode."""
-        cmd = (f"OUTMODE {output},{mode},{input_channel},"
-               f"{powerup},{polarity},{filter_on},{delay}")
+        inp_num = self._input_number(input_channel)
+        cmd = f"OUTMODE {output},{mode},{inp_num},{powerup}"
         self._write(cmd)
         return cmd
 
@@ -873,7 +903,7 @@ class DirectControlGUI:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             logo_path = os.path.join(
                 script_dir, "..", "assets", "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")
+                "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE),
@@ -882,7 +912,7 @@ class DirectControlGUI:
                 logo_canvas.create_image(
                     LOGO_SIZE / 2, LOGO_SIZE / 2,
                     image=self.logo_image)
-        except Exception as e:
+        except Exception:
             pass  # Logo is optional
 
         institute_font = (
@@ -2309,7 +2339,9 @@ class DirectControlGUI:
     # -----------------------------------------------------------------------
 
     def _send_input_config(self):
-        """Send input configuration to the instrument."""
+        """Send input configuration using read-modify-write on INTYPE?."""
+        if not self._require_connection():
+            return
         channel = self.intype_ch_var.get()
         sensor_name = self.intype_sensor_var.get()
 
@@ -2326,11 +2358,43 @@ class DirectControlGUI:
 
         comp = 1 if self.intype_comp_var.get() == 'On' else 0
 
+        # Safe defaults when existing config cannot be read or sensor changes:
+        # default RTDs (2=PT, 3=NTC) to autorange=1 rather than 0,0.
+        autorange = 1 if sensor_code in (2, 3) else 0
+        range_val = 0
+        units = 1
+        excitation = 0
+
+        try:
+            existing = self.backend.get_input_type(channel)
+            parts = [p.strip() for p in existing.split(',')]
+            if len(parts) >= 5:
+                existing_sensor = int(float(parts[0]))
+                units = int(float(parts[4]))
+                if len(parts) >= 6 and parts[5]:
+                    excitation = int(float(parts[5]))
+                if existing_sensor == sensor_code:
+                    autorange = int(float(parts[1]))
+                    range_val = int(float(parts[2]))
+                elif sensor_code != 3:
+                    excitation = 0
+            else:
+                self.log(
+                    f"WARNING: Unexpected INTYPE? {channel} reply '{existing}'; "
+                    f"using safe defaults (autorange={autorange}, "
+                    f"range={range_val}, units={units}, excitation={excitation}).")
+        except Exception as e:
+            self.log(
+                f"WARNING: Could not read existing INTYPE? {channel} ({e}); "
+                f"using safe defaults (autorange={autorange}, "
+                f"range={range_val}, units={units}, excitation={excitation}).")
+
         self._safe_command(
             f"Set Input Config (Ch {channel}): "
             f"{sensor_name}, comp={'On' if comp else 'Off'}",
             self.backend.set_input_type,
-            channel, sensor_code, 0, 0, comp, 1, 0)
+            channel, sensor_code, autorange, range_val,
+            comp, units, excitation)
 
     def _read_input_config(self):
         """Read current input configuration."""
@@ -2340,14 +2404,14 @@ class DirectControlGUI:
             channel = self.intype_ch_var.get()
             resp = self.backend.get_input_type(channel)
             self.log(f"Read Input Config (Ch {channel}): {resp}")
-            parts = resp.split(',')
-            if len(parts) >= 1:
-                code = int(parts[0])
+            parts = [p.strip() for p in resp.split(',')]
+            if len(parts) >= 1 and parts[0]:
+                code = int(float(parts[0]))
                 name = Lakeshore350Backend.SENSOR_TYPES.get(
                     code, f"Unknown({code})")
                 self.intype_sensor_var.set(name)
-            if len(parts) >= 5:
-                comp_val = int(parts[4])
+            if len(parts) >= 4 and parts[3]:
+                comp_val = int(float(parts[3]))
                 self.intype_comp_var.set(
                     'On' if comp_val else 'Off')
         except Exception as e:

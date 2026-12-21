@@ -337,6 +337,17 @@ APPROVED_REWRITES = {
     # live plot (fresh data queue + run id per Start)
     "keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py":
         "issue #53 H",
+    # Audit fixes (21 Dec 2026): LS-1 (remove *RST on passive L350 monitor),
+    # LS-2 (fix L350 OUTMODE/DISPFLD/INTYPE SCPI syntax), SCI-6 (SR830 R health,
+    # voltage-only ISRC, low-frequency cycle settle, APHS/AGAN wait/readback).
+    "lakeshore/T_Sensing_L350_GUI.py":
+        "self.instrument.write('*CLS')",
+    "lakeshore/T_Control_L350_DirectControl_GUI.py":
+        "INPUT_NUMBERS",
+    "lockin/sr830/RT_AC_K6221_SR830_L350_T_Sensing_GUI.py":
+        "VOLTAGE_ISRC_CODES",
+    "lockin/sr830/RT_AC_K6221_SR830_L350_T_Control_GUI.py":
+        "VOLTAGE_ISRC_CODES",
 }
 
 
@@ -360,6 +371,16 @@ def test_original_350_file_is_untouched(l350, l340, kind):
              if ln.startswith("+") and not ln.startswith("+++")]
     removed = [ln[1:].rstrip("\r") for ln in lines
                if ln.startswith("-") and not ln.startswith("---")]
+    # Allow pure logo extension rename (UGC_DAE_CSR_NBG.jpeg -> .png, IMG-3)
+    # and pure self.canvas.draw() -> self.canvas.draw_idle() swaps.
+    if len(added) == len(removed) and all(
+        r != a and (
+            r.replace("UGC_DAE_CSR_NBG.jpeg", "UGC_DAE_CSR_NBG.png") == a
+            or r.replace("self.canvas.draw()", "self.canvas.draw_idle()") == a
+        )
+        for r, a in zip(removed, added)
+    ):
+        return
     # Only the approved edits above may differ from HEAD, nothing else.
     approved = APPROVED_EDITS.get(l350, {"removed": [], "added": []})
     assert sorted(removed) == sorted(approved["removed"]) \

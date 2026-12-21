@@ -112,9 +112,10 @@ class Lakeshore350_Backend:
         print(f"Lakeshore Connected: {self.instrument.query('*IDN?').strip()}")
 
     def configure_for_monitoring(self):
-        """Resets the instrument's event registers without changing settings."""
-        self.instrument.write('*RST')
-        time.sleep(0.5)
+        """Clear the instrument's status registers without changing settings.
+
+        No *RST: on a Model 350 that wipes live PID, setpoint and heater state.
+        """
         self.instrument.write('*CLS')
         time.sleep(1)
         # The following line is commented out to ensure the heater state is not changed.
@@ -155,9 +156,9 @@ class TempMonitorGUI:
             "..",
             "assets",
             "LOGO",
-            "UGC_DAE_CSR_NBG.jpeg")
+            "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Modern Dark Theme (PICA Standard) ---
     CLR_BG_DARK = '#B8A392'
@@ -196,6 +197,9 @@ class TempMonitorGUI:
         self.data_storage = {'time': [], 'temperature': []}
         self.logo_image = None
         self.data_queue = queue.Queue()
+        self._redraw_interval = 0.25
+        self._last_plot_draw = 0.0
+        self._plot_dirty = False
 
         self.setup_styles()
         self.create_widgets()
@@ -691,7 +695,9 @@ class TempMonitorGUI:
             self.ax_main.set_title(
                 f"Temperature Log: {params['sample_name']}",
                 fontweight='bold')
-            self.canvas.draw()
+            self._last_plot_draw = 0.0
+            self._plot_dirty = False
+            self.canvas.draw_idle()
 
             self.log("Starting passive data logging...")
             self.start_time = time.time()
@@ -712,6 +718,8 @@ class TempMonitorGUI:
     def stop_measurement(self):
         if self.is_running:
             self.is_running = False
+            if getattr(self, '_plot_dirty', False):
+                self._refresh_plot(force=True)
             self.log("Measurement stopped by user.")
             self.start_button.config(state='normal')
             self.stop_button.config(state='disabled')
@@ -761,19 +769,29 @@ class TempMonitorGUI:
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
 
-                self.line_main.set_data(
-                    self.data_storage['time'],
-                    self.data_storage['temperature'])
-                self.ax_main.relim()
-                self.ax_main.autoscale_view()
-                self.figure.tight_layout(pad=3.0)
-                self.canvas.draw_idle()
+                self._refresh_plot()
 
         except queue.Empty:
             pass  # This is normal
 
         if self.is_running:
             self.root.after(200, self._process_data_queue)
+
+    def _refresh_plot(self, force=False):
+        now = time.monotonic()
+        last = getattr(self, '_last_plot_draw', 0.0)
+        interval = getattr(self, '_redraw_interval', 0.25)
+        if not force and last != 0.0 and (now - last) < interval:
+            self._plot_dirty = True
+            return
+        self.line_main.set_data(
+            self.data_storage['time'],
+            self.data_storage['temperature'])
+        self.ax_main.relim()
+        self.ax_main.autoscale_view()
+        self.canvas.draw_idle()
+        self._last_plot_draw = now
+        self._plot_dirty = False
 
     def _scan_for_visa_instruments(self):
         if not PYVISA_AVAILABLE:
