@@ -46,6 +46,8 @@ MODULE_PATHS = {
     "k2400": ("pica", "keithley", "k2400", "RT_K2400_CC34_T_Sensing_GUI.py"),
     "k2400_2182": ("pica", "keithley", "k2400_2182",
                    "RT_K2400_K2182_CC34_T_Sensing_GUI.py"),
+    "k6221_2182": ("pica", "keithley", "k6221_2182",
+                   "RT_K6221_K2182_CC34_T_Sensing_GUI.py"),
     "delta": ("pica", "keithley", "delta_mode",
               "Delta_RT_K6221_K2182_CC34_Sensing_GUI.py"),
     "k6517b": ("pica", "keithley", "k6517b", "High_Resistance",
@@ -165,9 +167,10 @@ def _reader(key):
             backend.log = lambda msg: None
             backend.status_reports = 0
             return backend.read_temperature_tolerant
-    elif key in ("k2400", "k2400_2182", "delta"):
+    elif key in ("k2400", "k2400_2182", "k6221_2182", "delta"):
         cls = {"k2400": lambda: mod.RT_Backend_Passive,
                "k2400_2182": lambda: mod.VT_Backend_Passive,
+               "k6221_2182": lambda: mod.VT_Backend_Passive,
                "delta": lambda: mod.Combined_Backend}[key]()
 
         def build(link):
@@ -219,6 +222,7 @@ FAULT_COUNTERS = {
     "passive_alpha": "status_reports",
     "ppms_master": "_status_reports", "ppms_sync": "_status_reports",
     "k2400": "_sensor_faults", "k2400_2182": "_sensor_faults",
+    "k6221_2182": "_sensor_faults",
     "delta": "_sensor_faults", "k6517b": "_sensor_faults",
     "k197a": "_sensor_faults", "sr830": "_sensor_faults",
 }

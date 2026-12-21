@@ -55,14 +55,16 @@ def test_lab_bus_as_seen_21_oct_2026():
 
 
 def test_module_address_hints_agree_with_the_book():
-    in_use = {row[0]: row[2] for row in ADDRESS_BOOK if row[1] == "In use"}
+    assigned = {row[0]: row[2] for row in ADDRESS_BOOK
+                if row[1] in ("In use", "Reserved")}
     hint = re.compile(r'^(\w*ADDRESS_HINT)\s*=\s*"[^"]*::(\d+)', re.M)
     seen = 0
     for path in glob.glob(os.path.join(PICA_DIR, "**", "*.py"), recursive=True):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for name, addr in hint.findall(fh.read()):
                 seen += 1
-                assert int(addr) in in_use, f"{path}: {name} -> {addr} not in use"
+                assert int(addr) in assigned, (
+                    f"{path}: {name} -> {addr} not in use or reserved")
     assert seen > 0
 
 

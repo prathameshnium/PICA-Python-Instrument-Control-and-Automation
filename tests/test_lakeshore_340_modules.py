@@ -409,9 +409,149 @@ def test_direct_identify_labels_errors_without_raising(direct):
                    "GPIB1::12::INSTR": dev})
     out = b.identify_resources(b.rm.list_resources())
     assert out["GPIB1::12::INSTR"] == Fake340.IDN
-    assert out["GPIB0::12::INSTR"].startswith("ERROR:")
+    assert out["GPIB0::12::INSTR"] == "[no reply]"
+    assert dev.timeout == 900
     assert dev.closed
-    assert "GPIB1" in direct.explain_visa_error(out["GPIB0::12::INSTR"])
+    assert "GPIB1" in direct.explain_visa_error("VI_ERROR_ALLOC (-1073807300)")
+
+
+class _RaisingQuerySession:
+    def __init__(self, exc):
+        self.exc = exc
+        self.timeout = None
+        self.read_termination = None
+        self.write_termination = None
+        self.closed = False
+
+    def query(self, cmd):
+        raise self.exc
+
+    def close(self):
+        self.closed = True
+
+
+IDENTIFY_TARGETS = [
+    ("T_Control_L340_DirectControl_GUI", "Lakeshore340Backend", "DirectControlGUI", "visa_cb", "MODEL340"),
+    ("T_Control_L340_RangeControl_GUI", "Lakeshore340_Backend", "TempControlGUI", "ls_cb", "MODEL340"),
+    ("T_Control_L340_Step_GUI", "Lakeshore_Backend", "TempControlGUI", "ls_cb", "MODEL340"),
+    ("T_Control_L340_Step_GUI_advanced", "Lakeshore_Backend", "TempControlAdvancedGUI", "ls_cb", "MODEL340"),
+    ("T_Control_L350_RangeControl_GUI", "Lakeshore350_Backend", "TempControlGUI", "ls_cb", "MODEL350"),
+]
+
+
+@pytest.mark.parametrize("modname,backend_cls,gui_cls,cb_attr,model_tag", IDENTIFY_TARGETS)
+def test_identify_resources_skips_secondary_uses_900ms_and_reports_no_reply(
+    modname, backend_cls, gui_cls, cb_attr, model_tag
+):
+    m = _load(modname)
+    cls = getattr(m, backend_cls)
+    b = cls.__new__(cls)
+    idn_reply = f"LSCI,{model_tag},123456,1.0"
+    ok_primary = Fake340(idn=idn_reply)
+    ok_usb = Fake340(idn="KEITHLEY,MODEL 2400,999,1.0")
+    ok_tcpip = Fake340(idn="AGILENT,E4980A,888,1.0")
+    empty_asrl = Fake340(idn="   ")
+    timeout_dev = _RaisingQuerySession(TimeoutError("VI_ERROR_TMO"))
+    sec_dev_1 = Fake340(idn=idn_reply)
+    sec_dev_2 = Fake340(idn=idn_reply)
+    sec_dev_3 = Fake340(idn=idn_reply)
+
+    devices = {
+        "GPIB0::12::INSTR": ok_primary,
+        "GPIB0::12::1::INSTR": sec_dev_1,
+        "GPIB1::12::0::INSTR": sec_dev_2,
+        "GPIB1::12::5": sec_dev_3,
+        "GPIB1::19::INSTR": timeout_dev,
+        "GPIB0::22::INSTR": RuntimeError("VI_ERROR_ALLOC (-1073807300)"),
+        "ASRL3::INSTR": empty_asrl,
+        "USB0::0x05E6::0x2400::1234::INSTR": ok_usb,
+        "TCPIP0::10.0.0.5::inst0::INSTR": ok_tcpip,
+    }
+    b.rm = FakeRM(devices)
+
+    out = b.identify_resources(list(devices.keys()))
+
+    # Secondary GPIB addresses must never be opened or included.
+    for sec in ("GPIB0::12::1::INSTR", "GPIB1::12::0::INSTR", "GPIB1::12::5"):
+        assert sec not in b.rm.opened
+        assert sec not in out
+    assert not sec_dev_1.closed and not sec_dev_2.closed and not sec_dev_3.closed
+
+    # Default timeout is 900 ms and every opened session is closed cleanly.
+    for dev in (ok_primary, ok_usb, ok_tcpip, empty_asrl, timeout_dev):
+        assert dev.timeout == 900
+        assert dev.closed
+
+    # Valid replies returned stripped; errors/timeouts/empty replies are neutral "[no reply]".
+    assert out["GPIB0::12::INSTR"] == idn_reply
+    assert out["USB0::0x05E6::0x2400::1234::INSTR"] == "KEITHLEY,MODEL 2400,999,1.0"
+    assert out["TCPIP0::10.0.0.5::inst0::INSTR"] == "AGILENT,E4980A,888,1.0"
+    assert out["GPIB1::19::INSTR"] == "[no reply]"
+    assert out["GPIB0::22::INSTR"] == "[no reply]"
+    assert out["ASRL3::INSTR"] == "[no reply]"
+    for val in out.values():
+        assert "ERROR" not in val.upper()
+
+    # Caller _identify_visa logs neutrally, skips secondary addresses, and selects match.
+    class _FakeCombo(dict):
+        def __init__(self):
+            super().__init__()
+            self.selected = None
+
+        def set(self, val):
+            self.selected = val
+
+    class _FakeRoot:
+        def update_idletasks(self):
+            pass
+
+    gcls = getattr(m, gui_cls)
+    gui = gcls.__new__(gcls)
+    gui.backend = b
+    gui.is_connected = False
+    gui.is_running = False
+    gui.root = _FakeRoot()
+    logs = []
+    gui.log = logs.append
+    combo = _FakeCombo()
+    setattr(gui, cb_attr, combo)
+    gui.resource_labels = {addr: addr for addr in devices.keys()}
+
+    b.rm = FakeRM({
+        "GPIB0::12::INSTR": Fake340(idn=idn_reply),
+        "GPIB0::12::1::INSTR": Fake340(idn=idn_reply),
+        "GPIB1::12::0::INSTR": Fake340(idn=idn_reply),
+        "GPIB1::12::5": Fake340(idn=idn_reply),
+        "GPIB1::19::INSTR": _RaisingQuerySession(TimeoutError("VI_ERROR_TMO")),
+        "GPIB0::22::INSTR": RuntimeError("VI_ERROR_ALLOC (-1073807300)"),
+        "ASRL3::INSTR": Fake340(idn=""),
+        "USB0::0x05E6::0x2400::1234::INSTR": Fake340(idn="KEITHLEY,MODEL 2400,999,1.0"),
+        "TCPIP0::10.0.0.5::inst0::INSTR": Fake340(idn="AGILENT,E4980A,888,1.0"),
+    })
+    gui._identify_visa()
+
+    joined = "\n".join(logs)
+    assert "0.9 s timeout" in joined
+    assert "ERROR" not in joined.upper()
+    assert "[no reply]" in joined
+    assert "GPIB0::12::1::INSTR" not in joined
+    assert combo.selected is not None and combo.selected.startswith("GPIB0::12::INSTR")
+    assert all("GPIB0::12::1::INSTR" not in lbl for lbl in combo["values"])
+    assert "GPIB1::19::INSTR  [no reply]" in combo["values"]
+
+    # Re-running Identify on the labelled dropdown entries still works, and a
+    # sibling Lake Shore model (350 vs 340) is not auto-selected.
+    wrong_model = "MODEL350" if model_tag == "MODEL340" else "MODEL340"
+    b.rm = FakeRM({
+        "GPIB0::12::INSTR": Fake340(idn=f"LSCI,{wrong_model},555,1.0"),
+        "GPIB1::19::INSTR": Fake340(idn=idn_reply),
+        "GPIB0::22::INSTR": RuntimeError("VI_ERROR_TMO"),
+        "ASRL3::INSTR": Fake340(idn=""),
+        "USB0::0x05E6::0x2400::1234::INSTR": Fake340(idn="KEITHLEY,MODEL 2400,999,1.0"),
+        "TCPIP0::10.0.0.5::inst0::INSTR": Fake340(idn="AGILENT,E4980A,888,1.0"),
+    })
+    gui._identify_visa()
+    assert combo.selected is not None and combo.selected.startswith("GPIB1::19::INSTR")
 
 
 # ---------------------------------------------------------------------------

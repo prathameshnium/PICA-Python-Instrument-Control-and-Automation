@@ -495,6 +495,14 @@ def ascii_label(text):
             .encode("ascii", "replace").decode("ascii"))
 
 
+def _is_secondary_gpib(addr):
+    """True for GPIB secondary-address resources (e.g. GPIB1::12::0::INSTR or GPIB1::12::5)."""
+    parts = [p.strip() for p in str(addr or "").strip().split("::")]
+    if len(parts) < 3 or not parts[0].upper().startswith("GPIB"):
+        return False
+    return parts[1].isdigit() and parts[2].isdigit()
+
+
 def explain_visa_error(exc):
     """Plain-language hint for the VISA errors seen on the lab PCs."""
     text = str(exc)
@@ -609,23 +617,33 @@ class Lakeshore350_Backend:
     def clear_status(self):
         self._write('*CLS')
 
-    def identify_resources(self, addresses, timeout_ms=2000):
-        """Send *IDN? to each address (user-triggered). {addr: reply|'ERROR: ..'}"""
+    def identify_resources(self, addresses, timeout_ms=900):
+        """Send *IDN? to each address (user-triggered). {addr: reply|'[no reply]'}.
+
+        Skips secondary GPIB addresses (e.g. GPIB0::12::1::INSTR).
+        """
         out = {}
         if not self.rm:
             return out
         for addr in addresses:
+            if _is_secondary_gpib(addr):
+                continue
+            inst = None
             try:
                 inst = self.rm.open_resource(addr)
-                try:
-                    inst.timeout = timeout_ms
-                    inst.read_termination = '\n'
-                    inst.write_termination = '\n'
-                    out[addr] = inst.query('*IDN?').strip()
-                finally:
-                    inst.close()
-            except Exception as e:
-                out[addr] = f"ERROR: {e}"
+                inst.timeout = timeout_ms
+                inst.read_termination = '\n'
+                inst.write_termination = '\n'
+                reply = inst.query('*IDN?').strip()
+                out[addr] = reply if reply else "[no reply]"
+            except Exception:
+                out[addr] = "[no reply]"
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
         return out
 
     # -- control loop setup --
@@ -2610,15 +2628,19 @@ class TempControlGUI:
         if not addresses:
             self.log("Nothing to identify: press Scan first.")
             return
-        self.log(f"Identifying {len(addresses)} address(es) with *IDN? (2 s timeout each)...")
+        probe_addrs = [a for a in addresses if not _is_secondary_gpib(a)]
+        if not probe_addrs:
+            self.log("Nothing to identify: no primary addresses listed.")
+            return
+        self.log(f"Identifying {len(probe_addrs)} address(es) with *IDN? (0.9 s timeout each)...")
         self.root.update_idletasks()
-        replies = self.backend.identify_resources(addresses)
+        replies = self.backend.identify_resources(probe_addrs)
         labels, chosen = {}, None
-        for addr in addresses:
-            reply = replies.get(addr, "no reply")
-            if reply.startswith("ERROR:"):
-                self.log(f"  {addr}: {reply[:90]}")
-                labels[f"{addr}  (no answer)"] = addr
+        for addr in probe_addrs:
+            reply = replies.get(addr, "[no reply]")
+            if not reply or reply.startswith("[no reply") or reply.startswith("ERROR:"):
+                self.log(f"  {addr}: [no reply]")
+                labels[f"{addr}  [no reply]"] = addr
             else:
                 self.log(f"  {addr}: {reply}")
                 label = f"{addr}  ({reply[:32]})"
