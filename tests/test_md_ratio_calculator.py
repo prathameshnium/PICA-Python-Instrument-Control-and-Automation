@@ -174,7 +174,8 @@ def test_ramp_detection_ignores_short_blips():
 
 
 def _moving_median_reference(x, k):
-    """The pre-vectorisation implementation, kept verbatim as the oracle."""
+    """NaN-tolerant reference implementation for _moving_median."""
+    import warnings
     k = max(1, int(k))
     if k % 2 == 0:
         k += 1
@@ -182,7 +183,9 @@ def _moving_median_reference(x, k):
         return np.asarray(x, float)
     pad = k // 2
     xp = np.pad(np.asarray(x, float), (pad, pad), mode="edge")
-    return np.array([np.median(xp[i:i + k]) for i in range(len(x))])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.array([np.nanmedian(xp[i:i + k]) for i in range(len(x))])
 
 
 def test_moving_median_matches_the_old_loop_exactly():
@@ -314,6 +317,91 @@ def test_plot_reruns_tight_layout_only_when_the_layout_changes():
     gui._plot(T, cp0, T, cp0 * 0.98, T, md * 1000, md * 2, "5000 Oe", "tanδ")
     assert layouts == [1, 1, 1]                 # wider MD tick labels
     gui.figure.canvas.draw()                    # Agg draw works
+
+
+def test_single_nan_does_not_split_warming_ramp():
+    T = np.linspace(20.0, 310.0, 200)
+    T[100] = np.nan
+    ramps = m.find_warming_ramps(T, min_span_k=30.0, smooth_n=15)
+    assert len(ramps) == 1, f"expected 1 unbroken ramp, got {ramps}"
+    a, b = ramps[0]
+    assert b - a == len(T)
+
+
+def test_align_ramps_endpoint_nan_in_loss_matches_shapes():
+    T0 = np.linspace(20.0, 100.0, 10)
+    Cp0 = np.full_like(T0, 1e-10)
+    L0 = np.full_like(T0, 1e-4)
+    TH = np.linspace(20.0, 100.0, 10)
+    CpH = np.full_like(TH, 0.98e-10)
+    LH = np.full_like(TH, 1.05e-4)
+    # Endpoint NaNs only in LH must not cause shape mismatch with CpH.
+    LH[0] = np.nan
+    LH[-1] = np.nan
+    Tc, Cp0_c, L0_c, CpH_i, LH_i = m.align_ramps(T0, Cp0, L0, TH, CpH, LH)
+    assert Tc.shape == Cp0_c.shape == L0_c.shape == CpH_i.shape == LH_i.shape
+    assert np.all(np.isfinite(Tc))
+    assert np.all(np.isfinite(CpH_i)) and np.all(np.isfinite(LH_i))
+    assert Tc.min() >= TH[1] - 1e-9
+    assert Tc.max() <= TH[-2] + 1e-9
+
+
+def test_interp_onto_averages_duplicate_temperatures():
+    T_other = np.array([10.0, 20.0, 20.0, 30.0])
+    y_other = np.array([1.0, 2.0, 4.0, 5.0])  # mean at T=20 is 3.0
+    T_ref = np.array([20.0])
+    mask, yi = m.interp_onto(T_ref, T_other, y_other)
+    assert mask.tolist() == [True]
+    assert abs(yi[0] - 3.0) < 1e-12
+
+
+def test_compute_ratio_pct_relative_floor_and_small_signals():
+    # Normal pF capacitance (1e-12 F) must NOT be masked.
+    cp0 = np.array([1e-12, 2e-12])
+    cph = np.array([1.02e-12, 1.96e-12])
+    md_pf = m.compute_ratio_pct(cp0, cph)
+    assert np.allclose(md_pf, [2.0, -2.0])
+
+    # Small dissipation factor (D ~ 1e-4) must NOT be masked.
+    d0 = np.array([1e-4, 1e-2])
+    dh = np.array([1.1e-4, 1.05e-2])
+    ml_d = m.compute_ratio_pct(d0, dh)
+    assert np.allclose(ml_d, [10.0, 5.0])
+
+    # Tiny noise glitch (1e-18) on a 1e-10 F curve must be masked -> NaN.
+    y0 = np.array([1e-18, 1e-10])
+    yh = np.array([1e-6, 1.02e-10])
+    md_noise = m.compute_ratio_pct(y0, yh)
+    assert np.isnan(md_noise[0])
+    assert abs(md_noise[1] - 2.0) < 1e-9
+
+    # Explicit min_abs_y0 override.
+    md_abs = m.compute_ratio_pct([1e-5, 1.0], [2e-5, 1.1], min_abs_y0=1e-4)
+    assert np.isnan(md_abs[0])
+    assert abs(md_abs[1] - 10.0) < 1e-9
+
+
+def test_save_result_overwrite_guard_is_case_insensitive():
+    from unittest.mock import patch
+    work = tempfile.mkdtemp(prefix="pica_md_save_")
+    try:
+        src = os.path.join(work, "Sample-1000Hz.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("original")
+        gui = m.MDRatioCalculatorGUI.__new__(m.MDRatioCalculatorGUI)
+        gui.source_path = os.path.abspath(src)
+        gui.folder_files = {}
+        gui.result = {"T": np.array([20.0])}
+        gui.log = lambda msg: None
+        upper_src = os.path.join(work, "SAMPLE-1000HZ.TXT")
+        with patch.object(m.filedialog, "asksaveasfilename", return_value=upper_src), \
+             patch.object(m.messagebox, "showerror") as showerr:
+            gui._save_result()
+        if os.name == "nt":
+            showerr.assert_called_once()
+            assert open(src, "r", encoding="utf-8").read() == "original"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def test_estimator_fscan_sweep_seconds():

@@ -32,6 +32,7 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, messagebox
 import threading
 import queue
+import re
 import time
 from collections import deque
 from datetime import datetime
@@ -100,6 +101,39 @@ SCPI_WARN_COMMANDS = {"*RST", "*SAV 0", "*RCL 0", "ABOR"}
 # maximum unconfirmed; a console must never apply it) and RSTH is a hard
 # reset.
 BLOCKED_WRITE_PREFIXES = ("DCV", "DCE", "RSTH")
+
+_SAFE_BLOCKED_QUERY_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(p) for p in BLOCKED_WRITE_PREFIXES) + r")\?$"
+)
+
+
+def is_blocked_command(command, mode=None):
+    """Return True if any ';'-separated segment writes a blocked command.
+
+    Blocks DCV/DCE/RSTH regardless of leading whitespace/colons, compound
+    ';'-chained commands (e.g. 'MBK;DCV=5'), or trailing '?' disguised as
+    a query (e.g. 'DCV=5?'). Only an exact standalone read-only query form
+    (e.g. 'DCV?', 'DCE?', 'RSTH?') is permitted, and never in write mode.
+    """
+    if not command:
+        return False
+    for raw_seg in command.split(";"):
+        seg = raw_seg.lstrip(" \t:").strip().upper()
+        if not seg:
+            continue
+        if seg.startswith(BLOCKED_WRITE_PREFIXES):
+            if mode != "write" and _SAFE_BLOCKED_QUERY_RE.match(seg):
+                continue
+            return True
+    return False
+
+
+def is_pure_query(command, mode=None):
+    """Return True when mode != 'write' and every command segment is a query."""
+    if mode == "write" or not command:
+        return False
+    segments = [seg.strip() for seg in command.split(";") if seg.strip()]
+    return bool(segments) and all(seg.endswith("?") for seg in segments)
 
 # Human label -> actual termination character(s) handed to PyVISA.
 TERMINATIONS = {
@@ -707,19 +741,20 @@ class PICASCPIConsoleApp:
             return
         self._dispatch('read', None)
 
-    def _gate_write(self, command):
-        """True when the command may be sent. Pure queries pass freely;
-        bias / hard-reset writes are refused outright; every other
-        state-changing write needs an explicit yes."""
-        if command.endswith('?'):
-            return True
-        if command.upper().lstrip().startswith(BLOCKED_WRITE_PREFIXES):
+    def _gate_write(self, command, mode=None):
+        """True when the command may be sent. Bias / hard-reset writes are
+        refused outright (even in compound ';'-separated commands, with leading
+        colons/spaces, or with a trailing '?'); pure queries pass freely; every
+        other state-changing write needs an explicit yes."""
+        if is_blocked_command(command, mode=mode):
             self.log(
                 "error",
                 f"BLOCKED: '{command}' was not sent. On a Novocontrol Alpha, "
                 "DCV/DCE drive the DC bias (never applied from a console) "
                 "and RSTH is a hard reset.")
             return False
+        if is_pure_query(command, mode=mode):
+            return True
         if messagebox.askyesno(
                 "Confirm instrument write",
                 f"'{command}' changes instrument state.\n\nSend it?",
@@ -729,7 +764,7 @@ class PICASCPIConsoleApp:
         return False
 
     def _dispatch(self, mode, command):
-        if command is not None and not self._gate_write(command):
+        if command is not None and not self._gate_write(command, mode=mode):
             return
         if command is not None:
             self._remember(command)

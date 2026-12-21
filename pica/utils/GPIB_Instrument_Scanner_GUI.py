@@ -18,6 +18,7 @@ from tkinter import ttk, scrolledtext
 from tkinter import font as tkfont
 import threading
 import queue
+import re
 import importlib.util  # find pyvisa without importing it
 from datetime import datetime
 
@@ -284,6 +285,31 @@ def show_address_book(parent):
     return win
 
 
+# Known GPIB primary addresses that must never be auto-probed with *IDN?.
+# (Novocontrol Alpha-AN is not SCPI; probing it is explicitly forbidden.)
+_NON_SCPI_SKIP_ADDRESSES = {
+    10: "Novocontrol Alpha-AN (not SCPI; never probe)",
+}
+
+_GPIB_SECONDARY_RE = re.compile(r"^GPIB\d*::\d+::\d+(?:::|$)", re.IGNORECASE)
+_GPIB_PRIMARY_RE = re.compile(r"^GPIB\d*::(\d+)(?:::|$)", re.IGNORECASE)
+
+
+def _auto_probe_skip_reason(address):
+    """Return a safety reason to skip auto-probing *IDN? on address, or None."""
+    upper = str(address).strip().upper()
+    if upper.startswith("ASRL"):
+        return "Skipped auto-probe (serial/ASRL port; query manually to avoid disturbing non-SCPI hardware)."
+    if _GPIB_SECONDARY_RE.match(upper):
+        return "Skipped auto-probe (secondary GPIB address; same instrument as primary address)."
+    m_pri = _GPIB_PRIMARY_RE.match(upper)
+    if m_pri:
+        addr = int(m_pri.group(1))
+        if addr in _NON_SCPI_SKIP_ADDRESSES:
+            return f"Skipped auto-probe ({_NON_SCPI_SKIP_ADDRESSES[addr]})."
+    return None
+
+
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
 # -------------------------------------------------------------------------------
@@ -428,8 +454,7 @@ class GPIB_Instrument_Scanner_GUI:
         self.log("Welcome to the GPIB/VISA Instrument Scanner.")
         if not PYVISA_AVAILABLE:
             self.log(
-                "CRITICAL: PyVISA library not found. Please run 'pip install pyvisa'.",
-                level='error')
+                "CRITICAL: PyVISA library not found. Please run 'pip install pyvisa'.")
             self.scan_button.config(state='disabled')
         else:
             self.log("Auto-scanning for instruments...")
@@ -511,7 +536,15 @@ class GPIB_Instrument_Scanner_GUI:
                     f"-> Found {len(instrument_addresses)} instrument(s). Querying...\n\n")
 
                 for address in instrument_addresses:
+                    skip_reason = _auto_probe_skip_reason(address)
+                    if skip_reason is not None:
+                        result = (f"Address: {address}\n"
+                                  f"    Note: {skip_reason}\n\n")
+                        self.result_queue.put(result)
+                        continue
                     try:
+                        # Context manager closes each instrument cleanly without
+                        # closing the shared ResourceManager.
                         with rm.open_resource(address) as instrument:
                             instrument.timeout = 2000  # 2-second timeout
                             idn = instrument.query('*IDN?')

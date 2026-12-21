@@ -132,6 +132,49 @@ def test_scan_uses_patched_pyvisa_and_keeps_the_2_s_timeout():
     assert app.logged[-1] == "Scan complete."
 
 
+def test_scan_skips_asrl_secondary_gpib_and_non_scpi_addresses():
+    import pica.utils.GPIB_Instrument_Scanner_GUI as scanner
+    fake = MagicMock()
+    rm = fake.ResourceManager.return_value
+    rm.list_resources.return_value = (
+        "ASRL1::INSTR",
+        "GPIB0::12::1::INSTR",
+        "GPIB1::12::0::INSTR",
+        "GPIB0::10::INSTR",
+        "GPIB1::24::INSTR",
+    )
+    instr = rm.open_resource.return_value.__enter__.return_value
+    instr.query.return_value = "KEITHLEY,2400\n"
+    app = _bare_scanner(scanner)
+    with patch.object(scanner, "pyvisa", fake):
+        app.run_scan_thread()
+    # Only GPIB1::24::INSTR may be opened and queried.
+    rm.open_resource.assert_called_once_with("GPIB1::24::INSTR")
+    instr.query.assert_called_once_with("*IDN?")
+    rm.close.assert_not_called()
+    app.process_queue()
+    text = "\n".join(app.logged)
+    assert "ASRL1::INSTR" in text and "Skipped auto-probe" in text
+    assert "GPIB0::12::1::INSTR" in text
+    assert "GPIB1::12::0::INSTR" in text
+    assert "GPIB0::10::INSTR" in text
+    assert "KEITHLEY,2400" in text
+
+
+def test_missing_pyvisa_log_call_has_no_invalid_level_kwarg():
+    import pica.utils.GPIB_Instrument_Scanner_GUI as scanner
+    app = _bare_scanner(scanner)
+    app.console_widget = MagicMock()
+    # Bind real log() method to verify it does not crash.
+    app.log = scanner.GPIB_Instrument_Scanner_GUI.log.__get__(
+        app, scanner.GPIB_Instrument_Scanner_GUI)
+    with open(os.path.join(PICA_DIR, "utils", "GPIB_Instrument_Scanner_GUI.py"),
+              encoding="utf-8") as fh:
+        source = fh.read()
+    assert "level='error'" not in source
+    app.log("CRITICAL: PyVISA library not found. Please run 'pip install pyvisa'.")
+
+
 def test_first_scan_starts_after_100_ms():
     with open(os.path.join(PICA_DIR, "utils", "GPIB_Instrument_Scanner_GUI.py"),
               encoding="utf-8") as fh:

@@ -6,6 +6,7 @@ Purpose: PE Hysteresis Plotter Utility (Part of PICA suite).
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, Canvas
 import os
+import re
 import numpy as np  # column arrays for the parsed loops (pandas cost ~1.5 s at startup)
 from datetime import datetime
 from matplotlib.figure import Figure
@@ -37,9 +38,9 @@ class PEPlotterAppGUI:
 
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        LOGO_FILE_PATH = os.path.join(SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+        LOGO_FILE_PATH = os.path.join(SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     def __init__(self, root):
         self.root = root
@@ -214,6 +215,10 @@ class PEPlotterAppGUI:
         self.console.see('end')
         self.console.config(state='disabled')
 
+    _APPLIED_VOLTS_RE = re.compile(
+        r"^(?:(?:applied|max(?:imum)?|drive|peak)\s+)?volts\s*:", re.IGNORECASE
+    )
+
     def parse_file_custom(self, filepath):
         """Custom parser to handle comments and extract metadata"""
         metadata = {
@@ -226,46 +231,56 @@ class PEPlotterAppGUI:
         
         data_lines = []
         is_data = False
+        data_sep = None
         headers = []
 
         with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
             for line in f:
                 line_clean = line.strip()
                 if not line_clean: continue
-                
-                if 'Sample Area' in line_clean:
-                    metadata['Sample Area'] = line_clean.split(':')[-1].strip()
-                elif 'Sample Thickness' in line_clean:
-                    metadata['Sample Thickness'] = line_clean.split(':')[-1].strip()
-                elif 'Volts:' in line_clean:
-                    metadata['Applied Voltage'] = line_clean.split(':')[-1].strip()
-                elif 'Hysteresis Period' in line_clean:
-                    try:
-                        period_ms = float(line_clean.split(':')[-1].strip())
-                        if period_ms != 0:
-                            metadata['Frequency (Hz)'] = f"{1000.0 / period_ms:.1f}"
-                    except ValueError: pass
-                elif 'Executed:' in line_clean:
-                    metadata['Measurement Date'] = line_clean.split('Executed:')[-1].strip()
-                elif 'Stored:' in line_clean and metadata['Measurement Date'] == 'Unknown':
-                    metadata['Measurement Date'] = line_clean.split('Stored:')[-1].strip()
-                
-                if 'Point' in line_clean and ('Time' in line_clean or 'Drive' in line_clean):
-                    sep = ',' if ',' in line_clean else '\t'
-                    headers = [h.strip() for h in line_clean.split(sep)]
-                    is_data = True
+
+                if not is_data:
+                    if 'Sample Area' in line_clean:
+                        metadata['Sample Area'] = line_clean.split(':')[-1].strip()
+                    elif 'Sample Thickness' in line_clean:
+                        metadata['Sample Thickness'] = line_clean.split(':')[-1].strip()
+                    elif (self._APPLIED_VOLTS_RE.match(line_clean)
+                          and 'offset' not in line_clean.lower()
+                          and 'compliance' not in line_clean.lower()):
+                        metadata['Applied Voltage'] = line_clean.split(':')[-1].strip()
+                    elif 'Hysteresis Period' in line_clean:
+                        try:
+                            period_ms = float(line_clean.split(':')[-1].strip())
+                            if period_ms != 0:
+                                metadata['Frequency (Hz)'] = f"{1000.0 / period_ms:.1f}"
+                        except ValueError: pass
+                    elif 'Executed:' in line_clean:
+                        metadata['Measurement Date'] = line_clean.split('Executed:')[-1].strip()
+                    elif 'Stored:' in line_clean and metadata['Measurement Date'] == 'Unknown':
+                        metadata['Measurement Date'] = line_clean.split('Stored:')[-1].strip()
+
+                    if 'Point' in line_clean and ('Time' in line_clean or 'Drive' in line_clean):
+                        data_sep = ',' if ',' in line_clean else '\t'
+                        headers = [h.strip() for h in line_clean.split(data_sep)]
+                        is_data = True
                     continue
-                
-                if is_data:
-                    sep = ',' if ',' in line_clean else '\t'
-                    parts = line_clean.split(sep)
-                    if len(parts) >= 3:
-                        data_lines.append(line_clean)
+
+                # Once inside the data table, reuse the exact header delimiter
+                # and stop when a trailing non-numeric summary/footer begins.
+                parts = line_clean.split(data_sep)
+                if data_lines:
+                    first = parts[0].strip()
+                    if first not in self._NA_TOKENS:
+                        try:
+                            float(first)
+                        except ValueError:
+                            break
+                if len(parts) >= 3:
+                    data_lines.append(line_clean)
 
         data = {}
         if data_lines:
-            sep = ',' if filepath.lower().endswith('.csv') else '\t'
-            rows = [line.split(sep) for line in data_lines]
+            rows = [line.split(data_sep) for line in data_lines]
             # Like a header-less CSV read: the first row fixes the column count,
             # short rows are padded with missing values, long rows are an error.
             n_cols = len(rows[0])

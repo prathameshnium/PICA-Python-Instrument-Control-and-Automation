@@ -92,6 +92,54 @@ def test_text_column_kept_as_strings(tmp_path):
     assert list(data["Tag"]) == ["up", "down"]
 
 
+def test_delimiter_follows_header_not_extension(tmp_path):
+    # Comma-separated data in a .txt file
+    meta_c, data_c = _parse(tmp_path, "comma_data.txt", CSV_FILE)
+    assert list(data_c) == HEADER
+    assert data_c["Drive Voltage"].dtype == np.float64
+    np.testing.assert_array_equal(data_c["Drive Voltage"], [1.0, np.nan, np.nan])
+    assert meta_c["Measurement Date"] == "20/10/2026 09:00:00"
+
+    # Tab-separated data in a .csv file
+    meta_t, data_t = _parse(tmp_path, "tab_data.csv", TXT_FILE)
+    assert list(data_t) == HEADER
+    assert data_t["Point"].dtype == np.int64
+    np.testing.assert_array_equal(data_t["Drive Voltage"], [0.0, 50.5, 100.0, -50.5])
+    assert meta_t["Applied Voltage"] == "100"
+
+
+def test_trailing_radiant_summary_footer_stops_parsing(tmp_path):
+    text = (
+        TXT_FILE
+        + "\n"
+        + "Pr+\t12.34\t1.0\t0.5\n"
+        + "Ec+\t5.67\t2.0\t0.8\n"
+        + "Offset Volts: 0.5\n"
+    )
+    meta, data = _parse(tmp_path, "with_footer.txt", text)
+    assert len(data["Point"]) == 4
+    assert data["Point"].dtype == np.int64
+    assert data["Drive Voltage"].dtype == np.float64
+    assert data["Polarization (uC/cm2)"].dtype == np.float64
+    assert meta["Applied Voltage"] == "100"
+
+
+def test_offset_and_compliance_volts_do_not_overwrite_applied_voltage(tmp_path):
+    text = (
+        "Hysteresis test export\n"
+        "Executed: 21/10/2026 10:15:00\n"
+        "Volts: 100\n"
+        "Offset Volts: 0.5\n"
+        "Compliance Volts: 1000\n"
+        "Sample Area: 0.25\n"
+        + "\t".join(HEADER) + "\n"
+        "1\t0.0\t0.0\t0.0\n"
+        "2\t1.0\t50.0\t1.2\n"
+    )
+    meta, _ = _parse(tmp_path, "volts_meta.txt", text)
+    assert meta["Applied Voltage"] == "100"
+
+
 def test_no_table_gives_empty_dict(tmp_path):
     _, data = _parse(tmp_path, "empty.txt", "Sample Area: 1\nnothing here\n")
     assert data == {}

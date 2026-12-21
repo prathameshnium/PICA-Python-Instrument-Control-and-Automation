@@ -28,6 +28,7 @@ Self-contained by design: PICA programs never import from each other.
 
 import os
 import re
+import warnings
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 import traceback
@@ -48,7 +49,8 @@ from matplotlib.backends.backend_tkagg import (
 def load_tscan_file(path):
     """Read a legacy 19-column Tscan file STRICTLY read-only.
 
-    Columns (tab-separated): 0 Temperature, 1 Q, 2 D, 3 G(1/Rp), 4 B,
+    Columns (tab-separated): 0 Temperature, 1 Q, 2 D, 3 G(1/Rp),
+    4 B (electrical susceptance, Im(Y) = -X/|Z|^2 in S — NOT magnetic field),
     5 Cp, ... — only T, D, G and Cp are kept. Header and malformed
     lines are skipped; NaN rows are kept (masked out downstream).
     Returns {"T", "Cp", "G", "D"} as float arrays.
@@ -75,12 +77,12 @@ def load_tscan_file(path):
 
 
 def _moving_median(x, k):
-    """Odd-window moving median with edge padding.
+    """Odd-window moving median with edge padding (NaN-tolerant).
 
     Vectorised over a sliding-window view (no per-point Python loop);
     the windows are processed in blocks so a large k on a long trace
-    never builds one huge (n, k) copy. Same values as the median of
-    each padded window xp[i:i + k], NaN windows included."""
+    never builds one huge (n, k) copy. Uses nanmedian so a single NaN
+    reading does not propagate across k points and split a ramp."""
     k = max(1, int(k))
     if k % 2 == 0:
         k += 1
@@ -92,8 +94,10 @@ def _moving_median(x, k):
     n = len(win)
     out = np.empty(n, float)
     block = max(1, 2_000_000 // k)
-    for s in range(0, n, block):
-        out[s:s + block] = np.median(win[s:s + block], axis=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for s in range(0, n, block):
+            out[s:s + block] = np.nanmedian(win[s:s + block], axis=1)
     return out
 
 
@@ -139,32 +143,90 @@ def interp_onto(T_ref, T_other, y_other):
     Returns (mask, y_interp): `mask` selects the T_ref points inside the
     overlap; `y_interp` is y_other evaluated at T_ref[mask]. The other
     dataset is sorted by temperature first (np.interp needs
-    non-decreasing x); NaNs are dropped from it.
+    non-decreasing x), duplicate temperatures are averaged, and NaNs are
+    dropped from it.
     """
     T_ref = np.asarray(T_ref, float)
     T_other = np.asarray(T_other, float)
     y_other = np.asarray(y_other, float)
+    ok_ref = np.isfinite(T_ref)
+    if not ok_ref.any():
+        raise ValueError("Reference ramp has no finite temperature points.")
     ok = np.isfinite(T_other) & np.isfinite(y_other)
     T_o, y_o = T_other[ok], y_other[ok]
     if len(T_o) < 2:
         raise ValueError("Too few valid points to interpolate.")
     order = np.argsort(T_o, kind="stable")
     T_o, y_o = T_o[order], y_o[order]
-    lo = max(np.nanmin(T_ref), T_o[0])
-    hi = min(np.nanmax(T_ref), T_o[-1])
-    mask = np.isfinite(T_ref) & (T_ref >= lo) & (T_ref <= hi)
+    unique_T, inv = np.unique(T_o, return_inverse=True)
+    if len(unique_T) < len(T_o):
+        T_o = unique_T
+        y_o = np.bincount(inv, weights=y_o) / np.bincount(inv)
+    if len(T_o) < 2:
+        raise ValueError("Too few unique temperature points to interpolate.")
+    lo = max(float(np.min(T_ref[ok_ref])), float(T_o[0]))
+    hi = min(float(np.max(T_ref[ok_ref])), float(T_o[-1]))
+    mask = ok_ref & (T_ref >= lo) & (T_ref <= hi)
     if not mask.any():
         raise ValueError("The two ramps have no overlapping "
                          "temperature range.")
     return mask, np.interp(T_ref[mask], T_o, y_o)
 
 
-def compute_ratio_pct(y0, yh):
-    """(y(H) - y(0)) / y(0) x 100, elementwise; NaN where y(0) ~ 0."""
+def align_ramps(T0, Cp0, L0, TH, CpH, LH):
+    """Interpolate field-ramp (CpH, LH) onto the 0 Oe temperature grid
+    using a single combined finite mask across (T0, Cp0, L0) and
+    (TH, CpH, LH) so endpoint NaNs in loss vs Cp can never misalign or
+    change array lengths.
+
+    Returns (Tc, Cp0_c, L0_c, CpH_i, LH_i).
+    """
+    T0 = np.asarray(T0, float)
+    Cp0 = np.asarray(Cp0, float)
+    L0 = np.asarray(L0, float)
+    TH = np.asarray(TH, float)
+    CpH = np.asarray(CpH, float)
+    LH = np.asarray(LH, float)
+
+    ok0 = np.isfinite(T0) & np.isfinite(Cp0) & np.isfinite(L0)
+    okh = np.isfinite(TH) & np.isfinite(CpH) & np.isfinite(LH)
+    if ok0.sum() < 3 or okh.sum() < 3:
+        raise ValueError("Too few finite points in the selected range.")
+
+    T0_v, Cp0_v, L0_v = T0[ok0], Cp0[ok0], L0[ok0]
+    TH_v, CpH_v, LH_v = TH[okh], CpH[okh], LH[okh]
+
+    mask, CpH_i = interp_onto(T0_v, TH_v, CpH_v)
+    mask_l, LH_i = interp_onto(T0_v, TH_v, LH_v)
+    common = mask & mask_l
+    if not common.any():
+        raise ValueError("The two ramps have no overlapping "
+                         "temperature range.")
+    return (T0_v[common], Cp0_v[common], L0_v[common],
+            CpH_i[common[mask]], LH_i[common[mask_l]])
+
+
+def compute_ratio_pct(y0, yh, min_abs_y0=None, rel_tol=1e-6):
+    """(y(H) - y(0)) / y(0) x 100, elementwise; NaN where y(0) is near zero.
+
+    Uses a relative denominator floor ``rel_tol * max(|y0|)`` by default so
+    small physical signals (e.g. pF capacitance ~1e-12 F or tanδ ~1e-4) work
+    normally while near-zero noise glitches orders of magnitude below the
+    signal are masked. Pass ``min_abs_y0`` to enforce an explicit absolute
+    floor instead.
+    """
     y0 = np.asarray(y0, float)
     yh = np.asarray(yh, float)
-    out = np.full_like(y0, np.nan)
-    ok = np.isfinite(y0) & np.isfinite(yh) & (np.abs(y0) > 0)
+    out = np.full(np.broadcast_shapes(y0.shape, yh.shape), np.nan, dtype=float)
+    finite_y0 = np.isfinite(y0)
+    if not finite_y0.any():
+        return out
+    if min_abs_y0 is None:
+        peak = float(np.max(np.abs(y0[finite_y0])))
+        floor = rel_tol * peak
+    else:
+        floor = float(min_abs_y0)
+    ok = finite_y0 & np.isfinite(yh) & (np.abs(y0) > floor) & (np.abs(y0) > 0.0)
     out[ok] = (yh[ok] - y0[ok]) / y0[ok] * 100.0
     return out
 
@@ -638,12 +700,9 @@ class MDRatioCalculatorGUI:
         if len(T0) < 3 or len(TH) < 3:
             raise ValueError("Too few points in the selected range.")
 
-        # Interpolate the FIELD ramp onto the 0 Oe temperature grid,
-        # restricted to the overlap — then subtract.
-        mask, CpH_i = interp_onto(T0, TH, CpH)
-        _, LH_i = interp_onto(T0, TH, LH)
-        Tc = T0[mask]
-        Cp0_c, L0_c = Cp0[mask], L0[mask]
+        # Interpolate the FIELD ramp onto the 0 Oe temperature grid using a
+        # single combined finite mask across (T, Cp, loss) — then subtract.
+        Tc, Cp0_c, L0_c, CpH_i, LH_i = align_ramps(T0, Cp0, L0, TH, CpH, LH)
         md = compute_ratio_pct(Cp0_c, CpH_i)
         ml = compute_ratio_pct(L0_c, LH_i)
 
@@ -739,12 +798,13 @@ class MDRatioCalculatorGUI:
                        ("All files", "*.*")])
         if not path:
             return
-        # Immutability guard: refuse any loaded source path.
+        # Immutability guard: refuse any loaded source path (case-insensitive on Windows).
         chosen = os.path.abspath(path)
-        protected = {os.path.abspath(p) for p in
+        chosen_key = os.path.normcase(chosen)
+        protected = {os.path.normcase(os.path.abspath(p)) for p in
                      list(self.folder_files.values())
                      + ([self.source_path] if self.source_path else [])}
-        if chosen in protected:
+        if chosen_key in protected:
             messagebox.showerror(
                 "Refused",
                 "That is a SOURCE data file. Original data is immutable "

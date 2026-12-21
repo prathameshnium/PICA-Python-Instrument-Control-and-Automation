@@ -38,6 +38,7 @@
 import argparse
 import ctypes
 import os
+import re
 import struct
 import sys
 import time
@@ -81,6 +82,39 @@ RESPONSE_STRIP = b" \t\r\n\x00\x10"
 # hard reset -- also blocked. Every other state-changing write requires an
 # explicit yes; queries ('?') pass freely.
 BLOCKED_WRITE_PREFIXES = ("DCV", "DCE", "RSTH")
+
+_SAFE_BLOCKED_QUERY_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(p) for p in BLOCKED_WRITE_PREFIXES) + r")\?$"
+)
+
+
+def is_blocked_command(command, mode=None):
+    """Return True if any ';'-separated segment writes a blocked command.
+
+    Blocks DCV/DCE/RSTH regardless of leading whitespace/colons, compound
+    ';'-chained commands (e.g. 'MBK;DCV=5'), or trailing '?' disguised as
+    a query (e.g. 'DCV=5?'). Only an exact standalone read-only query form
+    (e.g. 'DCV?', 'DCE?', 'RSTH?') is permitted, and never in write mode.
+    """
+    if not command:
+        return False
+    for raw_seg in command.split(";"):
+        seg = raw_seg.lstrip(" \t:").strip().upper()
+        if not seg:
+            continue
+        if seg.startswith(BLOCKED_WRITE_PREFIXES):
+            if mode != "write" and _SAFE_BLOCKED_QUERY_RE.match(seg):
+                continue
+            return True
+    return False
+
+
+def is_pure_query(command, mode=None):
+    """Return True when mode != 'write' and every command segment is a query."""
+    if mode == "write" or not command:
+        return False
+    segments = [seg.strip() for seg in command.split(";") if seg.strip()]
+    return bool(segments) and all(seg.endswith("?") for seg in segments)
 # Documented Novocontrol Alpha safe idle state, same order as
 # pica/novocontrol safe_state(): abort task, park generator, current input
 # to high impedance.
@@ -335,22 +369,24 @@ def repl(gpib, handle, resource_label):
                 print(f"  {step:<10} -> {verdict}")
             continue
 
-        if command.lower() != ":read" and not command.endswith("?"):
-            if command.upper().startswith(BLOCKED_WRITE_PREFIXES):
+        if command.lower() != ":read":
+            mode = "query" if command.endswith("?") else "write"
+            if is_blocked_command(command, mode=mode):
                 print("  BLOCKED: DCV/DCE set the DC bias (never applied "
                       "from a console) and RSTH is a hard reset. "
                       "Not sent.")
                 continue
-            try:
-                answer = input(
-                    f"  '{command}' changes instrument state. Send? [y/N] ")
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
-            sys.stdout.file.write(answer + "\n")
-            if answer.strip().lower() not in ("y", "yes"):
-                print("  not sent")
-                continue
+            if not is_pure_query(command, mode=mode):
+                try:
+                    answer = input(
+                        f"  '{command}' changes instrument state. Send? [y/N] ")
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    break
+                sys.stdout.file.write(answer + "\n")
+                if answer.strip().lower() not in ("y", "yes"):
+                    print("  not sent")
+                    continue
 
         started = time.perf_counter()
         if command.lower() == ":read":
