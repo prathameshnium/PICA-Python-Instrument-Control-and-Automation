@@ -202,10 +202,36 @@ def bring_to_front_once():
 
 AUTO_MAXIMIZE_ENV = "PICA_NO_AUTO_MAXIMIZE"
 
+# Compact scanners, calculators, consoles, and diagnostics have their own
+# smaller designed window geometry (some position beside an experiment window)
+# and should NOT be forced full-screen on launch.
+NO_AUTO_MAXIMIZE_SCRIPTS = frozenset({
+    "GPIB_Instrument_Scanner_GUI.py",
+    "GPIB_Scanner_32bit_GUI.py",
+    "Quick_Calc_GUI.py",
+    "Time_Utility_GUI.py",
+    "Unit_Converter_GUI.py",
+    "Ohms_Law_Calculator_GUI.py",
+    "List_Maker_GUI.py",
+    "SCPI_Console_GUI.py",
+    "PICA_Console_GUI.py",
+    "GUI_Basic_Format.py",
+})
+
 
 def auto_maximize_enabled():
     return os.environ.get(AUTO_MAXIMIZE_ENV, "").strip().lower() not in (
         "1", "true", "yes", "on")
+
+
+def should_auto_maximize(script_path):
+    """True for experiment/plotter modules; False for compact scanners/utilities."""
+    if not script_path:
+        return True
+    name = os.path.basename(str(script_path))
+    if name in NO_AUTO_MAXIMIZE_SCRIPTS or name.startswith("Diagnostics_"):
+        return False
+    return True
 
 
 def _maximize_window(widget):
@@ -537,7 +563,8 @@ def run_script_process(script_path, argv=None):
     """
     use_pica_icon()
     bring_to_front_once()
-    maximize_first_window_once()
+    if should_auto_maximize(script_path):
+        maximize_first_window_once()
     optimize_tk_responsiveness()
     try:
         os.chdir(os.path.dirname(script_path))

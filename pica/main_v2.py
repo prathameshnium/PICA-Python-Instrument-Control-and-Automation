@@ -5354,7 +5354,8 @@ class PICALauncherV2:
             return cache[size]     # scaled once, reused on every open
         # Pre-scaled copies (made with the Pillow resize below) load straight
         # into Tk, which keeps Pillow's ~0.5 s import off startup.
-        prescaled = self.LOGO_FILE.replace('.jpeg', f'_{size}.png')
+        logo_stem, _logo_ext = os.path.splitext(self.LOGO_FILE)
+        prescaled = f"{logo_stem}_{size}.png"
         if os.path.exists(prescaled):
             try:
                 cache[size] = tk.PhotoImage(file=prescaled, master=self.root)
@@ -5363,7 +5364,7 @@ class PICALauncherV2:
                 pass               # unreadable: fall back to Pillow
         # Half-size badge (32 px) derived cleanly from the pre-scaled 64 px PNG
         # without importing Pillow.
-        prescaled_2x = self.LOGO_FILE.replace('.jpeg', f'_{size * 2}.png')
+        prescaled_2x = f"{logo_stem}_{size * 2}.png"
         if os.path.exists(prescaled_2x):
             try:
                 base = tk.PhotoImage(file=prescaled_2x, master=self.root)

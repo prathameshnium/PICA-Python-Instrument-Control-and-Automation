@@ -367,6 +367,38 @@ def test_maximize_first_window_once_fires_once_and_respects_env(monkeypatch):
     assert states == ["zoomed"]
 
 
+def test_should_auto_maximize_skips_scanners_and_mini_utilities():
+    for skip in (
+        "pica/utils/GPIB_Instrument_Scanner_GUI.py",
+        "pica/utils/GPIB_Scanner_32bit_GUI.py",
+        "pica/utils/Quick_Calc_GUI.py",
+        "pica/utils/Time_Utility_GUI.py",
+        "pica/utils/Unit_Converter_GUI.py",
+        "pica/utils/Ohms_Law_Calculator_GUI.py",
+        "pica/utils/List_Maker_GUI.py",
+        "pica/utils/SCPI_Console_GUI.py",
+        "pica/utils/PICA_Console_GUI.py",
+        "pica/utils/Diagnostics_System_Info_GUI.py",
+        "pica/cryocon/Diagnostics_CC34_GUI.py",
+    ):
+        assert spawn_target.should_auto_maximize(skip) is False, skip
+
+    for keep in (
+        "pica/keysight/PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py",
+        "pica/keysight/Field_Step_Freq_Scan_E4980A_GUI.py",
+        "pica/lakeshore/T_Control_L350_L340_CCR_GUI.py",
+        "pica/keithley/k2400/IV_K2400_GUI.py",
+        "pica/utils/PlotterUtil_GUI.py",
+    ):
+        assert spawn_target.should_auto_maximize(keep) is True, keep
+
+
+def test_main_v2_logo_prescaled_path_uses_splitext():
+    src = _source("main_v2.py")
+    assert ".replace('.jpeg'" not in src
+    assert "os.path.splitext(self.LOGO_FILE)" in src
+
+
 # ----------------------------------- global Matplotlib fast rcParams & draw_idle
 def test_apply_mpl_fast_rcparams_lazy(monkeypatch):
     monkeypatch.delitem(sys.modules, "matplotlib", raising=False)
