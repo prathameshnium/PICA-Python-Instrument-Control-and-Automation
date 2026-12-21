@@ -11,6 +11,7 @@ Purpose: GUI module for IV K2400 K2182 Backend v1.
 # Updated:     21/11/2025 (JOSS Refactor)
 # -------------------------------------------------------------------------------
 
+import math
 import numpy as np
 import matplotlib.pyplot as plt
 import time
@@ -31,6 +32,43 @@ class IV_Combined_Backend:
         self.k2182 = None
         self.k2400 = None
         self.results = {'I': [], 'V': []}
+        self._k2182_cfg = (2, 0.1)
+
+    def configure_voltmeter(self, num_readings=2, interval=0.1):
+        """Configures the K2182/2182A for polled :READ? measurements."""
+        if not self.k2182:
+            return
+        n_pts = int(num_readings)
+        delay_s = float(interval)
+        self.k2182.timeout = max(15000, int((n_pts * (delay_s + 0.5) + 5.0) * 1000))
+        self.k2182.write("*RST")
+        try:
+            self.k2182.query("*OPC?")  # Manual p. 12-12: wait for *RST completion
+        except Exception:
+            if hasattr(self.k2182, "clear"):
+                try:
+                    self.k2182.clear()
+                except Exception:
+                    pass
+            time.sleep(1.0)
+        self.k2182.write("*CLS")
+        self.k2182.write(":INIT:CONT OFF; :ABOR")
+        self.k2182.write(":SENS:FUNC 'VOLT:DC'")
+        self.k2182.write(":SENS:CHAN 1")
+        self.k2182.write(":SENS:VOLT:CHAN1:RANG:AUTO ON")
+        self.k2182.write(":FORM:ELEM READ")
+        self.k2182.write(":TRIG:SOUR IMM")
+        self.k2182.write(":TRIG:COUN 1")
+        self.k2182.write(f":TRIG:DEL {float(interval):g}")
+        self.k2182.write(f":SAMP:COUN {int(num_readings)}")
+        self._k2182_cfg = (int(num_readings), float(interval))
+        for _ in range(10):
+            try:
+                _err = str(self.k2182.query(":SYST:ERR?")).strip()
+            except Exception:
+                break
+            if not _err or _err.startswith("0") or "no error" in _err.lower():
+                break
 
     def connect_instruments(self, k2400_addr="GPIB1::24::INSTR", k2182_addr="GPIB::7"):
         """Initializes connection to the instruments."""
@@ -39,7 +77,8 @@ class IV_Combined_Backend:
 
             # Connect K2182
             self.k2182 = self.rm.open_resource(k2182_addr)
-            self.k2182.write("*rst; status:preset; *cls")
+            self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
+            self.configure_voltmeter()
 
             # Connect K2400
             self.k2400 = Keithley2400(k2400_addr)
@@ -62,7 +101,50 @@ class IV_Combined_Backend:
         self.k2400.enable_source()
         time.sleep(1)
 
-    def measure_point(self, current_val, num_readings=2, interval=1):
+    def read_voltage(self):
+        """Reads mean voltage from K2182/2182A via polled :TRAC:CLE + :READ?."""
+        try:
+            self.k2182.write(":TRAC:CLE")
+            voltages = self.k2182.query_ascii_values(":READ?")
+        except Exception as exc:
+            if hasattr(self.k2182, "clear"):
+                try:
+                    self.k2182.clear()
+                except Exception:
+                    pass
+            try:
+                self.k2182.write(":ABOR")
+            except Exception:
+                pass
+            err_detail = ""
+            prev_timeout = getattr(self.k2182, "timeout", None)
+            try:
+                self.k2182.timeout = 2000
+                err_detail = (
+                    f" (K2182 :SYST:ERR?: "
+                    f"{str(self.k2182.query(':SYST:ERR?')).strip()})"
+                )
+            except Exception:
+                pass
+            finally:
+                if prev_timeout is not None:
+                    try:
+                        self.k2182.timeout = prev_timeout
+                    except Exception:
+                        pass
+            raise RuntimeError(
+                f"K2182/2182A :READ? failed: {exc}{err_detail}"
+            ) from exc
+
+        if (
+            not voltages
+            or len(voltages) == 0
+            or any((not math.isfinite(v) or abs(v) >= 9.9e37) for v in voltages)
+        ):
+            return float("nan")
+        return float(sum(voltages) / len(voltages))
+
+    def measure_point(self, current_val, num_readings=2, interval=0.1):
         """Performs a single point measurement."""
         if not self.k2400 or not self.k2182:
             return 0.0
@@ -71,28 +153,15 @@ class IV_Combined_Backend:
         self.k2400.ramp_to_current(current_val)
         time.sleep(0.5)
 
-        # Configure Voltmeter for this point
-        self.k2182.write("status:measurement:enable 512; *sre 1")
-        self.k2182.write(f"sample:count {num_readings}")
-        self.k2182.write("trigger:source bus")
-        self.k2182.write(f"trigger:delay {interval}")
-        self.k2182.write(f"trace:points {num_readings}")
-        self.k2182.write("trace:feed sense1; feed:control next")
-        self.k2182.write("initiate")
-        self.k2182.assert_trigger()
+        # Update sample/delay settings only if they differ from configured values
+        cfg = (int(num_readings), float(interval))
+        if cfg != self._k2182_cfg:
+            self.k2182.timeout = max(15000, int((cfg[0] * (cfg[1] + 0.5) + 5.0) * 1000))
+            self.k2182.write(f":TRIG:DEL {cfg[1]:g}")
+            self.k2182.write(f":SAMP:COUN {cfg[0]}")
+            self._k2182_cfg = cfg
 
-        # Wait for measurement
-        time.sleep(1)
-
-        try:
-            voltages = self.k2182.query_ascii_values("trace:data?")
-        except Exception:
-            voltages = [0.0]
-
-        self.k2182.write("trace:clear; feed:control next")
-
-        # Calculate Average
-        v_avg = sum(voltages) / len(voltages) if voltages else 0.0
+        v_avg = self.read_voltage()
 
         # Store results
         self.results['I'].append(current_val)
@@ -129,9 +198,13 @@ class IV_Combined_Backend:
         if self.k2182:
             try:
                 self.k2182.write("*rst")
-                self.k2182.close()
             except Exception:
                 pass
+            finally:
+                try:
+                    self.k2182.close()
+                except Exception:
+                    pass
         print("Shutdown complete.")
 
 

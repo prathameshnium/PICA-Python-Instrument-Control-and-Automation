@@ -423,3 +423,101 @@ def test_l340_control_initializes_last_compliance_tripped():
     mod = _load("RT_K2400_K2182_L340_T_Control_GUI.py")
     be = mod.VT_Backend()
     assert be.last_compliance_tripped is False
+
+
+def test_instrument_control_script_polled_read_and_guards(monkeypatch):
+    ctrl_path = os.path.join(
+        PKG_DIR, "Instrument_Control", "IV_K2400_K2182_Instrument_Control.py"
+    )
+    text = open(ctrl_path, encoding="utf-8").read()
+    assert text.isascii()
+    assert "from pica" not in text and "import pica." not in text
+    low = text.lower()
+    for forbidden in (
+        "*sre",
+        "wait_for_srq",
+        "assert_trigger",
+        "trace:data?",
+        "trace:feed",
+        "status:measurement",
+    ):
+        assert forbidden not in low, f"Instrument control script still contains {forbidden!r}"
+
+    name = "k2400_2182_polled_instrument_control"
+    spec = importlib.util.spec_from_file_location(name, ctrl_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+
+    class _RampK2400(FakeK2400):
+        def ramp_to_current(self, val):
+            self.source_current = val
+
+    sleeps = []
+    k2182 = FakeK2182(syst_err_queue=['-113,"Undefined header"', '0,"No error"'])
+    monkeypatch.setattr(mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(mod, "Keithley2400", _RampK2400)
+    monkeypatch.setattr(
+        mod.pyvisa, "ResourceManager", lambda: FakeRM({"GPIB::7": k2182})
+    )
+
+    be = mod.IV_Combined_Backend()
+    be.connect_instruments("GPIB1::24::INSTR", "GPIB::7")
+    assert k2182.timeout == 15000
+    assert k2182.writes == EXPECTED_SETUP_WRITES
+    assert "*OPC?" in k2182.queries
+    assert k2182.queries.count(":SYST:ERR?") == 2
+    assert k2182.syst_err_queue == []
+
+    # Default measure_point uses polled :TRAC:CLE + :READ?
+    k2182.writes.clear()
+    k2182.queries.clear()
+    v = be.measure_point(1e-3)
+    assert k2182.writes == [":TRAC:CLE"]
+    assert k2182.queries == [":READ?"]
+    assert math.isclose(v, 2.0e-4)
+
+    # Custom sample count / delay updates K2182 before reading
+    k2182.writes.clear()
+    k2182.queries.clear()
+    v2 = be.measure_point(2e-3, num_readings=4, interval=0.5)
+    assert k2182.writes == [":TRIG:DEL 0.5", ":SAMP:COUN 4", ":TRAC:CLE"]
+    assert k2182.queries == [":READ?"]
+    assert math.isclose(v2, 2.0e-4)
+
+    # Overflow (9.9e37), empty, and non-finite responses -> NaN
+    for bad in ([], [9.9e37, 0.0], [9.91e37, 9.91e37], [float("inf"), 0.0], [float("nan"), 0.0]):
+        k2182.samples = bad
+        assert math.isnan(be.measure_point(1e-3)), bad
+
+    # Error-path recovery: clear(), :ABOR, bounded :SYST:ERR?, restore timeout
+    k2182.writes.clear()
+    k2182.queries.clear()
+    k2182.timeout_at_syst_err.clear()
+    k2182.clears = 0
+    k2182.syst_err_queue = None
+    k2182.syst_err = '-225,"Out of memory"'
+    k2182.read_error = RuntimeError("VI_ERROR_TMO")
+    with pytest.raises(RuntimeError) as excinfo:
+        be.measure_point(1e-3)
+    msg = str(excinfo.value)
+    assert "VI_ERROR_TMO" in msg and ":SYST:ERR?" in msg and "-225" in msg
+    assert k2182.clears == 1
+    assert ":ABOR" in k2182.writes
+    assert k2182.timeout_at_syst_err == [2000]
+    assert k2182.timeout == 15000
+
+    # *OPC? failure fallback calls clear() before sleep(1.0)
+    k2182_fb = FakeK2182(opc_error=RuntimeError("timeout"))
+    be.k2182 = k2182_fb
+    sleeps.clear()
+    be.configure_voltmeter()
+    assert k2182_fb.clears == 1
+    assert 1.0 in sleeps
+    assert k2182_fb.writes == EXPECTED_SETUP_WRITES
+
+    # Shutdown closes K2182 even when *rst fails
+    k2182_sd = FakeK2182(rst_error=RuntimeError("rst failed"))
+    be.k2182 = k2182_sd
+    be.shutdown()
+    assert k2182_sd.closed is True

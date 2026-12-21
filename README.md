@@ -173,7 +173,7 @@ These modules drive the following hardware. The ranges are those of the instrume
 
 *Each module drives specific instruments; adapting one to a similar model usually means editing its SCPI commands.*
 
-*CCR (closed-cycle refrigerator) editions, heating with both Lakeshore 350 heaters or passive (no heater: cooldown or natural warm-up), with the Lakeshore 340 A/B sensors in a separate `_LS340.csv` log, exist for Delta Mode, K2400, K2400 + 2182, K6517B, E4980A and Alpha-AN temperature runs. They have not yet run on the CCR; zone values are untested starting points.*
+*CCR (closed-cycle refrigerator) editions, heating with both Lakeshore 350 heaters or passive (no heater: cooldown or natural warm-up), with Lakeshore 340 A/B columns in the main CSV plus `<data>_diagnostics.csv` and `<data>_metadata.json`, exist for Delta Mode, K2400, K2400 + 2182, K6517B, E4980A and Alpha-AN temperature runs. They have not yet run on the CCR; zone values are untested starting points.*
 
 > [!NOTE]
 > **Understanding "Delta Mode":** The term "Delta Mode" refers specifically to a technique used by Keithley Models 6220 and 6221 Current Sources in conjunction with the Model 2182/2182A Nanovoltmeter for very low resistance measurements. This method is described in detail in the [Keithley Low Level Measurements Handbook](https://www.tek.com/en/documents/product-article/keithley-low-level-measurements-handbook---7th-edition). In this documentation, "Ultra Low Resistance Measurements" is used as the general scientific term, while "Delta Mode" may appear when specifically referencing the Keithley-specific method or program files.

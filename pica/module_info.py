@@ -858,8 +858,8 @@ for _key, _t in (("Alpha-AN Temp. Scan (T_Sensing)", _L350),
 
 # ---- CCR dielectric T-scans (Lakeshore 350 dual heater + Lakeshore 340) -----
 _CCR_DIEL_FILES = ("Writes one file per frequency (the usual T-scan layout), "
-                   "a run log with every point, and the Lakeshore 340 A/B "
-                   "readings in a separate _LS340.csv file.")
+                   "a run log with every point (including Lakeshore 340 A/B "
+                   "columns), plus <data>_diagnostics.csv and <data>_metadata.json.")
 for _key, _an, _common in (("LCR Temp. Scan (CCR)", _LCR, _LCR_COMMON),
                            ("Alpha-AN Temp. Scan (CCR)", _ALPHA, _ALPHA_COMMON)):
     _add(_key,
