@@ -19,8 +19,7 @@ a = Analysis(
     # inside the bundle.
     datas=[('pica/assets/LOGO', 'pica/assets/LOGO')],
     hiddenimports=[
-        # pica/PPMS has no __init__.py, so these three are reached through a
-        # namespace package; name them explicitly rather than trust discovery.
+        # Keep the three bundled PPMS tools pinned explicitly for PyInstaller.
         'pica.PPMS.PPMS_Plotter_GUI',
         'pica.PPMS.PPMS_SeqVisualizer_GUI',
         'pica.PPMS.PPMS_TimeEstimator_GUI',

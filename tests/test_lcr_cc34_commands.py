@@ -316,6 +316,7 @@ E4980A_COMMAND_SYNTAX = [
     (r"\*RST; \*CLS", "IEEE 488.2 reset + clear"),
     (r":DISP:ENAB ON", ":DISPlay:ENABle {ON|OFF|1|0}"),
     (r":FUNC:IMP RX", ":FUNCtion:IMPedance[:TYPE] {...|RX|...}"),
+    (r":FUNC:IMP\?", ":FUNCtion:IMPedance[:TYPE]?"),
     (r":APER \{p\['aper'\]\}", ":APERture {SHORt|MEDium|LONG}[,<numeric>]"),
     (r":FUNC:IMP:RANG:AUTO ON", ":FUNCtion:IMPedance:RANGe:AUTO {ON|OFF|1|0}"),
     (r":FORM ASC", ":FORMat[:DATA] {ASCii|REAL[,64]}"),

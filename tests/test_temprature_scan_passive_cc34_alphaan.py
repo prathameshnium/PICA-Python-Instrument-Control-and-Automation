@@ -1081,7 +1081,8 @@ def _start_gui(geometry="1.0", save_pica=True, save_windeta=True,
 
     widget = types.SimpleNamespace(config=lambda **k: None,
                                    set_data=lambda *a: None,
-                                   draw=lambda: None)
+                                   draw=lambda: None,
+                                   draw_idle=lambda: None)
     gui = object.__new__(mod.Integrated_CT_GUI)
     gui.data_queue = queue.Queue()
     gui.data_storage = {}
@@ -1572,7 +1573,8 @@ def test_start_retries_last_runs_rows_and_counts_any_it_drops():
         gui.line_main = gui.line_sub1 = gui.line_sub2 = types.SimpleNamespace(
             set_data=lambda *a: None)
         gui.ax_main = types.SimpleNamespace(set_title=lambda *a, **k: None)
-        gui.canvas = types.SimpleNamespace(draw=lambda: None)
+        gui.canvas = types.SimpleNamespace(draw=lambda: None,
+                                           draw_idle=lambda: None)
         gui.stop_event = threading.Event()
         gui._files_ready = threading.Event()
         gui._set_keep_awake = lambda on: None

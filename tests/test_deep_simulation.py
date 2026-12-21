@@ -140,7 +140,10 @@ class TestDeepSimulation(unittest.TestCase):
 
     @pytest.mark.usefixtures("mock_tkinter")
     def test_04_lcr_keysight_backend(self):
-        with patch('pymeasure.instruments.agilent.AgilentE4980'), \
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch('os.path.expanduser', return_value=tmpdir), \
+             patch('pymeasure.instruments.agilent.AgilentE4980'), \
              patch('pyvisa.ResourceManager') as MockRM:
             mock_sleep = patch('time.sleep', side_effect=self.get_circuit_breaker(5))
             mock_sleep.start()
