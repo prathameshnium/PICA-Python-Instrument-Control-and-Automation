@@ -3067,7 +3067,7 @@ class CurveLoaderGUI:
                              bg=self.CLR_FRAME_BG, highlightthickness=0)
         logo_canvas.grid(row=0, column=0, rowspan=2, padx=10, pady=10)
         try:
-            logo_path = pica_asset("LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            logo_path = pica_asset("LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and logo_path:
                 image = Image.open(logo_path).resize(
                     (logo_size, logo_size), Image.Resampling.LANCZOS)

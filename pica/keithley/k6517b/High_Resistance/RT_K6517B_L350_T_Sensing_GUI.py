@@ -234,10 +234,10 @@ class Integrated_RT_GUI:
             "..",
             "assets",
             "LOGO",
-            "UGC_DAE_CSR_NBG.jpeg")
+            "UGC_DAE_CSR_NBG.png")
     except NameError:
         # Fallback for environments where __file__ is not defined
-        LOGO_FILE_PATH = "../../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../../../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'

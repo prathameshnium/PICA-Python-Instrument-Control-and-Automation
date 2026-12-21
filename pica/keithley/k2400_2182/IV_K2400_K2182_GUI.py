@@ -677,7 +677,7 @@ class IV_GUI:
                 "..",
                 "assets",
                 "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")
+                "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)

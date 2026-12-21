@@ -9,7 +9,7 @@ prune pica/assets/Images/screenshots
 # Logos the programs never load (README, docs site and portable build read
 # them from the repository) are excluded below. Shipped, because they are in
 # use:
-#   UGC_DAE_CSR_NBG.jpeg            every GUI header
+#   UGC_DAE_CSR_NBG.png            every GUI header
 #   UGC_DAE_CSR_NBG_140.png / _64   launcher, pre-scaled, loaded without Pillow
 #   PICA_LOGO_ICON.ico              IN USE: the title-bar and taskbar icon of
 #                                   every PICA window (launchers and launched
@@ -19,9 +19,9 @@ prune pica/assets/Images/screenshots
 exclude pica/assets/LOGO/PICA_LOGO.png pica/assets/LOGO/PICA_LOGO_NBG.png
 exclude pica/assets/LOGO/PICA_LOGO.ico pica/assets/LOGO/PICA_LOGO_ICON.png
 exclude pica/assets/LOGO/UGC_DAE_CSR.ico pica/assets/LOGO/UGC_DAE_CSR.jpeg
-# Full-resolution master of the GUI logo; the shipped UGC_DAE_CSR_NBG.jpeg is
-# a 280 px copy of it (a PNG despite the name, kept for the existing paths).
-exclude pica/assets/LOGO/UGC_DAE_CSR_NBG_Full_Size.jpeg
+# Full-resolution master of the GUI logo; the shipped UGC_DAE_CSR_NBG.png is
+# a 280 px copy of it (renamed from .jpeg to .png to match its PNG format).
+exclude pica/assets/LOGO/UGC_DAE_CSR_NBG_Full_Size.png
 recursive-include pica *.py
 recursive-include tests *.py
 prune tests/__pycache__

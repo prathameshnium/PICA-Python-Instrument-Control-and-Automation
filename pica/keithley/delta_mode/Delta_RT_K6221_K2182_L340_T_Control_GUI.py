@@ -439,9 +439,9 @@ class Advanced_Delta_GUI:
             "..",
             "assets",
             "LOGO",
-            "UGC_DAE_CSR_NBG.jpeg")
+            "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = resource_path("../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg")
+        LOGO_FILE_PATH = resource_path("../../assets/LOGO/UGC_DAE_CSR_NBG.png")
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'

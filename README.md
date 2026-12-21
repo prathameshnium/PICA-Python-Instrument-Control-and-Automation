@@ -607,7 +607,7 @@ This project is led by [**Prathamesh Deshmukh**](https://www.researchgate.net/pr
 We acknowledge the financial support provided under the **SERB-CRG project grant No. CRG/2022/005676** from the Anusandhan National Research Foundation (ANRF), a statutory body of the Department of Science and Technology (DST), Government of India.
 
 <p align="center">
-  <img src="pica/assets/LOGO/UGC_DAE_CSR_NBG.jpeg" alt="UGC DAE CSR Logo" width="150">
+  <img src="pica/assets/LOGO/UGC_DAE_CSR_NBG.png" alt="UGC DAE CSR Logo" width="150">
 </p>
 
 ## License

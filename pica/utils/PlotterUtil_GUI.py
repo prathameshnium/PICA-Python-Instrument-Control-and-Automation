@@ -59,10 +59,10 @@ class PlotterAppGUI:
             "..",  # type: ignore
             "assets",
             "LOGO",
-            "UGC_DAE_CSR_NBG.jpeg")
+            "UGC_DAE_CSR_NBG.png")
     except NameError:
         # Fallback for environments where `__file__` might not be defined.
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # Set by _build_plot_area; None until matplotlib is loaded
     figure = ax_main = canvas = None

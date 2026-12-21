@@ -445,9 +445,9 @@ class MeasurementAppGUI:
             "..",
             "assets",
             "LOGO",
-            "UGC_DAE_CSR_NBG.jpeg")
+            "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE = "../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE = "../../assets/LOGO/UGC_DAE_CSR_NBG.png"
     LOGO_SIZE = 120
     LEFT_PANEL_WIDTH = 480  # default sash position so the left panel starts fully visible
     BASE_TITLE = "Keithley 2400 I-V Measurement"

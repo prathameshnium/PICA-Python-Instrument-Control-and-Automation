@@ -1390,7 +1390,7 @@ The procedure for adding a new instrument module to PICA is described in the [CO
 
 ## 13. Authors & Acknowledgments
 
-:::{figure} LOGO/UGC_DAE_CSR_NBG.jpeg
+:::{figure} LOGO/UGC_DAE_CSR_NBG.png
 :alt: UGC DAE CSR Logo
 :width: 150px
 :align: center

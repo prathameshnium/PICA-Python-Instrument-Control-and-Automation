@@ -1240,9 +1240,9 @@ class MemristorGuiBase:
     FONT_STATUS = ('Consolas', FONT_SIZE_BASE - 1)
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        LOGO_FILE = os.path.join(SCRIPT_DIR, "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+        LOGO_FILE = os.path.join(SCRIPT_DIR, "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE = "../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE = "../../assets/LOGO/UGC_DAE_CSR_NBG.png"
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500  # default sash position so the left panel starts fully visible
 

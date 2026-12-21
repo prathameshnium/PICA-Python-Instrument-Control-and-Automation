@@ -1600,7 +1600,7 @@ class DirectControlGUI:
                          padx=10, pady=10)
 
         try:
-            logo_path = pica_asset("LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            logo_path = pica_asset("LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and logo_path:
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE),

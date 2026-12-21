@@ -500,9 +500,9 @@ class PyroelectricAppGUI:
                 "..",
                 "assets",
                 "LOGO",
-                "UGC_DAE_CSR_NBG.jpeg")
+                "UGC_DAE_CSR_NBG.png")
         except NameError:
-            logo_path = "../../../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+            logo_path = "../../../assets/LOGO/UGC_DAE_CSR_NBG.png"
         self.logo_image = self._process_logo_image(
             logo_path, size=LOGO_SIZE)
         if self.logo_image:

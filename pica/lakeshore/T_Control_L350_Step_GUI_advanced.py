@@ -635,7 +635,7 @@ class TempControlAdvancedGUI:
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             logo_path = os.path.join(
-                script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+                script_dir, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
             if PIL_AVAILABLE and os.path.exists(logo_path):
                 img = Image.open(logo_path).resize(
                     (LOGO_SIZE, LOGO_SIZE), RESAMPLE_FILTER)

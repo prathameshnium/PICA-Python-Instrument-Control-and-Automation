@@ -531,8 +531,8 @@ class CorrectionGUI:
         if not PIL_AVAILABLE:
             return
         here = os.path.dirname(os.path.abspath(__file__))
-        for rel in (("..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"),
-                    ("..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")):
+        for rel in (("..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"),
+                    ("..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")):
             p = os.path.join(here, *rel)
             if os.path.exists(p):
                 try:
