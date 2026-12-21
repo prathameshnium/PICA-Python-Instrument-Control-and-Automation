@@ -380,6 +380,12 @@ def test_compute_ratio_pct_relative_floor_and_small_signals():
     assert np.isnan(md_abs[0])
     assert abs(md_abs[1] - 10.0) < 1e-9
 
+    # A single 9.9e37 overflow sentinel must not mask real pF readings.
+    y0_ovf = np.array([1e-12, 1e-12, 1e-12, 9.9e37])
+    yh_ovf = np.array([1.1e-12, 1.1e-12, 1.1e-12, 1.1e-12])
+    md_ovf = m.compute_ratio_pct(y0_ovf, yh_ovf)
+    assert np.allclose(md_ovf[:3], 10.0, atol=1e-9)
+
 
 def test_save_result_overwrite_guard_is_case_insensitive():
     from unittest.mock import patch

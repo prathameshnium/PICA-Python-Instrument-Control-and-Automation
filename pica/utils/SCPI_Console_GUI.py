@@ -108,16 +108,17 @@ _SAFE_BLOCKED_QUERY_RE = re.compile(
 
 
 def is_blocked_command(command, mode=None):
-    """Return True if any ';'-separated segment writes a blocked command.
+    """Return True if any ';'/newline-separated segment writes a blocked command.
 
     Blocks DCV/DCE/RSTH regardless of leading whitespace/colons, compound
-    ';'-chained commands (e.g. 'MBK;DCV=5'), or trailing '?' disguised as
-    a query (e.g. 'DCV=5?'). Only an exact standalone read-only query form
-    (e.g. 'DCV?', 'DCE?', 'RSTH?') is permitted, and never in write mode.
+    ';' or newline-chained commands (e.g. 'MBK;DCV=5', '*IDN?\\nDCV=5?'), or
+    trailing '?' disguised as a query (e.g. 'DCV=5?'). Only an exact standalone
+    read-only query form (e.g. 'DCV?', 'DCE?', 'RSTH?') is permitted, and never
+    in write mode.
     """
     if not command:
         return False
-    for raw_seg in command.split(";"):
+    for raw_seg in re.split(r"[;\r\n]+", command):
         seg = raw_seg.lstrip(" \t:").strip().upper()
         if not seg:
             continue
@@ -132,7 +133,8 @@ def is_pure_query(command, mode=None):
     """Return True when mode != 'write' and every command segment is a query."""
     if mode == "write" or not command:
         return False
-    segments = [seg.strip() for seg in command.split(";") if seg.strip()]
+    segments = [seg.strip() for seg in re.split(r"[;\r\n]+", command)
+                if seg.strip()]
     return bool(segments) and all(seg.endswith("?") for seg in segments)
 
 # Human label -> actual termination character(s) handed to PyVISA.

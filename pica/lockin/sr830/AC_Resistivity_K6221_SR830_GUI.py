@@ -719,24 +719,41 @@ class SR830Lockin:
 
     def wait_for_command(self, timeout_s=AUTO_COMMAND_TIMEOUT_S,
                          poll_s=AUTO_COMMAND_POLL_S, stop_check=None):
-        """Poll *STB? bit 1 (IFC) until an auto command finishes.
+        """Poll status byte bit 1 (IFC) until an auto command finishes.
 
+        Uses IEEE-488 serial poll (read_stb()) per the SR830 manual when the
+        VISA resource provides it (falling back to *STB? query otherwise) so
+        long AGAN/APHS sweeps do not block or abort on a VISA read timeout.
         Returns True when IFC reports idle, or False if stopped or timed out.
         """
         self.last_auto_timed_out = False
-        deadline = time.time() + max(0.0, float(timeout_s))
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
         if poll_s > 0:
-            time.sleep(min(poll_s, max(0.0, deadline - time.time())))
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
         while True:
             if stop_check is not None and stop_check():
                 return False
-            stb = int(float(self.instrument.query('*STB?').strip()))
+            try:
+                if hasattr(self.instrument, 'read_stb'):
+                    stb = int(self.instrument.read_stb())
+                else:
+                    stb = int(float(self.instrument.query('*STB?').strip()))
+            except Exception as exc:
+                # Serial poll or *STB? timeout while AGAN/APHS is busy:
+                # keep polling until deadline rather than aborting the run.
+                visa_err = getattr(getattr(pyvisa, 'errors', None),
+                                   'VisaIOError', None)
+                is_visa = (visa_err is not None
+                           and isinstance(exc, visa_err))
+                if not is_visa and 'TMO' not in str(exc).upper() and 'TIMEOUT' not in str(exc).upper():
+                    raise
+                stb = 0
             if stb & (1 << STB_IFC_BIT):
                 return True
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 self.last_auto_timed_out = True
                 return False
-            time.sleep(min(poll_s, max(0.0, deadline - time.time())))
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
 
     def auto_gain(self, wait=True, timeout_s=AUTO_COMMAND_TIMEOUT_S,
                   poll_s=AUTO_COMMAND_POLL_S, stop_check=None):
@@ -1851,7 +1868,7 @@ class ACResistivityGUI:
                 auto_moved = False
                 if do_phase:
                     with self.io_lock:
-                        new_phase = self.lockin.auto_phase()
+                        new_phase = self.lockin.auto_phase(stop_check=lambda: getattr(self, 'stop_requested', False))
                     auto_moved = True
                     phased = True
                     if new_phase is not None:
@@ -1871,7 +1888,7 @@ class ACResistivityGUI:
                         break
                 if do_gain:
                     with self.io_lock:
-                        new_sens = self.lockin.auto_gain()
+                        new_sens = self.lockin.auto_gain(stop_check=lambda: getattr(self, 'stop_requested', False))
                     auto_moved = True
                     if new_sens is not None:
                         codes['sens'] = new_sens

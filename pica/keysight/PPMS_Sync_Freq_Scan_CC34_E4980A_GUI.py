@@ -3884,7 +3884,7 @@ class PPMSSyncGUI:
     # Impedance math (carried over verbatim from E4980A program)
     # ------------------------------------------------------------
     def calculate_impedance_parameters(self, f, R, X, status=0):
-        if (status in (-1, 1)
+        if (status in (-1, 1, 2)
                 or not math.isfinite(R) or not math.isfinite(X)
                 or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
             return [float("nan")] * 18

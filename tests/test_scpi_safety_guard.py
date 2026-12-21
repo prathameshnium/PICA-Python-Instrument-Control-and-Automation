@@ -57,6 +57,9 @@ def test_exact_readonly_query_allowed_only_in_query_mode(mod, cmd):
 def test_compound_command_with_query_tail_is_not_pure_query(mod):
     assert mod.is_pure_query("MBK;SYST:ERR?", mode="query") is False
     assert mod.is_pure_query("*IDN?;SYST:ERR?", mode="query") is True
+    assert mod.is_blocked_command("*IDN?\nDCV=5?", mode="query") is True
+    assert mod.is_blocked_command("*IDN?\r\nRSTH", mode="query") is True
+    assert mod.is_pure_query("MBK\nSYST:ERR?", mode="query") is False
 
 
 def test_gui_gate_write_respects_mode_and_blocks_bypasses():

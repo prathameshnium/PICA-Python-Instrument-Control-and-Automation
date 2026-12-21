@@ -222,8 +222,12 @@ def compute_ratio_pct(y0, yh, min_abs_y0=None, rel_tol=1e-6):
     if not finite_y0.any():
         return out
     if min_abs_y0 is None:
-        peak = float(np.max(np.abs(y0[finite_y0])))
-        floor = rel_tol * peak
+        abs_y0 = np.abs(y0[finite_y0])
+        # Exclude obvious instrument overflow sentinels (e.g. 9.9e37) and use
+        # the 95th percentile scale so one glitch never masks real pF data.
+        clean = abs_y0[abs_y0 < 1e30]
+        scale = float(np.percentile(clean, 95)) if clean.size else float(np.max(abs_y0))
+        floor = rel_tol * scale
     else:
         floor = float(min_abs_y0)
     ok = finite_y0 & np.isfinite(yh) & (np.abs(y0) > floor) & (np.abs(y0) > 0.0)

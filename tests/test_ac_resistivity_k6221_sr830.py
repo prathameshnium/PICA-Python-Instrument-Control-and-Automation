@@ -729,6 +729,30 @@ def test_auto_phase_and_auto_gain_poll_stb_and_read_back():
     assert backend.last_auto_timed_out is False
     assert stopped.queries == []
 
+    # Serial poll (read_stb) is preferred over *STB? and tolerates timeouts.
+    class SerialPollFakeInstrument(FakeInstrument):
+        def __init__(self, idn, sequence, answers):
+            super().__init__(idn, answers)
+            self._seq = list(sequence)
+            self.stb_calls = 0
+
+        def read_stb(self):
+            self.stb_calls += 1
+            nxt = self._seq.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    sp = SerialPollFakeInstrument(
+        SR830_IDN, [TimeoutError("VI_ERROR_TMO"), 0, 2], {"SENS?": "17"})
+    with _PatchVisa(sp):
+        backend = gui.SR830Lockin("GPIB0::8::INSTR")
+    sp.queries.clear()
+    assert backend.auto_gain(timeout_s=1.0, poll_s=0.0) == 17
+    assert sp.stb_calls == 3
+    assert sp.queries == ['SENS?']
+    assert backend.last_auto_timed_out is False
+
 
 if __name__ == "__main__":
     failures = 0

@@ -1062,10 +1062,10 @@ class PhaseLockin:
         self.aphs = 0
         self.agan = 0
 
-    def auto_phase(self):
+    def auto_phase(self, stop_check=None):
         self.aphs += 1
 
-    def auto_gain(self):
+    def auto_gain(self, stop_check=None):
         self.agan += 1
 
     def read_phase(self):
@@ -1117,11 +1117,11 @@ def test_auto_phase_and_auto_gain_settle_between_and_read_back():
     events = []
 
     class ReadbackLockin:
-        def auto_phase(self):
+        def auto_phase(self, stop_check=None):
             events.append("APHS")
             return 15.25
 
-        def auto_gain(self):
+        def auto_gain(self, stop_check=None):
             events.append("AGAN")
             return 17
 
@@ -1159,10 +1159,10 @@ def test_auto_function_timeout_logs_warning_without_crashing():
     class TimeoutLockin:
         last_auto_timed_out = True
 
-        def auto_phase(self):
+        def auto_phase(self, stop_check=None):
             return None
 
-        def auto_gain(self):
+        def auto_gain(self, stop_check=None):
             return None
 
     mod = MODULES["sr830"]
