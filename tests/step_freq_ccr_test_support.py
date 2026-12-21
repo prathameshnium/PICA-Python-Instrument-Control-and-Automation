@@ -67,7 +67,7 @@ def step_cfg(mod, freqs, setpoints, folder=None, **over):
     caps, default_cap = mod.parse_rate_table(mod.RATE_TABLE_CCR_SLOW)
     cfg.update({
         'setpoints': list(setpoints), 'cutoff': 355.0,
-        'tol': 0.5, 'soak': 0.3, 'drift': 0.5, 'stab_timeout': 0.0, 'poll': 0.05,
+        'tol': 0.5, 'soak': 2.0, 'drift': 0.5, 'stab_timeout': 0.0, 'poll': 0.05,
         'heater_rule': False, 'heater_drift': 1.0,
         'adaptive': True, 'fixed_rate': 1.0, 'step_factor': 0.1, 'min_rate': 0.1,
         'max_rate': 2.0, 'first_factor': 0.5, 'rate_table': mod.RATE_TABLE_CCR_SLOW,
