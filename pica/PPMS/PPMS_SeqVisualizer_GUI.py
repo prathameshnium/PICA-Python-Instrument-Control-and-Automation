@@ -368,11 +368,17 @@ class SeqVisualizerGUI:
                     body.append(b)
             return body
 
-        def body_time(body):
-            # estimated seconds to run the loop body once
+        def body_time(body, start_T=None, start_H=None):
+            # estimated seconds to run the loop body once (uses local T/H
+            # state so inner TMP/FLD/VSMMT steps don't corrupt the outer state)
             body_t = 0.0
+            bT = T if start_T is None else start_T
+            bH = H if start_H is None else start_H
             for b in body:
-                bt = b.split()[0].upper()
+                btok = b.split()
+                if not btok:
+                    continue
+                bt = btok[0].upper()
                 if bt == 'ACMSAC':
                     fl = acms_freqs(b)
                     body_t += (len(fl) if fl else 1) * ac_per_freq
@@ -380,8 +386,42 @@ class SeqVisualizerGUI:
                     body_t += ac_per_freq
                 elif bt == 'VSMMH':
                     body_t += mh_est
-                elif bt == 'WAI':
-                    body_t += float(b.split()[2])
+                elif bt == 'WAI' and len(btok) >= 3:
+                    try:
+                        delay = float(btok[2])
+                    except ValueError:
+                        delay = 0.0
+                    has_flags = any(len(btok) > j and btok[j] == '1'
+                                    for j in (3, 4, 5, 6))
+                    body_t += delay + (settle if has_flags else 0.0)
+                elif bt == 'TMP' and len(btok) >= 4:
+                    try:
+                        tgt, r = float(btok[2]), float(btok[3])
+                        if r > 0:
+                            body_t += abs(tgt - bT) / r * 60.0
+                        bT = tgt
+                    except ValueError:
+                        pass
+                elif bt == 'FLD' and len(btok) >= 4:
+                    try:
+                        tgt, r = float(btok[2]), float(btok[3])
+                        if r > 0:
+                            body_t += abs(tgt - bH) / r
+                        bH = tgt
+                    except ValueError:
+                        pass
+                elif bt == 'VSMMT' and len(btok) > 14:
+                    try:
+                        ts = float(btok[12])
+                        te = float(btok[13])
+                        r = float(btok[14])
+                        if 0 < ts < 1100 and 0 < te < 1100 and 0 < r <= 50:
+                            if abs(bT - ts) > 1.0:
+                                body_t += abs(ts - bT) / r * 60.0
+                            body_t += abs(te - ts) / r * 60.0
+                            bT = te
+                    except ValueError:
+                        pass
             return body_t
 
         with open(self.filepath, 'r', encoding='utf-8',
@@ -530,7 +570,7 @@ class SeqVisualizerGUI:
                 acs = 'ON' if ac and ac.group(1) == '1' else 'OFF'
                 if rate is not None:
                     travel = abs(h_hi - h_st) + 2 * (h_hi - h_lo)
-                    add(travel / rate, T, H, 'VSMMH',
+                    add(travel / rate, T, h_hi, 'VSMMH',
                         f"VSM: Moment vs Field loop {h_lo:g} to "
                         f"{h_hi:g} Oe at {rate:g}Oe/s "
                         f"({T:g}K, est. full loop)", kind='meas',
@@ -692,7 +732,7 @@ class SeqVisualizerGUI:
                 m = re.search(r'"([^"]*)"', s)
                 txt = m.group(1) if m else ''
                 nums = re.findall(r'-?\d+\.?\d*', s.split('"')[0])
-                tmo = float(nums[0]) if nums else 0.0
+                tmo = max(0.0, float(nums[0])) if nums else 0.0
                 add(tmo * 60.0, T, H, 'MES',
                     f'Message: "{txt}" — waits up to {tmo:g} min '
                     f'for OK', kind='wait',

@@ -408,6 +408,84 @@ def test_fmt_clock_dt_day_marker():
     assert m.fmt_clock_dt(next_day) == "6:15 AM"
 
 
+def test_sync_ppms1_ppms2_ppms4_ppms8_ppms11_e4980a():
+    """Verify PPMS-1, PPMS-2, PPMS-4, PPMS-8, PPMS-11, E4980A-1, E4980A-2
+    across all 3 Sync editions."""
+    import inspect
+    import math
+    from pica.keysight import (
+        PPMS_Sync_Freq_Scan_L340_E4980A_GUI as sync_l340,
+        PPMS_Sync_Freq_Scan_CC34_E4980A_GUI as sync_cc34,
+    )
+    for label, mod in (("LS350", m), ("L340", sync_l340), ("CC34", sync_cc34)):
+        # PPMS-1: widget refs stored and toggled in set_ui_state
+        ui_src = inspect.getsource(mod.PPMSSyncGUI.set_ui_state)
+        for attr in ("self.chk_alc", "self.chk_corr",
+                     "self.scan_visa_button", "self.browse_save_button",
+                     "self.chk_seq_log"):
+            assert attr in ui_src, (label, attr)
+
+        # PPMS-8: sanitize_sample_name
+        assert mod.sanitize_sample_name("X/Y:Z*1") == "X_Y_Z_1", label
+        assert mod.sanitize_sample_name("   ") == "Sample", label
+
+        # PPMS-2: _validate_lcr_params rejects negative/non-finite values
+        class _V:
+            def __init__(self, v):
+                self._v = v
+
+            def get(self):
+                return self._v
+
+        for bad_field, bad_val in (
+            ("delay", "-1"), ("delay", "nan"),
+            ("ac_bias", "inf"), ("dc_bias", "nan"),
+        ):
+            h = object.__new__(mod.PPMSSyncGUI)
+            h.lcr_cb = _V("GPIB0::17::INSTR")
+            h.lcr_entries = {
+                "sample_name": _V("S1"),
+                "ac_bias": _V("1.0"),
+                "dc_bias": _V("0.0"),
+                "delay": _V("0.2"),
+            }
+            h.lcr_entries[bad_field] = _V(bad_val)
+            h.aper_cb = _V("MED")
+            h.var_alc = _V(True)
+            h.var_corr = _V(False)
+            h.cable_cb = _V("1")
+            try:
+                h._validate_lcr_params()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{label}: accepted {bad_field}={bad_val}")
+
+        # E4980A-2: overload / no-data / status in (-1, 1) -> 18 NaNs
+        gui = object.__new__(mod.PPMSSyncGUI)
+        for args in (
+            (1000.0, 100.0, -50.0, -1),
+            (1000.0, 100.0, -50.0, 1),
+            (1000.0, 9.9e37, 0.0, 0),
+            (1000.0, float("nan"), 1.0, 0),
+        ):
+            vals = gui.calculate_impedance_parameters(*args)
+            assert len(vals) == 18 and all(math.isnan(v) for v in vals), \
+                (label, args, vals)
+
+        # PPMS-11 + E4980A-1
+        init_src = inspect.getsource(mod.LCR_Backend.initialize_instrument)
+        assert "self.instrument = None" in init_src, label
+        assert "Option 001" in init_src and "VDC OFF" in init_src, label
+        assert init_src.index("Option 001, DC bias") < \
+            init_src.index(":BIAS:STAT ON"), label
+
+        # PPMS-4: _run_frequency_sweep appends live temp only
+        sw_src = inspect.getsource(mod.PPMSSyncGUI._run_frequency_sweep)
+        assert "if math.isfinite(temp):" in sw_src, label
+        assert "sweep_temps.append(temp)" in sw_src, label
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

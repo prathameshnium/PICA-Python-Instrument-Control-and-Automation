@@ -191,8 +191,298 @@ def test_header_is_ascii_only():
 def test_data_header_columns():
     cols = m.DATA_HEADER.split("\t")
     assert cols[0] == "Frequency"
-    assert cols[-2:] == ["T_set(K)", "H_set(Oe)"]
-    assert len(cols) == 21          # 19 legacy columns + 2 identifiers
+    assert cols[-3:] == ["T_set(K)", "H_set(Oe)", "T_measured(K)"]
+    assert len(cols) == 22          # 19 legacy columns + 3 identifiers
+
+
+def test_header_includes_rad_per_s_for_omega():
+    lines = m.build_header_lines(_info())
+    assert any("rad/s" in line for line in lines)
+
+
+def test_collect_lcr_params_rejects_negative_delay_and_non_finite():
+    class _V:
+        def __init__(self, v):
+            self._v = v
+
+        def get(self):
+            return self._v
+
+    def make_gui(ac="1.0", dc="0.0", delay="0.2"):
+        gui = object.__new__(m.FieldStepFreqScanGUI)
+        gui.lcr_combobox = _V("GPIB1::17::INSTR")
+        gui.aper_combobox = _V("MED")
+        gui.cable_len_combobox = _V("1")
+        gui.var_alc = _V(True)
+        gui.var_corr = _V(True)
+        gui.entries = {
+            "ac_bias": _V(ac),
+            "dc_bias": _V(dc),
+            "delay": _V(delay),
+        }
+        return gui
+
+    ok = make_gui()._collect_lcr_params()
+    assert ok["delay"] == 0.2
+
+    for bad in (
+        dict(delay="-0.1"),
+        dict(delay="nan"),
+        dict(delay="inf"),
+        dict(ac="nan"),
+        dict(ac="-inf"),
+        dict(dc="inf"),
+    ):
+        try:
+            make_gui(**bad)._collect_lcr_params()
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {bad}")
+
+
+def test_w_measure_records_per_point_T_and_guards_overload():
+    import queue as _q
+
+    class _FakeLCR:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.idn = "Keysight,E4980A,MY1,A.02"
+
+        def initialize_instrument(self, _params):
+            return self.idn
+
+        def perform_measurement(self, _freq, _delay):
+            return self.replies.pop(0)
+
+        def close_instrument(self):
+            pass
+
+    class _FakeThermo:
+        def __init__(self, readings):
+            self.readings = list(readings)
+            self.idn = "LSCI,MODEL350,1,1.0"
+
+        def read_temperature(self):
+            return self.readings.pop(0)
+
+        def close(self):
+            pass
+
+    def run_case(lcr_replies, thermo_readings):
+        with tempfile.TemporaryDirectory() as d:
+            gui = object.__new__(m.FieldStepFreqScanGUI)
+            gui.lcr = _FakeLCR(lcr_replies)
+            gui.thermo = (_FakeThermo(thermo_readings)
+                          if thermo_readings is not None else None)
+            gui.stop_event = m.threading.Event()
+            gui._events = _q.Queue()
+            gui.T_POLL_IN_SCAN_S = 0.0
+            gui.log = lambda _msg: None
+            gui._post = lambda *ev: gui._events.put(ev)
+            job = {
+                "sample": "S1",
+                "t_nominal": 300.0,
+                "field_oe": 500.0,
+                "field_idx": 0,
+                "run_index": 1,
+                "save_dir": d,
+                "params": {
+                    "ac_bias": 1.0, "dc_bias": 0.0, "delay": 0.0,
+                    "aper": "MED", "alc_enabled": True,
+                    "corr_enabled": True, "cable_len": "1",
+                    "lcr_visa": "GPIB1::17::INSTR",
+                },
+                "frequencies": [100.0, 200.0, 300.0, 400.0],
+                "thermo_kind": (m.THERMO_LS350
+                                if thermo_readings is not None
+                                else m.THERMO_NONE),
+                "thermo_channel": "A",
+            }
+            gui._w_measure(job)
+            events = []
+            while not gui._events.empty():
+                events.append(gui._events.get_nowait())
+            done = [ev[1] for ev in events if ev[0] == "scan_done"][0]
+            with open(done["file"], encoding="ascii") as fh:
+                data_lines = [ln.strip() for ln in fh
+                              if ln.strip() and not ln.startswith("#")]
+            header = data_lines[0].split("\t")
+            rows = [ln.split("\t") for ln in data_lines[1:]]
+            return header, rows
+
+    header, rows = run_case(
+        [
+            (10.0, -1000.0, 0),          # normal
+            (10.0, -1000.0, 1),          # status == 1 overload
+            (9.9e37, 0.0, 0),            # E4980A sentinel
+            (10.0, float("inf"), -1),    # status == -1 + non-finite
+        ],
+        [
+            (300.0, "300.0"),            # t_start
+            (300.25, "300.25"),          # pt 0
+            (300.50, "300.50"),          # pt 1
+            (None, "-------"),           # pt 2 fault
+            (301.00, "301.00"),          # pt 3 recovered
+            (301.10, "301.10"),          # t_end
+        ],
+    )
+    assert header[-3:] == ["T_set(K)", "H_set(Oe)", "T_measured(K)"]
+    assert len(rows) == 4
+    # Derived columns 1..18 valid on row 0, NaN on rows 1..3
+    assert all(math.isfinite(float(v)) for v in rows[0][1:19])
+    for r in rows[1:]:
+        assert all(math.isnan(float(v)) for v in r[1:19]), r[1:19]
+    # Per-point measured temperatures
+    assert abs(float(rows[0][-1]) - 300.25) < 1e-4
+    assert abs(float(rows[1][-1]) - 300.50) < 1e-4
+    assert math.isnan(float(rows[2][-1]))
+    assert abs(float(rows[3][-1]) - 301.00) < 1e-4
+    assert abs(float(rows[0][-3]) - 300.0) < 1e-4
+    assert abs(float(rows[0][-2]) - 500.0) < 1e-4
+
+    # Disconnected thermometer -> T_measured(K) is NaN on every row
+    _, rows_no_t = run_case(
+        [(10.0, -1000.0, 0)] * 4,
+        None,
+    )
+    assert all(math.isnan(float(r[-1])) for r in rows_no_t)
+
+
+def test_e4980a_vdc_idc_monitors_unchanged_with_opt001_comment():
+    src = inspect.getsource(m.LCR_Backend.initialize_instrument)
+    assert 'inst.write(":FUNC:SMON:VDC OFF")' in src
+    assert 'inst.write(":FUNC:SMON:IDC OFF")' in src
+    assert "Option 001" in src
+
+
+def test_run_lock_widgets_and_connected_channel_display():
+    class _DummyWidget:
+        def __init__(self):
+            self.states = []
+
+        def config(self, **kw):
+            if "state" in kw:
+                self.states.append(kw["state"])
+
+    gui = object.__new__(m.FieldStepFreqScanGUI)
+    expected = (
+        "btn_gen_fields", "btn_add_field", "btn_remove_fields",
+        "btn_move_up", "btn_move_down", "btn_reverse_fields",
+        "btn_clear_fields", "btn_set_current",
+        "ent_sample", "ent_tnom", "ent_channel",
+        "btn_thermo", "btn_thermo_disconnect",
+    )
+    for name in expected:
+        setattr(gui, name, _DummyWidget())
+    gui._set_run_controls_state("disabled")
+    assert all(getattr(gui, n).states[-1] == "disabled" for n in expected)
+    gui._set_run_controls_state("normal")
+    assert all(getattr(gui, n).states[-1] == "normal" for n in expected)
+
+    # _update_temp_headline uses _thermo_channel_connected, not live entry text
+    class _Lbl:
+        def __init__(self):
+            self.text = ""
+
+        def config(self, **kw):
+            if "text" in kw:
+                self.text = kw["text"]
+
+    class _Ent:
+        def get(self):
+            return "D"
+
+    gui.lbl_temp = _Lbl()
+    gui.lbl_temp_sub = _Lbl()
+    gui.ent_channel = _Ent()
+    gui._thermo_kind_connected = m.THERMO_CC34
+    gui._thermo_channel_connected = "B"
+    gui._thermo_idn = "Cryo-con 34"
+    gui._update_temp_headline(77.5, "77.5")
+    assert "channel B" in gui.lbl_temp_sub.text
+    assert "channel D" not in gui.lbl_temp_sub.text
+
+
+def test_w_scan_visa_preserves_termination_defaults_and_skips_asrl():
+    class _FakeDev:
+        def __init__(self, idn):
+            self._idn = idn
+            self.timeout = None
+            self.attrs_set = []
+
+        def __setattr__(self, name, value):
+            if name in ("read_termination", "write_termination"):
+                raise AssertionError(f"must not set {name}")
+            object.__setattr__(self, name, value)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def query(self, cmd):
+            assert cmd == "*IDN?"
+            return self._idn
+
+    opened = []
+
+    class _FakeRM:
+        def list_resources(self):
+            return [
+                "ASRL1::INSTR",
+                "GPIB1::23::INSTR",
+                "GPIB1::17::INSTR",
+            ]
+
+        def open_resource(self, addr):
+            opened.append(addr)
+            if "17" in addr:
+                return _FakeDev("Keysight,E4980A,MY1,A.02")
+            return _FakeDev("Cryo-con Model 34")
+
+    gui = object.__new__(m.FieldStepFreqScanGUI)
+    gui.lcr = type("_L", (), {"rm": _FakeRM()})()
+    gui.log = lambda _msg: None
+    posted = []
+    gui._post = lambda *ev: posted.append(ev)
+
+    old_avail = m.PYVISA_AVAILABLE
+    m.PYVISA_AVAILABLE = True
+    try:
+        gui._w_scan_visa()
+    finally:
+        m.PYVISA_AVAILABLE = old_avail
+
+    assert opened == ["GPIB1::23::INSTR", "GPIB1::17::INSTR"]
+    assert posted[0][0] == "visa_list"
+    assert "E4980A" in posted[0][2]
+
+
+def test_tk_thread_checks_thermo_kind_connected():
+    import re
+    for fn in (m.FieldStepFreqScanGUI._schedule_T_poll,
+               m.FieldStepFreqScanGUI.start_measurement):
+        src = inspect.getsource(fn)
+        assert not re.search(r"\bself\.thermo\b", src), fn.__name__
+        assert "_thermo_kind_connected" in src, fn.__name__
+
+
+def test_on_scan_failed_displays_message_without_overwrite():
+    import ast
+    import textwrap
+    src_fail = inspect.getsource(m.FieldStepFreqScanGUI._on_scan_failed)
+    assert "SCAN FAILED - {detail}" in src_fail
+    assert "self.log(" in src_fail
+
+    # _w_measure must not post a second status right after scan_failed
+    src_meas = inspect.getsource(m.FieldStepFreqScanGUI._w_measure)
+    assert ast.parse(textwrap.dedent(src_meas)) is not None
+    lines = src_meas.splitlines()
+    for i, ln in enumerate(lines):
+        if 'scan_failed' in ln:
+            tail = "\n".join(lines[i + 1:i + 4])
+            assert '_post("status"' not in tail, tail
 
 
 # --------------------------------------------------------------- FETCh parser

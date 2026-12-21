@@ -194,6 +194,7 @@ def parse_qd_dat(filepath):
     H = series('Magnetic Field (Oe)')
     M = series('Moment (emu)')
     Merr = series('M. Std. Err. (emu)')
+    time_s = series('Time Stamp (sec)')
     if not any(np.isfinite(c).any() for c in cols.values()):
         raise ValueError("No numeric data columns found in the [Data] section.")
 
@@ -202,14 +203,20 @@ def parse_qd_dat(filepath):
     return meta, {
         'headers': headers, 'cols': cols,
         'T': T[ok], 'H': H[ok], 'M': M[ok], 'Merr': Merr[ok],
+        'time': time_s[ok],
         'n_raw': n_raw, 'n_dropped': int(n_raw - ok.sum()),
     }
 
 
 def _smooth(a, w=5):
-    if len(a) < w:
+    a = np.asarray(a, dtype=float)
+    n = len(a)
+    if n == 0 or w <= 1 or n < w:
         return a.copy()
-    return np.convolve(a, np.ones(w) / w, mode='same')
+    left = w // 2
+    right = w - 1 - left
+    padded = np.pad(a, (left, right), mode='edge')
+    return np.convolve(padded, np.ones(w) / w, mode='valid')
 
 
 def _split_by_direction(T, s, e, hyst=2.0):
@@ -257,7 +264,7 @@ def _majority_filter(cls, w=7, n_classes=3):
     return counts.argmax(axis=0)
 
 
-def segment_measurements(T, H, min_pts=10):
+def segment_measurements(T, H, min_pts=10, times=None):
     """Classify a VSM dataset into measurement segments.
 
     Returns a list of dicts:
@@ -269,12 +276,27 @@ def segment_measurements(T, H, min_pts=10):
     plateau, the first warming run is labeled ZFC, any cooling run FCC, and
     warming runs after the first FCW — the standard protocol ordering.
     MH: field sweeps at constant temperature (one segment per isotherm/loop).
+    When `times` (Time Stamp in seconds) is provided and strictly increasing,
+    dT and dH are normalized by dt (scaled by the median step so the
+    per-step thresholds stay consistent).
     """
     n = len(T)
     if n < 3:
         return []
-    dT = np.gradient(_smooth(T))
-    dH = np.gradient(_smooth(H))
+    use_time = False
+    if times is not None and len(times) == n:
+        t_arr = np.asarray(times, dtype=float)
+        if np.all(np.isfinite(t_arr)):
+            dt = np.diff(t_arr)
+            if np.all(dt > 0):
+                dt_med = float(np.median(dt))
+                if dt_med > 0:
+                    dT = np.gradient(_smooth(T), t_arr) * dt_med
+                    dH = np.gradient(_smooth(H), t_arr) * dt_med
+                    use_time = True
+    if not use_time:
+        dT = np.gradient(_smooth(T))
+        dH = np.gradient(_smooth(H))
 
     # Per-point class: 1 = T sweeping, 2 = H sweeping (wins if both move,
     # e.g. during field ramps between plateaus), 0 = idle/settling.
@@ -394,9 +416,9 @@ class PPMSPlotterGUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     def __init__(self, root):
         self.root = root
@@ -597,7 +619,7 @@ class PPMSPlotterGUI:
                                                  sticky='ew', padx=10, pady=10)
 
         # --- Sample / File Information ---
-        info_frame = ttk.LabelFrame(panel, text="File && Sample Information")
+        info_frame = ttk.LabelFrame(panel, text="File & Sample Information")
         info_frame.grid(row=2, column=0, sticky='new', pady=5)
         info_frame.grid_columnconfigure(0, weight=1)
         self.info_text = scrolledtext.ScrolledText(
@@ -703,7 +725,8 @@ class PPMSPlotterGUI:
     def _load_file(self, filepath):
         try:
             meta, data = parse_qd_dat(filepath)
-            segments = segment_measurements(data['T'], data['H'])
+            segments = segment_measurements(data['T'], data['H'],
+                                            times=data.get('time'))
             self.file_data_cache[filepath] = {
                 'meta': meta, 'data': data, 'segments': segments}
             self.log(f"Loaded '{os.path.basename(filepath)}': "
@@ -1173,17 +1196,25 @@ class PPMSPlotterGUI:
             T = cols[t_col]
             f_col = find_column(headers, 'Frequency (Hz)')
             F = cols[f_col] if f_col else np.full(len(T), np.nan)
-            freqs = np.unique(np.round(F[np.isfinite(F)], 1))
-            groups = [(f, np.isfinite(F) & (np.round(F, 1) == f))
-                      for f in freqs] if len(freqs) > 1 else \
-                     [(freqs[0] if len(freqs) else None, np.full(len(T), True))]
+            finite_f = F[np.isfinite(F)]
+            unique_pairs = sorted({(float(f"{float(v):.3g}"), f"{float(v):.3g}")
+                                   for v in finite_f})
+            if len(unique_pairs) > 1:
+                f_keys = np.array(
+                    [f"{float(v):.3g}" if np.isfinite(v) else "" for v in F],
+                    dtype=object,
+                )
+                groups = [(fval, f_keys == fkey) for fval, fkey in unique_pairs]
+            else:
+                groups = [(unique_pairs[0][0] if unique_pairs else None,
+                           np.full(len(T), True))]
             for gi, (freq, gmask) in enumerate(groups):
                 if len(groups) == 1:
                     color = self.MH_RAMP[5]
                 else:
                     color = self.MH_RAMP[round(gi * (len(self.MH_RAMP) - 1)
                                                / (len(groups) - 1))]
-                ftxt = f" {freq:g} Hz" if freq is not None else ""
+                ftxt = f" {freq:.3g} Hz" if freq is not None else ""
                 prefix = f"{stem} · " if multi_file else ""
                 for col_name, style, sym in ((chi_p, '-', "χ′"),
                                              (chi_pp, '--', "χ″")):
@@ -1255,7 +1286,7 @@ class PPMSPlotterGUI:
             title = self.file_data_cache[selected[0]]['meta'].get(
                 'Title', os.path.basename(selected[0]))
         else:
-            title = "M vs T" if mode == 'MT' else "M vs H"
+            title = self.MODE_NAMES.get(mode, mode)
         self.ax_main.set_title(title, fontweight='bold')
 
         handles = self.ax_main.get_legend_handles_labels()[0]

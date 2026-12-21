@@ -902,6 +902,16 @@ def fmt_temp_p(T):
     return f"{float(T):.2f}".replace(".", "p")
 
 
+def sanitize_sample_name(name):
+    """A sample name safe for a file name on every OS: ASCII letters,
+    digits, '-', '.', '_' only; runs of anything else become one '_'."""
+    name = str(name).encode("ascii", "replace").decode("ascii").strip()
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+    if not name or set(name) <= {"."}:
+        return "Sample"
+    return name
+
+
 def dwell_from_table(table, target):
     """Suggested PPMS wait (minutes) at a target temperature.
     Below the first entry / above the last: hold that entry's value;
@@ -1105,7 +1115,7 @@ def is_cryocon_idn(idn):
     return any(marker in str(idn).upper() for marker in CRYOCON_IDN_MARKERS)
 
 
-def open_cryocon_session(visa_address, log=None):
+def open_cryocon_session(visa_address, log=None, rm=None):
     """Open a Cryo-con session, retrying the first '*IDN?'.
 
     Returns (instrument, idn). Raises ConnectionError if nothing answers,
@@ -1122,7 +1132,8 @@ def open_cryocon_session(visa_address, log=None):
             "PyVISA is not available. Install pyvisa and a VISA backend "
             "(NI-VISA or pyvisa-py).")
     say = log if callable(log) else (lambda msg: print(msg))
-    rm = pyvisa.ResourceManager()
+    if rm is None:
+        rm = pyvisa.ResourceManager()
     last_error = None
     for attempt in range(1, CRYOCON_CONNECT_ATTEMPTS + 1):
         inst = None
@@ -1239,6 +1250,7 @@ class Probe_Thermometer_Backend:
         self.cryocon = None
         self.idn = ""
         self.visa_address = None
+        self._channel = None
         self.rm = None
         self._last_io = 0.0
         self._status_reports = 0
@@ -1253,7 +1265,8 @@ class Probe_Thermometer_Backend:
 
     def connect(self, visa_address):
         self.visa_address = visa_address   # HARD-2: kept for reconnect()
-        self.cryocon, self.idn = open_cryocon_session(visa_address)
+        self.cryocon, self.idn = open_cryocon_session(
+            visa_address, rm=self.rm)
         self._last_io = time.time()
         return self.idn
 
@@ -1266,7 +1279,13 @@ class Probe_Thermometer_Backend:
             self.shutdown()
         except Exception as e:
             print(f"  Pre-reconnect cleanup warning: {e}")
-        return self.connect(self.visa_address)
+        idn = self.connect(self.visa_address)
+        if self._channel:
+            try:
+                self.verify_channel(self._channel)
+            except CryoconStatusError:
+                pass
+        return idn
 
     def shutdown(self):
         """Close the session only. Nothing is written on the way out, so
@@ -1306,6 +1325,7 @@ class Probe_Thermometer_Backend:
         current reading in K.
         """
         ch = str(channel).strip().upper()
+        self._channel = ch
         units = self._query(f"INPUT {ch}:UNITS?").upper()
         if not units.startswith("K"):
             raise ValueError(
@@ -1316,7 +1336,7 @@ class Probe_Thermometer_Backend:
         return parse_cryocon_number(
             self._query(f"INPUT? {ch}"), "temperature reading", ch)
 
-    def get_temperature(self, channel, retries=CRYOCON_READ_RETRIES):
+    def get_temperature(self, channel, retries=None):
         """Read one temperature, retrying a transient fault in place.
 
         Two different things can spoil a single poll, and BOTH usually
@@ -1337,7 +1357,11 @@ class Probe_Thermometer_Backend:
         fault no reconnect can cure. A genuine comm failure still raises,
         and the worker's retry-forever reconnect loop takes it (HARD-2).
         """
+        if retries is None:
+            retries = CRYOCON_READ_RETRIES
         ch = str(channel).strip().upper()
+        if getattr(self, "_channel", None) is None:
+            self._channel = ch
         last_err = None
         for attempt in range(retries + 1):
             try:
@@ -1433,6 +1457,7 @@ class LCR_Backend:
         idn = inst.query("*IDN?").strip()
         if "E4980" not in idn:
             inst.close()
+            self.instrument = None
             raise ConnectionError(f"Not an E4980A: {idn}")
         self.has_opt001 = "001" in inst.query("*OPT?")
 
@@ -1442,6 +1467,11 @@ class LCR_Backend:
             raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
         if not (0 < p["ac_bias"] <= v_ac_max):
             raise ValueError(f"AC level outside 0-{v_ac_max} Vrms limit.")
+        if (not self.has_opt001 and abs(p["dc_bias"]) >= 1e-9
+                and p["dc_bias"] not in (1.5, 2.0)):
+            raise ValueError(
+                "Without Option 001, DC bias must be 0, 1.5 or 2 V."
+            )
 
         inst.write("*RST; *CLS"); time.sleep(1.0)
         inst.write(":DISP:ENAB ON"); time.sleep(0.2)
@@ -1451,6 +1481,8 @@ class LCR_Backend:
         inst.write(":FORM ASC")
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
+        # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units
+        # (lab unit has Option 001).
         inst.write(":FUNC:SMON:VDC OFF")
         inst.write(":FUNC:SMON:IDC OFF"); time.sleep(0.2)
         inst.write(":AMPL:ALC ON" if p["alc_enabled"] else ":AMPL:ALC OFF")
@@ -1476,10 +1508,6 @@ class LCR_Backend:
             if self.has_opt001:
                 self.safe_ramp_dc_bias(p["dc_bias"])
             else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V."
-                    )
                 inst.write(f":BIAS:VOLT {p['dc_bias']}")
                 time.sleep(1.0)
 
@@ -1578,10 +1606,10 @@ class PPMSSyncGUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"
         )
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     def __init__(self, root):
         self.root = root
@@ -2217,8 +2245,10 @@ class PPMSSyncGUI:
 
         self.var_alc = tk.BooleanVar(value=True)
         self.var_corr = tk.BooleanVar(value=True)
-        ttk.Checkbutton(frame, text="ALC", variable=self.var_alc).grid(row=4, column=0, columnspan=2, sticky="w", padx=5, pady=2)
-        ttk.Checkbutton(frame, text="Open/Short Corr", variable=self.var_corr).grid(row=4, column=2, columnspan=2, sticky="w", padx=5, pady=2)
+        self.chk_alc = ttk.Checkbutton(frame, text="ALC", variable=self.var_alc)
+        self.chk_alc.grid(row=4, column=0, columnspan=2, sticky="w", padx=5, pady=2)
+        self.chk_corr = ttk.Checkbutton(frame, text="Open/Short Corr", variable=self.var_corr)
+        self.chk_corr.grid(row=4, column=2, columnspan=2, sticky="w", padx=5, pady=2)
 
         bf = ttk.Frame(frame); bf.grid(row=5, column=0, columnspan=4, sticky="ew", pady=5, padx=5)
         bf.grid_columnconfigure((0, 1, 2), weight=1)
@@ -2226,7 +2256,8 @@ class PPMSSyncGUI:
         self.start_button.grid(row=0, column=0, sticky="ew", padx=2)
         self.stop_button = ttk.Button(bf, text="Stop All", style="Stop.TButton", state="disabled", command=self.stop_sequence)
         self.stop_button.grid(row=0, column=1, sticky="ew", padx=2)
-        ttk.Button(bf, text="Scan VISA", command=self._scan_for_visa).grid(row=0, column=2, sticky="ew", padx=2)
+        self.scan_visa_button = ttk.Button(bf, text="Scan VISA", command=self._scan_for_visa)
+        self.scan_visa_button.grid(row=0, column=2, sticky="ew", padx=2)
         self.pause_button = ttk.Button(bf, text="Pause", state="disabled",
                                        command=self._toggle_pause)
         self.pause_button.grid(row=1, column=0, sticky="ew", padx=2, pady=(4, 0))
@@ -2234,7 +2265,8 @@ class PPMSSyncGUI:
                                       command=self._skip_step)
         self.skip_button.grid(row=1, column=1, sticky="ew", padx=2, pady=(4, 0))
 
-        ttk.Button(frame, text="Browse Save…", command=self._browse_save).grid(row=6, column=0, columnspan=4, sticky="ew", padx=5, pady=(0, 5))
+        self.browse_save_button = ttk.Button(frame, text="Browse Save…", command=self._browse_save)
+        self.browse_save_button.grid(row=6, column=0, columnspan=4, sticky="ew", padx=5, pady=(0, 5))
         self.save_dir_lbl = ttk.Label(frame, text="Save dir: (not set)", foreground=self.CLR_ACCENT_GOLD)
         self.save_dir_lbl.grid(row=7, column=0, columnspan=4, sticky="w", padx=5)
 
@@ -2501,9 +2533,9 @@ class PPMSSyncGUI:
         self.seq_export_btn.pack(side="left")
         # SEQ-LOG-1: MultiVu LOG line at the top of the exported .seq.
         self.var_seq_log = tk.BooleanVar(value=True)
-        ttk.Checkbutton(exp, text="Start PPMS data log",
-                        variable=self.var_seq_log).pack(side="left",
-                                                        padx=(8, 0))
+        self.chk_seq_log = ttk.Checkbutton(exp, text="Start PPMS data log",
+                                           variable=self.var_seq_log)
+        self.chk_seq_log.pack(side="left", padx=(8, 0))
         ttk.Label(exp,
                   text="(validated line-by-line before saving — a faulty "
                        "sequence ruins an unattended run)",
@@ -3000,6 +3032,12 @@ class PPMSSyncGUI:
             "lcr_visa": lcr_visa,
         }
         if not p["lcr_visa"]: raise ValueError("Select LCR VISA.")
+        if not math.isfinite(p["ac_bias"]):
+            raise ValueError("AC bias must be a finite number.")
+        if not math.isfinite(p["dc_bias"]):
+            raise ValueError("DC bias must be a finite number.")
+        if not math.isfinite(p["delay"]) or p["delay"] < 0:
+            raise ValueError("LCR delay must be a finite non-negative number.")
         return p
 
     def set_ui_state(self, running: bool):
@@ -3069,6 +3107,9 @@ class PPMSSyncGUI:
             e.config(state=st)
         self.aper_cb.config(state="readonly" if not running else "disabled")
         self.cable_cb.config(state="readonly" if not running else "disabled")
+        for w in (self.chk_alc, self.chk_corr, self.scan_visa_button,
+                  self.browse_save_button, self.chk_seq_log):
+            w.config(state=st)
         # Sequence-builder controls are pre-run planning aids
         for w in getattr(self, "seq_controls", []):
             try:
@@ -3842,7 +3883,11 @@ class PPMSSyncGUI:
     # ------------------------------------------------------------
     # Impedance math (carried over verbatim from E4980A program)
     # ------------------------------------------------------------
-    def calculate_impedance_parameters(self, f, R, X):
+    def calculate_impedance_parameters(self, f, R, X, status=0):
+        if (status in (-1, 1)
+                or not math.isfinite(R) or not math.isfinite(X)
+                or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
+            return [float("nan")] * 18
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
         Z_mag = np.sqrt(R**2 + X**2)
@@ -3901,9 +3946,11 @@ class PPMSSyncGUI:
             # row — no handle is held, so a power cut or disk hiccup can
             # never lose or corrupt previously written rows.
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_sample = sanitize_sample_name(
+                self.lcr_params["sample_name"])
             self.tlog_path = os.path.join(
                 self.save_dir,
-                f"{self.lcr_params['sample_name']}_{stamp}_TempLog.csv",
+                f"{safe_sample}_{stamp}_TempLog.csv",
             )
             self._write_or_buffer(self.tlog_path, self._csv_line(
                 ["Timestamp", "Elapsed_s", "Target_K", "Sample_T_K",
@@ -3912,7 +3959,7 @@ class PPMSSyncGUI:
 
             self.timing_path = os.path.join(
                 self.save_dir,
-                f"{self.lcr_params['sample_name']}_{stamp}_TimingLog.csv",
+                f"{safe_sample}_{stamp}_TimingLog.csv",
             )
             self._write_or_buffer(self.timing_path, self._csv_line(
                 ["Step", "Target_K", "Step_start", "Sleep_used_s",
@@ -4651,7 +4698,7 @@ class PPMSSyncGUI:
             tries += 1
             try:
                 temp = self.thermo_backend.get_temperature(
-                    self.params["channel"])
+                    self.params["channel"], retries=0)
             except Exception as e:
                 # A comm failure mid-recovery belongs to the caller's
                 # retry-forever reconnect loop, not to a second copy here.
@@ -4753,7 +4800,8 @@ class PPMSSyncGUI:
         # commanded setpoint lives only in the header.
         name_T = self._last_temp if math.isfinite(self._last_temp) \
             else target_temp
-        fname = (f"{self.lcr_params['sample_name']}_{fmt_temp_p(name_T)}K_"
+        safe_sample = sanitize_sample_name(self.lcr_params["sample_name"])
+        fname = (f"{safe_sample}_{fmt_temp_p(name_T)}K_"
                  f"{stamp}_FreqScan.txt")
         fpath = os.path.join(self.save_dir, fname)
         sweep_start = time.time()
@@ -4834,7 +4882,7 @@ class PPMSSyncGUI:
             if status != 0:
                 self._put_gui_msg("log",
                     text=f"⚠️ E4980A status {status} @ {freq:.1f} Hz — row kept, check manual")
-            vals = self.calculate_impedance_parameters(freq, R, X)
+            vals = self.calculate_impedance_parameters(freq, R, X, status)
             # DATA-1: read the probe BEFORE writing the row so each row
             # carries the temperature at which that point was measured;
             # a glitched read (NaN) falls back to the last valid value.
@@ -4906,7 +4954,8 @@ class PPMSSyncGUI:
         line = (f"# T_sample_median = {med_T:.4f} K over "
                 f"{len(sweep_temps)} readings | T_set = {target_temp} K "
                 f"| deviation = {med_T - target_temp:+.4f} K\n")
-        new_fname = (f"{self.lcr_params['sample_name']}_"
+        safe_sample = sanitize_sample_name(self.lcr_params["sample_name"])
+        new_fname = (f"{safe_sample}_"
                      f"{fmt_temp_p(med_T)}K_{stamp}_FreqScan.txt")
         new_path = os.path.join(self.save_dir, new_fname)
         try:

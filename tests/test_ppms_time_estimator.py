@@ -221,6 +221,111 @@ def test_dielectric_fscan_plan_uses_synced_waits_and_step_tiers():
     assert abs((w310["t1"] - w310["t0"]) - (40 * 60.0 - sweep_s)) < 1e-6
 
 
+class _V:
+    def __init__(self, v):
+        self._v = v
+
+    def get(self):
+        return self._v
+
+
+def _est_app(**overrides):
+    app = object.__new__(timeest.TimeEstimatorGUI)
+    defaults = dict(
+        init_temp_var="300",
+        final_temp_var="",
+        fast_rate_var="8",
+        slow_rate_var="2",
+        slow_below_var="30",
+        field_rate_var="50",
+        settle_var="300",
+        mt_on_var=False,
+        mt_tlo_var="5",
+        mt_thi_var="300",
+        mt_rate_var="2",
+        zfc_var=True,
+        fcc_var=False,
+        fcw_var=False,
+        mt_fields_var="1000",
+        mt_soak_var="0",
+        mh_on_var=False,
+        mh_hmax_var="10000",
+        mh_frate_var="100",
+        mh_pts_var="0",
+        mh_spp_var="0",
+        mh_temps_var="10",
+        di_on_var=False,
+        di_fields_var="1000",
+        di_base_var="10",
+        di_top_var="310",
+        di_warm_var="1",
+        di_cool_var="3",
+        di_hold_var="0",
+        di_soak_var="0",
+        di_fscan_var=False,
+        di_final_cd_var=True,
+        di_fscan_temps_var="100",
+        di_stab_var="7",
+        di_margin_var="10",
+        di_dwell_var="",
+        di_slope_tiers_var=False,
+        di_pts_var="10",
+        di_delay_var="0.0",
+        di_aper_cb="MED",
+    )
+    defaults.update(overrides)
+    for k, v in defaults.items():
+        setattr(app, k, _V(v))
+    return app
+
+
+def test_parse_dwell_table_rejects_duplicates_and_non_positive():
+    for bad in ("200:0", "200:-5", "200:10, 200:20", "bad"):
+        try:
+            timeest.parse_dwell_table(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+
+def test_remove_field_uses_20_oe_per_s_rate():
+    app = _est_app(di_on_var=True, di_fields_var="1000", di_fscan_var=False,
+                   di_final_cd_var=False, field_rate_var="50")
+    app._build_plan()
+    rm = [sg for sg in app.segments if "remove field" in sg["desc"]][0]
+    assert abs((rm["t1"] - rm["t0"]) - (1000.0 / 20.0)) < 1e-6
+
+
+def test_unticked_slope_tiers_uses_0_5_k_per_min_fallback():
+    app = _est_app(di_on_var=True, di_fields_var="0", di_fscan_var=True,
+                   di_fscan_temps_var="100", di_warm_var="1",
+                   di_slope_tiers_var=False)
+    app._build_plan()
+    step = [sg for sg in app.segments if "Step to 100 K" in sg["desc"]][0]
+    assert "@ 0.5 K/min" in step["desc"]
+
+
+def test_final_cooldown_added_when_fscan_unchecked():
+    app_on = _est_app(di_on_var=True, di_fields_var="0", di_fscan_var=False,
+                      di_final_cd_var=True)
+    app_on._build_plan()
+    assert any("Final cooldown (no Fscan)" in sg["desc"]
+               for sg in app_on.segments)
+    app_off = _est_app(di_on_var=True, di_fields_var="0", di_fscan_var=False,
+                       di_final_cd_var=False)
+    app_off._build_plan()
+    assert not any("Final cooldown (no Fscan)" in sg["desc"]
+                   for sg in app_off.segments)
+
+
+def test_mh_loop_travel_is_6x_hmax():
+    app = _est_app(mh_on_var=True, mh_hmax_var="10000", mh_frate_var="100",
+                   mh_pts_var="0", mh_temps_var="300")
+    app._build_plan()
+    loop = [sg for sg in app.segments if sg["kind"] == "meas"][0]
+    assert abs((loop["t1"] - loop["t0"]) - (6.0 * 10000.0 / 100.0)) < 1e-6
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

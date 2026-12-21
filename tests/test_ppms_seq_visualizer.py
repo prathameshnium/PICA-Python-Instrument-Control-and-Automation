@@ -149,6 +149,80 @@ def test_a_resized_figure_is_laid_out_again():
     assert len(calls) == 2
 
 
+def _parse_seq_text(text, init_T=300.0, init_H=0.0, mh_est=1800.0,
+                    settle=300.0, ac_per_freq=40.0):
+    import tempfile
+
+    class _V:
+        def __init__(self, v):
+            self._v = v
+
+        def get(self):
+            return self._v
+
+        def set(self, v):
+            self._v = v
+
+    with tempfile.NamedTemporaryFile("w", suffix=".seq", delete=False,
+                                     encoding="utf-8") as fh:
+        fh.write(text)
+        path = fh.name
+    try:
+        app = object.__new__(seqvis.SeqVisualizerGUI)
+        app.filepath = path
+        app.init_temp_var = _V(str(init_T))
+        app.init_field_var = _V(str(init_H))
+        app.mh_time_var = _V(str(mh_est))
+        app.settle_var = _V(str(settle))
+        app.ac_freq_var = _V(str(ac_per_freq))
+        app.summary_var = _V("")
+        app.logs = []
+        app.log = app.logs.append
+        app._parse_sequence(START)
+        return app.segments
+    finally:
+        os.unlink(path)
+
+
+def test_mes_negative_timeout_clamped_to_zero():
+    segs = _parse_seq_text('MES -5 0 "pause"\n')
+    assert len(segs) == 1
+    assert segs[0]['t1'] - segs[0]['t0'] == 0.0
+
+
+def test_body_time_handles_short_wai_settle_and_inner_tmp_fld_vsmmt():
+    vsmmt_toks = ["VSMMT"] + ["0"] * 14
+    vsmmt_toks[12] = "200"   # start K
+    vsmmt_toks[13] = "250"   # end K
+    vsmmt_toks[14] = "5"     # rate K/min -> 50/5*60 = 600 s
+    seq = "\n".join([
+        "LPT SCANTIME 0 2 0",
+        "WAI",                                        # short token (< 3)
+        "WAI WAITFOR 10 1 0 0 0 0",                   # 10 s + settle (300 s)
+        "TMP TEMP 200 10 0",                          # 100 K / 10 * 60 = 600 s
+        "FLD FIELD 1000 100 0 0",                     # 1000 Oe / 100 = 10 s
+        " ".join(vsmmt_toks),                         # 200 -> 250 K @ 5 K/min = 600 s
+        "ENT EOS",
+    ])
+    segs = _parse_seq_text(seq, init_T=300.0, init_H=0.0, settle=300.0)
+    assert len(segs) == 1
+    per_step = (10.0 + 300.0) + 600.0 + 10.0 + 600.0
+    assert abs((segs[0]['t1'] - segs[0]['t0']) - 2 * per_step) < 1e-6
+
+
+def test_vsmmh_updates_tracked_field_to_h_hi():
+    toks = ["VSMMH"] + ["0"] * 20
+    toks[14] = "-5000"   # h_lo
+    toks[15] = "0"       # h_st
+    toks[16] = "5000"    # h_hi
+    toks[20] = "100"     # rate (Oe/s)
+    segs = _parse_seq_text(" ".join(toks) + "\n", init_T=10.0, init_H=0.0)
+    assert len(segs) == 1
+    assert segs[0]['H1'] == 5000.0
+    # 0 -> 5000 -> -5000 -> 5000 = 25000 Oe at 100 Oe/s = 250 s
+    assert abs((segs[0]['t1'] - segs[0]['t0']) - 250.0) < 1e-6
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

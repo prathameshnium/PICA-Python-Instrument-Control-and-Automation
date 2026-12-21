@@ -741,19 +741,30 @@ def test_no_sibling_ever_sends_rst_or_a_control_command():
 
 
 def test_the_visa_scan_does_not_force_terminations_on_the_bus():
-    """The Cryocon frames lines with EOI and no EOS character."""
+    """The Cryocon frames lines with EOI and no EOS character.
+    PPMS-9: neither the CC34 siblings nor their L350/L340 parents force
+    terminations or probe ASRL serial ports during scanning."""
     import inspect
+    from pica.keysight import (
+        PPMS_Sync_Freq_Scan_L340_E4980A_GUI as sync_l340,
+        PPMS_Dielectric_Master_Tscan_Fscan_L340_E4980A_GUI as master_l340,
+    )
     gui = {"sync": sync_cc.PPMSSyncGUI, "master": master_cc.PPMSMasterGUI}
     for key, cls in gui.items():
         src = inspect.getsource(cls._scan_for_visa)
         assert "read_termination" not in src, key
         assert "write_termination" not in src, key
         assert "identify_resources(" in src, key
-        # The parent forced both terminations in its own scan loop.
-        parent = (sync_ls.PPMSSyncGUI if key == "sync"
-                  else master_ls.PPMSMasterGUI)
-        assert "read_termination" in inspect.getsource(
-            parent._scan_for_visa), key
+        parents = (
+            (sync_ls.PPMSSyncGUI, sync_l340.PPMSSyncGUI)
+            if key == "sync"
+            else (master_ls.PPMSMasterGUI, master_l340.PPMSMasterGUI)
+        )
+        for parent in parents:
+            psrc = inspect.getsource(parent._scan_for_visa)
+            assert "read_termination" not in psrc, (key, parent)
+            assert "write_termination" not in psrc, (key, parent)
+            assert "ASRL" in psrc, (key, parent)
 
 
 # ===========================================================================
@@ -848,8 +859,9 @@ class RetryHarness:
         self.thermo_backend = self
 
     # -- the bits the loop leans on --
-    def get_temperature(self, channel):
+    def get_temperature(self, channel, retries=None):
         self.reads += 1
+        self.last_retries = retries
         value = (self.readings.pop(0) if self.readings else float("nan"))
         if isinstance(value, Exception):
             raise value
@@ -1250,6 +1262,71 @@ def test_every_run_starts_with_fresh_sensor_down_state():
                       'self._last_temp = float("nan")',
                       "self._glitch_candidate = None"):
             assert reset in src, (key, reset)
+
+
+def test_ppms7_retry_invalid_reading_passes_retries_zero():
+    """PPMS-7: _retry_invalid_reading passes retries=0 so retries do not
+    nest inside its own retry loop, and get_temperature defaults retries=None
+    to CRYOCON_READ_RETRIES."""
+    import inspect
+    for key, module in CC_MODULES.items():
+        sig = inspect.signature(
+            module.Probe_Thermometer_Backend.get_temperature)
+        assert sig.parameters["retries"].default is None, key
+        h = RetryHarness(module, [77.35])
+        with _no_sleep(module):
+            val, ok = h._retry_invalid_reading(float("nan"))
+        assert ok is True and val == 77.35, (key, val, ok)
+        assert h.last_retries == 0, (key, h.last_retries)
+
+
+def test_ppms10_reconnect_reuses_rm_and_reverifies_kelvin():
+    """PPMS-10: reconnect() reuses backend.rm instead of allocating a new
+    ResourceManager, and re-verifies Kelvin units when a channel is known."""
+    for key, module in CC_MODULES.items():
+        rm_calls = []
+        bus = FakeBus()
+
+        class _CountingVisa:
+            @staticmethod
+            def ResourceManager():
+                rm_calls.append(1)
+                return bus
+
+        old_pyvisa = module.pyvisa
+        old_sleep = module.time.sleep
+        module.pyvisa = _CountingVisa
+        module.time.sleep = lambda *_a, **_k: None
+        try:
+            backend = module.Probe_Thermometer_Backend()
+            assert len(rm_calls) == 1, (key, rm_calls)
+            backend.connect("GPIB0::12::INSTR")
+            backend.verify_channel("A")
+            assert len(rm_calls) == 1, (key, rm_calls)
+
+            # Reconnect reuses self.rm and re-checks INPUT A:UNITS?
+            bus.cryocon.queries.clear()
+            backend.reconnect()
+            assert len(rm_calls) == 1, (key, rm_calls)
+            assert "INPUT A:UNITS?" in bus.cryocon.queries, (
+                key, bus.cryocon.queries)
+
+            # If the unit switched to Celsius, reconnect must refuse loudly
+            bus.cryocon.units = "C"
+            try:
+                backend.reconnect()
+            except ValueError as exc:
+                assert "Kelvin" in str(exc), (key, exc)
+            else:
+                raise AssertionError(f"{key}: reconnect accepted Celsius")
+
+            # Transient status reply after passing units check must not fail
+            bus.cryocon.units = "K"
+            bus.cryocon.temp = "-------"
+            backend.reconnect()
+        finally:
+            module.pyvisa = old_pyvisa
+            module.time.sleep = old_sleep
 
 
 if __name__ == "__main__":

@@ -599,6 +599,16 @@ def fmt_temp_p(T):
     return f"{float(T):.2f}".replace(".", "p")
 
 
+def sanitize_sample_name(name):
+    """A sample name safe for a file name on every OS: ASCII letters,
+    digits, '-', '.', '_' only; runs of anything else become one '_'."""
+    name = str(name).encode("ascii", "replace").decode("ascii").strip()
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+    if not name or set(name) <= {"."}:
+        return "Sample"
+    return name
+
+
 # ============================================================
 # DWELL-1: temperature-dependent PPMS Fscan wait (WAITFOR) floor
 # (same T:value syntax and parser as the tolerance table; different
@@ -1282,6 +1292,7 @@ class LCR_Backend:
         idn = inst.query("*IDN?").strip()
         if "E4980" not in idn:
             inst.close()
+            self.instrument = None
             raise ConnectionError(f"Not an E4980A: {idn}")
         self.has_opt001 = "001" in inst.query("*OPT?")
 
@@ -1291,6 +1302,11 @@ class LCR_Backend:
             raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
         if not (0 < p["ac_bias"] <= v_ac_max):
             raise ValueError(f"AC level outside 0-{v_ac_max} Vrms limit.")
+        if (not self.has_opt001 and abs(p["dc_bias"]) >= 1e-9
+                and p["dc_bias"] not in (1.5, 2.0)):
+            raise ValueError(
+                "Without Option 001, DC bias must be 0, 1.5 or 2 V."
+            )
 
         inst.write("*RST; *CLS"); time.sleep(1.0)
         inst.write(":DISP:ENAB ON"); time.sleep(0.2)
@@ -1300,6 +1316,8 @@ class LCR_Backend:
         inst.write(":FORM ASC")
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
+        # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units
+        # (lab unit has Option 001).
         inst.write(":FUNC:SMON:VDC OFF")
         inst.write(":FUNC:SMON:IDC OFF"); time.sleep(0.2)
         inst.write(":AMPL:ALC ON" if p["alc_enabled"] else ":AMPL:ALC OFF")
@@ -1325,10 +1343,6 @@ class LCR_Backend:
             if self.has_opt001:
                 self.safe_ramp_dc_bias(p["dc_bias"])
             else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V."
-                    )
                 inst.write(f":BIAS:VOLT {p['dc_bias']}")
                 time.sleep(1.0)
 
@@ -1348,6 +1362,22 @@ class LCR_Backend:
         R, X = vals[0], vals[1]
         status = int(vals[2]) if len(vals) > 2 else 0
         return R, X, status
+
+    def ensure_rx_mode(self):
+        """Query :FUNC:IMP? and reconnect() if the E4980A explicitly
+        reports a non-RX mode (e.g. CPD after a silent power-cycle).
+        Returns True if a reconnect was performed."""
+        inst = self.instrument
+        if inst is None or not hasattr(inst, "query"):
+            return False
+        try:
+            mode = str(inst.query(":FUNC:IMP?")).strip().upper()
+        except Exception:
+            return False
+        if not (mode.isascii() and mode.isalpha()) or mode == "RX":
+            return False
+        self.reconnect()
+        return True
 
     def reconnect(self):
         """Close and fully re-initialize from the stored params.
@@ -1434,10 +1464,10 @@ class PPMSMasterGUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg"
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png"
         )
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     def __init__(self, root):
         self.root = root
@@ -3061,12 +3091,12 @@ class PPMSMasterGUI:
         ls_pick = lcr_pick = None
         try:
             for res in rm.list_resources():
+                if str(res).upper().startswith("ASRL"):
+                    continue
                 idn = "Unknown"
                 try:
                     with rm.open_resource(res) as dev:
                         dev.timeout = 2000
-                        dev.read_termination = "\n"
-                        dev.write_termination = "\n"
                         idn = dev.query("*IDN?").strip()
                 except Exception:
                     pass
@@ -3332,6 +3362,12 @@ class PPMSMasterGUI:
             "lcr_visa": lcr_visa,
         }
         if not p["lcr_visa"]: raise ValueError("Select LCR VISA.")
+        if not math.isfinite(p["ac_bias"]):
+            raise ValueError("AC bias must be a finite number.")
+        if not math.isfinite(p["dc_bias"]):
+            raise ValueError("DC bias must be a finite number.")
+        if not math.isfinite(p["delay"]) or p["delay"] < 0:
+            raise ValueError("LCR delay must be a finite non-negative number.")
         return p
 
     # ------------------------------------------------------------
@@ -3611,7 +3647,11 @@ class PPMSMasterGUI:
     # ------------------------------------------------------------
     # Impedance math (carried over verbatim from the parents)
     # ------------------------------------------------------------
-    def calculate_impedance_parameters(self, f, R, X):
+    def calculate_impedance_parameters(self, f, R, X, status=0):
+        if (status in (-1, 1)
+                or not math.isfinite(R) or not math.isfinite(X)
+                or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
+            return [float("nan")] * 18
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
         Z_mag = np.sqrt(R**2 + X**2)
@@ -3701,7 +3741,7 @@ class PPMSMasterGUI:
             # Master logs: open/append/close + fsync per row — no handle
             # is held, so a power cut can never lose or corrupt rows.
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            sample = self.lcr_params["sample_name"]
+            sample = sanitize_sample_name(self.lcr_params["sample_name"])
             self.tlog_path = os.path.join(
                 self.save_dir, f"{sample}_{stamp}_Master_TempLog.csv")
             self._write_or_buffer(self.tlog_path, self._csv_line(
@@ -3736,7 +3776,6 @@ class PPMSMasterGUI:
                 self._put_gui_msg("log",
                                   text=f"Fscan timing log: {self.timing_path}")
 
-            n = len(self.protocol_phases)
             for idx, ph in enumerate(self.protocol_phases):
                 if not self.is_running:
                     break
@@ -3920,13 +3959,15 @@ class PPMSMasterGUI:
                 # not detected by fallback_x * expected, proceed loudly.
                 if (expected_s > 0 and cfg.get("fallback_x", 0) > 0
                         and elapsed > cfg["fallback_x"] * expected_s):
+                    min_txt = (f"{det.min_T:.2f} K"
+                               if math.isfinite(det.min_T) else "—")
                     self._put_gui_msg("log",
                         text=f"⚠️⚠️ FALLBACK: {ph['label']} hit its time "
                              f"ceiling ({fmt_hms(elapsed)} elapsed > "
                              f"{cfg['fallback_x']:g} × expected "
                              f"{fmt_hms(expected_s)}) without warming "
                              f"detection (T {temp:.2f} K, min "
-                             f"{det.min_T:.2f} K). Proceeding to "
+                             f"{min_txt}). Proceeding to "
                              f"{next_label} anyway — CHECK THIS RUN'S "
                              "DATA and the PPMS sequence.")
                     self._put_gui_msg("beep")
@@ -3935,12 +3976,14 @@ class PPMSMasterGUI:
                         and elapsed > expected_s * 1.25 + 900
                         and now - last_warn >= cfg["overdue_s"]):
                     last_warn = now
+                    min_txt = (f"{det.min_T:.2f} K"
+                               if math.isfinite(det.min_T) else "—")
                     self._put_gui_msg("log",
                         text=f"⚠️⚠️ {ph['label']} OVERDUE: "
                              f"{fmt_hms(elapsed)} elapsed vs expected "
                              f"{fmt_hms(expected_s)} and warming is not "
                              f"detected yet (T {temp:.2f} K, min "
-                             f"{det.min_T:.2f} K). Still waiting — check "
+                             f"{min_txt}). Still waiting — check "
                              "the PPMS sequence when possible.")
                     self._put_gui_msg("beep")
                 self._bg_sample_and_sleep(temp, p["delay"])
@@ -3956,26 +3999,27 @@ class PPMSMasterGUI:
     # record whatever temperature profile is thrown at it)
     # ------------------------------------------------------------
     def _phase_tscan(self, idx, ph):
-        p, cfg, lp = self.params, self.cfg, self.lcr_params
+        cfg, lp = self.cfg, self.lcr_params
         run = ph["run"]
         label = run["label"]
         banner = self._phase_banner(idx)
         self._worker_phase = "TSCAN"
 
+        safe_sample = sanitize_sample_name(lp["sample_name"])
         folder = self._make_unique_dir(
-            os.path.join(self.save_dir, f"{lp['sample_name']}_{label}"))
+            os.path.join(self.save_dir, f"{safe_sample}_{label}"))
         freq_files = {}
         for f in cfg["tscan_freqs"]:
             # int() would collapse 1500.0 and 1500.5 onto ONE file name
             # (silent overwrite); :g keeps fractional Hz distinct.
             ftxt = f"{int(f)}" if f == int(f) else f"{f:g}".replace(".", "p")
             path = os.path.join(
-                folder, f"{lp['sample_name']}_{label}-{ftxt}Hz.txt")
+                folder, f"{safe_sample}_{label}-{ftxt}Hz.txt")
             self._write_or_buffer(path,
                                   LCR_Backend.TSCAN_DATA_HEADER + "\n")
             freq_files[f] = path
         run_tlog = os.path.join(
-            folder, f"{lp['sample_name']}_{label}_T-log.txt")
+            folder, f"{safe_sample}_{label}_T-log.txt")
         self._write_or_buffer(run_tlog,
                               "DateTime\tElapsed_s\tTemperature_K\n")
 
@@ -4032,7 +4076,8 @@ class PPMSMasterGUI:
                         self._put_gui_msg("log",
                             text=f"⚠️ E4980A status {status_code} @ "
                                  f"{f:.1f} Hz (T {temp:.3f} K) — row kept")
-                    vals = self.calculate_impedance_parameters(f, R, X)
+                    vals = self.calculate_impedance_parameters(
+                        f, R, X, status_code)
                     # GLITCH-1: a rejected read (NaN) falls back to the
                     # last valid temperature for the data row.
                     row_T = temp if math.isfinite(temp) else self._last_temp
@@ -4041,6 +4086,14 @@ class PPMSMasterGUI:
                         freq_files[f],
                         "\t".join(f"{v:.6E}" for v in row) + "\n")
                     cycle_points.append((f, row_T, vals[4], vals[2]))
+
+                if not self.is_running:
+                    return "stopped"
+                if self._skip_requested:
+                    self._skip_requested = False
+                    self._put_gui_msg("log",
+                        text=f"⏭ Tscan {label} ended early by user.")
+                    return "skipped by user"
 
                 if cycle_points:
                     cycles += 1
@@ -4120,8 +4173,9 @@ class PPMSMasterGUI:
         lp = self.lcr_params
         banner = self._phase_banner(idx)
         self._put_gui_msg("plot_mode", mode="fscan", label="")
+        safe_sample = sanitize_sample_name(lp["sample_name"])
         self.fscan_dir = self._make_unique_dir(
-            os.path.join(self.save_dir, f"{lp['sample_name']}_Fscan"))
+            os.path.join(self.save_dir, f"{safe_sample}_Fscan"))
         self._put_gui_msg("log",
             text=f"Step Fscan: {len(self.schedule)} setpoints. "
                  f"Files: {self.fscan_dir}")
@@ -4584,7 +4638,8 @@ class PPMSMasterGUI:
         # sweep completes. The commanded setpoint lives only in the header.
         name_T = self._last_temp if math.isfinite(self._last_temp) \
             else target_temp
-        fname = (f"{self.lcr_params['sample_name']}_{fmt_temp_p(name_T)}K_"
+        safe_sample = sanitize_sample_name(self.lcr_params["sample_name"])
+        fname = (f"{safe_sample}_{fmt_temp_p(name_T)}K_"
                  f"{stamp}_FreqScan.txt")
         fpath = os.path.join(self.fscan_dir, fname)
         sweep_start = time.time()
@@ -4664,15 +4719,15 @@ class PPMSMasterGUI:
                 self._put_gui_msg("log",
                     text=f"⚠️ E4980A status {status} @ {freq:.1f} Hz — "
                          "row kept, check manual")
-            vals = self.calculate_impedance_parameters(freq, R, X)
+            vals = self.calculate_impedance_parameters(freq, R, X, status)
             # DATA-1: read the probe BEFORE writing the row so each row
             # carries the temperature at which that point was measured;
             # a glitched read (NaN) falls back to the last valid value.
             temp = self._log_temperature_point(target_temp,
                                                measuring_flag=1)
             row_T = temp if math.isfinite(temp) else self._last_temp
-            if math.isfinite(row_T):
-                sweep_temps.append(row_T)
+            if math.isfinite(temp):
+                sweep_temps.append(temp)
             row = [freq] + vals + [row_T]
             self._write_or_buffer(
                 fpath, "\t".join(f"{v:.6E}" for v in row) + "\n")
@@ -4733,7 +4788,8 @@ class PPMSMasterGUI:
         line = (f"# T_sample_median = {med_T:.4f} K over "
                 f"{len(sweep_temps)} readings | T_set = {target_temp} K "
                 f"| deviation = {med_T - target_temp:+.4f} K\n")
-        new_fname = (f"{self.lcr_params['sample_name']}_"
+        safe_sample = sanitize_sample_name(self.lcr_params["sample_name"])
+        new_fname = (f"{safe_sample}_"
                      f"{fmt_temp_p(med_T)}K_{stamp}_FreqScan.txt")
         new_path = os.path.join(self.fscan_dir, new_fname)
         try:
@@ -4962,6 +5018,7 @@ class PPMSMasterGUI:
     # plateau-watch intervals) into save_dir/cooling/<phase>/
     # ------------------------------------------------------------
     _BG_BACKOFFS = (30.0, 60.0, 120.0, 300.0)
+    _BG_RECONNECT_AFTER = 3
 
     @staticmethod
     def _bg_segment_tag(idx, ph):
@@ -5049,28 +5106,44 @@ class PPMSMasterGUI:
         idx = sess["idx"]
         f = freqs[idx]
         try:
+            ensure_rx = getattr(self.lcr_backend, "ensure_rx_mode", None)
+            if callable(ensure_rx) and ensure_rx():
+                self._put_gui_msg("log",
+                    text="Cooling/wait LCR mode was not RX (possible "
+                         "power-cycle) — reconnected E4980A.")
             R, X, status_code = self.lcr_backend.perform_measurement(
                 f, self.lcr_params["delay"])
         except Exception as e:
-            inst = getattr(self.lcr_backend, "instrument", None)
-            if inst is not None:
-                try:
-                    inst.clear()
-                except Exception:
-                    pass
             self._bg_err_count += 1
+            reconnected = False
+            if self._bg_err_count >= self._BG_RECONNECT_AFTER:
+                try:
+                    self.lcr_backend.reconnect()
+                    reconnected = True
+                except Exception as rec_e:
+                    self._put_gui_msg("log",
+                        text=f"⚠️ Cooling/wait LCR reconnect failed "
+                             f"(#{self._bg_err_count}): {rec_e}")
+            else:
+                inst = getattr(self.lcr_backend, "instrument", None)
+                if inst is not None:
+                    try:
+                        inst.clear()
+                    except Exception:
+                        pass
             wait_s = self._BG_BACKOFFS[
                 min(self._bg_err_count - 1, len(self._BG_BACKOFFS) - 1)]
             self._bg_err_until = time.time() + wait_s
             if self._bg_err_count <= 3 or self._bg_err_count % 10 == 0:
+                action = "attempted reconnect; " if reconnected else ""
                 self._put_gui_msg("log",
                     text=f"⚠️ Cooling/wait LCR read error "
                          f"#{self._bg_err_count} @ {f:g} Hz ({e}) — "
-                         f"pausing background dump {int(wait_s)} s; "
+                         f"{action}pausing background dump {int(wait_s)} s; "
                          "protocol continues normally.")
             return
 
-        sample = self.lcr_params["sample_name"]
+        sample = sanitize_sample_name(self.lcr_params["sample_name"])
         tag = sess["tag"]
         if sess["folder"] is None:
             try:
@@ -5120,7 +5193,7 @@ class PPMSMasterGUI:
             self._write_or_buffer(path, LCR_Backend.TSCAN_DATA_HEADER + "\n")
             sess["freq_files"][f] = path
 
-        vals = self.calculate_impedance_parameters(f, R, X)
+        vals = self.calculate_impedance_parameters(f, R, X, status_code)
         row = [row_T] + vals
         self._write_or_buffer(
             path, "\t".join(f"{v:.6E}" for v in row) + "\n")
@@ -5197,7 +5270,7 @@ class PPMSMasterGUI:
         # the status is named in the log line with the reading.
         rdgst = getattr(self.thermo_backend, "last_reading_status", 0)
         rdgst_txt = describe_reading_status(rdgst)
-        valid = self._validate_probe_reading(temp) and not rdgst_txt
+        valid = (not rdgst_txt) and self._validate_probe_reading(temp)
         if valid:
             self._last_temp = temp
         else:

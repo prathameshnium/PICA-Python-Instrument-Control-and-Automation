@@ -419,3 +419,81 @@ def test_sync_estimators_agree_dwell_table_manual_edits_and_sleep(label, mod):
     assert gui_zero.seq_init_entry.get() == "15"
     assert _extract_left_total_and_finish(gui_zero.ramp_sug_lbl.text) == \
         _extract_right_total_and_finish(gui_zero.seq_total_lbl.text)
+
+
+@pytest.mark.parametrize("label,mod", MASTER_EDITIONS, ids=[x[0] for x in MASTER_EDITIONS])
+def test_ppms3_bg_reconnect_after_3_errors_and_ensure_rx(label, mod):
+    """PPMS-3: _bg_measure_one reconnects after 3 consecutive LCR failures
+    and ensure_rx_mode() reconnects only on explicit non-RX answers."""
+    class RxInst:
+        def __init__(self, mode):
+            self.mode = mode
+            self.cleared = 0
+
+        def query(self, cmd):
+            if cmd.strip() == ":FUNC:IMP?":
+                return self.mode
+            return "0"
+
+        def clear(self):
+            self.cleared += 1
+
+    class ReconnectLCR(FakeLCR):
+        def __init__(self, mode="RX", fail=False):
+            super().__init__()
+            self.instrument = RxInst(mode)
+            self.fail = fail
+            self.reconnects = 0
+
+        def perform_measurement(self, freq, delay):
+            self.n_measurements += 1
+            if self.fail:
+                raise IOError("timeout")
+            return 100.0, -50.0, 0
+
+        def reconnect(self):
+            self.reconnects += 1
+            self.instrument.mode = "RX"
+
+        ensure_rx_mode = mod.LCR_Backend.ensure_rx_mode
+
+    with tempfile.TemporaryDirectory(prefix=f"pica_ppms3_{label}_") as tmpdir:
+        gui = _make_master_worker(mod, tmpdir, segments=[(9999.0, 50.0, 50.0)])
+        lcr = ReconnectLCR(mode="RX", fail=True)
+        gui.lcr_backend = lcr
+        gui._bg_open_session("P1_Test")
+
+        for expected in (1, 2):
+            gui._bg_err_until = 0.0
+            gui._bg_measure_one(50.0)
+            assert lcr.reconnects == 0
+            assert lcr.instrument.cleared == expected
+
+        gui._bg_err_until = 0.0
+        gui._bg_measure_one(50.0)
+        assert lcr.reconnects == 1
+        assert lcr.instrument.cleared == 2
+
+        # Silent power-cycle: :FUNC:IMP? reports CPD -> reconnects
+        lcr2 = ReconnectLCR(mode="CPD", fail=False)
+        gui.lcr_backend = lcr2
+        gui._bg_err_count = 0
+        gui._bg_err_until = 0.0
+        gui._bg_measure_one(50.0)
+        assert lcr2.reconnects == 1
+        assert lcr2.n_measurements == 1
+
+        # Generic dummy reply "0" must NOT trigger reconnect
+        lcr3 = ReconnectLCR(mode="0", fail=False)
+        assert lcr3.ensure_rx_mode() is False
+        assert lcr3.reconnects == 0
+
+
+def test_ppms5_l340_rdgst_short_circuit():
+    """PPMS-5: flagged RDGST? readings must short-circuit before calling
+    _validate_probe_reading so _glitch_candidate is not mutated."""
+    import inspect
+    for mod in (master_l340, sync_l340):
+        cls = mod.PPMSMasterGUI if mod is master_l340 else mod.PPMSSyncGUI
+        src = inspect.getsource(cls._log_temperature_point)
+        assert "valid = (not rdgst_txt) and self._validate_probe_reading(temp)" in src

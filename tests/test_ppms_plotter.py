@@ -509,6 +509,87 @@ def test_toolbar_home_after_a_replot_does_not_restore_the_old_plot():
                     for ax in app.figure.axes] == fresh, (first, then)
 
 
+# ------------------------------------------------------ regression fixes
+
+def test_smooth_constant_array_has_no_edge_artifact():
+    arr = np.full(12, 300.0)
+    sm = plotter._smooth(arr, w=5)
+    assert sm.shape == arr.shape
+    assert np.allclose(sm, 300.0)
+    short = np.full(3, 300.0)
+    assert np.allclose(plotter._smooth(short, w=5), 300.0)
+
+
+def test_parse_qd_dat_exposes_filtered_time_array():
+    with tempfile.TemporaryDirectory() as d:
+        path = _write_dat(d, _synthetic_rows(np.random.default_rng(13)))
+        _, data = plotter.parse_qd_dat(path)
+    assert 'time' in data
+    assert data['time'].shape == data['T'].shape
+    assert np.all(np.isfinite(data['time']))
+
+
+def test_segment_measurements_normalizes_by_time_column():
+    # A 0.5 K drift over a 100 s gap inside a 1 s grid is 0.005 K/step,
+    # NOT a temperature sweep when normalized by Time Stamp (sec).
+    t = np.concatenate([np.arange(0, 20, 1.0), np.arange(120, 140, 1.0)])
+    T = np.concatenate([np.full(20, 100.0), np.full(20, 100.5)])
+    H = np.zeros_like(T)
+    assert plotter.segment_measurements(T, H, times=t) == []
+
+    # Uniform synthetic sweep with times still finds ZFC, FCC, MH.
+    with tempfile.TemporaryDirectory() as d:
+        path = _write_dat(d, _synthetic_rows(np.random.default_rng(7)))
+        _, data = plotter.parse_qd_dat(path)
+    segs = plotter.segment_measurements(data['T'], data['H'],
+                                        times=data['time'])
+    kinds = [(s['mode'], s.get('branch')) for s in segs]
+    assert ('MT', 'ZFC') in kinds and ('MT', 'FCC') in kinds
+    assert any(m == 'MH' for m, _ in kinds)
+
+
+def test_multi_file_title_uses_mode_names():
+    with tempfile.TemporaryDirectory() as d:
+        cache = _cache(d)
+        fp1 = next(iter(cache))
+        fp2 = os.path.join(d, "second.dat")
+        cache[fp2] = cache[fp1]
+        app = _bare_app(cache)
+        app._ac_ylabel = "AC chi"
+        app._finalize_plot('AC', False, [fp1, fp2])
+        assert app.ax_main.get_title() == app.MODE_NAMES['AC']
+        app._finalize_plot('MANUAL', False, [fp1, fp2])
+        assert app.ax_main.get_title() == app.MODE_NAMES['MANUAL']
+
+
+def test_ac_grouping_preserves_sub_tenth_hz_frequencies():
+    headers = ['Temperature (K)', 'Frequency (Hz)', "AC X' (emu)"]
+    T = np.array([10.0, 20.0, 30.0, 10.0, 20.0, 30.0])
+    F = np.array([0.01, 0.01, 0.01, 0.05, 0.05, 0.05])
+    chi = np.array([1.0, 2.0, 3.0, 1.5, 2.5, 3.5])
+    data = {
+        'headers': headers,
+        'cols': {
+            'Temperature (K)': T,
+            'Frequency (Hz)': F,
+            "AC X' (emu)": chi,
+        },
+    }
+    cache = {'ac.dat': {'meta': {}, 'data': data, 'segments': []}}
+    app = _bare_app(cache)
+    plotted = app._plot_ac(['ac.dat'], False)
+    assert plotted == 2
+    labels = [ln.get_label() for ln in app.ax_main.lines]
+    assert any("0.01 Hz" in lb for lb in labels), labels
+    assert any("0.05 Hz" in lb for lb in labels), labels
+
+
+def test_file_and_sample_info_label_uses_single_ampersand():
+    src = open(PLOT_PATH, encoding="utf-8").read()
+    assert 'File && Sample Information' not in src
+    assert 'File & Sample Information' in src
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

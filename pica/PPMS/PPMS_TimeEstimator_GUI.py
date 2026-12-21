@@ -52,13 +52,16 @@ DWELL_TABLE_DEFAULT = "200:10, 310:20"   # K:min WAITFOR floor table
 INITIAL_COOL_RATE_DEFAULT = 3.0          # K/min initial cooldown rate
 WINDOW_MIN_DEFAULT = 7.0                 # min stability window
 MARGIN_MIN_DEFAULT = 10.0                # min post-scan margin
+REMOVE_FIELD_RATE_OE_S = 20.0            # Oe/s; matches Master generate_ppms_seq()
+FSCAN_STEP_RATE_DEFAULT = 0.5            # K/min; matches Master fscan_rate default
 
 
 def parse_dwell_table(text):
     """Parse 'T:min, ...' into a sorted list of (T_K, wait_min) pairs.
-    Raises ValueError on malformed entries or negative waits."""
-    pairs = {}
-    for raw in text.replace(";", ",").split(","):
+    Raises ValueError on malformed entries, duplicate temperatures or
+    non-positive waits (matching Master/Sync parse_tol_table)."""
+    pairs = []
+    for raw in str(text).replace(";", ",").split(","):
         tok = raw.strip()
         if not tok:
             continue
@@ -68,13 +71,17 @@ def parse_dwell_table(text):
         t_str, w_str = tok.split(":", 1)
         t_val = float(t_str.strip())
         w_val = float(w_str.strip())
-        if w_val < 0:
+        if w_val <= 0:
             raise ValueError(
-                f"Dwell wait must be >= 0 min (got {w_val:g} at {t_val:g} K).")
-        pairs[t_val] = w_val
+                f"Dwell wait must be > 0 min (got {w_val:g} at {t_val:g} K).")
+        pairs.append((t_val, w_val))
     if not pairs:
         raise ValueError("Dwell table is empty.")
-    return sorted(pairs.items())
+    pairs.sort()
+    temps = [p[0] for p in pairs]
+    if len(set(temps)) != len(temps):
+        raise ValueError("Dwell table has duplicate temperatures.")
+    return pairs
 
 
 def dwell_from_table(table, target):
@@ -374,6 +381,12 @@ class TimeEstimatorGUI:
             text="slope-matched Fscan step rates (0.8 / 0.5 / 0.3 K/min)",
             variable=self.di_slope_tiers_var).pack(
             anchor='w', padx=48, pady=(0, 2))
+        self.di_final_cd_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            what,
+            text="final cooldown to base when Fscan is unchecked (Master default)",
+            variable=self.di_final_cd_var).pack(
+            anchor='w', padx=30, pady=(0, 2))
         ttk.Label(what,
                   text="Mirrors the PPMS Dielectric Master & Sync GUIs: per "
                        "field — cooldown at cool rate (3 K/min default) + "
@@ -534,7 +547,7 @@ class TimeEstimatorGUI:
                     self.di_hold_var, self.di_soak_var, self.di_fscan_var,
                     self.di_fscan_temps_var, self.di_stab_var,
                     self.di_margin_var, self.di_dwell_var,
-                    self.di_slope_tiers_var,
+                    self.di_slope_tiers_var, self.di_final_cd_var,
                     self.di_pts_var, self.di_delay_var,
                     self.start_time_var, self.init_temp_var,
                     self.final_temp_var, self.fast_rate_var,
@@ -641,9 +654,10 @@ class TimeEstimatorGUI:
                 add(settle, T, H, "Wait for T stable (settle est.)",
                     kind='wait')
 
-        def goto_H(target, why):
+        def goto_H(target, why, rate=None):
             if abs(H - target) > 0.5:
-                add(abs(target - H) / f_rate, T, target,
+                r = f_rate if rate is None else float(rate)
+                add(abs(target - H) / r, T, target,
                     f"Field {H:g} → {target:g} Oe ({why})")
                 add(settle, T, H, "Wait for H stable (settle est.)",
                     kind='wait')
@@ -703,7 +717,7 @@ class TimeEstimatorGUI:
                     add(sweep_s, thi, H,
                         f"FCW warming M(T) {tlo:g} → {thi:g} K "
                         f"@ {sweep:g} K/min", kind='meas')
-                goto_H(0, "remove field")
+                goto_H(0, "remove field", rate=REMOVE_FIELD_RATE_OE_S)
 
         # ---------------- M(H) loops ----------------
         if self.mh_on_var.get():
@@ -717,7 +731,9 @@ class TimeEstimatorGUI:
             spp = float(self.mh_spp_var.get() or 0)
             if hmax <= 0 or lrate <= 0:
                 raise ValueError("M(H): field and rate must be positive.")
-            # full loop 0 → +H → −H → +H → 0 travels 6×Hmax
+            # full loop 0 -> +H -> -H -> +H -> 0 travels 6*Hmax
+            # (PPMS_SeqVisualizer VSMMH models 0 -> +H -> -H -> +H = 5*Hmax
+            #  without the return-to-0 leg)
             loop_s = 6.0 * hmax / lrate + max(npts, 0) * spp
 
             for Ti in temps:
@@ -773,7 +789,7 @@ class TimeEstimatorGUI:
                 if hold_s > 0:
                     add(hold_s, T, H,
                         f"Hold at top ({hold_s / 60:g} min)", kind='wait')
-                goto_H(0, "remove field")
+                goto_H(0, "remove field", rate=REMOVE_FIELD_RATE_OE_S)
 
             if self.di_fscan_var.get():
                 temps = self._parse_list(self.di_fscan_temps_var.get())
@@ -799,7 +815,8 @@ class TimeEstimatorGUI:
                 di_cooldown("final cooldown before the Fscan")
                 for Ti in temps:
                     if abs(T - Ti) > 0.5:
-                        step_rate = fscan_step_rate(T, Ti) if use_tiers else warm
+                        step_rate = (fscan_step_rate(T, Ti)
+                                     if use_tiers else FSCAN_STEP_RATE_DEFAULT)
                         add(abs(Ti - T) / step_rate * 60.0, Ti, H,
                             f"Step to {Ti:g} K @ {step_rate:g} K/min")
                     step_wait_s = base_wait_s
@@ -815,12 +832,17 @@ class TimeEstimatorGUI:
                     add(sweep_s, T, H,
                         f"Frequency sweep at {Ti:g} K ({npts} pts, "
                         f"{self.di_aper_cb.get()})", kind='meas')
+            elif (getattr(self, "di_final_cd_var", None) is None
+                  or self.di_final_cd_var.get()):
+                # Matches Master final_cd_no_fscan = True default.
+                add(0, T, H, "Final cooldown (no Fscan)", kind='blk')
+                di_cooldown("final cooldown to base")
 
         # ---------------- wrap up ----------------
         fin = self.final_temp_var.get().strip()
         if fin and abs(float(fin) - T) > 0.5:
             add(0, T, H, "End of run", kind='blk')
-            goto_H(0, "remove field")
+            goto_H(0, "remove field", rate=REMOVE_FIELD_RATE_OE_S)
             goto_T(float(fin), "return sample")
 
         if not any(sg['kind'] == 'meas' for sg in self.segments):

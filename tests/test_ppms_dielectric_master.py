@@ -556,6 +556,142 @@ def test_estimate_scan_seconds_positive():
     assert est > 0
 
 
+def test_master_ppms2_ppms8_ppms11_ppms12_e4980a():
+    """Verify PPMS-2, PPMS-6, PPMS-8, PPMS-11, PPMS-12, E4980A-1, E4980A-2
+    across all 3 Master editions."""
+    import inspect
+    import math
+    from pica.keysight import (
+        PPMS_Dielectric_Master_Tscan_Fscan_L340_E4980A_GUI as ml340,
+        PPMS_Dielectric_Master_Tscan_Fscan_CC34_E4980A_GUI as mcc34,
+    )
+    for label, mod in (("LS350", m), ("L340", ml340), ("CC34", mcc34)):
+        # PPMS-8: sanitize_sample_name
+        assert mod.sanitize_sample_name("A/B\\C:D*E?F\"G<H>I|J") == \
+            "A_B_C_D_E_F_G_H_I_J", label
+        assert mod.sanitize_sample_name("   ///   ") == "Sample", label
+        assert mod.sanitize_sample_name("..") == "Sample", label
+
+        # PPMS-2: _validate_lcr_params rejects negative/non-finite values
+        for bad_field, bad_val in (
+            ("delay", "-0.1"), ("delay", "nan"), ("delay", "inf"),
+            ("ac_bias", "nan"), ("dc_bias", "inf"),
+        ):
+            class _V:
+                def __init__(self, v):
+                    self._v = v
+
+                def get(self):
+                    return self._v
+
+            h = object.__new__(mod.PPMSMasterGUI)
+            h.lcr_cb = _V("GPIB0::17::INSTR")
+            h.lcr_entries = {
+                "sample_name": _V("S1"),
+                "ac_bias": _V("1.0"),
+                "dc_bias": _V("0.0"),
+                "delay": _V("0.2"),
+            }
+            h.lcr_entries[bad_field] = _V(bad_val)
+            h.aper_cb = _V("MED")
+            h.var_alc = _V(True)
+            h.var_corr = _V(False)
+            h.cable_cb = _V("1")
+            with pytest.raises(ValueError):
+                h._validate_lcr_params()
+
+        # E4980A-2: overload / no-data / non-finite / status in (-1, 1) -> NaN
+        gui = object.__new__(mod.PPMSMasterGUI)
+        for args in (
+            (1000.0, 100.0, -50.0, -1),
+            (1000.0, 100.0, -50.0, 1),
+            (1000.0, 9.9e37, 1.0, 0),
+            (1000.0, 1.0, -9.9e37, 0),
+            (1000.0, float("nan"), 1.0, 0),
+            (1000.0, 1.0, float("inf"), 0),
+        ):
+            vals = gui.calculate_impedance_parameters(*args)
+            assert len(vals) == 18 and all(math.isnan(v) for v in vals), \
+                (label, args, vals)
+        ok_vals = gui.calculate_impedance_parameters(1000.0, 100.0, -50.0, 0)
+        assert len(ok_vals) == 18 and all(math.isfinite(v) for v in ok_vals), \
+            (label, ok_vals)
+
+        # PPMS-11: non-E4980A sets instrument = None; non-Opt001 DC bias
+        # validated before :BIAS:STAT ON
+        class _FakeInst:
+            def __init__(self, idn, opt=""):
+                self.idn = idn
+                self.opt = opt
+                self.writes = []
+                self.closed = False
+
+            def query(self, cmd):
+                if cmd == "*IDN?":
+                    return self.idn
+                if cmd == "*OPT?":
+                    return self.opt
+                return "0,No error"
+
+            def write(self, cmd):
+                self.writes.append(cmd)
+
+            def close(self):
+                self.closed = True
+
+        class _FakeRM:
+            def __init__(self, inst):
+                self.inst = inst
+
+            def open_resource(self, _addr):
+                return self.inst
+
+        lcr = mod.LCR_Backend()
+        bad_inst = _FakeInst("KEITHLEY,2400")
+        lcr.rm = _FakeRM(bad_inst)
+        with pytest.raises(ConnectionError):
+            lcr.initialize_instrument({
+                "lcr_visa": "GPIB0::17::INSTR",
+                "ac_bias": 1.0, "dc_bias": 0.0, "aper": "MED",
+                "alc_enabled": True, "corr_enabled": False, "cable_len": "1",
+            })
+        assert bad_inst.closed and lcr.instrument is None, label
+
+        std_inst = _FakeInst("Keysight,E4980A,0,1.0", opt="000")
+        lcr.rm = _FakeRM(std_inst)
+        with pytest.raises(ValueError, match="Option 001"):
+            lcr.initialize_instrument({
+                "lcr_visa": "GPIB0::17::INSTR",
+                "ac_bias": 1.0, "dc_bias": 1.0, "aper": "MED",
+                "alc_enabled": True, "corr_enabled": False, "cable_len": "1",
+            })
+        assert ":BIAS:STAT ON" not in std_inst.writes, label
+
+        # E4980A-1: comment present, commands unchanged
+        init_src = inspect.getsource(mod.LCR_Backend.initialize_instrument)
+        assert "Option 001" in init_src and "VDC OFF" in init_src, label
+        assert "IDC OFF" in init_src, label
+
+        # PPMS-6: _phase_tscan clears _skip_requested and returns skipped
+        tscan_src = inspect.getsource(mod.PPMSMasterGUI._phase_tscan)
+        assert "if self._skip_requested:" in tscan_src
+        assert tscan_src.index('return "skipped by user"') < \
+            tscan_src.index("confirm.update(") or \
+            tscan_src.count('return "skipped by user"') >= 2, label
+
+        # PPMS-12: WAIT_BASE guards det.min_T in fallback & overdue logs
+        wb_src = inspect.getsource(mod.PPMSMasterGUI._phase_wait_base)
+        assert "det.min_T:.2f} K). Proceeding" not in wb_src, label
+        assert "det.min_T:.2f} K). Still waiting" not in wb_src, label
+
+        # PPMS-4: _run_frequency_sweep only appends live finite temp
+        if label != "CC34":
+            sw_src = inspect.getsource(
+                mod.PPMSMasterGUI._run_frequency_sweep)
+            assert "if math.isfinite(temp):" in sw_src, label
+            assert "sweep_temps.append(temp)" in sw_src, label
+
+
 if __name__ == "__main__":
     # Plain-python runnable: execute every test_* function in order.
     failures = 0

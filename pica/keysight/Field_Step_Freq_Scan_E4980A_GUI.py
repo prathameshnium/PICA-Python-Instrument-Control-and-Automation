@@ -176,7 +176,8 @@ COL_SEP = "\t"               # same separator as every other PICA E4980A scan
 # identify the file (Step_Frequency_Scan appends T_set(K) the same way).
 DATA_HEADER = (
     "Frequency\tQ\tD\tG(1/Rp)\tB\tCp\tLp\tCs\tLs\tlZl\ttheta\tchi\t"
-    "R(Rs)\ttheta(deg.)\tRp\t1/lZl\tOmega\tCp''\tCs''\tT_set(K)\tH_set(Oe)"
+    "R(Rs)\ttheta(deg.)\tRp\t1/lZl\tOmega\tCp''\tCs''\tT_set(K)\t"
+    "H_set(Oe)\tT_measured(K)"
 )
 
 
@@ -327,7 +328,7 @@ def build_header_lines(info):
         f"# ALC: {g('alc')} | Open/Short corrections: {g('corr')} | Cable(m): {g('cable_len')} | Delay per point(s): {g('delay')}",
         f"# Frequency points: {g('n_points')} | f_min(Hz): {g('f_min')} | f_max(Hz): {g('f_max')}",
         f"# Started: {g('started')} | Finished: {g('finished')} | Status: {g('status', 'in progress')}",
-        "# Columns are TAB separated. Units: Hz, F, S, ohm, H, rad/deg, K, Oe.",
+        "# Columns are TAB separated. Units: Hz, F, S, ohm, H, rad/deg, rad/s, K, Oe.",
         DATA_HEADER,
     ]
     return [ascii_only(line) for line in lines]
@@ -758,6 +759,7 @@ class LCR_Backend:
         inst.write(":FORM ASC")
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
+        # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units (lab unit has Option 001).
         inst.write(":FUNC:SMON:VDC OFF")
         inst.write(":FUNC:SMON:IDC OFF")
         time.sleep(0.2)
@@ -861,9 +863,9 @@ class FieldStepFreqScanGUI:
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
         LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.jpeg")
+            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
     except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.jpeg"
+        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
 
     # --- Theme (keysight siblings) ---
     CLR_BG_DARK = "#B8A392"
@@ -911,6 +913,7 @@ class FieldStepFreqScanGUI:
         self._last_T = None
         self._thermo_kind_connected = THERMO_NONE
         self._thermo_idn = ""
+        self._thermo_channel_connected = ""
         self._close_requested = False
         self._poll_pending = False
 
@@ -1135,30 +1138,40 @@ class FieldStepFreqScanGUI:
         self.ent_fpoints = ttk.Entry(frame, width=9); self.ent_fpoints.insert(0, "6")
         self.ent_fpoints.grid(row=2, column=3, sticky="w", padx=2)
 
-        ttk.Button(frame, text="Add these fields to the list",
-                   command=self._generate_fields).grid(
+        self.btn_gen_fields = ttk.Button(
+            frame, text="Add these fields to the list",
+            command=self._generate_fields)
+        self.btn_gen_fields.grid(
             row=3, column=0, columnspan=4, sticky="ew", padx=10, pady=(4, 2))
 
         ttk.Label(frame, text="Add one field:").grid(row=4, column=0, sticky="e", padx=2, pady=4)
         self.ent_fmanual = ttk.Entry(frame, width=9)
         self.ent_fmanual.grid(row=4, column=1, sticky="w", padx=2, pady=4)
         self.ent_fmanual.bind("<Return>", lambda e: self._add_manual_field())
-        ttk.Button(frame, text="Add", command=self._add_manual_field
-                   ).grid(row=4, column=2, sticky="ew", padx=2, pady=4)
-        ttk.Button(frame, text="Remove selected", command=self._remove_fields
-                   ).grid(row=4, column=3, sticky="ew", padx=2, pady=4)
+        self.btn_add_field = ttk.Button(
+            frame, text="Add", command=self._add_manual_field)
+        self.btn_add_field.grid(row=4, column=2, sticky="ew", padx=2, pady=4)
+        self.btn_remove_fields = ttk.Button(
+            frame, text="Remove selected", command=self._remove_fields)
+        self.btn_remove_fields.grid(row=4, column=3, sticky="ew", padx=2, pady=4)
 
-        ttk.Button(frame, text="Move up", command=lambda: self._move_field(-1)
-                   ).grid(row=5, column=0, sticky="ew", padx=2, pady=2)
-        ttk.Button(frame, text="Move down", command=lambda: self._move_field(+1)
-                   ).grid(row=5, column=1, sticky="ew", padx=2, pady=2)
-        ttk.Button(frame, text="Reverse order", command=self._reverse_fields
-                   ).grid(row=5, column=2, sticky="ew", padx=2, pady=2)
-        ttk.Button(frame, text="Clear all", command=self._clear_fields
-                   ).grid(row=5, column=3, sticky="ew", padx=2, pady=2)
+        self.btn_move_up = ttk.Button(
+            frame, text="Move up", command=lambda: self._move_field(-1))
+        self.btn_move_up.grid(row=5, column=0, sticky="ew", padx=2, pady=2)
+        self.btn_move_down = ttk.Button(
+            frame, text="Move down", command=lambda: self._move_field(+1))
+        self.btn_move_down.grid(row=5, column=1, sticky="ew", padx=2, pady=2)
+        self.btn_reverse_fields = ttk.Button(
+            frame, text="Reverse order", command=self._reverse_fields)
+        self.btn_reverse_fields.grid(row=5, column=2, sticky="ew", padx=2, pady=2)
+        self.btn_clear_fields = ttk.Button(
+            frame, text="Clear all", command=self._clear_fields)
+        self.btn_clear_fields.grid(row=5, column=3, sticky="ew", padx=2, pady=2)
 
-        ttk.Button(frame, text="I am AT the selected field now (set as current)",
-                   command=self._set_current_from_selection).grid(
+        self.btn_set_current = ttk.Button(
+            frame, text="I am AT the selected field now (set as current)",
+            command=self._set_current_from_selection)
+        self.btn_set_current.grid(
             row=6, column=0, columnspan=4, sticky="ew", padx=10, pady=(6, 2))
 
         self.var_allow_repeats = tk.BooleanVar(value=False)
@@ -1194,8 +1207,9 @@ class FieldStepFreqScanGUI:
         self.btn_thermo = ttk.Button(row, text="Connect thermometer",
                                      command=self._connect_thermo)
         self.btn_thermo.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        ttk.Button(row, text="Disconnect", command=self._disconnect_thermo
-                   ).grid(row=0, column=1, sticky="ew")
+        self.btn_thermo_disconnect = ttk.Button(
+            row, text="Disconnect", command=self._disconnect_thermo)
+        self.btn_thermo_disconnect.grid(row=0, column=1, sticky="ew")
         ttk.Label(frame, text="Read-only: this program never writes to the "
                               "controller (no reset, no setpoint).",
                   font=self.FONT_SMALL).grid(
@@ -1472,6 +1486,8 @@ class FieldStepFreqScanGUI:
         self._render_field_list()
 
     def _add_manual_field(self):
+        if self.is_running:
+            return
         try:
             v = float(self.ent_fmanual.get())
         except ValueError:
@@ -1535,6 +1551,8 @@ class FieldStepFreqScanGUI:
         self.log("Field list cleared.")
 
     def _set_current_from_selection(self):
+        if self.is_running:
+            return
         sel = self.listbox.curselection()
         if len(sel) != 1:
             messagebox.showinfo("Current field", "Select exactly one field in the list first.")
@@ -1622,9 +1640,10 @@ class FieldStepFreqScanGUI:
             self.lbl_temp.config(text="Sample temperature: no reading", fg=self.CLR_ACCENT_RED)
             self.lbl_temp_sub.config(text=f"{name} answered '{raw}' (sensor fault / out of range)")
         else:
+            ch = getattr(self, "_thermo_channel_connected", "") or "A"
             self.lbl_temp.config(text=f"Sample temperature: {value:.3f} K", fg=self.CLR_TEXT_DARK)
             self.lbl_temp_sub.config(
-                text=f"{name} channel {self.ent_channel.get().strip().upper() or 'A'}, "
+                text=f"{name} channel {ch}, "
                      f"read {datetime.now().strftime('%H:%M:%S')}  |  {self._thermo_idn}")
 
     # ------------------------------------------------------------------
@@ -1656,7 +1675,7 @@ class FieldStepFreqScanGUI:
     def _schedule_T_poll(self):
         if self._close_requested:
             return
-        if not self.is_running and self.thermo is not None:
+        if not self.is_running and self._thermo_kind_connected != THERMO_NONE:
             # only one outstanding poll at a time
             if not getattr(self, "_poll_pending", False):
                 self._poll_pending = True
@@ -1721,16 +1740,42 @@ class FieldStepFreqScanGUI:
     def _collect_lcr_params(self):
         visa_val = self.lcr_combobox.get()
         visa_addr = visa_val.split("  ->  ")[0].strip() if "  ->  " in visa_val else visa_val.strip()
+        ac_bias = float(self.entries["ac_bias"].get())
+        dc_bias = float(self.entries["dc_bias"].get())
+        delay = float(self.entries["delay"].get())
+        if not math.isfinite(ac_bias):
+            raise ValueError("AC level must be a finite number.")
+        if not math.isfinite(dc_bias):
+            raise ValueError("DC bias must be a finite number.")
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError("Delay per point must be finite and >= 0.")
         return {
-            "ac_bias": float(self.entries["ac_bias"].get()),
-            "dc_bias": float(self.entries["dc_bias"].get()),
-            "delay": float(self.entries["delay"].get()),
+            "ac_bias": ac_bias,
+            "dc_bias": dc_bias,
+            "delay": delay,
             "aper": self.aper_combobox.get(),
             "alc_enabled": bool(self.var_alc.get()),
             "corr_enabled": bool(self.var_corr.get()),
             "cable_len": self.cable_len_combobox.get(),
             "lcr_visa": visa_addr,
         }
+
+    def _run_lock_widgets(self):
+        names = (
+            "btn_gen_fields", "btn_add_field", "btn_remove_fields",
+            "btn_move_up", "btn_move_down", "btn_reverse_fields",
+            "btn_clear_fields", "btn_set_current",
+            "ent_sample", "ent_tnom", "ent_channel",
+            "btn_thermo", "btn_thermo_disconnect",
+        )
+        return [getattr(self, name) for name in names if hasattr(self, name)]
+
+    def _set_run_controls_state(self, state):
+        for w in self._run_lock_widgets():
+            try:
+                w.config(state=state)
+            except Exception:
+                pass
 
     def start_measurement(self):
         if self.is_running:
@@ -1768,12 +1813,13 @@ class FieldStepFreqScanGUI:
             "params": params,
             "frequencies": [float(f) for f in self.sweep_frequencies],
             "thermo_kind": self._thermo_kind_connected,
-            "thermo_channel": self.ent_channel.get().strip().upper() or "A",
+            "thermo_channel": (self._thermo_channel_connected
+                               or self.ent_channel.get().strip().upper() or "A"),
         }
         if run_index > 1:
             self.log(f"NOTE: {key[1]} Oe at T={key[0]} K was measured before in this "
                      f"session; this will be run {run_index} (new file, nothing overwritten).")
-        if self.thermo is None and self.thermo_kind.get() != THERMO_NONE:
+        if self._thermo_kind_connected == THERMO_NONE and self.thermo_kind.get() != THERMO_NONE:
             self.log("WARNING: thermometer selected but not connected - the file "
                      "will say 'not recorded' for the measured temperature. "
                      "Press 'Connect thermometer' if you want it.")
@@ -1783,6 +1829,7 @@ class FieldStepFreqScanGUI:
         self.btn_measure.config(state="disabled")
         self.btn_stop.config(state="normal")
         self.btn_scan.config(state="disabled")
+        self._set_run_controls_state("disabled")
         self.progress["value"] = 0
         self.progress["maximum"] = len(self.sweep_frequencies)
         for k in self.plot_data:
@@ -1815,6 +1862,7 @@ class FieldStepFreqScanGUI:
         self.btn_measure.config(state="normal")
         self.btn_stop.config(state="disabled")
         self.btn_scan.config(state="normal")
+        self._set_run_controls_state("normal")
 
     # ------------------------------------------------------------------
     # Tk-side event pump  (Sensor_Curve_Viewer _post/_drain_events pattern)
@@ -1858,6 +1906,7 @@ class FieldStepFreqScanGUI:
         elif kind == "thermo_connected":
             self._thermo_kind_connected = event[1]
             self._thermo_idn = event[2]
+            self._thermo_channel_connected = event[3] if len(event) > 3 else ""
             self._poll_pending = False
             if event[1] == THERMO_NONE:
                 self._update_temp_headline(None, "")
@@ -1922,7 +1971,9 @@ class FieldStepFreqScanGUI:
 
     def _on_scan_failed(self, message):
         self._finish_run_ui()
-        self._set_status("SCAN FAILED - see the log", self.CLR_ACCENT_RED)
+        detail = str(message).strip() if message else "unknown error"
+        self._set_status(f"SCAN FAILED - {detail}", self.CLR_ACCENT_RED)
+        self.log(f"SCAN FAILED: {detail}")
         self._beep(3)
         self._render_field_list()
 
@@ -2026,12 +2077,12 @@ class FieldStepFreqScanGUI:
             link = open_thermometer(kind, addr, channel, log=self.log)
         except Exception as e:
             self.log(f"ERROR: could not connect to {THERMO_NAMES[kind]} at {addr}: {e}")
-            self._post("thermo_connected", THERMO_NONE, "")
+            self._post("thermo_connected", THERMO_NONE, "", "")
             self._post("beep", 2)
             return
         self.thermo = link
         self.log(f"Connected: {THERMO_NAMES[kind]} at {addr} -> {link.idn}")
-        self._post("thermo_connected", kind, link.idn)
+        self._post("thermo_connected", kind, link.idn, link.channel)
         value, raw = self._w_read_T_tolerant()
         self._post("temp", value, raw)
         if value is None:
@@ -2047,7 +2098,7 @@ class FieldStepFreqScanGUI:
                 pass
             self.thermo = None
             self.log("Thermometer disconnected (session closed only).")
-        self._post("thermo_connected", THERMO_NONE, "")
+        self._post("thermo_connected", THERMO_NONE, "", "")
 
     def _w_read_T_tolerant(self):
         """(kelvin or None, raw). Comm errors -> one reconnect attempt,
@@ -2084,14 +2135,15 @@ class FieldStepFreqScanGUI:
         found, e4980_label = [], None
         try:
             for res in rm.list_resources():
-                if not str(res).upper().startswith(("GPIB", "USB", "TCPIP")):
+                res_upper = str(res).upper()
+                if res_upper.startswith("ASRL") or not res_upper.startswith(
+                        ("GPIB", "USB", "TCPIP")):
                     continue
                 idn = "Unknown / no response"
                 try:
                     with rm.open_resource(res) as dev:
                         dev.timeout = 2000
-                        dev.read_termination = "\n"
-                        dev.write_termination = "\n"
+                        # Leave PyVISA termination defaults intact (Cryo-con uses EOI framing).
                         idn = dev.query("*IDN?").strip()
                 except Exception:
                     pass
@@ -2187,8 +2239,6 @@ class FieldStepFreqScanGUI:
         self._post("status", "CONNECTING to the E4980A...", self.CLR_ACCENT_GOLD)
         if not self._w_connect_lcr(p):
             self._post("scan_failed", "E4980A not connected")
-            self._post("status", "NOT MEASURED - E4980A not connected (see log)",
-                       self.CLR_ACCENT_RED)
             return
 
         t_start, raw = self._w_read_T_tolerant()
@@ -2221,6 +2271,7 @@ class FieldStepFreqScanGUI:
 
         rows = []
         t_min = t_max = t_start
+        latest_T = t_start
         last_T_poll = time.time()
         idx = 0
         status_word = "complete"
@@ -2237,28 +2288,37 @@ class FieldStepFreqScanGUI:
                         continue                       # retry this point
                     status_word = f"stopped during reconnect after {idx} points"
                     break
-                if st != 0:
-                    self.log(f"WARNING: f={f:g} Hz returned status {st} "
-                             "(0=normal, non-zero=overload/ALC issue).")
-                try:
-                    vals = calculate_impedance_parameters(f, R, X)
-                except Exception as calc_err:
-                    self.log(f"Calc error at {f:g} Hz: {calc_err}; NaN for derived values.")
+                if (st in (-1, 1)
+                        or not math.isfinite(R) or not math.isfinite(X)
+                        or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
+                    self.log(f"WARNING: f={f:g} Hz overload/invalid reading "
+                             f"(R={R}, X={X}, status={st}); NaN for derived values.")
                     vals = [float("nan")] * 18
-                row = [f] + vals + [t_nom, field]
-                row_str = COL_SEP.join(f"{v:.6E}" for v in row)
-                rows.append(row_str)
-                self._durable_write(fh, row_str + "\n")     # fsync per point
-                self._post("point", idx, f, vals[4], vals[2])
-                idx += 1
+                else:
+                    if st != 0:
+                        self.log(f"WARNING: f={f:g} Hz returned status {st} "
+                                 "(0=normal, non-zero=overload/ALC issue).")
+                    try:
+                        vals = calculate_impedance_parameters(f, R, X)
+                    except Exception as calc_err:
+                        self.log(f"Calc error at {f:g} Hz: {calc_err}; NaN for derived values.")
+                        vals = [float("nan")] * 18
                 # live temperature between points (cheap query)
                 if self.thermo is not None and time.time() - last_T_poll >= self.T_POLL_IN_SCAN_S:
                     last_T_poll = time.time()
                     tv, traw = self._w_read_T_tolerant()
                     self._post("temp", tv, traw)
+                    latest_T = tv
                     if tv is not None:
                         t_min = tv if t_min is None else min(t_min, tv)
                         t_max = tv if t_max is None else max(t_max, tv)
+                t_meas = float("nan") if latest_T is None else float(latest_T)
+                row = [f] + vals + [t_nom, field, t_meas]
+                row_str = COL_SEP.join(f"{v:.6E}" for v in row)
+                rows.append(row_str)
+                self._durable_write(fh, row_str + "\n")     # fsync per point
+                self._post("point", idx, f, vals[4], vals[2])
+                idx += 1
 
         t_end, raw = self._w_read_T_tolerant()
         if self.thermo is not None:
