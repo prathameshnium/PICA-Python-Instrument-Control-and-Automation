@@ -770,6 +770,7 @@ class TempMonitorGUI:
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
             self.params = params
+            self._stop_event = threading.Event()
             self.is_running = True
             self.start_button.config(state='disabled')
             self.stop_button.config(state='normal')
@@ -806,6 +807,12 @@ class TempMonitorGUI:
     def stop_measurement(self, reason="Measurement stopped by user."):
         if self.is_running:
             self.is_running = False
+            stop_event = getattr(self, '_stop_event', None)
+            if stop_event is not None:
+                stop_event.set()
+            worker = getattr(self, 'measurement_thread', None)
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=5.0)
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
             self.log(reason)
@@ -824,6 +831,7 @@ class TempMonitorGUI:
         """Worker thread for handling blocking instrument calls."""
         delay_s = self.params['delay']
         sensor = self.params['sensor']
+        stop_event = getattr(self, '_stop_event', None)
         while self.is_running:
             try:
                 temp = self.backend.get_temperature(sensor)
@@ -831,9 +839,13 @@ class TempMonitorGUI:
                 htr = self.backend.get_heater_output()
                 elapsed = time.time() - self.start_time
                 self.data_queue.put((elapsed, temp, htr, status))
-                time.sleep(delay_s)
+                if stop_event is not None:
+                    stop_event.wait(delay_s)
+                else:
+                    time.sleep(delay_s)
             except Exception as e:
-                self.data_queue.put(e)
+                if self.is_running:
+                    self.data_queue.put(e)
                 break
 
     def _process_data_queue(self):

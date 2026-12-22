@@ -526,12 +526,18 @@ class Lakeshore_Backend:
     @staticmethod
     def range_code(heater_range):
         """Heater range code from a string ('High', '5 (Max)') or number (5)."""
+        if isinstance(heater_range, bool):
+            raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
         try:
-            return int(str(heater_range).split()[0])
+            code = int(str(heater_range).split()[0])
+            if 0 <= code <= 5:
+                return code
         except (ValueError, TypeError, IndexError):
-            range_map = {"off": 0, "low": 2, "medium": 4, "high": 5}
-            if str(heater_range).lower() in range_map:
-                return range_map[str(heater_range).lower()]
+            pass
+        range_map = {"off": 0, "low": 2, "medium": 4, "high": 5}
+        key = str(heater_range).strip().lower()
+        if key in range_map:
+            return range_map[key]
         raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
 
     def set_heater_range(self, heater_range):
@@ -566,16 +572,54 @@ class Lakeshore_Backend:
         return rate, None
 
     def configure_ramp(self, setpoint, rate, heater_range, current_temperature):
-        """Range first, then setpoint pinned to now (ramp off), then ramp on
-        and the target.  A 340 ramps from the CURRENT SETPOINT, so without
-        the pin a leftover setpoint would make the ramp start far away.
+        """Validate rate & range first, then pin setpoint to now (ramp off),
+        enable heater range, arm ramp, and write target setpoint.  A 340
+        ramps from the CURRENT SETPOINT, so without the pin a leftover
+        setpoint would make the ramp start far away.
         Returns the rate actually sent (clamped to 0.1-100 K/min)."""
-        self.set_heater_range(heater_range)
+        rate = float(rate)
+        if not (math.isfinite(rate) and rate > 0.0):
+            raise ValueError(
+                f"Ramp rate must be positive and finite on a Model 340, got {rate}"
+            )
+        range_code = self.range_code(heater_range)
+        current_temperature = float(current_temperature)
+        if not (math.isfinite(current_temperature) and current_temperature > 0.0):
+            raise RuntimeError(
+                f"Invalid current temperature {current_temperature} K; "
+                "refusing to start ramp."
+            )
         rate, _ = self.clamp_rate(rate)
         self._write("RAMP 1,0,0")
         self._write(f"SETP 1,{current_temperature:.3f}")
         time.sleep(0.2)
+        self.set_heater_range(range_code)
         self._write(f"RAMP 1,1,{rate}")  # enable ramp FIRST
+        time.sleep(0.1)
+        self._write(f"SETP 1,{setpoint}")
+        return rate
+
+    def hold_setpoint(self, current_temperature):
+        """Pause an active ramp in hardware: disable RAMP and pin SETP to T_now."""
+        current_temperature = float(current_temperature)
+        if not (math.isfinite(current_temperature) and current_temperature > 0.0):
+            raise RuntimeError(
+                f"Invalid current temperature {current_temperature} K; "
+                "cannot pin setpoint for pause."
+            )
+        self._write("RAMP 1,0,0")
+        self._write(f"SETP 1,{current_temperature:.3f}")
+
+    def resume_ramp(self, setpoint, rate):
+        """Resume a paused ramp in hardware: re-arm RAMP and restore target SETP.
+        Returns the rate actually sent (clamped to 0.1-100 K/min)."""
+        rate = float(rate)
+        if not (math.isfinite(rate) and rate > 0.0):
+            raise ValueError(
+                f"Ramp rate must be positive and finite on a Model 340, got {rate}"
+            )
+        rate, _ = self.clamp_rate(rate)
+        self._write(f"RAMP 1,1,{rate}")
         time.sleep(0.1)
         self._write(f"SETP 1,{setpoint}")
         return rate
@@ -756,6 +800,7 @@ class TempControlAdvancedGUI:
         self._paused = False
         self._current_rate = 0.0
         self._current_target = None    # setpoint being worked on (for caps)
+        self._active_setpoint = None   # hardware target (pre_target or target)
         self._pause_pending = None     # GUI request, consumed by worker
 
         # Dynamic step-sequence state (editable while running)
@@ -1991,10 +2036,45 @@ class TempControlAdvancedGUI:
                 elif kind == "proceed":
                     action = action or "proceed"
                 elif kind == "pause":
+                    if not self._paused:
+                        try:
+                            temp_now = self.backend.get_temperature(
+                                self.params["input"])
+                            self.backend.hold_setpoint(temp_now)
+                            self._put_gui_msg(
+                                "log",
+                                text=f"Hardware paused: RAMP 1,0,0; setpoint "
+                                     f"pinned to {temp_now:.3f} K.")
+                        except Exception as e:
+                            self._put_gui_msg(
+                                "log",
+                                text=f"WARN: Pause hardware hold failed: {e}")
                     self._paused = True
                     self._put_gui_msg("pause_state", paused=True)
                 elif kind == "resume":
+                    was_paused = self._paused
                     self._paused = False
+                    if was_paused and self._active_setpoint is not None:
+                        try:
+                            if self._phase in ("PRE_RAMP", "FINAL_APPROACH") and self._current_rate:
+                                actual_rate = self.backend.resume_ramp(
+                                    self._active_setpoint, self._current_rate)
+                                self._current_rate = actual_rate
+                                self._put_gui_msg(
+                                    "log",
+                                    text=f"Hardware ramp resumed: "
+                                         f"{actual_rate:g} K/min -> "
+                                         f"{self._active_setpoint:.3f} K.")
+                            elif self._phase == "WAITING":
+                                self.backend.set_setpoint(self._active_setpoint)
+                                self._put_gui_msg(
+                                    "log",
+                                    text=f"Setpoint restored to "
+                                         f"{self._active_setpoint:.3f} K.")
+                        except Exception as e:
+                            self._put_gui_msg(
+                                "log",
+                                text=f"WARN: Resume hardware ramp failed: {e}")
                     self._put_gui_msg("pause_state", paused=False)
                 elif kind == "heater":
                     try:
@@ -2053,11 +2133,17 @@ class TempControlAdvancedGUI:
                                     self.backend.clamp_rate(new_rate)
                                 if lim_msg:
                                     self._put_gui_msg("log", text=f"Live {lim_msg}")
-                                self.backend.set_ramp_rate(new_rate)
                                 self._current_rate = new_rate
-                                self._put_gui_msg(
-                                    "log",
-                                    text=f"Ramp rate -> {new_rate} K/min")
+                                if self._paused:
+                                    self._put_gui_msg(
+                                        "log",
+                                        text=f"Ramp rate stored ({new_rate} K/min); "
+                                             "will apply on Resume.")
+                                else:
+                                    self.backend.set_ramp_rate(new_rate)
+                                    self._put_gui_msg(
+                                        "log",
+                                        text=f"Ramp rate -> {new_rate} K/min")
                             except Exception as e:
                                 self._put_gui_msg(
                                     "log", text=f"Ramp rate update failed: {e}")
@@ -2197,6 +2283,7 @@ class TempControlAdvancedGUI:
         # enabling the ramp (a 340 ramps from the current setpoint).
         if pre_target is not None:
             self._phase = "PRE_RAMP"
+            self._active_setpoint = pre_target
             ramp_rate, lim_msg = self.backend.clamp_rate(ramp_rate)
             if lim_msg:
                 self._put_gui_msg("log", text=f"Stage 1 {lim_msg}")
@@ -2215,6 +2302,7 @@ class TempControlAdvancedGUI:
                 color=self.CLR_ACCENT_RED)
         else:
             self._phase = "FINAL_APPROACH"
+            self._active_setpoint = target
             app_rate, lim_msg = self.backend.clamp_rate(app_rate)
             if lim_msg:
                 self._put_gui_msg("log", text=f"Approach {lim_msg}")
@@ -2285,6 +2373,7 @@ class TempControlAdvancedGUI:
                             self._put_gui_msg("log", text=f"Approach {lim_msg}")
                         self._phase = "FINAL_APPROACH"
                         self._current_rate = app_rate
+                        self._active_setpoint = target
                         # Setpoint is already at the pre-target (within
                         # tolerance of the reading): no pin needed here.
                         self.backend.set_ramp_rate(app_rate)
@@ -2337,6 +2426,7 @@ class TempControlAdvancedGUI:
         """Hold at the stable setpoint, keep logging, until Proceed /
         Skip / Stop. Returns "proceed" or "stopped"."""
         self._phase = "WAITING"
+        self._active_setpoint = target
         try:
             while self.is_running:
                 action = self._process_cmd_queue()

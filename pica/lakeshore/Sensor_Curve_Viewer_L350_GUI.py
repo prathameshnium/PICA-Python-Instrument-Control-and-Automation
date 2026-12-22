@@ -112,6 +112,8 @@ Author: Prathamesh Deshmukh
 Version: 1.0  (1 Sep 2026)
 """
 
+# AUDIT-FIX-2026-12-22: FINAL-B-036 (dynamic Model 340 vs 350 INTYPE? decoding)
+
 import os
 import re
 import sys
@@ -302,13 +304,46 @@ SENSOR_TYPES_350 = {
 INTYPE_FIELDS_350 = ('sensor type', 'autorange', 'range', 'compensation',
                      'units')
 
+# Model 340 INTYPE? <type> codes and field order (manual printed 9-34),
+# selected dynamically whenever *IDN? identifies a Model 340.
+SENSOR_TYPES_340 = {
+    0: "Special",
+    1: "Silicon Diode",
+    2: "GaAlAs Diode",
+    3: "Platinum 100 (250 ohm)",
+    4: "Platinum 100 (500 ohm)",
+    5: "Platinum 1000",
+    6: "Rhodium Iron",
+    7: "Carbon-Glass",
+    8: "Cernox",
+    9: "RuOx",
+    10: "Germanium",
+    11: "Capacitor",
+    12: "Thermocouple",
+}
+INTYPE_FIELDS_340 = ('type', 'units', 'coefficient', 'excitation', 'range')
+RESISTIVE_TYPES_340 = (0, 3, 4, 5, 6, 7, 8, 9, 10)
+VOLTAGE_TYPES_340 = (1, 2, 12)
+NOT_DECISIVE_TYPES_340 = (0,)
 
-def describe_intype(reply):
-    """Turn a 350 'INTYPE? <input>' reply into readable text.
 
-    Only the sensor type is decoded by name; the other four fields are
-    numeric codes whose meaning depends on the type, so they are shown as
-    given. Never raises: an odd reply comes back quoted, not invented.
+def is_model_340_idn(idn):
+    """True when *IDN? identifies a Lake Shore Model 340."""
+    text = str(idn or '').upper().replace(' ', '').replace('-', '')
+    return 'MODEL340' in text
+
+
+def sensor_types_for_idn(idn=None):
+    """Return the INTYPE? sensor-type lookup table matching *IDN?."""
+    return SENSOR_TYPES_340 if is_model_340_idn(idn) else SENSOR_TYPES_350
+
+
+def describe_intype(reply, idn=None):
+    """Turn a 350 or 340 'INTYPE? <input>' reply into readable text.
+
+    Selects the Model 340 table and field order when `idn` identifies a
+    Model 340, and the Model 350 table otherwise. Never raises: an odd
+    reply comes back quoted, not invented.
     """
     raw = str(reply).strip()
     parts = [p.strip() for p in raw.split(',')]
@@ -316,11 +351,17 @@ def describe_intype(reply):
         code = int(float(parts[0]))
     except (TypeError, ValueError, IndexError):
         return f"unparseable INTYPE? reply '{raw}'"
-    name = SENSOR_TYPES_350.get(code, f"unknown type {code}")
+    if is_model_340_idn(idn):
+        types_table = SENSOR_TYPES_340
+        fields = INTYPE_FIELDS_340
+    else:
+        types_table = SENSOR_TYPES_350
+        fields = INTYPE_FIELDS_350
+    name = types_table.get(code, f"unknown type {code}")
     text = f"type {code} = {name}"
     if len(parts) >= 5:
         rest = ", ".join(f"{field} {value}" for field, value
-                         in zip(INTYPE_FIELDS_350[1:], parts[1:5]))
+                         in zip(fields[1:], parts[1:5]))
         text += f"; {rest}"
     elif len(parts) > 1:
         text += f"; other fields {','.join(parts[1:])}"
@@ -370,6 +411,28 @@ def type_unit_family_350(code):
     if number in RESISTIVE_TYPES_350:
         return 'ohm'
     return None
+
+
+def type_unit_family_340(code):
+    """'V', 'ohm', or None for a 340 INTYPE? sensor-type code."""
+    try:
+        number = int(float(code))
+    except (TypeError, ValueError):
+        return None
+    if number in NOT_DECISIVE_TYPES_340:
+        return None
+    if number in VOLTAGE_TYPES_340:
+        return 'V'
+    if number in RESISTIVE_TYPES_340:
+        return 'ohm'
+    return None
+
+
+def type_unit_family_for_idn(code, idn=None):
+    """'V', 'ohm', or None using the 340 or 350 table matching *IDN?."""
+    if is_model_340_idn(idn):
+        return type_unit_family_340(code)
+    return type_unit_family_350(code)
 
 
 def intype_code(reply):
@@ -1260,7 +1323,8 @@ class CurveViewerBackend:
             if str(entry['intype']).startswith('<no answer'):
                 entry['intype_text'] = entry['intype']
             else:
-                entry['intype_text'] = describe_intype(entry['intype'])
+                entry['intype_text'] = describe_intype(
+                    entry['intype'], idn=self.idn)
             result[channel] = entry
         return result
 
@@ -2360,8 +2424,9 @@ class CurveViewerGUI:
             if used != slot:
                 continue
             code = intype_code(entry.get('intype'))
-            type_family = type_unit_family_350(code)
-            name = SENSOR_TYPES_350.get(code, f"unknown code {code}")
+            idn = getattr(self.backend, 'idn', '') if getattr(self, 'backend', None) else ''
+            type_family = type_unit_family_for_idn(code, idn)
+            name = sensor_types_for_idn(idn).get(code, f"unknown code {code}")
             if type_family is None:
                 messages.append(
                     f"Input {channel} is using this curve, but its sensor "
@@ -2474,7 +2539,9 @@ class CurveViewerGUI:
         comparison is that a mismatch is invisible otherwise.
         """
         code = intype_code(entry.get('intype'))
-        type_family = type_unit_family_350(code)
+        idn = getattr(self.backend, 'idn', '') if getattr(self, 'backend', None) else ''
+        type_family = type_unit_family_for_idn(code, idn)
+        sensor_types = sensor_types_for_idn(idn)
         if not self.catalogue:
             self.log(f"  Input {channel}: sensor type not checked against "
                      "the curve -- the slot list has not been read, so the "
@@ -2494,7 +2561,7 @@ class CurveViewerGUI:
                      "not one this module knows.")
             return
         if type_family is None:
-            name = SENSOR_TYPES_350.get(code, f"unknown code {code}")
+            name = sensor_types.get(code, f"unknown code {code}")
             self.log(f"  Input {channel}: sensor type {code} ({name}) is "
                      "neither a voltage nor a resistance input, so it has "
                      f"not been checked against curve {number} (data format "
@@ -2503,7 +2570,7 @@ class CurveViewerGUI:
                      "channel.")
             return
         if type_family != format_family:
-            name = SENSOR_TYPES_350.get(code, f"unknown code {code}")
+            name = sensor_types.get(code, f"unknown code {code}")
             wants = "a voltage" if type_family == 'V' else "a resistance"
             holds = "volts" if format_family == 'V' else "ohms"
             self.log(

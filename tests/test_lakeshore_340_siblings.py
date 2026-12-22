@@ -356,6 +356,28 @@ APPROVED_REWRITES = {
         "VOLTAGE_ISRC_CODES",
     "lockin/sr830/RT_AC_K6221_SR830_L350_T_Control_GUI.py":
         "VOLTAGE_ISRC_CODES",
+    # Audit fixes (22 Dec 2026): multi-model safety/ramp/HV/thread/INTYPE fixes
+    # requested by the user across K197A L350, K6517B L350, and LakeShore L350.
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_L350_T_Control_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_L350_T_Sensing_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L350_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "keithley/k6517b/High_Resistance/RT_K6517B_L350_T_Sensing_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "lakeshore/T_Control_L350_Step_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "lakeshore/T_Control_L350_Step_GUI_advanced.py":
+        "AUDIT-FIX-2026-12-22",
+    "lakeshore/Sensor_Curve_Viewer_L350_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "keysight/Temprature_Scan_E4980A_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "keysight/Temprature_Scan_Passive_E4980A_GUI.py":
+        "AUDIT-FIX-2026-12-22",
+    "keysight/Step_Frequency_Scan_E4980A_GUI.py":
+        "AUDIT-FIX-2026-12-22",
 }
 
 

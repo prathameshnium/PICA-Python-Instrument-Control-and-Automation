@@ -740,7 +740,10 @@ class DirectControlGUI:
     CLR_ACCENT_GREEN = '#B68B6E'
     CLR_ACCENT_RED = '#BA6B5E'
     CLR_ACCENT_GOLD = '#BA6B5E'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_BTN_BG = '#D6C8BC'
+    CLR_BTN_HOVER = '#C8B6A6'
+    CLR_BORDER = '#C8B8A8'
+    CLR_CONSOLE_BG = '#F4EFEA'
     CLR_GRAPH_BG = '#F4EFEA'
     CLR_STATUS_OK = '#6B8E4E'
     CLR_STATUS_BAD = '#BA6B5E'
@@ -787,6 +790,7 @@ class DirectControlGUI:
         style.configure('.', background=self.CLR_BG_DARK,
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
         style.configure('TFrame', background=self.CLR_BG_DARK)
+        style.configure('Card.TFrame', background=self.CLR_FRAME_BG)
         style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure('TLabel', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT)
@@ -794,22 +798,23 @@ class DirectControlGUI:
                         foreground=self.CLR_FG_LIGHT)
         style.configure('Header.TLabel', background=self.CLR_HEADER)
         style.configure('TButton', font=self.FONT_BASE, padding=(10, 9),
-                        foreground=self.CLR_TEXT_DARK,
-                        background=self.CLR_HEADER, borderwidth=0,
+                        foreground=self.CLR_FG_LIGHT,
+                        background=self.CLR_BTN_BG, borderwidth=1,
+                        bordercolor='#C0B0A0',
                         focusthickness=0, focuscolor='none')
         style.map('TButton',
-                  background=[('active', self.CLR_ACCENT_GOLD),
-                              ('hover', self.CLR_ACCENT_GOLD)],
+                  background=[('active', self.CLR_BTN_HOVER),
+                              ('hover', self.CLR_BTN_HOVER)],
                   foreground=[('active', self.CLR_TEXT_DARK),
                               ('hover', self.CLR_TEXT_DARK)])
         style.configure('Connect.TButton', background=self.CLR_ACCENT_GREEN,
-                        foreground=self.CLR_TEXT_DARK)
+                        foreground=self.CLR_TEXT_DARK, borderwidth=0)
         style.map('Connect.TButton',
-                  background=[('active', '#8AB845'), ('hover', '#8AB845')])
+                  background=[('active', '#A57A5D'), ('hover', '#A57A5D')])
         style.configure('Disconnect.TButton', background=self.CLR_ACCENT_RED,
-                        foreground=self.CLR_FG_LIGHT)
+                        foreground=self.CLR_FG_LIGHT, borderwidth=0)
         style.map('Disconnect.TButton',
-                  background=[('active', '#D63C2A'), ('hover', '#D63C2A')])
+                  background=[('active', '#A6584B'), ('hover', '#A6584B')])
         style.configure('TLabelframe', background=self.CLR_FRAME_BG,
                         bordercolor='#BA6B5E')
         style.configure('TLabelframe.Label', background=self.CLR_FRAME_BG,
@@ -818,7 +823,13 @@ class DirectControlGUI:
                         foreground=self.CLR_TEXT_DARK,
                         insertcolor=self.CLR_TEXT_DARK)
         style.configure('TCombobox', fieldbackground=self.CLR_GRAPH_BG,
+                        background=self.CLR_BTN_BG,
                         foreground=self.CLR_TEXT_DARK)
+        style.map('TCombobox',
+                  fieldbackground=[('readonly', self.CLR_GRAPH_BG)],
+                  foreground=[('readonly', self.CLR_TEXT_DARK)],
+                  selectbackground=[('readonly', self.CLR_GRAPH_BG)],
+                  selectforeground=[('readonly', self.CLR_TEXT_DARK)])
         style.configure('TSpinbox', fieldbackground=self.CLR_GRAPH_BG,
                         foreground=self.CLR_TEXT_DARK)
 
@@ -864,6 +875,57 @@ class DirectControlGUI:
             if attempt < 10:
                 self.root.after(100, lambda: self._set_default_sash_position(attempt + 1))
 
+    def _install_mousewheel_dispatch(self):
+        """Route wheel events to the scrollable canvas under the pointer and
+        prevent wheel-bleed from changing TCombobox/TSpinbox values."""
+        for cls in ('TCombobox', 'TSpinbox'):
+            for seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(cls, seq)
+        for seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            self.root.bind(seq, self._dispatch_mousewheel)
+
+    def _find_scroll_canvas(self, widget):
+        """Return the scrollable canvas owning `widget`, or None if inside a
+        self-scrolling widget (Text/Listbox) or outside scrollable panels."""
+        left_canvas = getattr(self, '_left_canvas', None)
+        status_canvas = getattr(self, '_status_canvas', None)
+        cur = widget
+        while cur is not None:
+            if isinstance(cur, str):
+                try:
+                    cur = self.root.nametowidget(cur)
+                except (tk.TclError, KeyError, AttributeError):
+                    return None
+            if isinstance(cur, (tk.Text, tk.Listbox)):
+                return None
+            if cur is left_canvas:
+                return left_canvas
+            if cur is status_canvas:
+                return status_canvas
+            try:
+                parent_name = cur.winfo_parent()
+                cur = cur.nametowidget(parent_name) if parent_name else None
+            except (tk.TclError, KeyError, AttributeError):
+                return None
+        return None
+
+    def _dispatch_mousewheel(self, event):
+        target = self._find_scroll_canvas(getattr(event, 'widget', None))
+        if target is None:
+            return
+        num = getattr(event, 'num', None)
+        if num == 4:
+            units = -1
+        elif num == 5:
+            units = 1
+        else:
+            delta = getattr(event, 'delta', 0)
+            if not delta:
+                return
+            units = int(-1 * (delta / 120)) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        target.yview_scroll(units, 'units')
+        return 'break'
+
     def _populate_left_panel(self, panel):
         canvas = tk.Canvas(panel, bg=self.CLR_BG_DARK, highlightthickness=0)
         scrollbar = ttk.Scrollbar(panel, orient='vertical', command=canvas.yview)
@@ -876,15 +938,11 @@ class DirectControlGUI:
         canvas.bind('<Configure>',
                     lambda e: canvas.itemconfigure(window_id, width=e.width))
         self.left_scrollable_frame = scroll_frame
+        self._left_canvas = canvas
         canvas.pack(side='left', fill='both', expand=True)
         scrollbar.pack(side='right', fill='y')
 
-        def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), 'units')
-
-        canvas.bind('<Enter>',
-                    lambda e: canvas.bind_all('<MouseWheel>', _on_mousewheel))
-        canvas.bind('<Leave>', lambda e: canvas.unbind_all('<MouseWheel>'))
+        self._install_mousewheel_dispatch()
 
         scroll_frame.grid_columnconfigure(0, weight=1)
         scroll_frame.grid_rowconfigure(99, weight=1)
@@ -927,7 +985,8 @@ class DirectControlGUI:
 
         institute_font = ('Segoe UI', self.FONT_BASE[1] + 1, 'bold')
         ttk.Label(frame, text="UGC-DAE Consortium for Scientific Research",
-                  font=institute_font, background=self.CLR_FRAME_BG).grid(
+                  font=institute_font, wraplength=300, justify='left',
+                  background=self.CLR_FRAME_BG).grid(
             row=0, column=1, padx=10, pady=(20, 0), sticky='sw')
         ttk.Label(frame, text="Mumbai Centre", font=institute_font,
                   background=self.CLR_FRAME_BG).grid(
@@ -947,7 +1006,7 @@ class DirectControlGUI:
         self.visa_cb = ttk.Combobox(frame, font=self.FONT_BASE, state='readonly')
         self.visa_cb.grid(row=0, column=1, sticky='ew', padx=10, pady=5)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=1, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
@@ -1022,7 +1081,7 @@ class DirectControlGUI:
                      state='readonly').grid(
             row=4, column=1, sticky='ew', padx=10, pady=5)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=5, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send Loop Setup",
@@ -1064,7 +1123,7 @@ class DirectControlGUI:
         self.pid_i_entry = self._make_entry(frame, "I (0-1000)", "4.0", 3)
         self.pid_d_entry = self._make_entry(frame, "D (0-1000 s)", "0", 4)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=5, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send PID", command=self._send_pid).grid(
@@ -1104,7 +1163,7 @@ class DirectControlGUI:
                   justify='left').grid(
             row=4, column=0, columnspan=2, sticky='w', padx=10)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=5, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send Setpoint",
@@ -1138,7 +1197,7 @@ class DirectControlGUI:
                      state='readonly').grid(
             row=1, column=1, sticky='ew', padx=10, pady=5)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=2, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send Range", command=self._send_range).grid(
@@ -1164,7 +1223,7 @@ class DirectControlGUI:
                   justify='left').grid(
             row=0, column=0, sticky='w', padx=10, pady=(5, 5))
 
-        sel = ttk.Frame(frame)
+        sel = ttk.Frame(frame, style='Card.TFrame')
         sel.grid(row=1, column=0, sticky='ew', padx=10, pady=2)
         ttk.Label(sel, text="Loop:", background=self.CLR_FRAME_BG).pack(side='left')
         self.zone_loop_var = tk.StringVar(value='1')
@@ -1184,7 +1243,7 @@ class DirectControlGUI:
         ttk.Button(sel, text="Generate equal",
                    command=self._generate_zone_rows).pack(side='left', padx=5)
 
-        self.zone_table = ttk.Frame(frame)
+        self.zone_table = ttk.Frame(frame, style='Card.TFrame')
         self.zone_table.grid(row=2, column=0, sticky='ew', padx=10, pady=5)
         for col, h in enumerate(['Upper Bound (K)', 'P', 'I', 'D', 'Range']):
             ttk.Label(self.zone_table, text=h, background=self.CLR_FRAME_BG,
@@ -1195,7 +1254,7 @@ class DirectControlGUI:
         for z in ZONE_DEFAULTS:
             self._add_zone_row(*z)
 
-        btns = ttk.Frame(frame)
+        btns = ttk.Frame(frame, style='Card.TFrame')
         btns.grid(row=3, column=0, sticky='ew', padx=10, pady=5)
         btns.grid_columnconfigure((0, 1, 2), weight=1)
         ttk.Button(btns, text="+ Add Zone",
@@ -1386,7 +1445,7 @@ class DirectControlGUI:
                      values=['0', '1', '2', '3', '4', '5'], state='readonly',
                      width=5).grid(row=4, column=1, sticky='w', padx=10, pady=5)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=5, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send Limits",
@@ -1430,7 +1489,7 @@ class DirectControlGUI:
                      state='readonly').grid(
             row=3, column=1, sticky='ew', padx=10, pady=5)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=4, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send Display",
@@ -1471,7 +1530,7 @@ class DirectControlGUI:
                   justify='left').grid(
             row=3, column=0, columnspan=2, sticky='w', padx=10)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=4, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send Type",
@@ -1503,7 +1562,7 @@ class DirectControlGUI:
             row=0, column=1, sticky='w', padx=10, pady=5)
         self.mout_entry = self._make_entry(frame, "Manual Output (%)", "0", 1)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=2, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1), weight=1)
         ttk.Button(btn_frame, text="Send MOUT", command=self._send_mout).grid(
@@ -1570,7 +1629,8 @@ class DirectControlGUI:
         self.console = scrolledtext.ScrolledText(
             frame, state='disabled', bg=self.CLR_CONSOLE_BG,
             fg=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE, wrap='word',
-            borderwidth=0, height=8)
+            borderwidth=0, relief='flat', highlightthickness=1,
+            highlightbackground=self.CLR_BORDER, height=8)
         self.console.grid(row=0, column=0, sticky='nsew', padx=5, pady=5)
         self.log("Console initialized. Scan for instruments, then connect.")
 
@@ -1578,8 +1638,8 @@ class DirectControlGUI:
 
     def _populate_right_panel(self, panel):
         panel.grid_rowconfigure(0, weight=1)
-        panel.grid_columnconfigure(0, weight=2)
-        panel.grid_columnconfigure(1, weight=1)
+        panel.grid_columnconfigure(0, weight=3, minsize=340)
+        panel.grid_columnconfigure(1, weight=2, minsize=260)
 
         container = ttk.LabelFrame(panel, text='Live Instrument Status')
         container.grid(row=0, column=0, sticky='nsew', padx=5, pady=5)
@@ -1588,12 +1648,13 @@ class DirectControlGUI:
 
         canvas = tk.Canvas(container, bg=self.CLR_FRAME_BG, highlightthickness=0)
         scrollbar = ttk.Scrollbar(container, orient='vertical', command=canvas.yview)
-        scroll_frame = ttk.Frame(canvas)
+        scroll_frame = ttk.Frame(canvas, style='Card.TFrame')
         scroll_frame.bind(
             '<Configure>',
             lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
         canvas.create_window((0, 0), window=scroll_frame, anchor='nw')
         canvas.configure(yscrollcommand=scrollbar.set)
+        self._status_canvas = canvas
         canvas.pack(side='left', fill='both', expand=True, padx=5, pady=5)
         scrollbar.pack(side='right', fill='y')
 
@@ -1666,7 +1727,7 @@ class DirectControlGUI:
         notes_frame.grid_columnconfigure(0, weight=1)
         notes_frame.grid_rowconfigure(0, weight=1)
         notes = scrolledtext.ScrolledText(
-            notes_frame, wrap='word', bg=self.CLR_FRAME_BG,
+            notes_frame, wrap='word', width=34, bg=self.CLR_FRAME_BG,
             fg=self.CLR_TEXT_DARK, font=('Consolas', 10), borderwidth=0,
             relief='flat')
         notes.pack(fill='both', expand=True, padx=5, pady=5)

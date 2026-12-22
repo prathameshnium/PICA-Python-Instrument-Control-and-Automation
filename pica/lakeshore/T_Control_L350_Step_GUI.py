@@ -11,9 +11,12 @@ CHANGELOG (this revision):
      declaring "stable" on the first sample that clips the tolerance band.
 """
 
+# AUDIT-FIX-2026-12-22: FINAL-B-003 (ramp pinning & command order), FINAL-B-022 (heater range parsing & persistence)
+
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
 import os
+import math
 import time
 import traceback
 import threading
@@ -107,24 +110,54 @@ class Lakeshore_Backend:
         idn = self.lakeshore.query("*IDN?").strip()
         return idn
 
-    def configure_ramp(self, setpoint, rate, heater_range):
-        self.set_heater_range(1, heater_range)  # ensure heater on at desired range
+    @staticmethod
+    def range_code(heater_range):
+        """Parse heater range code (0-5) from int, '5 (Max)', or label ('High')."""
+        if isinstance(heater_range, bool):
+            raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
+        try:
+            code = int(str(heater_range).split()[0])
+            if 0 <= code <= 5:
+                return code
+        except (ValueError, TypeError, IndexError):
+            pass
+        range_map = {"off": 0, "low": 2, "medium": 4, "high": 5}
+        key = str(heater_range).strip().lower()
+        if key in range_map:
+            return range_map[key]
+        raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
+
+    def get_temperature(self):
+        return float(self.lakeshore.query("KRDG? A").strip())
+
+    def configure_ramp(self, setpoint, rate, heater_range, current_temperature=None):
+        """Validate rate & range first, then disable ramp, pin setpoint to now,
+        enable heater range, arm ramp, and write target setpoint."""
+        rate = float(rate)
+        if not (math.isfinite(rate) and 0.001 <= rate <= 100.0):
+            raise ValueError(
+                f"Ramp rate must be 0.001-100 K/min on a Model 350, got {rate}"
+            )
+        range_code = self.range_code(heater_range)
+        if current_temperature is None:
+            current_temperature = self.get_temperature()
+        current_temperature = float(current_temperature)
+        if not (math.isfinite(current_temperature) and current_temperature > 0.0):
+            raise RuntimeError(
+                f"Invalid current temperature {current_temperature} K; "
+                "refusing to start ramp."
+            )
+        self.lakeshore.write("RAMP 1,0,0")
+        self.lakeshore.write(f"SETP 1,{current_temperature:.3f}")
+        time.sleep(0.2)
+        self.set_heater_range(1, range_code)  # heater on only after setpoint is pinned
         self.lakeshore.write(f"RAMP 1,1,{rate}")  # enable ramp FIRST
         time.sleep(0.1)
         self.lakeshore.write(f"SETP 1,{setpoint}")  # now the change is ramped
 
     def set_heater_range(self, output, heater_range):
-        """Set heater range from string ('High') or number (5)."""
-        range_code = 0
-        try:
-            range_code = int(heater_range)
-        except (ValueError, TypeError):
-            range_map = {"off": 0, "low": 1, "medium": 3, "high": 5}
-            range_code = range_map.get(str(heater_range).lower(), 0)
-
-        if not (0 <= range_code <= 5):
-            raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
-
+        """Set heater range from string ('High', '5 (Max)') or number (5)."""
+        range_code = self.range_code(heater_range)
         self.lakeshore.write(f"RANGE {output},{range_code}")
 
     def get_status(self):
@@ -922,8 +955,9 @@ class TempControlGUI:
     def _on_heater_range_changed(self, event=None):
         """Captures mid-run updates to the heater range dropdown."""
         if self.is_running:
-            new_range = self.heater_range_var.get()
-            self.log(f"Live heater update requested: {new_range}")
+            raw = self.heater_range_var.get().strip()
+            new_range = raw.split()[0] if raw else raw
+            self.log(f"Live heater update requested: {raw} (code {new_range})")
             self.live_heater_update = new_range
 
     def _beep(self):
@@ -1324,8 +1358,9 @@ class TempControlGUI:
                     color=self.CLR_ACCENT_RED,
                 )
 
+                temp_now = self.backend.get_temperature()
                 self.backend.configure_ramp(
-                    target, self.params["rate"], self.params["heater_range"].split()[0]
+                    target, self.params["rate"], self.params["heater_range"], temp_now
                 )
 
                 # FIX (4b): stabilization now requires BOTH a continuous
@@ -1346,10 +1381,12 @@ class TempControlGUI:
                         new_range = self.live_heater_update
                         self.live_heater_update = None
                         try:
-                            self.backend.set_heater_range(1, new_range)
+                            new_code = self.backend.range_code(new_range)
+                            self.backend.set_heater_range(1, new_code)
+                            self.params["heater_range"] = str(new_code)
                             self._put_gui_msg(
                                 "log",
-                                text=f"Heater successfully switched to: {new_range}",
+                                text=f"Heater successfully switched to: RANGE 1,{new_code}",
                             )
                         except Exception as e:
                             self._put_gui_msg(

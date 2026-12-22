@@ -4356,17 +4356,28 @@ class CurveLoaderGUI:
             multiplier = -1.0
         points = list(self.curve_points)
         ending = LINE_ENDINGS[self.ending_var.get()]
+        allow_overwrite = bool(self.overwrite_var.get())
 
         def job():
             self.log("")
             self.log(f"Probing which CALCUR header type index {index} "
                      "accepts.")
             # What the slot holds NOW, before anything is written to it, so
-            # it can be put back afterwards. Read first and read once: the
-            # probe is about to overwrite it several times over.
+            # we can refuse occupied slots (unless overwrite is ticked) and
+            # restore the baseline afterwards. If the pre-probe read fails,
+            # abort rather than overwriting an unknown slot without backup.
             baseline_lines = None
             try:
                 held, held_points, _ = self.backend.read_slot_curve(index)
+                if held is not None:
+                    refusal = overwrite_refusal(
+                        held, "<type probe>", allow_overwrite,
+                        baseline_points=held_points)
+                    if refusal:
+                        self.log("  REFUSED. " + refusal)
+                        self._post('dialog', 'error', "Slot Is Occupied",
+                                   refusal + "\n\nNothing was sent.")
+                        return
                 if held is not None and held_points:
                     baseline_lines = build_crv_lines(
                         held['name'], held['sensor_type'],
@@ -4380,9 +4391,13 @@ class CurveLoaderGUI:
                              "is nothing to put back, and nothing here can "
                              "make it empty again afterwards.")
             except Exception as exc:
-                self.log(f"  Could not read index {index} before probing: "
-                         f"{type(exc).__name__}: {exc}. The probe is going "
-                         "ahead, but nothing can be restored afterwards.")
+                msg = (f"Could not read index {index} before probing: "
+                       f"{type(exc).__name__}: {exc}. Probe aborted so the "
+                       "slot is not overwritten without a baseline backup.")
+                self.log("  ABORTED. " + msg)
+                self._post('dialog', 'error', "Pre-Probe Read Failed",
+                           msg + "\n\nNothing was sent.")
+                return
 
             try:
                 results = self.backend.probe_calcur_type(

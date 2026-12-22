@@ -52,6 +52,7 @@ CHANGELOG (this revision):
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
 import os
+import math
 import time
 import traceback
 import threading
@@ -298,33 +299,49 @@ class Lakeshore_Backend:
     # -- ramp --
 
     def configure_ramp(self, setpoint, rate, heater_range, current_temperature):
-        """Range first, then setpoint pinned to now (ramp off), then ramp on
-        and the target.  A 340 ramps from the CURRENT SETPOINT, so without
-        the pin a leftover setpoint would make the ramp start far away."""
-        self.set_heater_range(heater_range)  # ensure heater on at desired range
-        if not (0.1 <= rate <= 100):
+        """Validate rate & range first, then pin setpoint to now (ramp off),
+        enable heater range, arm ramp, and write target setpoint.  A 340
+        ramps from the CURRENT SETPOINT, so without the pin a leftover
+        setpoint would make the ramp start far away."""
+        rate = float(rate)
+        if not (math.isfinite(rate) and 0.1 <= rate <= 100):
             raise ValueError(f"Ramp rate must be 0.1-100 K/min on a Model 340, got {rate}")
+        range_code = self.range_code(heater_range)
+        current_temperature = float(current_temperature)
+        if not (math.isfinite(current_temperature) and current_temperature > 0.0):
+            raise RuntimeError(
+                f"Invalid current temperature {current_temperature} K; "
+                "refusing to start ramp."
+            )
         self._write("RAMP 1,0,0")
         self._write(f"SETP 1,{current_temperature:.3f}")
         time.sleep(0.2)
+        self.set_heater_range(range_code)  # heater on only after setpoint is pinned
         self._write(f"RAMP 1,1,{rate}")  # enable ramp FIRST
         time.sleep(0.1)
         self._write(f"SETP 1,{setpoint}")  # now the change is ramped
 
     def set_ramp_rate(self, rate):
-        if not (0.1 <= rate <= 100):
+        rate = float(rate)
+        if not (math.isfinite(rate) and 0.1 <= rate <= 100):
             raise ValueError(f"Ramp rate must be 0.1-100 K/min on a Model 340, got {rate}")
         self._write(f"RAMP 1,1,{rate}")
 
     @staticmethod
     def range_code(heater_range):
         """Heater range code from a string ('High', '5 (Max)') or number (5)."""
+        if isinstance(heater_range, bool):
+            raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
         try:
-            return int(str(heater_range).split()[0])
+            code = int(str(heater_range).split()[0])
+            if 0 <= code <= 5:
+                return code
         except (ValueError, TypeError, IndexError):
-            range_map = {"off": 0, "low": 2, "medium": 4, "high": 5}
-            if str(heater_range).lower() in range_map:
-                return range_map[str(heater_range).lower()]
+            pass
+        range_map = {"off": 0, "low": 2, "medium": 4, "high": 5}
+        key = str(heater_range).strip().lower()
+        if key in range_map:
+            return range_map[key]
         raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
 
     def set_heater_range(self, heater_range):
@@ -1179,8 +1196,9 @@ class TempControlGUI:
     def _on_heater_range_changed(self, event=None):
         """Captures mid-run updates to the heater range dropdown."""
         if self.is_running:
-            new_range = self.heater_range_var.get()
-            self.log(f"Live heater update requested: {new_range}")
+            raw = self.heater_range_var.get().strip()
+            new_range = raw.split()[0] if raw else raw
+            self.log(f"Live heater update requested: {raw} (code {new_range})")
             self.live_heater_update = new_range
 
     def _beep(self):
@@ -1730,6 +1748,7 @@ class TempControlGUI:
                                     f"{self.climit['max_range']}")
                             self.backend.set_heater_range(new_code)
                             wanted_range = new_code
+                            self.params["heater_range"] = str(new_code)
                             self._put_gui_msg(
                                 "log",
                                 text=f"Heater successfully switched to: {new_range} "

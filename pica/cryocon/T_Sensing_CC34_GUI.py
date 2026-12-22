@@ -1163,6 +1163,13 @@ class TempMonitorGUI:
         self.console_widget.see('end')
         self.console_widget.config(state='disabled')
 
+    def _backend_log(self, message):
+        """Thread-safe logger for Cryocon34_Backend: direct on Tk thread, queued off-thread."""
+        if threading.current_thread() is threading.main_thread():
+            self.log(message)
+        else:
+            self.data_queue.put(f"LOG:{message}")
+
     def start_measurement(self):
         try:
             params = {
@@ -1177,7 +1184,7 @@ class TempMonitorGUI:
 
             self.backend = Cryocon34_Backend(
                 params['cryocon_visa'], channel=params['channel'],
-                log=self.log)
+                log=self._backend_log)
             self.backend.configure_for_monitoring()
             self.backend.probe_channel()
             self.log(f"Backend initialized for: {params['sample_name']} "
@@ -1200,6 +1207,8 @@ class TempMonitorGUI:
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
+            self._delay_s = float(params['delay'])
+            self._stop_event = threading.Event()
             self.is_running = True
             self.start_button.config(state='disabled')
             self.stop_button.config(state='normal')
@@ -1229,10 +1238,17 @@ class TempMonitorGUI:
                 f"Could not start logging.\n{e}")
             if self.backend:
                 self.backend.close()
+                self.backend = None
 
     def stop_measurement(self):
         if self.is_running:
             self.is_running = False
+            stop_event = getattr(self, '_stop_event', None)
+            if stop_event is not None:
+                stop_event.set()
+            worker = getattr(self, 'measurement_thread', None)
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=5.0)
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
             self.log("Measurement stopped by user.")
@@ -1240,6 +1256,7 @@ class TempMonitorGUI:
             self.stop_button.config(state='disabled')
             if self.backend:
                 self.backend.close()
+                self.backend = None
             messagebox.showinfo(
                 "Info", "Logging stopped and instrument disconnected.")
 
@@ -1253,7 +1270,8 @@ class TempMonitorGUI:
         the run carries on so that a sensor which comes back at 3 a.m.
         resumes logging on its own.
         """
-        delay_s = float(self.entries["Delay"].get())
+        delay_s = float(getattr(self, '_delay_s', 1.0))
+        stop_event = getattr(self, '_stop_event', None)
         comm_failures = 0
         while self.is_running:
             try:
@@ -1261,8 +1279,13 @@ class TempMonitorGUI:
                 comm_failures = 0
                 elapsed = time.time() - self.start_time
                 self.data_queue.put((elapsed, temp))
-                time.sleep(delay_s)
+                if stop_event is not None:
+                    stop_event.wait(delay_s)
+                else:
+                    time.sleep(delay_s)
             except Exception as e:
+                if not self.is_running:
+                    break
                 comm_failures += 1
                 if comm_failures > CRYOCON_WORKER_RETRIES:
                     self.data_queue.put((e, traceback.format_exc()))
