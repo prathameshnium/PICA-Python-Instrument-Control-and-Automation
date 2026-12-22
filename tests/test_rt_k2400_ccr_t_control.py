@@ -49,8 +49,10 @@ def test_idn_and_limits():
         else:
             raise AssertionError(f"accepted {bad!r}")
     M.validate_k2400_params(1.0, 10.0)
-    M.validate_k2400_params(-1050.0, 210.0)
-    for cur, comp in ((0.0, 10.0), (1051.0, 10.0), (1.0, 0.0), (1.0, 211.0), (math.nan, 1.0)):
+    M.validate_k2400_params(-1050.0, 21.0)
+    M.validate_k2400_params(105.0, 210.0)
+    for cur, comp in ((0.0, 10.0), (1051.0, 10.0), (1.0, 0.0), (1.0, 211.0), (math.nan, 1.0),
+                      (-1050.0, 210.0), (106.0, 21.1), (1.0, 1e-4)):
         try:
             M.validate_k2400_params(cur, comp)
         except ValueError:
@@ -110,8 +112,10 @@ def test_worker_run_header_columns_and_shutdown():
     assert not any(c.startswith(("RANGE 1", "SETP", "PID")) for c in rig.ls340.writes)
 
     rows = S.read_csv(cfg['filepath'])
-    assert "K2400: Rear terminals, 4-Wire sensing" in rows[0][0]
-    assert S.K2400_IDN in rows[1][0] and S.LS340_IDN in rows[1][0]
+    assert "K2400: Rear terminals, 4-Wire sensing" in ",".join(rows[0])
+    idn_line = ",".join(rows[1])
+    assert S.K2400_IDN in idn_line and S.LS340_IDN in idn_line
+    assert '"' not in S.read_raw(cfg['filepath']).split("Timestamp", 1)[0]   # not csv-quoted
     assert S.check_main_header(rows, S.DATA_COLUMNS_CTRL) == 3
     data = rows[4:]
     assert len(data) == 3
@@ -132,7 +136,7 @@ def test_worker_front_2wire_in_header():
     assert S.errors(msgs) == []
     assert "use_front_terminals" in rig.k2400.names()
     assert ("set", "wires", 2) in rig.k2400.events
-    assert "K2400: Front terminals, 2-Wire sensing" in S.read_csv(cfg['filepath'])[0][0]
+    assert "K2400: Front terminals, 2-Wire sensing" in ",".join(S.read_csv(cfg['filepath'])[0])
 
 
 def test_worker_tags_compliance_in_event_column():

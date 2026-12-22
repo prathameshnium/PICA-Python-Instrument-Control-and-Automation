@@ -185,6 +185,8 @@ class FakeInst:
         self.queries.append(cmd)
         if cmd == "*IDN?":
             return self.idn
+        if cmd.endswith(":DFIL?"):      # 2182A digital filter: ON after *RST
+            return self.state.get(cmd, "1")
         return self.state.get(cmd, "0")
 
     def clear(self):
@@ -440,6 +442,11 @@ def diag_header(mod, measured):
     return mod.CCRDiagnosticsFile(extra_columns=extra).header(measured)
 
 
+def read_raw(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
 def read_csv(path):
     with open(path, encoding="utf-8", newline="") as f:
         return list(csv.reader(f))
@@ -456,7 +463,7 @@ def pica_version_text():
 def check_main_header(rows, columns):
     """Issue #53 L: CCR origin + sensor mapping line right above the columns."""
     h = rows.index(columns)
-    line = rows[h - 1][0]
+    line = ",".join(rows[h - 1])      # a plain # line, not one quoted cell
     assert line.startswith("# CCR module:"), line
     assert "LS340 A = cold head, LS340 B = sample stage" in line, line
     assert "_diagnostics.csv" in line and "_metadata.json" in line, line

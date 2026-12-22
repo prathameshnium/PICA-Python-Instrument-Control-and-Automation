@@ -62,9 +62,9 @@ def test_worker_run_enforce_guard():
         assert not c.startswith("RAMP") or c.endswith(",0,0")
 
     rows = S.read_csv(cfg['filepath'])
-    assert "K2400: Rear terminals (voltage from K2182A)" in rows[0][0]
+    assert "K2400: Rear terminals (voltage from K2182A)" in ",".join(rows[0])
     assert rows[1][0] == "# Passive mode: Cooling"
-    assert S.K2182_IDN in rows[2][0]
+    assert S.K2182_IDN in ",".join(rows[2])
     assert S.check_main_header(rows, S.DATA_COLUMNS_SENS) == 4
     data = rows[5:]
     assert len(data) == 3
@@ -82,7 +82,7 @@ def test_passive_mode_choice_reaches_the_header():
         msgs = rig.run(cfg)
         assert S.errors(msgs) == [], msgs
         rows = S.read_csv(cfg['filepath'])
-        assert "# Sample:" in rows[0][0]
+        assert "# Sample:" in ",".join(rows[0])
         assert rows[1] == [f"# Passive mode: {mode}"]
 
 

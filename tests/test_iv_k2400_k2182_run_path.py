@@ -107,6 +107,14 @@ class FakeK2400:
     def apply_current(self, *a, **k):
         self._call("apply_current")
 
+    def measure_voltage(self, nplc=1, voltage=21.0, auto_range=True):
+        self._call("measure_voltage", nplc)
+
+    @property
+    def voltage(self):
+        self._call("read_voltage")
+        return 1.0e-3
+
     def enable_source(self):
         self._call("enable_source")
 
@@ -365,8 +373,9 @@ def test_connect_and_configure_order_and_values():
     finally:
         time.sleep = saved
     names = [e[1] for e in be.k2400.events]
-    assert names == ["reset", "use_rear_terminals", "apply_current", "source_current_range",
-                     "compliance_voltage", "source_current", "enable_source"], names
+    assert names == ["reset", "use_rear_terminals", "apply_current", "measure_voltage",
+                     "source_current_range", "compliance_voltage", "source_current",
+                     "ask", "enable_source"], names       # ask = :SYST:ERR? drain
     vals = {e[1]: e[2] for e in be.k2400.events if e[0] == "set"}
     assert vals == {"source_current_range": 5e-3, "compliance_voltage": 10.0, "source_current": 0}
     assert be.rm.k2182.timeout == 15000

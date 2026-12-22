@@ -614,6 +614,13 @@ class Reading:
         return resistance_ohm(self.v, self.i)
 
 
+def is_k2400_idn(idn):
+    """True for a Keithley 24xx *IDN? reply: both the maker and the model must
+    match, so another Keithley (2182, 6221) is refused."""
+    up = str(idn or "").upper().replace(" ", "")
+    return "KEITHLEY" in up and "MODEL24" in up
+
+
 class K2400Link:
     """Raw SCPI over PyVISA (protocol Section 8: no pymeasure; :READ? is
     the only read command). Every failure is re-raised as BusError so the
@@ -679,13 +686,14 @@ class K2400Link:
 
     # -- startup (protocol 2.2) -------------------------------------------
     def reset_and_identify(self):
+        # Identify first: a wrong instrument must not get the *RST.
+        self.idn = self.query("*IDN?")
+        if not is_k2400_idn(self.idn):
+            raise BusError(f"unexpected *IDN? reply {self.idn!r}")
         self.write("*RST", pace=False)
         self.compliance_now = COMPLIANCE_AFTER_RST_A
         self.write("*CLS", pace=False)
         self.sleep(RST_SLEEP_S)
-        self.idn = self.query("*IDN?")
-        if "2400" not in self.idn and "KEITHLEY" not in self.idn.upper():
-            raise BusError(f"unexpected *IDN? reply {self.idn!r}")
         return self.idn
 
     def configure(self, source_range_v, protection_v, i_cc, dwell_s,
@@ -850,7 +858,7 @@ class K2400Link:
         self.close()
         self.open()
         idn = self.query("*IDN?")
-        if "2400" not in idn and "KEITHLEY" not in idn.upper():
+        if not is_k2400_idn(idn):
             raise BusError(f"unexpected *IDN? reply after reconnect {idn!r}")
         self.idn = idn
         if self.config:

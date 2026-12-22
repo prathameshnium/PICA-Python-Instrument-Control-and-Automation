@@ -241,8 +241,11 @@ def _k2400_factory(made):
         def apply_current(self):
             self.calls.append("apply_current")
 
-        def measure_voltage(self):
+        def measure_voltage(self, nplc=1):
             self.calls.append("measure_voltage")
+
+        def ask(self, command):
+            return "0"
 
         def enable_source(self):
             self.calls.append("enable_source")

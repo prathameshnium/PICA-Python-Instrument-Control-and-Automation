@@ -13,6 +13,50 @@ LAKESHORE_350_ADDRESS = "GPIB1::12::INSTR"
 DELTA_CURRENT = 0.002  # Delta current in Amps
 OUTPUT_FILENAME = 'Delta_Lakeshore_Data.csv'
 TEMPERATURE_LIMIT = 302.5  # Temperature in Kelvin to stop the measurement
+RAMP_TARGET_K = 310        # LS350 Output 1 setpoint at the end of the ramp
+RAMP_RATE_K_MIN = 2        # K/min
+HEATER_RANGE = 4           # LS350 Output 1 range (0 = off, 5 = highest)
+
+
+def check_model(instrument, model):
+    """Return *IDN?; raise unless its model field is `model` (before any write)."""
+    idn = str(instrument.query('*IDN?')).strip()
+    field = idn.upper().replace(" ", "").split(",")
+    if f"MODEL{model}" not in (field[1] if len(field) > 1 else field[0]):
+        raise RuntimeError(f"'{idn}' is not a Model {model}. Check the GPIB addresses.")
+    return idn
+
+
+def start_heater_ramp(lakeshore, target_k, rate_k_min, heater_range):
+    """Ramp Output 1 (closed loop on input A) from the present temperature.
+
+    Every one of these Model 350 commands needs the output number. The
+    setpoint is pinned to T now with the ramp off, so that the target written
+    last is approached at the ramp rate and not at full power."""
+    t_now = float(lakeshore.query('KRDG? A').strip())
+    if int(float(lakeshore.query('RDGST? A').strip())) != 0 or not 0 < t_now < 1000:
+        raise RuntimeError(f"Input A reading is not valid ({t_now} K); heater not started.")
+    lakeshore.write('OUTMODE 1,1,1,0')
+    lakeshore.write('RAMP 1,0,0')
+    lakeshore.write(f'SETP 1,{t_now:.3f}')
+    time.sleep(0.2)
+    lakeshore.write(f'RAMP 1,1,{rate_k_min}')
+    lakeshore.write(f'SETP 1,{target_k}')
+    lakeshore.write(f'RANGE 1,{heater_range}')
+
+
+def heater_off(lakeshore):
+    """RANGE 1,0, read back, with one retry. Returns True once confirmed."""
+    for attempt in range(2):
+        try:
+            if attempt:
+                lakeshore.clear()
+            lakeshore.write('RANGE 1,0')
+            if int(float(lakeshore.query('RANGE? 1').strip())) == 0:
+                return True
+        except Exception as e:
+            print(f"Warning: heater OFF attempt {attempt + 1} failed: {e}")
+    return False
 
 
 def run_combined_measurement():
@@ -31,16 +75,18 @@ def run_combined_measurement():
 
         # Connect to Keithley 6221
         print(f"Connecting to Keithley 6221 at {KEITHLEY_6221_ADDRESS}...")
-        keithley_6221 = rm.open_resource(KEITHLEY_6221_ADDRESS)
-        keithley_6221.timeout = 10000  # 10-second timeout
-        keithley_6221.write_termination = '\n'
-        keithley_6221.read_termination = '\n'
-        print(f"Connected to: {keithley_6221.query('*IDN?').strip()}")
+        session = rm.open_resource(KEITHLEY_6221_ADDRESS)
+        session.timeout = 10000  # 10-second timeout
+        session.write_termination = '\n'
+        session.read_termination = '\n'
+        print(f"Connected to: {check_model(session, '6221')}")
+        keithley_6221 = session   # kept only once identified
 
         # Connect to Lakeshore 350
         print(f"Connecting to Lakeshore 350 at {LAKESHORE_350_ADDRESS}...")
-        lakeshore_350 = rm.open_resource(LAKESHORE_350_ADDRESS)
-        print(f"Connected to: {lakeshore_350.query('*IDN?').strip()}")
+        session = rm.open_resource(LAKESHORE_350_ADDRESS)
+        print(f"Connected to: {check_model(session, '350')}")
+        lakeshore_350 = session
         print("-" * 30)
 
         # --- 2. Instrument Configuration ---
@@ -61,10 +107,7 @@ def run_combined_measurement():
         time.sleep(0.5)
         lakeshore_350.write('*CLS')
         time.sleep(1)
-        # Add your specific Lakeshore setup commands here
-        lakeshore_350.write('RAMP 2')
-        lakeshore_350.write('SETP 1,310')
-        lakeshore_350.write('RANGE 4')
+        start_heater_ramp(lakeshore_350, RAMP_TARGET_K, RAMP_RATE_K_MIN, HEATER_RANGE)
         print("-" * 30)
 
         # --- 3. Data Logging Setup ---
@@ -92,6 +135,8 @@ def run_combined_measurement():
             raw_data = keithley_6221.query('SENSe:DATA:FRESh?')
             data_points = raw_data.strip().split(',')
             voltage = float(data_points[0])
+            if not abs(voltage) < 9.9e37:   # overflow / no-data code
+                voltage = float('nan')
             resistance = voltage / DELTA_CURRENT
 
             # Query Lakeshore 350
@@ -130,6 +175,17 @@ def run_combined_measurement():
     finally:
         # --- 5. Graceful Shutdown ---
         print("\n--- Shutting down instruments ---")
+        # Heater first: nothing else may delay or skip it.
+        if lakeshore_350:
+            print("Turning the Lakeshore 350 heater off...")
+            if heater_off(lakeshore_350):
+                print("Heater OFF confirmed (RANGE? 1 = 0).")
+            else:
+                print("*** HEATER STATE UNKNOWN - CHECK LS350 ***")
+            try:
+                lakeshore_350.write('RAMP 1,0,0')
+            except Exception as e:
+                print(f"Warning: RAMP off failed: {e}")
         if keithley_6221:
             try:
                 print("Shutting down Keithley 6221...")
@@ -140,16 +196,13 @@ def run_combined_measurement():
                 keithley_6221.write("*rst")
                 keithley_6221.close()
                 print("Keithley 6221 connection closed.")
-            except pyvisa.errors.VisaIOError as e:
+            except Exception as e:
                 print(f"Warning during Keithley 6221 shutdown: {e}")
         if lakeshore_350:
             try:
-                print("Shutting down Lakeshore 350...")
-                lakeshore_350.write('RANGE 0')  # Turn off heater
-                time.sleep(0.5)
                 lakeshore_350.close()
                 print("Lakeshore 350 connection closed.")
-            except pyvisa.errors.VisaIOError as e:
+            except Exception as e:
                 print(f"Warning during Lakeshore 350 shutdown: {e}")
 
         print("\n--- Measurement Complete ---")

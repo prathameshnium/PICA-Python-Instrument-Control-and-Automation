@@ -1474,21 +1474,36 @@ class LS350Control:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  Returns list of problem strings.
+        blocks turning off the other output.  A RANGE n,0 that fails or does
+        not read back 0 is sent once more after a device clear.  Returns the
+        list of problem strings; one starting with "RANGE" or "LS350" means
+        that the heater state is not known to be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
         problems: List[str] = []
         for n in outputs:
-            try:
-                self._write(f"RANGE {n},0")
-                if verify:
-                    self._sleep(0.03)
-                    rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                    if rb != 0:
-                        problems.append(f"RANGE? {n} read back {rb} after RANGE {n},0")
-            except Exception as e:
-                problems.append(f"RANGE {n},0 failed: {e}")
+            problem = ""
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
+                problem = ""
+                try:
+                    self._write(f"RANGE {n},0")
+                    if verify:
+                        self._sleep(0.03)
+                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
+                        if rb != 0:
+                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
+                except Exception as e:
+                    problem = f"RANGE {n},0 failed: {e}"
+                if not problem:
+                    break
+            if problem:
+                problems.append(problem)
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -2354,6 +2369,7 @@ SENSE_OPTIONS = (SENSE_4WIRE, SENSE_2WIRE)
 K2400_MAX_CURRENT_A = 1.05
 K2400_MAX_COMPLIANCE_V = 210.0
 K2400_OVERFLOW = 9.9e37
+K2400_COMPLIANCE_NOTE = ""
 
 # Lab GPIB address hints (hints only; *IDN? always decides)
 KEITHLEY2400_ADDRESS_HINT = "::24::"
@@ -2369,16 +2385,89 @@ def validate_k2400_idn(idn: str) -> None:
         )
 
 
-def validate_k2400_params(current_ma: float, compliance_v: float) -> None:
-    """Same limits as the sibling module: non-zero current within +/-1.05 A,
-    compliance above 0 and at most 210 V."""
+# --- K2400 source limits and start checks ------------------------------------
+# Same text in every PyMeasure K2400 module (compared by
+# tests/test_k2400_safety_limits.py); edit all copies together.
+K2400_MIN_COMPLIANCE_V = 200e-6      # 0.1 % of the 200 mV range (manual p. 18-68)
+K2400_LOW_COMPLIANCE_V = 0.02        # 0.1 % of the 20 V range that *RST selects
+K2400_POWER_LIMIT_W = 22.05          # 105 mA x 210 V = 1.05 A x 21 V
+K2400_HIGH_V_MAX_CURRENT_A = 0.105   # above this the 2400 allows 21 V at most
+K2400_HIGH_I_MAX_VOLTAGE_V = 21.0
+
+
+def k2400_max_compliance_v(idn=""):
+    """Highest compliance allowed: this module's cap, or 21 V on a 2400-LV / 2401."""
+    up = str(idn or "").upper().replace(" ", "")
+    if "MODEL2401" in up or "MODEL2400-LV" in up or "MODEL2400LV" in up:
+        return min(K2400_MAX_COMPLIANCE_V, K2400_HIGH_I_MAX_VOLTAGE_V)
+    return K2400_MAX_COMPLIANCE_V
+
+
+def validate_k2400_source(current_a, compliance_v, idn=""):
+    """Raise ValueError unless the current and compliance fit the 2400 (no bus traffic)."""
+    current, limit = abs(float(current_a)), float(compliance_v)
+    top = k2400_max_compliance_v(idn)
+    if not current <= K2400_MAX_CURRENT_A:          # also catches NaN
+        raise ValueError(f"Source Current must be within +/-{K2400_MAX_CURRENT_A:g} A.")
+    if not K2400_MIN_COMPLIANCE_V <= limit <= top:
+        raise ValueError(
+            f"Compliance must be between {K2400_MIN_COMPLIANCE_V:g} and {top:g} V."
+            + K2400_COMPLIANCE_NOTE)
+    slack = 1.0 + 1e-9
+    if (current > K2400_HIGH_V_MAX_CURRENT_A * slack
+            and limit > K2400_HIGH_I_MAX_VOLTAGE_V * slack):
+        raise ValueError(
+            f"Above {K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA the 2400 allows at most "
+            f"{K2400_HIGH_I_MAX_VOLTAGE_V:g} V compliance (22 W limit).")
+    if current * limit > K2400_POWER_LIMIT_W * slack:
+        raise ValueError(
+            f"{current:g} A x {limit:g} V = {current * limit:.3g} W is above the "
+            "2400's 22 W limit. Lower the current or the compliance.")
+
+
+def set_k2400_compliance(k2400, compliance_v):
+    """Write the voltage compliance and read it back (:SENS:VOLT:PROT?)."""
+    limit = float(compliance_v)
+    if limit < K2400_LOW_COMPLIANCE_V:
+        # The 2400 refuses a compliance below 0.1 % of the present range.
+        k2400.voltage_range = 0.2
+    k2400.compliance_voltage = limit
+    back = float(k2400.compliance_voltage)
+    if not abs(back - limit) <= max(1e-6, 0.01 * limit):
+        raise RuntimeError(
+            f"K2400 compliance did not stick: set {limit:g} V, :SENS:VOLT:PROT? "
+            f"reads {back:g} V. Output left OFF.")
+
+
+def check_k2400_errors(k2400, max_reads=10):
+    """Empty :SYST:ERR? before the output goes on; returns the messages found.
+
+    A -2xx execution error means that a setting was refused, so it raises.
+    """
+    found = []
+    for _ in range(max_reads):
+        reply = str(k2400.ask(":SYST:ERR?")).strip()
+        try:
+            code = int(float(reply.split(",")[0]))
+        except ValueError:
+            break
+        if code == 0:
+            break
+        found.append(reply)
+        if -299 <= code <= -200:
+            raise RuntimeError(f"K2400 refused a setting ({reply}). Output left OFF.")
+    return found
+# --- end of K2400 source limits ----------------------------------------------
+
+
+def validate_k2400_params(current_ma: float, compliance_v: float, idn: str = "") -> None:
+    """Non-zero current, plus the limits of validate_k2400_source()."""
     current_a = float(current_ma) * 1e-3
     if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > K2400_MAX_CURRENT_A:
         raise ValueError(
             f"Source Current must be non-zero and within +/-{K2400_MAX_CURRENT_A:g} A."
         )
-    if not math.isfinite(compliance_v) or not (0 < compliance_v <= K2400_MAX_COMPLIANCE_V):
-        raise ValueError(f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+    validate_k2400_source(current_a, compliance_v, idn)
 
 
 def open_k2400(address: str):
@@ -2411,13 +2500,16 @@ def connect_k2400(address: str):
     return dev, idn
 
 
-def setup_k2400(k2400, current_ma, compliance_v, terminals=TERMINAL_REAR, wires=4):
+def setup_k2400(k2400, current_ma, compliance_v, terminals=TERMINAL_REAR, wires=4, idn=""):
     """Sibling configure_instruments(), K2400 part, in the same order.
 
     Terminals and sensing (Keithley2400.wires -> :SYST:RSEN) are set while
     the output is OFF; measure_voltage() comes before compliance_voltage so
-    the voltage range follows compliance; enable_source() is last.
+    the voltage range follows compliance.  The compliance is read back and
+    :SYST:ERR? emptied before enable_source(), which is last.  Returns the
+    :SYST:ERR? messages found.
     """
+    validate_k2400_params(current_ma, compliance_v, idn)
     k2400.reset()
     term_key = str(terminals).strip().lower()
     if term_key == "rear":
@@ -2441,14 +2533,20 @@ def setup_k2400(k2400, current_ma, compliance_v, terminals=TERMINAL_REAR, wires=
     current_a = float(current_ma) * 1e-3
     rng = abs(current_a)
     k2400.source_current_range = rng if rng > 0 else 1e-6
-    k2400.compliance_voltage = float(compliance_v)
+    set_k2400_compliance(k2400, compliance_v)
     k2400.source_current = current_a
+    messages = check_k2400_errors(k2400)
     k2400.enable_source()
+    return messages
 
 
 def read_k2400_voltage(k2400) -> float:
     """Sibling get_measurement(), K2400 part: overflow (9.9e37) -> NaN."""
-    voltage_reading = k2400.voltage
+    try:
+        voltage_reading = k2400.voltage
+    except Exception:
+        clear_k2400(k2400)
+        raise
     if isinstance(voltage_reading, (list, tuple)):
         voltage_reading = voltage_reading[0]
     voltage = float(voltage_reading)
@@ -2457,14 +2555,26 @@ def read_k2400_voltage(k2400) -> float:
     return voltage
 
 
-def k2400_compliance_tripped(k2400) -> bool:
-    """Query the K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?)."""
+def clear_k2400(k2400) -> None:
+    """Device clear and :ABOR after a failed read, so that a late reply is not
+    taken for the next one."""
+    for step in (lambda: k2400.adapter.connection.clear(), lambda: k2400.write(":ABOR")):
+        try:
+            step()
+        except Exception:
+            pass
+
+
+def k2400_compliance_tripped(k2400):
+    """:SENS:VOLT:PROT:TRIP? -> True, False, or "unknown" if the 2400 does not
+    answer (compare with "is True")."""
     if k2400 is None or not hasattr(k2400, "ask"):
         return False
     try:
         return str(k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
     except Exception:
-        return False
+        clear_k2400(k2400)
+        return "unknown"
 
 
 def k2400_output_off(k2400) -> List[str]:
@@ -2572,6 +2682,9 @@ class K2400CCRSensingGUI:
     """K2400 R-T (CCR Passive Sensing)."""
 
     PROGRAM_VERSION = "1.3"
+    # Window close waits this long for the worker: longer than one 15 s read
+    # plus the LS350 queries around it and the shutdown writes.
+    CLOSE_WAIT_S = 45.0
     LEFT_PANEL_WIDTH = 570
     GUARD_CHECK_EVERY = 5
     CONSOLE_MAX_LINES = 2000
@@ -2632,6 +2745,7 @@ class K2400CCRSensingGUI:
         self._scanned_resources = []
         self._plot_dirty = False
         self._closing_pending = False
+        self._heater_problems = []
         self._close_deadline = 0.0
         self._terminal_status = None
 
@@ -2646,9 +2760,6 @@ class K2400CCRSensingGUI:
             'time': [], 'temperature': [], 'ls340_a': [], 'ls340_b': [],
             'voltage': [], 'resistance': [], 'dtdt': [],
         }
-        for _cb in self._addr_slot_cbs().values():
-            if _cb is not None:
-                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
         self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
         self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
@@ -2656,6 +2767,10 @@ class K2400CCRSensingGUI:
 
         self.setup_styles()
         self.create_widgets()
+        # After create_widgets(): the address boxes do not exist before it.
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         if self._ui_ready:
             self._refresh_states()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -3690,6 +3805,7 @@ class K2400CCRSensingGUI:
                 lst.clear()
             self._clear_plot_for_new_run()
             self.stop_event.clear()
+            self._heater_problems = []
             self.worker_done.clear()
             while not self.data_queue.empty():
                 self.data_queue.get_nowait()
@@ -3807,25 +3923,26 @@ class K2400CCRSensingGUI:
             keithley, k_idn = connect_k2400(cfg['k_visa'])
             self.data_queue.put(("log", f"K2400 connected: {k_idn}"))
             # Terminals and sensing are set with the output OFF; enable_source() comes last.
-            setup_k2400(keithley, cfg['current_ma'], cfg['compliance'],
-                        terminals=cfg['terminals'], wires=cfg['wires'])
+            for msg in setup_k2400(keithley, cfg['current_ma'], cfg['compliance'],
+                                   terminals=cfg['terminals'], wires=cfg['wires'], idn=k_idn):
+                self.data_queue.put(("log", f"WARN: K2400 :SYST:ERR? before output on: {msg}"))
             self.data_queue.put(("log", (
                 f"K2400 output ON: I={cfg['current']:.4e} A, {cfg['terminals']} terminals, "
                 f"{cfg['sense_mode']} sensing.")))
 
             fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
             writer = csv.writer(fh)
-            writer.writerow([ascii_label(
+            fh.write(ascii_label(
                 f"# Sample: {cfg['sample']} | Passive CCR | I={cfg['current']:.4e} A | "
                 f"Vcomp={cfg['compliance']} V | "
                 f"K2400: {cfg['terminals']} terminals, {cfg['sense_mode']} sensing | Guard={cfg['guard']}"
-            )])
-            writer.writerow([ascii_label(
-                f"# Passive mode: {cfg.get('passive_mode', PASSIVE_MODES[0])}")])
-            writer.writerow([ascii_label(
+            ) + "\n")
+            fh.write(ascii_label(
+                f"# Passive mode: {cfg.get('passive_mode', PASSIVE_MODES[0])}") + "\n")
+            fh.write(ascii_label(
                 f"# LS350: {idn350} (In {inp}) | K2400: {k_idn} | {ls340_header_text(ls340)}"
-            )])
-            writer.writerow([ccr_header_line(__file__, self.PROGRAM_VERSION, cfg['filepath'])])
+            ) + "\n")
+            fh.write(ccr_header_line(__file__, self.PROGRAM_VERSION, cfg['filepath']) + "\n")
             writer.writerow([
                 "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350",
                 "dT_dt_K_min",
@@ -3850,7 +3967,7 @@ class K2400CCRSensingGUI:
 
             t_start = time.time()
             k_misses = 0
-            k_compliance = False
+            k_compliance = k_comp_unknown = False
             ls350_misses = 0
             ls340_last_err = 0
             poll_n = 0
@@ -3867,14 +3984,16 @@ class K2400CCRSensingGUI:
                     time.sleep(0.5)
                     continue
 
-                k_tripped = False
+                k_tripped, k_unknown = False, False
                 try:
                     voltage = read_k2400_voltage(keithley)
                     res = voltage / cfg['current']
-                    k_tripped = k2400_compliance_tripped(keithley)
+                    trip = k2400_compliance_tripped(keithley)
+                    k_tripped, k_unknown = trip is True, trip == "unknown"
                     k_misses = 0
                 except Exception as ke:
                     k_misses += 1
+                    k_unknown = k_compliance      # not read: do not log "cleared"
                     voltage, res = math.nan, math.nan
                     self.data_queue.put(("log", f"WARN K2400 miss {k_misses}/3: {ke}"))
                     if k_misses >= 3:
@@ -3883,9 +4002,14 @@ class K2400CCRSensingGUI:
                     self.data_queue.put(("log", (
                         "WARNING: Keithley 2400 voltage compliance tripped! "
                         "Check terminals (Rear/Front), sensing wires, or compliance limit.")))
-                elif k_compliance and not k_tripped:
+                elif k_unknown and not k_comp_unknown:
+                    self.data_queue.put(("log", (
+                        "WARN: Keithley 2400 did not answer :SENS:VOLT:PROT:TRIP?; "
+                        "its compliance state is unknown (tagged in the data file).")))
+                elif k_compliance and not k_tripped and not k_unknown:
                     self.data_queue.put(("log", "Keithley 2400 voltage compliance cleared."))
-                k_compliance = k_tripped
+                k_compliance = k_tripped or (k_compliance and k_unknown)
+                k_comp_unknown = k_unknown
 
                 try:
                     t_after = ls350.get_temperature(inp)
@@ -3923,6 +4047,8 @@ class K2400CCRSensingGUI:
 
                 if k_tripped:
                     note = "; ".join(p for p in (note, "k2400_compliance") if p)
+                elif k_unknown:
+                    note = "; ".join(p for p in (note, "k2400_compliance_unknown") if p)
 
                 elapsed = time.time() - t_start
                 dtdt = tracker.update(elapsed, t_mean) if not rdgst350 else math.nan
@@ -3981,6 +4107,8 @@ class K2400CCRSensingGUI:
                 ls350=ls350, ls340=ls340, k2400=keithley,
                 turn_off_ls350=enforce, close_sessions=True,
             )
+            # Read by the GUI thread once worker_done is set.
+            self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
             if probs:
                 self.data_queue.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
@@ -4036,7 +4164,7 @@ class K2400CCRSensingGUI:
                 self.lbl_status.config(text=f"{self._passive_word('upper')} R-T STOPPED", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
-                self.root.destroy()
+                self._finish_close()
             return
 
         if self.is_running or not self.worker_done.is_set():
@@ -4252,17 +4380,48 @@ class K2400CCRSensingGUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
             self.root.destroy()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: HEATER STATE UNKNOWN - CHECK LS350. "
+                     "The instrument thread has not finished its shutdown.")
+            self._beep()
+            leave = messagebox.askyesno(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                f"The instrument thread did not finish within {self.CLOSE_WAIT_S:g} s, "
+                "so heater OFF and source OFF are NOT confirmed.\n\n"
+                "Check the LS350 front panel now.\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting for the shutdown.",
+                icon='warning', default='no')
+            if leave or self.worker_done.is_set():
+                self._finish_close(warned=leave)
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self, warned=False):
+        """Close the window; say so first if the heaters may still be on."""
+        if getattr(self, '_close_done', False):
+            return
+        self._close_done = True
+        problems = getattr(self, '_heater_problems', None)
+        if problems and not warned:
+            messagebox.showwarning(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                "Heater OFF was not confirmed:\n" + "\n".join(problems)
+                + "\n\nCheck the LS350 front panel.")
+        try:
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        except tk.TclError:
+            pass
 
 
 

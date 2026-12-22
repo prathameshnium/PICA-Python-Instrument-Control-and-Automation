@@ -186,7 +186,142 @@ TERMINAL_FRONT = "Front"
 TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
 
 K2400_MAX_CURRENT_A = 1.05
-K2400_MAX_COMPLIANCE_V = 210.0
+# 100 V, not the 2400's 210 V: the 2182/2182A sits across the same sample.
+K2400_MAX_COMPLIANCE_V = 100.0
+K2400_COMPLIANCE_NOTE = (
+    " The Keithley 2182/2182A across the sample measures 120 V at most on "
+    "Channel 1 and its inputs are protected to 150 V peak only.")
+
+# --- K2400 source limits and start checks ------------------------------------
+# Same text in every PyMeasure K2400 module (compared by
+# tests/test_k2400_safety_limits.py); edit all copies together.
+K2400_MIN_COMPLIANCE_V = 200e-6      # 0.1 % of the 200 mV range (manual p. 18-68)
+K2400_LOW_COMPLIANCE_V = 0.02        # 0.1 % of the 20 V range that *RST selects
+K2400_POWER_LIMIT_W = 22.05          # 105 mA x 210 V = 1.05 A x 21 V
+K2400_HIGH_V_MAX_CURRENT_A = 0.105   # above this the 2400 allows 21 V at most
+K2400_HIGH_I_MAX_VOLTAGE_V = 21.0
+
+
+def k2400_max_compliance_v(idn=""):
+    """Highest compliance allowed: this module's cap, or 21 V on a 2400-LV / 2401."""
+    up = str(idn or "").upper().replace(" ", "")
+    if "MODEL2401" in up or "MODEL2400-LV" in up or "MODEL2400LV" in up:
+        return min(K2400_MAX_COMPLIANCE_V, K2400_HIGH_I_MAX_VOLTAGE_V)
+    return K2400_MAX_COMPLIANCE_V
+
+
+def validate_k2400_source(current_a, compliance_v, idn=""):
+    """Raise ValueError unless the current and compliance fit the 2400 (no bus traffic)."""
+    current, limit = abs(float(current_a)), float(compliance_v)
+    top = k2400_max_compliance_v(idn)
+    if not current <= K2400_MAX_CURRENT_A:          # also catches NaN
+        raise ValueError(f"Source Current must be within +/-{K2400_MAX_CURRENT_A:g} A.")
+    if not K2400_MIN_COMPLIANCE_V <= limit <= top:
+        raise ValueError(
+            f"Compliance must be between {K2400_MIN_COMPLIANCE_V:g} and {top:g} V."
+            + K2400_COMPLIANCE_NOTE)
+    slack = 1.0 + 1e-9
+    if (current > K2400_HIGH_V_MAX_CURRENT_A * slack
+            and limit > K2400_HIGH_I_MAX_VOLTAGE_V * slack):
+        raise ValueError(
+            f"Above {K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA the 2400 allows at most "
+            f"{K2400_HIGH_I_MAX_VOLTAGE_V:g} V compliance (22 W limit).")
+    if current * limit > K2400_POWER_LIMIT_W * slack:
+        raise ValueError(
+            f"{current:g} A x {limit:g} V = {current * limit:.3g} W is above the "
+            "2400's 22 W limit. Lower the current or the compliance.")
+
+
+def set_k2400_compliance(k2400, compliance_v):
+    """Write the voltage compliance and read it back (:SENS:VOLT:PROT?)."""
+    limit = float(compliance_v)
+    if limit < K2400_LOW_COMPLIANCE_V:
+        # The 2400 refuses a compliance below 0.1 % of the present range.
+        k2400.voltage_range = 0.2
+    k2400.compliance_voltage = limit
+    back = float(k2400.compliance_voltage)
+    if not abs(back - limit) <= max(1e-6, 0.01 * limit):
+        raise RuntimeError(
+            f"K2400 compliance did not stick: set {limit:g} V, :SENS:VOLT:PROT? "
+            f"reads {back:g} V. Output left OFF.")
+
+
+def check_k2400_errors(k2400, max_reads=10):
+    """Empty :SYST:ERR? before the output goes on; returns the messages found.
+
+    A -2xx execution error means that a setting was refused, so it raises.
+    """
+    found = []
+    for _ in range(max_reads):
+        reply = str(k2400.ask(":SYST:ERR?")).strip()
+        try:
+            code = int(float(reply.split(",")[0]))
+        except ValueError:
+            break
+        if code == 0:
+            break
+        found.append(reply)
+        if -299 <= code <= -200:
+            raise RuntimeError(f"K2400 refused a setting ({reply}). Output left OFF.")
+    return found
+# --- end of K2400 source limits ----------------------------------------------
+
+
+def _idn_model(idn):
+    """Model field of an *IDN? reply, upper case without spaces ("MODEL2400")."""
+    parts = str(idn or "").upper().replace(" ", "").split(",")
+    return parts[1] if len(parts) > 1 else parts[0]
+
+
+def validate_k2400_idn(idn):
+    """Refuse to reset or source anything unless *IDN? is a Keithley 24xx."""
+    if "KEITHLEY" not in str(idn or "").upper() or not _idn_model(idn).startswith("MODEL24"):
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley 2400-series SourceMeter. "
+            "Check that the VISA addresses are not swapped.")
+
+
+def open_k2400_checked(address):
+    """Open the 2400 and check *IDN? before any write. Returns (session, idn).
+
+    A wrong instrument is closed untouched, so it never gets a reset or an
+    OUTPUT OFF."""
+    dev = Keithley2400(address)
+    try:
+        idn = str(dev.id).strip()
+        validate_k2400_idn(idn)
+    except Exception:
+        try:
+            dev.adapter.close()
+        except Exception:
+            pass
+        raise
+    return dev, idn
+
+
+def validate_k2182_idn(idn):
+    """Refuse to reset anything that is not a Keithley 2182/2182A."""
+    if "KEITHLEY" not in str(idn or "").upper() or not _idn_model(idn).startswith("MODEL2182"):
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley 2182/2182A nanovoltmeter. "
+            "Check that the VISA addresses are not swapped.")
+
+
+def open_visa_checked(rm, address, check, timeout_ms):
+    """Open a VISA session and run check(idn) before any write. Returns
+    (session, idn); a wrong instrument is closed untouched."""
+    dev = rm.open_resource(address)
+    try:
+        dev.timeout = timeout_ms
+        idn = str(dev.query('*IDN?')).strip()
+        check(idn)
+    except Exception:
+        try:
+            dev.close()
+        except Exception:
+            pass
+        raise
+    return dev, idn
 
 
 class VT_Backend:
@@ -248,12 +383,15 @@ class VT_Backend:
         if not PYMEASURE_AVAILABLE:
             raise ImportError("Pymeasure is not available.")
 
-        self.k2400 = Keithley2400(k2400_visa)
-        print(f"  K2400 Connected: {self.k2400.id}")
+        # *IDN? is checked before anything is written to an instrument, and a
+        # session is kept only if it passed (shutdown() writes to the rest).
+        self.k2400 = self.lakeshore = self.k2182 = None
+        self.k2400, self.k2400_idn = open_k2400_checked(k2400_visa)
+        print(f"  K2400 Connected: {self.k2400_idn}")
 
-        self.k2182 = self.rm.open_resource(k2182_visa)
-        self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
-        print(f"  K2182 Connected: {self.k2182.query('*IDN?').strip()}")
+        self.k2182, k2182_idn = open_visa_checked(
+            self.rm, k2182_visa, validate_k2182_idn, 15000)  # 15 s in ms
+        print(f"  K2182 Connected: {k2182_idn}")
 
         self.control_input = str(control_input).strip().upper() or 'A'
         self.lakeshore = self.rm.open_resource(ls_visa)
@@ -265,6 +403,12 @@ class VT_Backend:
         self.lakeshore_idn = self._ls_query('*IDN?')
         print(f"  Lakeshore Connected: {self.lakeshore_idn}")
         if not self.is_model_340():
+            # Drop the session, so shutdown() cannot write to it either.
+            wrong, self.lakeshore = self.lakeshore, None
+            try:
+                wrong.close()
+            except Exception:
+                pass
             raise RuntimeError(
                 f"'{ls_visa}' answered '{self.lakeshore_idn}', which is not a "
                 "Lake Shore Model 340. Refusing to send 340-only commands "
@@ -281,6 +425,8 @@ class VT_Backend:
         limits = self.prepare_loop(self.control_input)
 
         # Keithley 2400/2182 setup (K2400 sources I; K2182 measures V)
+        validate_k2400_source(float(current_ma) * 1e-3, compliance_v,
+                              getattr(self, 'k2400_idn', ''))
         self.k2400.reset()
         term_key = str(terminals).strip().lower()
         if term_key == "rear":
@@ -291,11 +437,16 @@ class VT_Backend:
             raise ValueError(
                 f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
         self.k2400.apply_current()
+        # The 2182 reads the sample. The 2400 also measures, at 0.1 PLC, only
+        # so that :SENS:VOLT:PROT:TRIP? describes a fresh source-measure cycle.
+        self.k2400.measure_voltage(nplc=0.1)
         current_a = float(current_ma) * 1e-3
         rng = abs(current_a)
         self.k2400.source_current_range = rng if rng > 0 else 1e-6
-        self.k2400.compliance_voltage = float(compliance_v)
+        set_k2400_compliance(self.k2400, compliance_v)
         self.k2400.source_current = current_a
+        for msg in check_k2400_errors(self.k2400):
+            print(f"  K2400 :SYST:ERR? before output on: {msg}")
         self.last_compliance_tripped = False
         self.k2400.enable_source()
         # Keithley 2182/2182A setup (polled :READ?, no SRQ / bus trigger)
@@ -327,6 +478,7 @@ class VT_Backend:
                 break
             if not _err or _err.startswith("0") or "no error" in _err.lower():
                 break
+            print(f"  WARN: K2182 :SYST:ERR? after setup: {_err}")
         return limits
 
     def prepare_loop(self, control_input):
@@ -423,9 +575,30 @@ class VT_Backend:
         self._ls_write(f'SETP 1,{end_temp}')
 
     def stop_ramp(self):
-        """RAMP off and heater off (RANGE 0). Loop stays enabled."""
-        self._ls_write('RAMP 1,0,0')
-        self._ls_write('RANGE 0')
+        """Heater off (RANGE 0) first, read back, one retry after a device
+        clear; then RAMP off on its own, so a failed RAMP write can never skip
+        RANGE 0. The loop stays enabled. Returns '' or what is wrong with the
+        heater; never raises."""
+        problem = ""
+        for attempt in range(2):
+            if attempt:
+                try:
+                    self.lakeshore.clear()
+                except Exception:
+                    pass
+            try:
+                self._ls_write('RANGE 0')
+                back = self.get_heater_range()
+                problem = f"RANGE? reads {back} after RANGE 0" if back else ""
+            except Exception as exc:
+                problem = f"RANGE 0 failed: {exc}"
+            if not problem:
+                break
+        try:
+            self._ls_write('RAMP 1,0,0')
+        except Exception:
+            pass
+        return problem
 
     def get_heater_output(self):
         """HTR? -> Loop 1 heater output in percent.  No argument on a 340."""
@@ -437,10 +610,16 @@ class VT_Backend:
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
     def _check_compliance_tripped(self):
-        """Query K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?)."""
+        """Query K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?).
+
+        Nothing else triggers the 2400 here (the 2182 reads the sample) and
+        an idle 2400 "cannot perform any measurements" (manual, Trigger model),
+        so one 0.1 PLC :READ? is taken first.
+        """
         if self.k2400 is None or not hasattr(self.k2400, "ask"):
             return False
         try:
+            self.k2400.voltage
             return str(self.k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
         except Exception:
             return False
@@ -488,6 +667,12 @@ class VT_Backend:
 
     def shutdown(self):
         self.last_compliance_tripped = False
+        # The heater goes off first; no other step can delay or skip it.
+        self.heater_problem = ""
+        if self.lakeshore:
+            self.heater_problem = self.stop_ramp()
+            if self.heater_problem:
+                print(f"  HEATER STATE UNKNOWN - CHECK LS340: {self.heater_problem}")
         if self.k2400:
             try:
                 self.k2400.shutdown()
@@ -508,10 +693,6 @@ class VT_Backend:
                     pass
         if self.lakeshore:
             try:
-                self.stop_ramp()
-            except Exception:
-                pass
-            try:
                 self.lakeshore.close()
             except Exception:
                 pass
@@ -524,6 +705,7 @@ class VT_Backend:
 # -------------------------------------------------------------------------------
 class VT_GUI_Active:
     PROGRAM_VERSION = "2.3"
+    MAX_INVALID_READINGS = 10   # consecutive bad RDGST? replies before a stop
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
@@ -933,6 +1115,7 @@ class VT_GUI_Active:
 
     def start_experiment(self):
         self._compliance_active = False
+        self._invalid_readings = 0
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -981,9 +1164,15 @@ class VT_GUI_Active:
                     f"# Instrument: Keithley 2400 at {self.params['k2400_visa']} "
                     f"(source I, {terminals.lower()} terminals), "
                     f"Keithley 2182 at {self.params['k2182_visa']}\n")
+                f.write(
+                    f"# Source current: {self.params['current_ma'] * 1e-3:.6e} A, "
+                    f"compliance: {self.params['compliance_v']:g} V "
+                    "(Compliance column: 1 = K2400 voltage compliance reached)\n")
                 writer = csv.writer(f)
                 writer.writerow(
-                    ["Temperature (K)", "Voltage (V)", "Elapsed Time (s)"])
+                    ["Temperature (K)", "Voltage (V)", "Resistance (Ohm)",
+                     "Elapsed Time (s)", "Source Current (A)", "Compliance",
+                     "LS340 Reading Status"])
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
@@ -1001,8 +1190,8 @@ class VT_GUI_Active:
             self.root.after(250, self._refresh_plot)
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
+            self.backend.shutdown()   # before the dialog, which blocks
             messagebox.showerror("Start Failed", f"{e}")
-            self.backend.shutdown()
 
     def stop_experiment(self, reason=""):
         if self.experiment_state == 'idle':
@@ -1011,6 +1200,9 @@ class VT_GUI_Active:
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.experiment_state = 'idle'
         self.backend.shutdown()
+        problem = getattr(self.backend, 'heater_problem', '')
+        if problem and isinstance(problem, str):
+            self.log(f"CRITICAL: HEATER STATE UNKNOWN - CHECK LS340 ({problem})")
         self.set_ui_state(running=False)
         # Final flush: state is already 'idle', so this won't reschedule.
         self._refresh_plot()
@@ -1019,7 +1211,8 @@ class VT_GUI_Active:
         self.canvas.draw_idle()
         if reason:
             # Unattended-safe: no dialog after a run. Console + title + beep.
-            self.log(f"Experiment finished: {reason} Heater is OFF.")
+            self.log(f"Experiment finished: {reason}"
+                     + ("" if problem else " Heater is OFF."))
             self._beep()
 
     def _check_heater_status(self):
@@ -1033,6 +1226,16 @@ class VT_GUI_Active:
             else:
                 self.log("Heater error cleared (HTRST? 00).")
 
+    def _too_many_invalid(self, rd_text):
+        """Count consecutive invalid Lakeshore readings; at the limit stop the
+        run (heater off). Returns True once it has stopped it."""
+        self._invalid_readings = (getattr(self, '_invalid_readings', 0) + 1) if rd_text else 0
+        if self._invalid_readings < self.MAX_INVALID_READINGS:
+            return False
+        self.stop_experiment(
+            f"{self._invalid_readings} consecutive invalid Lakeshore readings ({rd_text}).")
+        return True
+
     def _stabilization_loop(self):
         if self.experiment_state != 'stabilizing':
             return
@@ -1045,8 +1248,10 @@ class VT_GUI_Active:
                 # Not a valid sample: do not act on it, poll again.
                 self.log(f"RDGST {self.backend.control_input}: {rd_text} "
                          f"(reading {current_temp:.4f} K ignored)")
-                self.root.after(2000, self._stabilization_loop)
+                if not self._too_many_invalid(rd_text):
+                    self.root.after(2000, self._stabilization_loop)
                 return
+            self._too_many_invalid("")
 
             if current_temp > start_temp + 0.2:
                 self.log(
@@ -1081,6 +1286,13 @@ class VT_GUI_Active:
 
             elif self.experiment_state == 'ramping_setup':
                 temp_now = self.backend.get_temperature()
+                rd_text = describe_reading_status(self.backend.get_reading_status())
+                if rd_text:
+                    self.log(f"RDGST {self.backend.control_input}: {rd_text}; "
+                             "ramp start postponed.")
+                    if not self._too_many_invalid(rd_text):
+                        self.root.after(2000, self._experiment_loop)
+                    return
                 self.backend.start_ramp(
                     self.params['end_temp'], self.params['rate'], temp_now)
                 self.log(f"RANGE {self.backend.RAMP_RANGE} set; setpoint pinned "
@@ -1116,15 +1328,20 @@ class VT_GUI_Active:
                 self.data_storage['voltage'].append(voltage)
                 with open(self.data_filepath, 'a', newline='') as f:
                     csv.writer(f).writerow(
-                        [f"{temp:.4f}", f"{voltage:.6e}", f"{elapsed:.2f}"])
+                        [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
+                         f"{elapsed:.2f}", f"{self.params['current_ma'] * 1e-3:.6e}",
+                         "1" if tripped else "0", rd_status])
 
                 self._plot_dirty = True
 
                 # Check end conditions (only on a valid reading)
+                if self._too_many_invalid(rd_text):
+                    return
                 if rd_text:
                     self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)
-                elif temp >= self.params['cutoff']:
+                elif (self.params['rate'] > 0 and temp >= self.params['cutoff']) or \
+                     (self.params['rate'] < 0 and temp <= self.params['cutoff']):
                     self.stop_experiment(
                         f"Safety cutoff reached at {temp:.2f} K.")
                 elif (self.params['rate'] > 0 and temp >= self.params['end_temp']) or \
@@ -1222,9 +1439,7 @@ class VT_GUI_Active:
                 raise ValueError(
                     f"Source Current must be non-zero and within +/-"
                     f"{K2400_MAX_CURRENT_A:g} A.")
-            if not (0 < params['compliance_v'] <= K2400_MAX_COMPLIANCE_V):
-                raise ValueError(
-                    f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+            validate_k2400_source(params['current_ma'] * 1e-3, params['compliance_v'])
             if params['delay_s'] <= 0:
                 raise ValueError("Logging Delay (s) must be greater than 0.")
             if params['rate'] == 0:

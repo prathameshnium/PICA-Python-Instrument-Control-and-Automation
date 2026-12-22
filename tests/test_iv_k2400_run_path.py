@@ -296,7 +296,7 @@ def test_read_voltage_scalar_list_overflow_and_compliance():
     k.trip = "1"
     v, t = be.read_voltage()
     assert math.isnan(v) and t is True
-    asks = [e for e in k.events if e[1] == "ask"]
+    asks = [e for e in k.events if e[1] == "ask" and "SYST:ERR" not in e[2][0]]
     assert all(":SENS:VOLT:PROT:TRIP?" in e[2][0] for e in asks)
     assert len(asks) == 4
 

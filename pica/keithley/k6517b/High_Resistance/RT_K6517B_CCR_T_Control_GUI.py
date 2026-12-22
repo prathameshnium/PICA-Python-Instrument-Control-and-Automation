@@ -1463,21 +1463,36 @@ class LS350Control:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  Returns list of problem strings.
+        blocks turning off the other output.  A RANGE n,0 that fails or does
+        not read back 0 is sent once more after a device clear.  Returns the
+        list of problem strings; one starting with "RANGE" or "LS350" means
+        that the heater state is not known to be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
         problems: List[str] = []
         for n in outputs:
-            try:
-                self._write(f"RANGE {n},0")
-                if verify:
-                    self._sleep(0.03)
-                    rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                    if rb != 0:
-                        problems.append(f"RANGE? {n} read back {rb} after RANGE {n},0")
-            except Exception as e:
-                problems.append(f"RANGE {n},0 failed: {e}")
+            problem = ""
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
+                problem = ""
+                try:
+                    self._write(f"RANGE {n},0")
+                    if verify:
+                        self._sleep(0.03)
+                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
+                        if rb != 0:
+                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
+                except Exception as e:
+                    problem = f"RANGE {n},0 failed: {e}"
+                if not problem:
+                    break
+            if problem:
+                problems.append(problem)
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -2469,6 +2484,9 @@ class K6517BCCRTControlGUI:
     """High-Resistance R-T, K6517B (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
     PROGRAM_VERSION = "1.3.1"
+    # Window close waits this long for the worker: longer than one 15 s read
+    # plus the LS350 queries around it and the shutdown writes.
+    CLOSE_WAIT_S = 45.0
     LEFT_PANEL_WIDTH = 590
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
@@ -2530,6 +2548,7 @@ class K6517BCCRTControlGUI:
         self._scanned_resources = []
         self._plot_dirty = False
         self._closing_pending = False
+        self._heater_problems = []
         self._close_deadline = 0.0
         self._terminal_status = None
 
@@ -2548,9 +2567,6 @@ class K6517BCCRTControlGUI:
             'heater1': [], 'heater2': [],
             'watts1': [], 'watts2': [],
         }
-        for _cb in self._addr_slot_cbs().values():
-            if _cb is not None:
-                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
         self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
         self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
@@ -2558,6 +2574,10 @@ class K6517BCCRTControlGUI:
 
         self.setup_styles()
         self.create_widgets()
+        # After create_widgets(): the address boxes do not exist before it.
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         if self._ui_ready:
             self._refresh_power_legend()
             self._refresh_states()
@@ -3749,6 +3769,7 @@ class K6517BCCRTControlGUI:
                 lst.clear()
             self._clear_plot_for_new_run()
             self.stop_event.clear()
+            self._heater_problems = []
             self.worker_done.clear()
             while not self.cmd_queue.empty():
                 self.cmd_queue.get_nowait()
@@ -4277,6 +4298,8 @@ class K6517BCCRTControlGUI:
                 ls350=ls350, ls340=ls340, keithley=None,
                 turn_off_ls350=True, turn_off_ls340=False, close_sessions=False,
             )
+            # Read by the GUI thread once worker_done is set.
+            self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
             if k_sourcing:
                 k_probs = shutdown_6517b(keithley, cfg['source_v'])
             else:
@@ -4356,7 +4379,7 @@ class K6517BCCRTControlGUI:
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
-                self.root.destroy()
+                self._finish_close()
             return
 
         if self.is_running or not self.worker_done.is_set():
@@ -4596,17 +4619,48 @@ class K6517BCCRTControlGUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Turn heaters OFF and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
             self.root.destroy()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: HEATER STATE UNKNOWN - CHECK LS350. "
+                     "The instrument thread has not finished its shutdown.")
+            self._beep()
+            leave = messagebox.askyesno(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                f"The instrument thread did not finish within {self.CLOSE_WAIT_S:g} s, "
+                "so heater OFF and source OFF are NOT confirmed.\n\n"
+                "Check the LS350 front panel now.\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting for the shutdown.",
+                icon='warning', default='no')
+            if leave or self.worker_done.is_set():
+                self._finish_close(warned=leave)
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self, warned=False):
+        """Close the window; say so first if the heaters may still be on."""
+        if getattr(self, '_close_done', False):
+            return
+        self._close_done = True
+        problems = getattr(self, '_heater_problems', None)
+        if problems and not warned:
+            messagebox.showwarning(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                "Heater OFF was not confirmed:\n" + "\n".join(problems)
+                + "\n\nCheck the LS350 front panel.")
+        try:
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        except tk.TclError:
+            pass
 
 
 

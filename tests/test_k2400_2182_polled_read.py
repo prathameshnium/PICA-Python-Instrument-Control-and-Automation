@@ -87,6 +87,14 @@ class FakeK2400:
     def apply_current(self):
         pass
 
+    def measure_voltage(self, nplc=1, voltage=21.0, auto_range=True):
+        self.nplc = nplc
+
+    @property
+    def voltage(self):
+        self.reads = getattr(self, "reads", 0) + 1
+        return 1.0e-3
+
     def enable_source(self):
         pass
 
@@ -138,6 +146,8 @@ class FakeK2182:
             if self.opc_error is not None:
                 raise self.opc_error
             return "1"
+        if cmd == ":SENS:VOLT:CHAN1:DFIL?":
+            return "1"      # ON after *RST
         if cmd == ":SYST:ERR?":
             self.timeout_at_syst_err.append(self.timeout)
             if self.syst_err_queue is not None:

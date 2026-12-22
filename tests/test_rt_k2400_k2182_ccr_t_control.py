@@ -68,7 +68,9 @@ def test_setup_is_terminals_only_and_output_last():
     n = k.names()
     assert n[0] == "reset" and n[-1] == "enable_source"
     assert n.index("use_front_terminals") < n.index("enable_source")
-    assert "wires" not in n and "measure_voltage" not in n
+    assert "wires" not in n
+    # 0.1 PLC voltage function, only so that :READ? refreshes TRIP?
+    assert n.index("measure_voltage") < n.index("compliance_voltage")
     M.validate_k2182_idn(S.K2182_IDN)
     M.validate_k2182_idn("KEITHLEY INSTRUMENTS INC.,MODEL 2182,1234567,A01")
     try:
@@ -101,8 +103,8 @@ def test_worker_run_header_columns_and_shutdown():
     assert "RANGE 1,0" in rig.ls350.writes[-12:] and "RANGE 2,0" in rig.ls350.writes[-12:]
 
     rows = S.read_csv(cfg['filepath'])
-    assert "K2400: Rear terminals (voltage from K2182A)" in rows[0][0]
-    assert S.K2400_IDN in rows[1][0] and S.K2182_IDN in rows[1][0]
+    assert "K2400: Rear terminals (voltage from K2182A)" in ",".join(rows[0])
+    assert S.K2400_IDN in ",".join(rows[1]) and S.K2182_IDN in ",".join(rows[1])
     assert S.check_main_header(rows, S.DATA_COLUMNS_CTRL) == 3
     data = rows[4:]
     assert len(data) == 3

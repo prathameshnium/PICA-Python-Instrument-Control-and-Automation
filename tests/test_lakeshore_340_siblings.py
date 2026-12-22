@@ -341,6 +341,10 @@ APPROVED_REWRITES = {
     # pre-arm filter controls & console logging across all 8 Delta Mode GUIs
     "keithley/delta_mode/Delta_RT_K6221_K2182_L350_T_Control_GUI.py":
         "configure_delta_filters",
+    # Audit fixes (22 Dec 2026): setpoint pinned to T now before the ramp goes
+    # on, OUTMODE set, Stop honoured during the 5 s pre-ramp wait.
+    "keithley/k6517b/High_Resistance/RT_K6517B_L350_T_Control_GUI.py":
+        "LS350-RAMP-ORDER",
     # Audit fixes (21 Dec 2026): LS-1 (remove *RST on passive L350 monitor),
     # LS-2 (fix L350 OUTMODE/DISPFLD/INTYPE SCPI syntax), SCI-6 (SR830 R health,
     # voltage-only ISRC, low-frequency cycle settle, APHS/AGAN wait/readback).

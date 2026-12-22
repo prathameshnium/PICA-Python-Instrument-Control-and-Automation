@@ -53,6 +53,7 @@ class TestDeepSimulation(unittest.TestCase):
         with patch('pymeasure.instruments.keithley.Keithley2400') as MockK2400:
             spy_inst = MockK2400.return_value
             spy_inst.voltage = 1.23
+            spy_inst.id = "KEITHLEY INSTRUMENTS INC.,MODEL 2400,1,C32"
 
             # The script now uses argparse, so we patch sys.argv
             # Corresponds to: Current=100uA, Step=10uA, File=test_output

@@ -1471,21 +1471,36 @@ class LS350Control:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  Returns list of problem strings.
+        blocks turning off the other output.  A RANGE n,0 that fails or does
+        not read back 0 is sent once more after a device clear.  Returns the
+        list of problem strings; one starting with "RANGE" or "LS350" means
+        that the heater state is not known to be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
         problems: List[str] = []
         for n in outputs:
-            try:
-                self._write(f"RANGE {n},0")
-                if verify:
-                    self._sleep(0.03)
-                    rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                    if rb != 0:
-                        problems.append(f"RANGE? {n} read back {rb} after RANGE {n},0")
-            except Exception as e:
-                problems.append(f"RANGE {n},0 failed: {e}")
+            problem = ""
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
+                problem = ""
+                try:
+                    self._write(f"RANGE {n},0")
+                    if verify:
+                        self._sleep(0.03)
+                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
+                        if rb != 0:
+                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
+                except Exception as e:
+                    problem = f"RANGE {n},0 failed: {e}"
+                if not problem:
+                    break
+            if problem:
+                problems.append(problem)
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -2449,13 +2464,15 @@ def ramp_k6221_current(k6221, start_a: float, target_a: float,
 
 
 def setup_k6221(k6221, compliance_v: float, current_range_a=None,
-                initial_current_a: float = 0.0) -> float:
+                initial_current_a: float = 0.0, log_fn=None) -> float:
     """Configure verified Keithley 6221 as a standalone DC current source.
 
     Uses SOUR:CURR:COMP (NOT SOUR:DELT:PROT), SOUR:CURR:RANG or AUTO,
-    SOUR:CURR 0, OUTP ON, then ramps smoothly to initial_current_a.
+    SOUR:CURR 0, OUTP ON (verified via OUTP? and SYST:ERR?), then ramps
+    smoothly to initial_current_a.
     Does NOT send SOUR:FUNC CURR (not supported on K6221).
     """
+    _log = log_fn if callable(log_fn) else None
     validate_k6221_compliance(compliance_v)
     validate_k6221_current(initial_current_a, allow_zero=True)
     k6221.timeout = 10000
@@ -2478,21 +2495,50 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     k6221.write(f"SOUR:CURR:COMP {float(compliance_v):g}")
     k6221.write("SOUR:CURR 0")
     k6221.write("OUTP ON")
+    # Confirm output actually turned ON (catches open interlock / error +402)
+    try:
+        outp_raw = str(k6221.query("OUTP?")).strip()
+    except Exception as exc:
+        raise RuntimeError(f"K6221 OUTP? readback failed after OUTP ON: {exc}") from exc
+    outp_on = _parse_filter_bool(outp_raw)
+    k6221_errs = []
+    for _ in range(10):
+        try:
+            err = str(k6221.query("SYST:ERR?")).strip()
+        except Exception:
+            break
+        if not err or err.startswith("0") or "no error" in err.lower():
+            break
+        k6221_errs.append(err)
+        if _log is not None:
+            _log(f"WARN: K6221 setup error queue: {err}")
+    if outp_on is not True:
+        err_detail = f" (SYST:ERR?: {'; '.join(k6221_errs)})" if k6221_errs else ""
+        raise RuntimeError(
+            f"Keithley 6221 output failed to turn ON (OUTP?={outp_raw!r}){err_detail}. "
+            "Check the rear-panel interlock and front panel."
+        )
     if float(initial_current_a) != 0.0:
         return ramp_k6221_current(k6221, 0.0, float(initial_current_a),
                                   steps=10, pause=0.05)
     return 0.0
 
 
-def k6221_compliance_tripped(k6221) -> bool:
-    """Return True if K6221 STAT:MEAS:COND? bit B3 (value 8, Compliance) is set."""
+def k6221_compliance_tripped(k6221):
+    """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
+    STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
     if k6221 is None:
         return False
     try:
-        raw = str(k6221.query("STAT:MEAS:COND?")).strip()
-        return bool(int(float(raw)) & K6221_COMPLIANCE_BIT)
+        cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
-        return False
+        return None
+    even = 0
+    try:
+        even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
+    except Exception:
+        even = 0
+    return bool((cond | even) & K6221_COMPLIANCE_BIT)
 
 
 def shutdown_k6221(k6221, last_current_a: float = 0.0, close: bool = True):
@@ -2641,10 +2687,14 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
+    # Use repeating digital filter so readings do not average stale conversions
+    # across current steps (Keithley 2182A manual §3-9, Table 14-7).
+    k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
     results = configure_k2182_filters(
         k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn
     )
-    # Best-effort drain of K2182/2182A error queue after setup
+    # Best-effort drain and log of K2182/2182A error queue after setup
+    _log = log_fn if callable(log_fn) else None
     for _ in range(10):
         try:
             err = str(k2182.query(":SYST:ERR?")).strip()
@@ -2652,6 +2702,8 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
             break
         if not err or err.startswith("0") or "no error" in err.lower():
             break
+        if _log is not None:
+            _log(f"WARN: K2182 setup error queue: {err}")
     return results
 
 
@@ -2747,6 +2799,7 @@ def safe_shutdown_k6221(ls350=None, ls340=None, k6221=None, k2182=None,
     if k2182 is not None:
         try:
             k2182.write("*RST")
+            k2182.write(":INIT:CONT ON")
         except Exception as e:
             problems.append(f"K2182/2182A reset failed: {e}")
     if close_sessions:
@@ -2828,6 +2881,9 @@ class K6221K2182CCRSensingGUI:
     """K6221 + K2182/2182A R-T (CCR Passive Sensing)."""
 
     PROGRAM_VERSION = "1.3"
+    # Window close waits this long for the worker: longer than one 15 s read
+    # plus the LS350 queries around it and the shutdown writes.
+    CLOSE_WAIT_S = 45.0
     LEFT_PANEL_WIDTH = 570
     GUARD_CHECK_EVERY = 5
     CONSOLE_MAX_LINES = 2000
@@ -2888,6 +2944,7 @@ class K6221K2182CCRSensingGUI:
         self._scanned_resources = []
         self._plot_dirty = False
         self._closing_pending = False
+        self._heater_problems = []
         self._close_deadline = 0.0
         self._terminal_status = None
 
@@ -2902,9 +2959,6 @@ class K6221K2182CCRSensingGUI:
             'time': [], 'temperature': [], 'ls340_a': [], 'ls340_b': [],
             'voltage': [], 'resistance': [], 'dtdt': [],
         }
-        for _cb in self._addr_slot_cbs().values():
-            if _cb is not None:
-                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
         self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
         self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
@@ -2914,6 +2968,10 @@ class K6221K2182CCRSensingGUI:
         self.filter_2182_digital_var = tk.BooleanVar(master=self.root, value=True)
         self.setup_styles()
         self.create_widgets()
+        # After create_widgets(): the address boxes do not exist before it.
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         if self._ui_ready:
             self._refresh_states()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -3961,6 +4019,7 @@ class K6221K2182CCRSensingGUI:
                 lst.clear()
             self._clear_plot_for_new_run()
             self.stop_event.clear()
+            self._heater_problems = []
             self.worker_done.clear()
             while not self.data_queue.empty():
                 self.data_queue.get_nowait()
@@ -4093,6 +4152,7 @@ class K6221K2182CCRSensingGUI:
                 keithley, cfg['compliance'],
                 current_range_a=abs(cfg['current']) if abs(cfg['current']) > 0 else None,
                 initial_current_a=cfg['current'],
+                log_fn=lambda m: self.data_queue.put(("log", m)),
             )
             self.data_queue.put(("log", (
                 f"K6221 output ON: I={cfg['current']:.4e} A (non-Delta DC); "
@@ -4164,13 +4224,16 @@ class K6221K2182CCRSensingGUI:
                     self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}/3: {ke}"))
                     if k_misses >= 3:
                         raise RuntimeError(f"Keithley 2182/2182A failed 3 consecutive reads: {ke}")
-                if k_tripped and not k_compliance:
+                if k_tripped is None:
+                    self.data_queue.put(("log", "WARN: Keithley 6221 compliance status query failed (unknown)."))
+                elif k_tripped and not k_compliance:
                     self.data_queue.put(("log", (
                         "WARNING: Keithley 6221 voltage compliance tripped! "
                         "Check sample connections, sensing wires, interlock, or compliance limit.")))
+                    k_compliance = True
                 elif k_compliance and not k_tripped:
                     self.data_queue.put(("log", "Keithley 6221 voltage compliance cleared."))
-                k_compliance = k_tripped
+                    k_compliance = False
 
                 try:
                     t_after = ls350.get_temperature(inp)
@@ -4206,7 +4269,9 @@ class K6221K2182CCRSensingGUI:
                     except Exception:
                         pass
 
-                if k_tripped:
+                if k_tripped is None:
+                    note = "; ".join(p for p in (note, "k6221_compliance_unknown") if p)
+                elif k_tripped:
                     note = "; ".join(p for p in (note, "k6221_compliance") if p)
 
                 elapsed = time.time() - t_start
@@ -4267,6 +4332,8 @@ class K6221K2182CCRSensingGUI:
                 ls350=ls350, ls340=ls340, k6221=keithley, k2182=k2182,
                 turn_off_ls350=enforce, close_sessions=True,
             )
+            # Read by the GUI thread once worker_done is set.
+            self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
             if probs:
                 self.data_queue.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
@@ -4322,7 +4389,7 @@ class K6221K2182CCRSensingGUI:
                 self.lbl_status.config(text=f"{self._passive_word('upper')} R-T STOPPED", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
-                self.root.destroy()
+                self._finish_close()
             return
 
         if self.is_running or not self.worker_done.is_set():
@@ -4538,17 +4605,48 @@ class K6221K2182CCRSensingGUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
             self.root.destroy()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: HEATER STATE UNKNOWN - CHECK LS350. "
+                     "The instrument thread has not finished its shutdown.")
+            self._beep()
+            leave = messagebox.askyesno(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                f"The instrument thread did not finish within {self.CLOSE_WAIT_S:g} s, "
+                "so heater OFF and source OFF are NOT confirmed.\n\n"
+                "Check the LS350 front panel now.\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting for the shutdown.",
+                icon='warning', default='no')
+            if leave or self.worker_done.is_set():
+                self._finish_close(warned=leave)
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self, warned=False):
+        """Close the window; say so first if the heaters may still be on."""
+        if getattr(self, '_close_done', False):
+            return
+        self._close_done = True
+        problems = getattr(self, '_heater_problems', None)
+        if problems and not warned:
+            messagebox.showwarning(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                "Heater OFF was not confirmed:\n" + "\n".join(problems)
+                + "\n\nCheck the LS350 front panel.")
+        try:
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        except tk.TclError:
+            pass
 
 
 

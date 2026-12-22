@@ -130,6 +130,7 @@ class Lakeshore350_Backend:
     def setup_heater(self, output, resistance_code, max_current_code):
         self.instrument.write(
             f'HTRSET {output},{resistance_code},{max_current_code},0,1')
+        self.instrument.write(f'OUTMODE {output},1,1,0')  # closed-loop PID on input A
         time.sleep(0.5)
 
     def setup_ramp(self, output, rate_k_per_min, ramp_on=True):
@@ -137,6 +138,29 @@ class Lakeshore350_Backend:
         self.instrument.write(
             f'RAMP {output},{1 if ramp_on else 0},{rate_k_per_min}')
         time.sleep(0.5)
+
+    def start_ramp(self, end_temp, rate_k_min, current_temperature=None):
+        """Ramp Output 1 from the present temperature to end_temp.
+
+        Order: RAMP off, SETP = T now, RAMP on, SETP = target, heater on. With
+        the ramp still off a SETP takes effect at once, so writing the target
+        first would drive the sample to it at full power. Only the magnitude
+        of the rate is sent (0.001-100 K/min); the target sets the direction.
+        """
+        rate = abs(float(rate_k_min))
+        if not 0.001 <= rate <= 100:
+            raise ValueError(
+                f"Ramp rate must be 0.001-100 K/min on a Model 350, got {rate_k_min}")
+        t_now = float(self.get_temperature('A') if current_temperature is None
+                      else current_temperature)
+        if not 0 < t_now < 1000:
+            raise RuntimeError(f"Cannot start the ramp from a reading of {t_now} K.")
+        self.instrument.write('RAMP 1,0,0')
+        self.instrument.write(f'SETP 1,{t_now:.3f}')
+        time.sleep(0.15)
+        self.instrument.write(f'RAMP 1,1,{rate:g}')
+        self.instrument.write(f'SETP 1,{end_temp}')
+        self.instrument.write('RANGE 1,5')  # Heater High for ramp
 
     def set_setpoint(self, output, temperature_k):
         self.instrument.write(f'SETP {output},{temperature_k}')
@@ -1046,6 +1070,8 @@ class Integrated_RT_GUI:
                     self.data_queue.put(
                         f"LOG:Stabilized at {current_temp:.4f} K. Waiting 5s before ramp...")
                     time.sleep(5)
+                    if not self.is_stabilizing:
+                        break   # stopped during the 5 s wait
                     self.is_stabilizing = False
                     self.is_running = True
                     break
@@ -1053,11 +1079,11 @@ class Integrated_RT_GUI:
 
             # --- Ramp Phase ---
             if self.is_running:
-                self.backend.lakeshore.set_setpoint(1, params['end_temp'])
-                self.backend.lakeshore.setup_ramp(1, params['rate'])
+                # Setpoint pinned to T now before the ramp goes on
+                # (LS350-RAMP-ORDER, 22 Dec 2026).
+                self.backend.lakeshore.start_ramp(
+                    params['end_temp'], params['rate'])
                 self.current_heater_range = 'high'
-                self.backend.lakeshore.set_heater_range(
-                    1, self.current_heater_range)
                 self.data_queue.put(
                     f"LOG:Hardware ramp started towards {params['end_temp']} K at {params['rate']} K/min.")
                 self.start_time = time.time()

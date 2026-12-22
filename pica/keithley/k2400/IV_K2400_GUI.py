@@ -168,6 +168,113 @@ K2400_MAX_COMPLIANCE_V = 210.0
 # A value of 9.9e37 or more in a reading is the 2400's "OVERFLOW" code
 # (manual p. 7-6: "9.91E+37 will be returned via remote").
 K2400_OVERFLOW = 9.9e37
+K2400_COMPLIANCE_NOTE = ""
+
+# --- K2400 source limits and start checks ------------------------------------
+# Same text in every PyMeasure K2400 module (compared by
+# tests/test_k2400_safety_limits.py); edit all copies together.
+K2400_MIN_COMPLIANCE_V = 200e-6      # 0.1 % of the 200 mV range (manual p. 18-68)
+K2400_LOW_COMPLIANCE_V = 0.02        # 0.1 % of the 20 V range that *RST selects
+K2400_POWER_LIMIT_W = 22.05          # 105 mA x 210 V = 1.05 A x 21 V
+K2400_HIGH_V_MAX_CURRENT_A = 0.105   # above this the 2400 allows 21 V at most
+K2400_HIGH_I_MAX_VOLTAGE_V = 21.0
+
+
+def k2400_max_compliance_v(idn=""):
+    """Highest compliance allowed: this module's cap, or 21 V on a 2400-LV / 2401."""
+    up = str(idn or "").upper().replace(" ", "")
+    if "MODEL2401" in up or "MODEL2400-LV" in up or "MODEL2400LV" in up:
+        return min(K2400_MAX_COMPLIANCE_V, K2400_HIGH_I_MAX_VOLTAGE_V)
+    return K2400_MAX_COMPLIANCE_V
+
+
+def validate_k2400_source(current_a, compliance_v, idn=""):
+    """Raise ValueError unless the current and compliance fit the 2400 (no bus traffic)."""
+    current, limit = abs(float(current_a)), float(compliance_v)
+    top = k2400_max_compliance_v(idn)
+    if not current <= K2400_MAX_CURRENT_A:          # also catches NaN
+        raise ValueError(f"Source Current must be within +/-{K2400_MAX_CURRENT_A:g} A.")
+    if not K2400_MIN_COMPLIANCE_V <= limit <= top:
+        raise ValueError(
+            f"Compliance must be between {K2400_MIN_COMPLIANCE_V:g} and {top:g} V."
+            + K2400_COMPLIANCE_NOTE)
+    slack = 1.0 + 1e-9
+    if (current > K2400_HIGH_V_MAX_CURRENT_A * slack
+            and limit > K2400_HIGH_I_MAX_VOLTAGE_V * slack):
+        raise ValueError(
+            f"Above {K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA the 2400 allows at most "
+            f"{K2400_HIGH_I_MAX_VOLTAGE_V:g} V compliance (22 W limit).")
+    if current * limit > K2400_POWER_LIMIT_W * slack:
+        raise ValueError(
+            f"{current:g} A x {limit:g} V = {current * limit:.3g} W is above the "
+            "2400's 22 W limit. Lower the current or the compliance.")
+
+
+def set_k2400_compliance(k2400, compliance_v):
+    """Write the voltage compliance and read it back (:SENS:VOLT:PROT?)."""
+    limit = float(compliance_v)
+    if limit < K2400_LOW_COMPLIANCE_V:
+        # The 2400 refuses a compliance below 0.1 % of the present range.
+        k2400.voltage_range = 0.2
+    k2400.compliance_voltage = limit
+    back = float(k2400.compliance_voltage)
+    if not abs(back - limit) <= max(1e-6, 0.01 * limit):
+        raise RuntimeError(
+            f"K2400 compliance did not stick: set {limit:g} V, :SENS:VOLT:PROT? "
+            f"reads {back:g} V. Output left OFF.")
+
+
+def check_k2400_errors(k2400, max_reads=10):
+    """Empty :SYST:ERR? before the output goes on; returns the messages found.
+
+    A -2xx execution error means that a setting was refused, so it raises.
+    """
+    found = []
+    for _ in range(max_reads):
+        reply = str(k2400.ask(":SYST:ERR?")).strip()
+        try:
+            code = int(float(reply.split(",")[0]))
+        except ValueError:
+            break
+        if code == 0:
+            break
+        found.append(reply)
+        if -299 <= code <= -200:
+            raise RuntimeError(f"K2400 refused a setting ({reply}). Output left OFF.")
+    return found
+# --- end of K2400 source limits ----------------------------------------------
+
+
+def _idn_model(idn):
+    """Model field of an *IDN? reply, upper case without spaces ("MODEL2400")."""
+    parts = str(idn or "").upper().replace(" ", "").split(",")
+    return parts[1] if len(parts) > 1 else parts[0]
+
+
+def validate_k2400_idn(idn):
+    """Refuse to reset or source anything unless *IDN? is a Keithley 24xx."""
+    if "KEITHLEY" not in str(idn or "").upper() or not _idn_model(idn).startswith("MODEL24"):
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley 2400-series SourceMeter. "
+            "Check that the VISA addresses are not swapped.")
+
+
+def open_k2400_checked(address):
+    """Open the 2400 and check *IDN? before any write. Returns (session, idn).
+
+    A wrong instrument is closed untouched, so it never gets a reset or an
+    OUTPUT OFF."""
+    dev = Keithley2400(address)
+    try:
+        idn = str(dev.id).strip()
+        validate_k2400_idn(idn)
+    except Exception:
+        try:
+            dev.adapter.close()
+        except Exception:
+            pass
+        raise
+    return dev, idn
 
 # Shown inside the custom-list box the first time "Custom List" is chosen,
 # so the expected format is visible without reading a manual. It is a valid
@@ -339,7 +446,10 @@ class Keithley2400_IV_Backend:
             raise ImportError(
                 "Pymeasure library is required. Please run 'pip install pymeasure'.")
 
-        self.keithley = Keithley2400(visa_address)
+        # *IDN? is checked before anything is written to the instrument.
+        self.keithley = None
+        self.keithley, idn = open_k2400_checked(visa_address)
+        validate_k2400_source(max_abs_current, compliance_v, idn)
         self.keithley.reset()
 
         term_key = str(terminals).strip().lower()
@@ -367,10 +477,12 @@ class Keithley2400_IV_Backend:
         # |set-point| of the sweep is the right value to hand it.
         rng = abs(float(max_abs_current))
         self.keithley.source_current_range = rng if rng > 0 else 1e-6
-        self.keithley.compliance_voltage = float(compliance_v)
+        set_k2400_compliance(self.keithley, compliance_v)
         self.keithley.source_current = 0
+        for msg in check_k2400_errors(self.keithley):
+            print(f"  K2400 :SYST:ERR? before output on: {msg}")
         self.keithley.enable_source()
-        return self.keithley.id
+        return idn
 
     def set_current(self, current_setpoint):
         """Ramp the source to the set-point (5 short steps)."""
@@ -1133,9 +1245,7 @@ class MeasurementAppGUI:
             params['compliance_v'] = float(self.entries["Compliance"].get().strip())
         except ValueError:
             raise ValueError("Compliance (V) must be a number.")
-        if not (0 < params['compliance_v'] <= K2400_MAX_COMPLIANCE_V):
-            raise ValueError(
-                f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+        validate_k2400_source(0.0, params['compliance_v'])   # with the current below
         try:
             params['delay_s'] = float(self.entries["Delay"].get().strip())
         except ValueError:
@@ -1167,6 +1277,7 @@ class MeasurementAppGUI:
         points_A = points_uA * 1e-6
         check_sweep_limits(points_A, K2400_MAX_CURRENT_A, "A")
         params['max_abs_current_A'] = float(np.max(np.abs(points_A)))
+        validate_k2400_source(params['max_abs_current_A'], params['compliance_v'])
         return params, points_A
 
     def _write_file_header(self, params, n_points):

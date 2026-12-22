@@ -1472,21 +1472,36 @@ class LS350Control:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  Returns list of problem strings.
+        blocks turning off the other output.  A RANGE n,0 that fails or does
+        not read back 0 is sent once more after a device clear.  Returns the
+        list of problem strings; one starting with "RANGE" or "LS350" means
+        that the heater state is not known to be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
         problems: List[str] = []
         for n in outputs:
-            try:
-                self._write(f"RANGE {n},0")
-                if verify:
-                    self._sleep(0.03)
-                    rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                    if rb != 0:
-                        problems.append(f"RANGE? {n} read back {rb} after RANGE {n},0")
-            except Exception as e:
-                problems.append(f"RANGE {n},0 failed: {e}")
+            problem = ""
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
+                problem = ""
+                try:
+                    self._write(f"RANGE {n},0")
+                    if verify:
+                        self._sleep(0.03)
+                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
+                        if rb != 0:
+                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
+                except Exception as e:
+                    problem = f"RANGE {n},0 failed: {e}"
+                if not problem:
+                    break
+            if problem:
+                problems.append(problem)
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -2475,9 +2490,6 @@ class CCRTempControlGUI:
             'resistance': 1, 'max_current': 4, 'user_current': 0.0,
             'display': 1, 'display2': 1, 'known': False,
         }
-        for _cb in self._addr_slot_cbs().values():
-            if _cb is not None:
-                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.curve_headers = {}
         self.sensor_read_input = None
         self.display_read_ok = False
@@ -2485,6 +2497,10 @@ class CCRTempControlGUI:
 
         self.setup_styles()
         self.create_widgets()
+        # After create_widgets(): the address boxes do not exist before it.
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         if self._ui_ready:
             self._refresh_range_labels()
             self._refresh_states()

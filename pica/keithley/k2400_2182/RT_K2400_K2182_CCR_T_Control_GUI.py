@@ -1479,21 +1479,36 @@ class LS350Control:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  Returns list of problem strings.
+        blocks turning off the other output.  A RANGE n,0 that fails or does
+        not read back 0 is sent once more after a device clear.  Returns the
+        list of problem strings; one starting with "RANGE" or "LS350" means
+        that the heater state is not known to be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
         problems: List[str] = []
         for n in outputs:
-            try:
-                self._write(f"RANGE {n},0")
-                if verify:
-                    self._sleep(0.03)
-                    rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                    if rb != 0:
-                        problems.append(f"RANGE? {n} read back {rb} after RANGE {n},0")
-            except Exception as e:
-                problems.append(f"RANGE {n},0 failed: {e}")
+            problem = ""
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
+                problem = ""
+                try:
+                    self._write(f"RANGE {n},0")
+                    if verify:
+                        self._sleep(0.03)
+                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
+                        if rb != 0:
+                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
+                except Exception as e:
+                    problem = f"RANGE {n},0 failed: {e}"
+                if not problem:
+                    break
+            if problem:
+                problems.append(problem)
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -2334,7 +2349,11 @@ TERMINAL_FRONT = "Front"
 TERMINAL_OPTIONS = (TERMINAL_REAR, TERMINAL_FRONT)
 
 K2400_MAX_CURRENT_A = 1.05
-K2400_MAX_COMPLIANCE_V = 210.0
+# 100 V, not the 2400's 210 V: the 2182/2182A sits across the same sample.
+K2400_MAX_COMPLIANCE_V = 100.0
+K2400_COMPLIANCE_NOTE = (
+    " The Keithley 2182/2182A across the sample measures 120 V at most on "
+    "Channel 1 and its inputs are protected to 150 V peak only.")
 K2400_OVERFLOW = 9.9e37
 
 # Lab GPIB address hints (hints only; *IDN? always decides)
@@ -2351,16 +2370,89 @@ def validate_k2400_idn(idn: str) -> None:
         )
 
 
-def validate_k2400_params(current_ma: float, compliance_v: float) -> None:
-    """Same limits as the sibling module: non-zero current within +/-1.05 A,
-    compliance above 0 and at most 210 V."""
+# --- K2400 source limits and start checks ------------------------------------
+# Same text in every PyMeasure K2400 module (compared by
+# tests/test_k2400_safety_limits.py); edit all copies together.
+K2400_MIN_COMPLIANCE_V = 200e-6      # 0.1 % of the 200 mV range (manual p. 18-68)
+K2400_LOW_COMPLIANCE_V = 0.02        # 0.1 % of the 20 V range that *RST selects
+K2400_POWER_LIMIT_W = 22.05          # 105 mA x 210 V = 1.05 A x 21 V
+K2400_HIGH_V_MAX_CURRENT_A = 0.105   # above this the 2400 allows 21 V at most
+K2400_HIGH_I_MAX_VOLTAGE_V = 21.0
+
+
+def k2400_max_compliance_v(idn=""):
+    """Highest compliance allowed: this module's cap, or 21 V on a 2400-LV / 2401."""
+    up = str(idn or "").upper().replace(" ", "")
+    if "MODEL2401" in up or "MODEL2400-LV" in up or "MODEL2400LV" in up:
+        return min(K2400_MAX_COMPLIANCE_V, K2400_HIGH_I_MAX_VOLTAGE_V)
+    return K2400_MAX_COMPLIANCE_V
+
+
+def validate_k2400_source(current_a, compliance_v, idn=""):
+    """Raise ValueError unless the current and compliance fit the 2400 (no bus traffic)."""
+    current, limit = abs(float(current_a)), float(compliance_v)
+    top = k2400_max_compliance_v(idn)
+    if not current <= K2400_MAX_CURRENT_A:          # also catches NaN
+        raise ValueError(f"Source Current must be within +/-{K2400_MAX_CURRENT_A:g} A.")
+    if not K2400_MIN_COMPLIANCE_V <= limit <= top:
+        raise ValueError(
+            f"Compliance must be between {K2400_MIN_COMPLIANCE_V:g} and {top:g} V."
+            + K2400_COMPLIANCE_NOTE)
+    slack = 1.0 + 1e-9
+    if (current > K2400_HIGH_V_MAX_CURRENT_A * slack
+            and limit > K2400_HIGH_I_MAX_VOLTAGE_V * slack):
+        raise ValueError(
+            f"Above {K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA the 2400 allows at most "
+            f"{K2400_HIGH_I_MAX_VOLTAGE_V:g} V compliance (22 W limit).")
+    if current * limit > K2400_POWER_LIMIT_W * slack:
+        raise ValueError(
+            f"{current:g} A x {limit:g} V = {current * limit:.3g} W is above the "
+            "2400's 22 W limit. Lower the current or the compliance.")
+
+
+def set_k2400_compliance(k2400, compliance_v):
+    """Write the voltage compliance and read it back (:SENS:VOLT:PROT?)."""
+    limit = float(compliance_v)
+    if limit < K2400_LOW_COMPLIANCE_V:
+        # The 2400 refuses a compliance below 0.1 % of the present range.
+        k2400.voltage_range = 0.2
+    k2400.compliance_voltage = limit
+    back = float(k2400.compliance_voltage)
+    if not abs(back - limit) <= max(1e-6, 0.01 * limit):
+        raise RuntimeError(
+            f"K2400 compliance did not stick: set {limit:g} V, :SENS:VOLT:PROT? "
+            f"reads {back:g} V. Output left OFF.")
+
+
+def check_k2400_errors(k2400, max_reads=10):
+    """Empty :SYST:ERR? before the output goes on; returns the messages found.
+
+    A -2xx execution error means that a setting was refused, so it raises.
+    """
+    found = []
+    for _ in range(max_reads):
+        reply = str(k2400.ask(":SYST:ERR?")).strip()
+        try:
+            code = int(float(reply.split(",")[0]))
+        except ValueError:
+            break
+        if code == 0:
+            break
+        found.append(reply)
+        if -299 <= code <= -200:
+            raise RuntimeError(f"K2400 refused a setting ({reply}). Output left OFF.")
+    return found
+# --- end of K2400 source limits ----------------------------------------------
+
+
+def validate_k2400_params(current_ma: float, compliance_v: float, idn: str = "") -> None:
+    """Non-zero current, plus the limits of validate_k2400_source()."""
     current_a = float(current_ma) * 1e-3
     if not math.isfinite(current_a) or current_a == 0 or abs(current_a) > K2400_MAX_CURRENT_A:
         raise ValueError(
             f"Source Current must be non-zero and within +/-{K2400_MAX_CURRENT_A:g} A."
         )
-    if not math.isfinite(compliance_v) or not (0 < compliance_v <= K2400_MAX_COMPLIANCE_V):
-        raise ValueError(f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+    validate_k2400_source(current_a, compliance_v, idn)
 
 
 def open_k2400(address: str):
@@ -2393,12 +2485,15 @@ def connect_k2400(address: str):
     return dev, idn
 
 
-def setup_k2400(k2400, current_ma, compliance_v, terminals=TERMINAL_REAR):
+def setup_k2400(k2400, current_ma, compliance_v, terminals=TERMINAL_REAR, idn=""):
     """Sibling configure_instruments(), K2400 part, in the same order.
 
     The 2400 only sources current (the 2182A reads the voltage).  Terminals
-    are set while the output is OFF; enable_source() is last.
+    are set while the output is OFF; the compliance is read back and
+    :SYST:ERR? emptied before enable_source(), which is last.  Returns the
+    :SYST:ERR? messages found.
     """
+    validate_k2400_params(current_ma, compliance_v, idn)
     k2400.reset()
     term_key = str(terminals).strip().lower()
     if term_key == "rear":
@@ -2409,17 +2504,24 @@ def setup_k2400(k2400, current_ma, compliance_v, terminals=TERMINAL_REAR):
         raise ValueError(
             f"Unknown terminal selection '{terminals}'. Use 'Rear' or 'Front'.")
     k2400.apply_current()
+    # The 2182/2182A reads the sample.  The 2400 also measures, at 0.1 PLC, only
+    # so that :SENS:VOLT:PROT:TRIP? describes a fresh source-measure cycle.
+    k2400.measure_voltage(nplc=0.1)
     current_a = float(current_ma) * 1e-3
     rng = abs(current_a)
     k2400.source_current_range = rng if rng > 0 else 1e-6
-    k2400.compliance_voltage = float(compliance_v)
+    set_k2400_compliance(k2400, compliance_v)
     k2400.source_current = current_a
+    messages = check_k2400_errors(k2400)
     k2400.enable_source()
+    return messages
 
 
 def validate_k2182_idn(idn: str) -> None:
-    up = str(idn or "").upper().replace(" ", "")
-    if "2182" not in up:
+    """Accept a Keithley 2182 or 2182A by the model field of *IDN?, so that a
+    serial number containing 2182 does not match."""
+    if ("KEITHLEY" not in str(idn or "").upper()
+            or not _idn_model_field(idn).startswith("MODEL2182")):
         raise RuntimeError(
             f"'{idn}' is not a Keithley 2182/2182A nanovoltmeter. "
             "Check that the VISA addresses are not swapped."
@@ -2442,8 +2544,108 @@ def connect_k2182(rm, address: str):
     return dev, idn
 
 
-def setup_k2182(k2182) -> None:
-    """Configure Keithley 2182/2182A for polled DC voltage readings (no SRQ)."""
+def _parse_filter_bool(raw):
+    """Parse a SCPI boolean reply ('0'/'1'/'OFF'/'ON') -> False/True/None."""
+    text = str(raw if raw is not None else "").strip().upper()
+    if text in ("1", "ON", "+1"):
+        return True
+    if text in ("0", "OFF", "+0"):
+        return False
+    try:
+        v = float(text)
+        if v == 1.0:
+            return True
+        if v == 0.0:
+            return False
+    except ValueError:
+        pass
+    return None
+
+
+def _fmt_filter_state(val) -> str:
+    if val is True:
+        return "ON"
+    if val is False:
+        return "OFF"
+    return str(val)
+
+
+def configure_k2182_filters(k2182, *, enable_lpas: bool = False,
+                            enable_dfil: bool = True, log_fn=None) -> dict:
+    """Query, log, and reconcile K2182/2182A LPAS & DFIL directly over GPIB.
+
+    Never raises on filter query/write errors.
+    """
+    _log = log_fn if callable(log_fn) else print
+    results = {
+        "k2182_lpas_initial": "unknown",
+        "k2182_lpas_final": "unknown",
+        "k2182_dfil_initial": "unknown",
+        "k2182_dfil_final": "unknown",
+        "k2182_lpas_requested": bool(enable_lpas),
+        "k2182_dfil_requested": bool(enable_dfil),
+    }
+    for tag, label, desired, key_prefix in (
+        ("LPAS", "K2182/2182A Analog Filter (LPAS)", bool(enable_lpas), "k2182_lpas"),
+        ("DFIL", "K2182/2182A Digital Filter (DFIL)", bool(enable_dfil), "k2182_dfil"),
+    ):
+        q_cmd = f":SENS:VOLT:CHAN1:{tag}?"
+        try:
+            raw = str(k2182.query(q_cmd)).strip()
+            if not raw:
+                _log(f"WARN: {label} query returned empty reply; skipping update.")
+                continue
+            cur = _parse_filter_bool(raw)
+            if cur is None:
+                _log(f"WARN: {label} unparseable reply (raw={raw!r}); skipping update.")
+                continue
+            results[f"{key_prefix}_initial"] = _fmt_filter_state(cur)
+            results[f"{key_prefix}_final"] = _fmt_filter_state(cur)
+            _log(f"{label} initial state: {_fmt_filter_state(cur)} (raw={raw!r})")
+            if cur != desired:
+                target = _fmt_filter_state(desired)
+                _log(f"{label} changing {_fmt_filter_state(cur)} -> {target}...")
+                results[f"{key_prefix}_final"] = "unknown"
+                k2182.write(f":SENS:VOLT:CHAN1:{tag} {target}")
+                rb_raw = str(k2182.query(q_cmd)).strip()
+                rb_val = _parse_filter_bool(rb_raw)
+                if rb_val is not None:
+                    results[f"{key_prefix}_final"] = _fmt_filter_state(rb_val)
+                    if rb_val != desired:
+                        _log(
+                            f"WARN: {label} readback mismatch "
+                            f"(requested {target}, read {_fmt_filter_state(rb_val)})."
+                        )
+                    else:
+                        _log(f"{label} confirmed: {_fmt_filter_state(rb_val)} (raw={rb_raw!r})")
+                else:
+                    _log(f"WARN: {label} readback empty/unparseable (raw={rb_raw!r}).")
+            else:
+                _log(f"{label} already matches requested state ({_fmt_filter_state(desired)}).")
+        except Exception as exc:
+            _log(f"WARN: {label} check failed ({type(exc).__name__}: {exc}).")
+    return results
+
+
+def format_k2182_filter_header(enable_lpas: bool = False,
+                               enable_dfil: bool = True,
+                               results=None) -> str:
+    """Return ASCII-safe filter summary string for CSV/JSON metadata."""
+    if isinstance(results, dict):
+        lpas = results.get("k2182_lpas_final", _fmt_filter_state(bool(enable_lpas)))
+        dfil = results.get("k2182_dfil_final", _fmt_filter_state(bool(enable_dfil)))
+    else:
+        lpas = _fmt_filter_state(bool(enable_lpas))
+        dfil = _fmt_filter_state(bool(enable_dfil))
+    return f"Filters: 2182_LPAS={lpas}; 2182_DFIL={dfil}"
+
+
+def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
+                log_fn=None) -> dict:
+    """Configure Keithley 2182/2182A for polled DC voltage readings (no SRQ).
+
+    Returns the LPAS / DFIL filter states of configure_k2182_filters()."""
+    _log = log_fn if callable(log_fn) else print
     k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
     k2182.write("*RST")
     try:
@@ -2465,6 +2667,8 @@ def setup_k2182(k2182) -> None:
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
+    results = configure_k2182_filters(
+        k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn)
     for _ in range(10):
         try:
             _err = str(k2182.query(":SYST:ERR?")).strip()
@@ -2472,6 +2676,8 @@ def setup_k2182(k2182) -> None:
             break
         if not _err or _err.startswith("0") or "no error" in _err.lower():
             break
+        _log(f"WARN: K2182/2182A :SYST:ERR? after setup: {_err}")
+    return results
 
 
 def read_k2182_voltage(k2182) -> float:
@@ -2508,14 +2714,32 @@ def read_k2182_voltage(k2182) -> float:
     return sum(voltages) / len(voltages)
 
 
-def k2400_compliance_tripped(k2400) -> bool:
-    """Query the K2400 voltage compliance trip bit (:SENS:VOLT:PROT:TRIP?)."""
+def clear_k2400(k2400) -> None:
+    """Device clear and :ABOR after a failed read, so that a late reply is not
+    taken for the next one."""
+    for step in (lambda: k2400.adapter.connection.clear(), lambda: k2400.write(":ABOR")):
+        try:
+            step()
+        except Exception:
+            pass
+
+
+def k2400_compliance_tripped(k2400):
+    """:SENS:VOLT:PROT:TRIP? -> True, False, or "unknown" if the 2400 does not
+    answer (compare with "is True").
+
+    Nothing else triggers the 2400 here (the 2182/2182A reads the sample) and an
+    idle 2400 "cannot perform any measurements" (manual, Trigger model), so one
+    0.1 PLC :READ? is taken first.
+    """
     if k2400 is None or not hasattr(k2400, "ask"):
         return False
     try:
+        k2400.voltage
         return str(k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
     except Exception:
-        return False
+        clear_k2400(k2400)
+        return "unknown"
 
 
 def k2400_output_off(k2400) -> List[str]:
@@ -2553,6 +2777,10 @@ def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None, k2182=None,
         problems.append(f"LS350 shutdown failed: {e}")
     problems.extend(k2400_output_off(k2400))
     if k2182 is not None:
+        try:
+            k2182.write(":ABOR")   # end a :READ? that is still running
+        except Exception:
+            pass
         try:
             k2182.write("*rst")
         except Exception as e:
@@ -2633,9 +2861,13 @@ class K2400K2182CCRTControlGUI:
     """K2400 + K2182A R-T (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
     PROGRAM_VERSION = "1.3.1"
+    # Window close waits this long for the worker: longer than one 15 s read
+    # plus the LS350 queries around it and the shutdown writes.
+    CLOSE_WAIT_S = 45.0
     LEFT_PANEL_WIDTH = 590
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
+    HEATER_UNKNOWN = "HEATER STATE UNKNOWN - CHECK LS350"
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -2694,6 +2926,7 @@ class K2400K2182CCRTControlGUI:
         self._scanned_resources = []
         self._plot_dirty = False
         self._closing_pending = False
+        self._heater_problems = []
         self._close_deadline = 0.0
         self._terminal_status = None
 
@@ -2712,16 +2945,19 @@ class K2400K2182CCRTControlGUI:
             'heater1': [], 'heater2': [],
             'watts1': [], 'watts2': [],
         }
-        for _cb in self._addr_slot_cbs().values():
-            if _cb is not None:
-                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
         self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
         self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
         self._ui_ready = False
 
         self.setup_styles()
+        self.filter_2182_analog_var = tk.BooleanVar(master=self.root, value=False)
+        self.filter_2182_digital_var = tk.BooleanVar(master=self.root, value=True)
         self.create_widgets()
+        # After create_widgets(): the address boxes do not exist before it.
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         if self._ui_ready:
             self._refresh_power_legend()
             self._refresh_states()
@@ -2954,6 +3190,16 @@ class K2400K2182CCRTControlGUI:
         self.terminals_cb.set(TERMINAL_REAR)
         _ToolTip(self.terminals_cb, "Rear (default) or Front 2400 terminals; set before the output "
                                     "is enabled and written to the data header.")
+        r0f = ttk.Frame(r0, style='Card.TFrame')
+        r0f.pack(side='top', fill='x', pady=(2, 0))
+        self.filter_2182_analog_cb = ttk.Checkbutton(
+            r0f, text="2182 Analog Filter (LPAS)", variable=self.filter_2182_analog_var)
+        self.filter_2182_analog_cb.pack(side='left', padx=(0, 8))
+        _ToolTip(self.filter_2182_analog_cb, "2182/2182A analog low-pass filter (default OFF). Adds ~125 ms/ADC settling penalty and attenuates AC signals on the 10 mV range.")
+        self.filter_2182_digital_cb = ttk.Checkbutton(
+            r0f, text="2182 Digital Filter (DFIL)", variable=self.filter_2182_digital_var)
+        self.filter_2182_digital_cb.pack(side='left', padx=(0, 8))
+        _ToolTip(self.filter_2182_digital_cb, "2182/2182A digital moving filter (default ON). Smooths low-level voltage noise on channel 1.")
 
         r1 = ttk.Frame(frame, style='Card.TFrame')
         r1.grid(row=1, column=0, sticky='ew', padx=8, pady=2)
@@ -3455,6 +3701,8 @@ class K2400K2182CCRTControlGUI:
         idle = not self.is_running
         self._set_state(self.keithley_cb, idle, readonly_when_on=True)
         self._set_state(self.terminals_cb, idle, readonly_when_on=True)
+        self._set_state(self.filter_2182_analog_cb, idle)
+        self._set_state(self.filter_2182_digital_cb, idle)
         self._set_state(self.k2182_cb, idle, readonly_when_on=True)
         self._set_state(self.ls350_cb, idle, readonly_when_on=True)
         self._set_state(self.ls340_cb, idle and self.use_ls340_var.get(), readonly_when_on=True)
@@ -3943,6 +4191,8 @@ class K2400K2182CCRTControlGUI:
             cfg = {
                 'sample': sample, 'current': current, 'compliance': compliance,
                 'current_ma': current_ma, 'terminals': terminals,
+                'enable_lpas': bool(self.filter_2182_analog_var.get()),
+                'enable_dfil': bool(self.filter_2182_digital_var.get()),
                 'k2182_visa': k2182_visa,
                 'target_t': target_t, 'rate': rate, 'tol': tol, 'dwell': dwell,
                 'hold': self.hold_var.get(),
@@ -3964,6 +4214,7 @@ class K2400K2182CCRTControlGUI:
                 lst.clear()
             self._clear_plot_for_new_run()
             self.stop_event.clear()
+            self._heater_problems = []
             self.worker_done.clear()
             while not self.cmd_queue.empty():
                 self.cmd_queue.get_nowait()
@@ -4053,9 +4304,14 @@ class K2400K2182CCRTControlGUI:
             k2182, k2182_idn = connect_k2182(ls350.rm, cfg['k2182_visa'])
             self.data_queue.put(("log", f"K2182A connected: {k2182_idn}"))
             # Terminals are set with the output OFF; enable_source() comes last.
-            setup_k2400(keithley, cfg['current_ma'], cfg['compliance'],
-                        terminals=cfg['terminals'])
-            setup_k2182(k2182)
+            for msg in setup_k2400(keithley, cfg['current_ma'], cfg['compliance'],
+                                   terminals=cfg['terminals'], idn=k_idn):
+                self.data_queue.put(("log", f"WARN: K2400 :SYST:ERR? before output on: {msg}"))
+            filter_results = setup_k2182(
+                k2182, enable_lpas=cfg.get('enable_lpas', False),
+                enable_dfil=cfg.get('enable_dfil', True),
+                log_fn=lambda m: self.data_queue.put(("log", m)),
+            )
             self.data_queue.put(("log", (
                 f"K2400 output ON: I={cfg['current']:.4e} A, {cfg['terminals']} terminals; "
                 "K2182A reads the sample voltage.")))
@@ -4098,15 +4354,15 @@ class K2400K2182CCRTControlGUI:
             # Open CSVs before enabling heaters
             fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
             writer = csv.writer(fh)
-            writer.writerow([ascii_label(
+            fh.write(ascii_label(
                 f"# Sample: {cfg['sample']} | I={cfg['current']:.4e} A | Vcomp={cfg['compliance']} V | "
-                f"K2400: {cfg['terminals']} terminals (voltage from K2182A) | "
+                f"K2400: {cfg['terminals']} terminals (voltage from K2182A); {format_k2182_filter_header(cfg.get('enable_lpas', False), cfg.get('enable_dfil', True), filter_results)} | "
                 f"Target={cfg['target_t']} K @ {rate} K/min | Preset: {cfg['preset_name']} (untested starting point)"
-            )])
-            writer.writerow([ascii_label(
+            ) + "\n")
+            fh.write(ascii_label(
                 f"# LS350: {idn350} (In {inp}) | K2400: {k_idn} | K2182A: {k2182_idn} | {ls340_header_text(ls340)}"
-            )])
-            writer.writerow([ccr_header_line(__file__, self.PROGRAM_VERSION, cfg['filepath'])])
+            ) + "\n")
+            fh.write(ccr_header_line(__file__, self.PROGRAM_VERSION, cfg['filepath']) + "\n")
             writer.writerow([
                 "Timestamp", "Elapsed_s", "T_Sample_LS350_K", "dT_Read_K", "RDGST_350", "Setpoint_K",
                 "Voltage_V", "Resistance_Ohm", "Current_A",
@@ -4123,7 +4379,7 @@ class K2400K2182CCRTControlGUI:
                 self.data_queue.put(("log", f"Diagnostics CSV: {diag.path}"))
             except Exception as e:
                 self.data_queue.put(("log", f"WARN: could not open the diagnostics file: {e}"))
-            warn = meta.start(cfg['filepath'], __file__, self.PROGRAM_VERSION, dict(cfg, rate_applied=rate),
+            warn = meta.start(cfg['filepath'], __file__, self.PROGRAM_VERSION, dict(cfg, rate_applied=rate, k2182_filters=filter_results),
                               {"LS350": idn350, "LS340": ls340.idn or None, "K2400": k_idn, "K2182A": k2182_idn})
             self.data_queue.put(("log", f"WARN: {warn}" if warn else f"Metadata JSON: {meta.path}"))
 
@@ -4158,11 +4414,11 @@ class K2400K2182CCRTControlGUI:
 
             t_start = time.time()
             k_misses = 0
-            k_compliance = False
+            k_compliance = k_comp_unknown = False
             ls350_misses = 0
             ls350_invalid = 0
             ls340_last_err = 0
-            last_htr_err = {1: 0, 2: 0}
+            htr_fault = {1: 0, 2: 0}      # first HTRST? fault of the run, kept
             stable_since = None
             reached = False
 
@@ -4192,14 +4448,16 @@ class K2400K2182CCRTControlGUI:
                     time.sleep(0.5)
                     continue
 
-                k_tripped = False
+                k_tripped, k_unknown = False, False
                 try:
                     voltage = read_k2182_voltage(k2182)
                     res = voltage / cfg['current']
-                    k_tripped = k2400_compliance_tripped(keithley)
+                    trip = k2400_compliance_tripped(keithley)
+                    k_tripped, k_unknown = trip is True, trip == "unknown"
                     k_misses = 0
                 except Exception as ke:
                     k_misses += 1
+                    k_unknown = k_compliance      # not read: do not log "cleared"
                     voltage, res = math.nan, math.nan
                     self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}/3: {ke}"))
                     if k_misses >= 3:
@@ -4208,9 +4466,14 @@ class K2400K2182CCRTControlGUI:
                     self.data_queue.put(("log", (
                         "WARNING: Keithley 2400 voltage compliance tripped! "
                         "Check terminals (Rear/Front), sensing wires, or compliance limit.")))
-                elif k_compliance and not k_tripped:
+                elif k_unknown and not k_comp_unknown:
+                    self.data_queue.put(("log", (
+                        "WARN: Keithley 2400 did not answer :SENS:VOLT:PROT:TRIP?; "
+                        "its compliance state is unknown (tagged in the data file).")))
+                elif k_compliance and not k_tripped and not k_unknown:
                     self.data_queue.put(("log", "Keithley 2400 voltage compliance cleared."))
-                k_compliance = k_tripped
+                k_compliance = k_tripped or (k_compliance and k_unknown)
+                k_comp_unknown = k_unknown
 
                 try:
                     t_after = ls350.get_temperature(inp)
@@ -4247,27 +4510,53 @@ class K2400K2182CCRTControlGUI:
                 event_parts = []
                 if k_tripped:
                     event_parts.append("k2400_compliance")
+                elif k_unknown:
+                    event_parts.append("k2400_compliance_unknown")
                 if hstate.post_switch_remaining > 0:
                     event_parts.append("post_switch")
                     hstate.post_switch_remaining -= 1
 
-                # Poll HTRST? on active outputs
+                # HTRST? clears itself when read (350 manual, sec. 6.6), so a 0 on
+                # the next poll does not mean that the heater is back: a fault
+                # stays latched for the run and is tagged on every row.
                 for n in run_outputs:
                     try:
                         code, msg = ls350.get_heater_status(n)
-                        if code != last_htr_err[n]:
-                            last_htr_err[n] = code
-                            if code != 0:
-                                self.data_queue.put(("log", f"ERROR LS350 Out {n} HTRST? {code}: {msg}"))
-                                event_parts.append(f"out{n}_htrst_{code}")
-                            else:
-                                self.data_queue.put(("log", f"LS350 Out {n} heater fault cleared."))
                     except Exception:
-                        pass
+                        continue
+                    if code != 0 and htr_fault[n] != code:
+                        htr_fault[n] = code
+                        self.data_queue.put(("log", f"ERROR LS350 Out {n} HTRST? {code}: {msg}"))
+                for n in (1, 2):
+                    if htr_fault[n]:
+                        event_parts.append(f"out{n}_htrst_{htr_fault[n]}")
+
+                # A tripped heater (open/short) or TLIMIT sets the range to 0 by
+                # itself. rng was read before this row's own range changes, so
+                # it is compared with what the previous rows commanded.
+                heater_trip = ""
+                for n in (1, 2):
+                    want = int(hstate.active_range.get(n, 0) or 0)
+                    if want > 0 and rng[n] == 0:
+                        try:
+                            time.sleep(0.05)
+                            rng[n] = ls350.get_heater_range(n)      # confirm once
+                        except Exception:
+                            pass
+                        if rng[n] == 0:
+                            why = (f"HTRST? {htr_fault[n]}" if htr_fault[n]
+                                   else "TLIMIT or front panel?")
+                            heater_trip = f"LS350 Out {n} is at RANGE 0, expected R{want} ({why})"
+                            event_parts.append(f"out{n}_range0_expected_R{want}")
 
                 t_valid = (not rdgst350) and math.isfinite(t_after)
                 if t_valid:
                     ls350_invalid = 0
+                else:
+                    ls350_invalid += 1
+                    event_parts.append(f"ls350_invalid_{ls350_invalid}")
+                cutoff_hit = (t_valid and t_after >= cfg['cutoff'])
+                if t_valid and not cutoff_hit and not heater_trip:
                     # Pin idle output
                     if hstate.active_output in (1, 2):
                         idle_out = 2 if hstate.active_output == 1 else 1
@@ -4447,17 +4736,21 @@ class K2400K2182CCRTControlGUI:
                     'out1_full_w': out1_full_w, 'out2_full_w': out2_full_w,
                 }))
 
-                if t_valid and t_after >= cfg['cutoff']:
+                if cutoff_hit:
                     self.data_queue.put(("log", f"SAFETY CUTOFF REACHED at {t_after:.3f} K!"))
                     self.data_queue.put(("status", (f"SAFETY CUTOFF AT {t_after:.2f} K", self.CLR_ACCENT_RED)))
                     break
-                if not t_valid:
-                    ls350_invalid += 1
-                    if ls350_invalid >= 10:
-                        bad_reason = rdgst350 or f"non-finite T={t_after}"
-                        self.data_queue.put(("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!"))
-                        self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
-                        break
+                if not t_valid and ls350_invalid >= 10:
+                    bad_reason = rdgst350 or f"non-finite T={t_after}"
+                    self.data_queue.put(("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!"))
+                    self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
+                    break
+
+                if heater_trip:
+                    run_error = f"heater tripped: {heater_trip}"
+                    self.data_queue.put(("log", f"CRITICAL: {heater_trip}. Run stopped."))
+                    self.data_queue.put(("status", ("HEATER TRIPPED - RUN STOPPED", self.CLR_ACCENT_RED)))
+                    break
 
                 # Direction-safe tolerance + dwell arrival check
                 if t_valid:
@@ -4504,6 +4797,8 @@ class K2400K2182CCRTControlGUI:
                 ls350=ls350, ls340=ls340, k2400=keithley, k2182=k2182,
                 turn_off_ls350=True, close_sessions=True,
             )
+            # Read by the GUI thread once worker_done is set.
+            self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
             if probs:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
@@ -4543,7 +4838,7 @@ class K2400K2182CCRTControlGUI:
                     self.lbl_zone_status.config(text=payload)
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF", "HEATER TRIPPED")):
                         self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
@@ -4555,14 +4850,20 @@ class K2400K2182CCRTControlGUI:
         if done:
             self.is_running = False
             self._redraw_plots()
-            self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
+            if self._heater_problems:
+                self.log(f"CRITICAL: {self.HEATER_UNKNOWN} ({'; '.join(self._heater_problems)})")
+                self._beep()
+                self.lbl_heater_pill.config(text=self.HEATER_UNKNOWN, bg=self.CLR_ACCENT_RED)
+                self._terminal_status = (self.HEATER_UNKNOWN, self.CLR_ACCENT_RED)
+            else:
+                self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
             if self._terminal_status is not None:
                 self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
             else:
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
-                self.root.destroy()
+                self._finish_close()
             return
 
         if self.is_running or not self.worker_done.is_set():
@@ -4802,17 +5103,48 @@ class K2400K2182CCRTControlGUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Turn heaters OFF and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
             self.root.destroy()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: HEATER STATE UNKNOWN - CHECK LS350. "
+                     "The instrument thread has not finished its shutdown.")
+            self._beep()
+            leave = messagebox.askyesno(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                f"The instrument thread did not finish within {self.CLOSE_WAIT_S:g} s, "
+                "so heater OFF and source OFF are NOT confirmed.\n\n"
+                "Check the LS350 front panel now.\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting for the shutdown.",
+                icon='warning', default='no')
+            if leave or self.worker_done.is_set():
+                self._finish_close(warned=leave)
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self, warned=False):
+        """Close the window; say so first if the heaters may still be on."""
+        if getattr(self, '_close_done', False):
+            return
+        self._close_done = True
+        problems = getattr(self, '_heater_problems', None)
+        if problems and not warned:
+            messagebox.showwarning(
+                "HEATER STATE UNKNOWN - CHECK LS350",
+                "Heater OFF was not confirmed:\n" + "\n".join(problems)
+                + "\n\nCheck the LS350 front panel.")
+        try:
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        except tk.TclError:
+            pass
 
 
 

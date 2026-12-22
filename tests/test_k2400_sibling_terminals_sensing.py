@@ -201,7 +201,9 @@ def test_k2400_rt_defaults_order_overrides_and_refusals(key, rel, be_cls, gui_cl
     # Default: Rear terminals, 4-Wire, measure_voltage before compliance_voltage
     be = _attach_fakes(mod, be_cls, kind)
     be.configure_instruments(1.0, 10.0)
-    names = [e[1] for e in be.k2400.events]
+    names = [e[1] for e in be.k2400.events if e[0] in ("call", "set")]
+    # the error queue is emptied before the output goes on
+    assert be.k2400.events.index(("ask", ":SYST:ERR?")) < be.k2400.events.index(("call", "enable_source"))
     assert names == [
         "reset", "use_rear_terminals", "wires", "apply_current",
         "measure_voltage", "source_current_range", "compliance_voltage",
@@ -259,10 +261,12 @@ def test_k2400_2182_rt_terminals_only_and_shutdown_fallback(key, rel, be_cls, gu
     # Default: Rear terminals; NO wires / RSEN (K2182 measures voltage)
     be = _attach_fakes(mod, be_cls, kind, with_2182=True)
     be.configure_instruments(1.0, 10.0)
-    names = [e[1] for e in be.k2400.events]
+    names = [e[1] for e in be.k2400.events if e[0] in ("call", "set")]
+    # the error queue is emptied before the output goes on
+    assert be.k2400.events.index(("ask", ":SYST:ERR?")) < be.k2400.events.index(("call", "enable_source"))
     assert names == [
         "reset", "use_rear_terminals", "apply_current",
-        "source_current_range", "compliance_voltage",
+        "measure_voltage", "source_current_range", "compliance_voltage",
         "source_current", "enable_source",
     ], (key, names)
     assert "wires" not in names, key

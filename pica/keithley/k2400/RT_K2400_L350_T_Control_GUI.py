@@ -129,6 +129,160 @@ SENSE_OPTIONS = (SENSE_4WIRE, SENSE_2WIRE)
 K2400_MAX_CURRENT_A = 1.05
 K2400_MAX_COMPLIANCE_V = 210.0
 K2400_OVERFLOW = 9.9e37
+K2400_COMPLIANCE_NOTE = ""
+
+# --- K2400 source limits and start checks ------------------------------------
+# Same text in every PyMeasure K2400 module (compared by
+# tests/test_k2400_safety_limits.py); edit all copies together.
+K2400_MIN_COMPLIANCE_V = 200e-6      # 0.1 % of the 200 mV range (manual p. 18-68)
+K2400_LOW_COMPLIANCE_V = 0.02        # 0.1 % of the 20 V range that *RST selects
+K2400_POWER_LIMIT_W = 22.05          # 105 mA x 210 V = 1.05 A x 21 V
+K2400_HIGH_V_MAX_CURRENT_A = 0.105   # above this the 2400 allows 21 V at most
+K2400_HIGH_I_MAX_VOLTAGE_V = 21.0
+
+
+def k2400_max_compliance_v(idn=""):
+    """Highest compliance allowed: this module's cap, or 21 V on a 2400-LV / 2401."""
+    up = str(idn or "").upper().replace(" ", "")
+    if "MODEL2401" in up or "MODEL2400-LV" in up or "MODEL2400LV" in up:
+        return min(K2400_MAX_COMPLIANCE_V, K2400_HIGH_I_MAX_VOLTAGE_V)
+    return K2400_MAX_COMPLIANCE_V
+
+
+def validate_k2400_source(current_a, compliance_v, idn=""):
+    """Raise ValueError unless the current and compliance fit the 2400 (no bus traffic)."""
+    current, limit = abs(float(current_a)), float(compliance_v)
+    top = k2400_max_compliance_v(idn)
+    if not current <= K2400_MAX_CURRENT_A:          # also catches NaN
+        raise ValueError(f"Source Current must be within +/-{K2400_MAX_CURRENT_A:g} A.")
+    if not K2400_MIN_COMPLIANCE_V <= limit <= top:
+        raise ValueError(
+            f"Compliance must be between {K2400_MIN_COMPLIANCE_V:g} and {top:g} V."
+            + K2400_COMPLIANCE_NOTE)
+    slack = 1.0 + 1e-9
+    if (current > K2400_HIGH_V_MAX_CURRENT_A * slack
+            and limit > K2400_HIGH_I_MAX_VOLTAGE_V * slack):
+        raise ValueError(
+            f"Above {K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA the 2400 allows at most "
+            f"{K2400_HIGH_I_MAX_VOLTAGE_V:g} V compliance (22 W limit).")
+    if current * limit > K2400_POWER_LIMIT_W * slack:
+        raise ValueError(
+            f"{current:g} A x {limit:g} V = {current * limit:.3g} W is above the "
+            "2400's 22 W limit. Lower the current or the compliance.")
+
+
+def set_k2400_compliance(k2400, compliance_v):
+    """Write the voltage compliance and read it back (:SENS:VOLT:PROT?)."""
+    limit = float(compliance_v)
+    if limit < K2400_LOW_COMPLIANCE_V:
+        # The 2400 refuses a compliance below 0.1 % of the present range.
+        k2400.voltage_range = 0.2
+    k2400.compliance_voltage = limit
+    back = float(k2400.compliance_voltage)
+    if not abs(back - limit) <= max(1e-6, 0.01 * limit):
+        raise RuntimeError(
+            f"K2400 compliance did not stick: set {limit:g} V, :SENS:VOLT:PROT? "
+            f"reads {back:g} V. Output left OFF.")
+
+
+def check_k2400_errors(k2400, max_reads=10):
+    """Empty :SYST:ERR? before the output goes on; returns the messages found.
+
+    A -2xx execution error means that a setting was refused, so it raises.
+    """
+    found = []
+    for _ in range(max_reads):
+        reply = str(k2400.ask(":SYST:ERR?")).strip()
+        try:
+            code = int(float(reply.split(",")[0]))
+        except ValueError:
+            break
+        if code == 0:
+            break
+        found.append(reply)
+        if -299 <= code <= -200:
+            raise RuntimeError(f"K2400 refused a setting ({reply}). Output left OFF.")
+    return found
+# --- end of K2400 source limits ----------------------------------------------
+
+
+def _idn_model(idn):
+    """Model field of an *IDN? reply, upper case without spaces ("MODEL2400")."""
+    parts = str(idn or "").upper().replace(" ", "").split(",")
+    return parts[1] if len(parts) > 1 else parts[0]
+
+
+def validate_k2400_idn(idn):
+    """Refuse to reset or source anything unless *IDN? is a Keithley 24xx."""
+    if "KEITHLEY" not in str(idn or "").upper() or not _idn_model(idn).startswith("MODEL24"):
+        raise RuntimeError(
+            f"'{idn}' is not a Keithley 2400-series SourceMeter. "
+            "Check that the VISA addresses are not swapped.")
+
+
+def open_k2400_checked(address):
+    """Open the 2400 and check *IDN? before any write. Returns (session, idn).
+
+    A wrong instrument is closed untouched, so it never gets a reset or an
+    OUTPUT OFF."""
+    dev = Keithley2400(address)
+    try:
+        idn = str(dev.id).strip()
+        validate_k2400_idn(idn)
+    except Exception:
+        try:
+            dev.adapter.close()
+        except Exception:
+            pass
+        raise
+    return dev, idn
+
+
+def validate_ls350_idn(idn):
+    """Refuse to reset or heat with anything that is not a Lake Shore 350."""
+    if not _idn_model(idn).startswith("MODEL350"):
+        raise RuntimeError(
+            f"'{idn}' is not a Lake Shore Model 350. "
+            "Check that the VISA addresses are not swapped.")
+
+
+def open_visa_checked(rm, address, check, timeout_ms):
+    """Open a VISA session and run check(idn) before any write. Returns
+    (session, idn); a wrong instrument is closed untouched."""
+    dev = rm.open_resource(address)
+    try:
+        dev.timeout = timeout_ms
+        idn = str(dev.query('*IDN?')).strip()
+        check(idn)
+    except Exception:
+        try:
+            dev.close()
+        except Exception:
+            pass
+        raise
+    return dev, idn
+
+
+# RDGST? bit weights, Model 350 manual section 6.6 (0 = good reading).
+RDGST_BITS = (
+    (1, "invalid reading"),
+    (16, "temp underrange"),
+    (32, "temp overrange"),
+    (64, "sensor units zero"),
+    (128, "sensor units overrange"),
+)
+
+
+def describe_reading_status(status):
+    """Turn an RDGST? integer into readable text ('' when the reading is good)."""
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return f"unparseable status '{status}'"
+    if status == 0:
+        return ""
+    names = [name for bit, name in RDGST_BITS if status & bit]
+    return ", ".join(names or [f"unknown bit(s) {status}"])
 
 
 class RT_Backend_Active:
@@ -149,11 +303,14 @@ class RT_Backend_Active:
             raise ConnectionError("PyVISA is not available.")
         if not PYMEASURE_AVAILABLE:
             raise ImportError("Pymeasure is not available.")
-        self.k2400 = Keithley2400(k2400_visa)
-        print(f"  K2400 Connected: {self.k2400.id}")
-        self.lakeshore = self.rm.open_resource(ls_visa)
-        print(
-            f"  Lakeshore Connected: {self.lakeshore.query('*IDN?').strip()}")
+        # *IDN? is checked before anything is written to an instrument, and a
+        # session is kept only if it passed (shutdown() writes to the rest).
+        self.k2400 = self.lakeshore = None
+        self.k2400, self.k2400_idn = open_k2400_checked(k2400_visa)
+        print(f"  K2400 Connected: {self.k2400_idn}")
+        self.lakeshore, ls_idn = open_visa_checked(
+            self.rm, ls_visa, validate_ls350_idn, 10000)
+        print(f"  Lakeshore Connected: {ls_idn}")
 
     def configure_instruments(self, current_ma, compliance_v,
                               terminals=TERMINAL_REAR, wires=4):
@@ -162,9 +319,12 @@ class RT_Backend_Active:
         time.sleep(0.5)
         self.lakeshore.write('*CLS')
         self.lakeshore.write('HTRSET 1,1,2,0,1')  # 25Ω heater, 1A max
+        self.lakeshore.write('OUTMODE 1,1,1,0')  # closed-loop PID on input A
 
         # Keithley 2400 setup (terminals & sensing set while output is OFF;
         # measure_voltage() before compliance_voltage so range tracks compliance)
+        validate_k2400_source(float(current_ma) * 1e-3, compliance_v,
+                              getattr(self, 'k2400_idn', ''))
         self.k2400.reset()
         term_key = str(terminals).strip().lower()
         if term_key == "rear":
@@ -188,8 +348,10 @@ class RT_Backend_Active:
         current_a = float(current_ma) * 1e-3
         rng = abs(current_a)
         self.k2400.source_current_range = rng if rng > 0 else 1e-6
-        self.k2400.compliance_voltage = float(compliance_v)
+        set_k2400_compliance(self.k2400, compliance_v)
         self.k2400.source_current = current_a
+        for msg in check_k2400_errors(self.k2400):
+            print(f"  K2400 :SYST:ERR? before output on: {msg}")
         self.last_compliance_tripped = False
         self.k2400.enable_source()
 
@@ -197,6 +359,10 @@ class RT_Backend_Active:
         if not self.lakeshore:
             return 0.0
         return float(self.lakeshore.query('KRDG? A').strip())
+
+    def get_reading_status(self):
+        """RDGST? A -> bit-weighted status (0 = good)."""
+        return int(float(self.lakeshore.query('RDGST? A').strip()))
 
     def set_heater_range(self, output, heater_range):
         range_map = {'off': 0, 'low': 2, 'medium': 4, 'high': 5}
@@ -208,9 +374,27 @@ class RT_Backend_Active:
     def set_setpoint(self, output, temperature_k):
         self.lakeshore.write(f'SETP {output},{temperature_k}')
 
-    def start_ramp(self, end_temp, rate_k_min):
+    def start_ramp(self, end_temp, rate_k_min, current_temperature=None):
+        """Ramp Output 1 from the present temperature to end_temp.
+
+        Order: RAMP off, SETP = T now, RAMP on, SETP = target, heater on. With
+        the ramp still off a SETP takes effect at once, so writing the target
+        first would drive the sample to it at full power. Only the magnitude
+        of the rate is sent (0.001-100 K/min); the target sets the direction.
+        """
+        rate = abs(float(rate_k_min))
+        if not 0.001 <= rate <= 100:
+            raise ValueError(
+                f"Ramp rate must be 0.001-100 K/min on a Model 350, got {rate_k_min}")
+        t_now = float(self.get_temperature() if current_temperature is None
+                      else current_temperature)
+        if not 0 < t_now < 1000:
+            raise RuntimeError(f"Cannot start the ramp from a reading of {t_now} K.")
+        self.lakeshore.write('RAMP 1,0,0')
+        self.lakeshore.write(f'SETP 1,{t_now:.3f}')
+        time.sleep(0.15)
+        self.lakeshore.write(f'RAMP 1,1,{rate:g}')
         self.lakeshore.write(f'SETP 1,{end_temp}')
-        self.lakeshore.write(f'RAMP 1,1,{rate_k_min}')
         self.lakeshore.write('RANGE 1,5')  # Heater High for ramp
 
     def _check_compliance_tripped(self):
@@ -230,11 +414,42 @@ class RT_Backend_Active:
         if abs(voltage) >= K2400_OVERFLOW:
             voltage = float('nan')
         temperature = float(self.lakeshore.query('KRDG? A').strip())
+        self.last_reading_status = self.get_reading_status()
         self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage
 
+    def _heater_off(self):
+        """RANGE 1,0 first, read back, one retry after a device clear; then the
+        ramp off on its own. Returns '' or what is wrong; never raises."""
+        problem = ""
+        for attempt in range(2):
+            if attempt:
+                try:
+                    self.lakeshore.clear()
+                except Exception:
+                    pass
+            try:
+                self.lakeshore.write("RANGE 1,0")
+                back = int(float(self.lakeshore.query("RANGE? 1").strip()))
+                problem = f"RANGE? 1 reads {back} after RANGE 1,0" if back else ""
+            except Exception as exc:
+                problem = f"RANGE 1,0 failed: {exc}"
+            if not problem:
+                break
+        try:
+            self.lakeshore.write("RAMP 1,0,0")
+        except Exception:
+            pass
+        return problem
+
     def shutdown(self):
         self.last_compliance_tripped = False
+        # The heater goes off first; no other step can delay or skip it.
+        self.heater_problem = ""
+        if self.lakeshore:
+            self.heater_problem = self._heater_off()
+            if self.heater_problem:
+                print(f"  HEATER STATE UNKNOWN - CHECK LS350: {self.heater_problem}")
         if self.k2400:
             try:
                 self.k2400.shutdown()
@@ -245,7 +460,6 @@ class RT_Backend_Active:
                     pass
         if self.lakeshore:
             try:
-                self.lakeshore.write("RANGE 1,0")
                 self.lakeshore.close()
             except BaseException:
                 pass
@@ -258,6 +472,7 @@ class RT_Backend_Active:
 
 class RT_GUI_Active:
     PROGRAM_VERSION = "3.2"  # Rear/Front terminals, 2/4-wire sensing, K2400 fixes
+    MAX_INVALID_READINGS = 10   # consecutive bad RDGST? replies before a stop
     CLR_BG = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG = '#2C2825'
@@ -690,6 +905,7 @@ class RT_GUI_Active:
 
     def start_experiment(self):
         self._compliance_active = False
+        self._invalid_readings = 0
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -716,7 +932,8 @@ class RT_GUI_Active:
                     f"({terminals.lower()} terminals, {sense_mode})\n")
                 writer = csv.writer(f)
                 writer.writerow(["Temperature (K)", "Voltage (V)",
-                                "Resistance (Ohm)", "Elapsed Time (s)"])
+                                "Resistance (Ohm)", "Elapsed Time (s)",
+                                "LS350 Reading Status"])
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
@@ -736,8 +953,8 @@ class RT_GUI_Active:
 
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
+            self.backend.shutdown()   # before the dialog, which blocks
             messagebox.showerror("Start Failed", f"{e}")
-            self.backend.shutdown()
 
     def stop_experiment(self, reason=""):
         if self.experiment_state == 'idle':
@@ -746,21 +963,42 @@ class RT_GUI_Active:
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.experiment_state = 'idle'
         self.backend.shutdown()
+        problem = getattr(self.backend, 'heater_problem', '')
+        if problem and isinstance(problem, str):
+            self.log(f"CRITICAL: HEATER STATE UNKNOWN - CHECK LS350 ({problem})")
         self.set_ui_state(running=False)
         # Final flush: state is already 'idle', so this won't reschedule.
         self._refresh_plot()
         self.ax_main.set_title("Experiment stopped.")
         self.canvas.draw_idle()
-        if reason:
+        if reason and reason != "Runtime Error":   # that one has its own dialog
             messagebox.showinfo("Experiment Finished", f"Reason: {reason}")
 
     # --- NON-BLOCKING HEATER LOGIC (from 6517B scripts) ---
+    def _too_many_invalid(self, rd_text):
+        """Count consecutive invalid Lakeshore readings; at the limit stop the
+        run (heater off). Returns True once it has stopped it."""
+        self._invalid_readings = (getattr(self, '_invalid_readings', 0) + 1) if rd_text else 0
+        if self._invalid_readings < self.MAX_INVALID_READINGS:
+            return False
+        self.stop_experiment(
+            f"{self._invalid_readings} consecutive invalid Lakeshore readings ({rd_text}).")
+        return True
+
     def _stabilization_loop(self):
         if self.experiment_state != 'stabilizing':
             return
         try:
             current_temp = self.backend.get_temperature()
+            rd_text = describe_reading_status(self.backend.get_reading_status())
             start_temp = self.params['start_temp']
+            if rd_text:
+                # Not a valid sample: do not act on it, poll again.
+                self.log(f"RDGST A: {rd_text} (reading {current_temp:.4f} K ignored)")
+                if not self._too_many_invalid(rd_text):
+                    self.root.after(2000, self._stabilization_loop)
+                return
+            self._too_many_invalid("")
 
             if current_temp > start_temp + 5.0:
                 self.log(
@@ -794,9 +1032,17 @@ class RT_GUI_Active:
                 return  # Let the after() calls manage the flow
 
             elif self.experiment_state == 'ramping_setup':
+                temp_now = self.backend.get_temperature()
+                rd_text = describe_reading_status(self.backend.get_reading_status())
+                if rd_text:
+                    self.log(f"RDGST A: {rd_text}; ramp start postponed.")
+                    if not self._too_many_invalid(rd_text):
+                        self.root.after(2000, self._experiment_loop)
+                    return
                 self.backend.start_ramp(
-                    self.params['end_temp'], self.params['rate'])
-                self.log(f"Ramp started towards {self.params['end_temp']} K.")
+                    self.params['end_temp'], self.params['rate'], temp_now)
+                self.log(f"Setpoint pinned to {temp_now:.3f} K; ramp started towards "
+                         f"{self.params['end_temp']} K at {abs(self.params['rate'])} K/min.")
                 self.experiment_state = 'ramping'
                 self.start_time = time.time()
                 # Transition to measurement
@@ -805,6 +1051,8 @@ class RT_GUI_Active:
 
             elif self.experiment_state == 'ramping':
                 temp, voltage = self.backend.get_measurement()
+                rd_status = getattr(self.backend, 'last_reading_status', 0)
+                rd_text = describe_reading_status(rd_status)
                 tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))
                 if tripped and not getattr(self, '_compliance_active', False):
                     self.log(
@@ -816,19 +1064,27 @@ class RT_GUI_Active:
                 resistance = voltage / \
                     (self.params['current_ma'] * 1e-3) if self.params['current_ma'] != 0 else float('inf')
                 elapsed = time.time() - self.start_time
-                self.log(f"T: {temp:.3f} K | R: {resistance:.4e} Ω")
+                self.log(f"T: {temp:.3f} K | R: {resistance:.4e} Ω"
+                         + (f" | RDGST A: {rd_text}" if rd_text else ""))
 
                 self.data_storage['temperature'].append(temp)
                 self.data_storage['voltage'].append(voltage)
                 self.data_storage['resistance'].append(resistance)
                 with open(self.data_filepath, 'a', newline='') as f:
                     csv.writer(f).writerow(
-                        [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}"])
+                        [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}",
+                         rd_status])
 
                 self._plot_dirty = True
 
-                # Check end conditions
-                if temp >= self.params['cutoff']:
+                # Check end conditions (only on a valid reading)
+                if self._too_many_invalid(rd_text):
+                    return
+                if rd_text:
+                    self.root.after(
+                        int(self.params['delay_s'] * 1000), self._experiment_loop)
+                elif (self.params['rate'] > 0 and temp >= self.params['cutoff']) or \
+                     (self.params['rate'] < 0 and temp <= self.params['cutoff']):
                     self.stop_experiment(
                         f"Safety cutoff reached at {temp:.2f} K.")
                 elif (self.params['rate'] > 0 and temp >= self.params['end_temp']) or \
@@ -840,8 +1096,9 @@ class RT_GUI_Active:
 
         except Exception as e:
             self.log(f"CRITICAL ERROR: {traceback.format_exc()}")
-            messagebox.showerror("Runtime Error", f"{e}")
+            # Outputs off first: a dialog blocks until someone answers it.
             self.stop_experiment("Runtime Error")
+            messagebox.showerror("Runtime Error", f"{e}")
 
     def _validate_and_get_params(self):
         try:
@@ -880,11 +1137,16 @@ class RT_GUI_Active:
                 raise ValueError(
                     f"Source Current must be non-zero and within +/-"
                     f"{K2400_MAX_CURRENT_A:g} A.")
-            if not (0 < params['compliance_v'] <= K2400_MAX_COMPLIANCE_V):
-                raise ValueError(
-                    f"Compliance must be between 0 and {K2400_MAX_COMPLIANCE_V:g} V.")
+            validate_k2400_source(params['current_ma'] * 1e-3, params['compliance_v'])
             if params['delay_s'] <= 0:
                 raise ValueError("Logging Delay (s) must be greater than 0.")
+            if params['rate'] == 0:
+                raise ValueError(
+                    "Ramp Rate cannot be zero for an active sweep.")
+            if not 0.001 <= abs(params['rate']) <= 100:
+                raise ValueError(
+                    "Ramp rate magnitude must be 0.001-100 K/min on a Model 350 "
+                    "(negative = cooling sweep).")
             if params['rate'] > 0 and not (
                     params['start_temp'] < params['end_temp'] < params['cutoff']):
                 raise ValueError(

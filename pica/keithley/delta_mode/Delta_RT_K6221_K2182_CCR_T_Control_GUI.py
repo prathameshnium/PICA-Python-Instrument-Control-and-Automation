@@ -1463,21 +1463,36 @@ class LS350Control:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  Returns list of problem strings.
+        blocks turning off the other output.  A RANGE n,0 that fails or does
+        not read back 0 is sent once more after a device clear.  Returns the
+        list of problem strings; one starting with "RANGE" or "LS350" means
+        that the heater state is not known to be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
         problems: List[str] = []
         for n in outputs:
-            try:
-                self._write(f"RANGE {n},0")
-                if verify:
-                    self._sleep(0.03)
-                    rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                    if rb != 0:
-                        problems.append(f"RANGE? {n} read back {rb} after RANGE {n},0")
-            except Exception as e:
-                problems.append(f"RANGE {n},0 failed: {e}")
+            problem = ""
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
+                problem = ""
+                try:
+                    self._write(f"RANGE {n},0")
+                    if verify:
+                        self._sleep(0.03)
+                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
+                        if rb != 0:
+                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
+                except Exception as e:
+                    problem = f"RANGE {n},0 failed: {e}"
+                if not problem:
+                    break
+            if problem:
+                problems.append(problem)
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -2488,6 +2503,255 @@ def format_filter_header(
     return f"Filters: 2182_LPAS={lpas}; 2182_DFIL={dfil}; 6221_AVER={aver}"
 
 
+# -----------------------------------------------------------------------------
+# K6221 DELTA RECOVERY BLOCK (byte-identical in the 8 Delta Mode GUIs; checked
+# by tests/test_delta_k6221_recovery.py, so change it in all of them)
+#
+# An armed 6221 ignores ordinary commands, *IDN? included. A run that ended on
+# a bus error therefore left Delta Mode on, and the next Start failed on its
+# first *IDN?. Everything here starts with a Selected Device Clear, which is
+# addressed to the 6221 only: no interface clear, no rm.close(), because the
+# Lake Shore units share the bus.
+# -----------------------------------------------------------------------------
+
+K6221_ON_BANNER = "CRITICAL: K6221 MAY STILL BE ON - PRESS LOCAL->EXIT OR START"
+K6221_ON_TITLE = "K6221 MAY STILL BE ON"
+K6221_ON_HELP = (
+    "K6221 OFF was NOT confirmed: Delta Mode and its current may still be on. "
+    "On the 6221 front panel press LOCAL, then EXIT (or OUTPUT OFF), "
+    "or click Start to auto-recover (the 6221 is cleared before the new run)."
+)
+K6221_FATAL_ARM_ERRORS = (-221, -241, 419)
+_NO_TIMEOUT = object()
+
+
+class K6221StillOnError(RuntimeError):
+    """A verified 6221 still reports Delta Mode armed after the recovery."""
+
+
+def is_k6221_idn(idn):
+    """True for a Keithley 6221 *IDN? reply. The maker and the model field are
+    checked: '6221' alone also occurs in a stale reading (+1.662210E-03)."""
+    text = str(idn or "").upper().replace(" ", "")
+    fields = text.split(",")
+    return "KEITHLEY" in text and "6221" in (fields[1] if len(fields) > 1 else text)
+
+
+def _swap_k6221_timeout(inst, value):
+    """Set inst.timeout and return the old value (_NO_TIMEOUT if it has none)."""
+    if value is _NO_TIMEOUT:
+        return _NO_TIMEOUT
+    try:
+        old = inst.timeout
+        inst.timeout = value
+        return old
+    except Exception:          # no such attribute, or the session is dead
+        return _NO_TIMEOUT
+
+
+def _k6221_query(inst, command, timeout_ms=3000):
+    """One query under its own short timeout; the session timeout is put back."""
+    old = _swap_k6221_timeout(inst, timeout_ms)
+    try:
+        return str(inst.query(command)).strip()
+    finally:
+        _swap_k6221_timeout(inst, old)
+
+
+def _clear_k6221(inst):
+    """Selected Device Clear, if the session has one. Returns the error or None."""
+    clear = getattr(inst, "clear", None)
+    if callable(clear):
+        try:
+            clear()
+        except Exception as e:
+            return e
+    return None
+
+
+def _read_k6221_errors(inst, max_reads=8):
+    """Read SYST:ERR? until code 0. Returns ([(code, reply), ...], exception)."""
+    errors = []
+    for _ in range(max_reads):
+        try:
+            raw = _k6221_query(inst, "SYST:ERR?")
+        except Exception as e:
+            return errors, e
+        try:
+            code = int(float(raw.split(",")[0]))
+        except ValueError:
+            break              # not an error-queue reply
+        if code == 0:
+            break
+        errors.append((code, raw))
+    return errors, None
+
+
+def recover_k6221_delta(inst, log_fn=None, timeout_ms=3000, sleep_fn=None):
+    """Take a 6221 out of Delta Mode and check it: (ok, problems).
+
+    Device clear, SOUR:SWE:ABOR, SOUR:CLE:IMM, then SOUR:DELT:ARM? and OUTP?
+    must both read 0; two attempts. Only for a session that *IDN? has shown to
+    be a 6221, or one reopened on that same address in the same run.
+    """
+    sleep = sleep_fn if callable(sleep_fn) else time.sleep
+    problems = []
+
+    def note(text):
+        problems.append(text)
+        if callable(log_fn):
+            log_fn(f"WARN: {text}")
+
+    old_timeout = _swap_k6221_timeout(inst, timeout_ms)
+    try:
+        for attempt in (1, 2):
+            tag = f"K6221 recovery {attempt}/2"
+            error = _clear_k6221(inst)
+            if error is not None:
+                note(f"{tag}: device clear failed: {error}")
+            sleep(0.2)
+            for command in ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"):
+                try:
+                    inst.write(command)
+                except Exception as e:
+                    note(f"{tag}: {command} failed: {e}")
+                sleep(0.2)
+            try:
+                armed = str(inst.query("SOUR:DELT:ARM?")).strip()
+                output = str(inst.query("OUTP?")).strip()
+            except Exception as e:
+                note(f"{tag}: OFF check failed: {e}")
+                continue
+            if _parse_filter_bool(armed) is False and _parse_filter_bool(output) is False:
+                return True, problems
+            note(f"{tag}: still armed={armed}, output={output}")
+    finally:
+        _swap_k6221_timeout(inst, old_timeout)
+    return False, problems
+
+
+def shutdown_k6221_delta(inst, rm=None, visa_addr=None, close_session=True,
+                         log_fn=None, timeout_ms=3000, sleep_fn=None):
+    """End Delta Mode and close the session: (status, problems). Never raises.
+
+    status is "never_connected", "verified_off" or "not_confirmed". If the
+    session is dead and rm / visa_addr are given, the 6221 is reopened on that
+    address and tried again; the reopened session is always closed here.
+    """
+    if inst is None:
+        return "never_connected", []
+    problems = []
+
+    def attempt(session):
+        try:
+            ok, found = recover_k6221_delta(session, log_fn, timeout_ms, sleep_fn)
+        except Exception as e:
+            ok, found = False, [f"K6221 recovery failed: {e}"]
+        problems.extend(found)
+        return ok
+
+    def close(session):
+        try:
+            session.close()
+        except Exception as e:
+            problems.append(f"K6221 close failed: {e}")
+
+    ok = attempt(inst)
+    reopen = not ok and rm is not None and bool(visa_addr)
+    if close_session or reopen:
+        close(inst)
+    if reopen:
+        try:
+            fresh = rm.open_resource(visa_addr)
+        except Exception as e:
+            problems.append(f"K6221 reopen failed: {e}")
+        else:
+            ok = attempt(fresh)
+            close(fresh)
+    return ("verified_off" if ok else "not_confirmed"), problems
+
+
+def k6221_shutdown_report(status, problems, others=(), unresolved=(),
+                          clean_prefix="", tag="SHUTDOWN WARNINGS"):
+    """Console lines for the end of a run. "Shutdown clean" appears only when
+    nothing went wrong and the 6221 is verified off (or was never connected).
+    unresolved: 6221 problems of an earlier run that were never cleared up."""
+    lines = []
+    if status == "not_confirmed":
+        lines.append(f"CRITICAL: {K6221_ON_HELP} Details: {'; '.join(problems)}")
+    elif status == "never_connected" and unresolved:
+        lines.append("CRITICAL: the K6221 was not reached in this run, and its last "
+                     f"shutdown was not confirmed. {K6221_ON_HELP}")
+    rest = list(others) + (list(problems) if status == "verified_off" else [])
+    if rest:
+        lines.append(f"{tag}: {'; '.join(rest)}")
+        if status == "verified_off":
+            lines.append("K6221 verified OFF.")
+    elif not lines:
+        lines.append(f"Shutdown clean: {clean_prefix}" + (
+            "K6221 verified OFF, sessions closed." if status == "verified_off"
+            else "sessions closed (K6221 was not connected)."))
+    return lines
+
+
+def connect_verified_k6221(rm, visa_addr, work_timeout_ms=25000, probe_timeout_ms=3000,
+                           log_fn=None, sleep_fn=None):
+    """Open the 6221, check *IDN?, end any Delta run left on it: (inst, idn).
+
+    A silent or garbled *IDN? is retried once after a device clear. Until
+    *IDN? names a 6221 nothing is written; a wrong instrument is closed.
+    """
+    say = log_fn if callable(log_fn) else print
+    sleep = sleep_fn if callable(sleep_fn) else time.sleep
+    inst = rm.open_resource(visa_addr)
+    try:
+        inst.timeout = probe_timeout_ms
+        idn, error = "", None
+        for attempt in (1, 2):
+            if attempt == 2:
+                say(f"WARN: no 6221 *IDN? at {visa_addr} ({error or repr(idn)}); "
+                    "sending a device clear and asking once more.")
+                _clear_k6221(inst)
+                sleep(0.2)
+            try:
+                idn, error = str(inst.query("*IDN?")).strip(), None
+            except Exception as e:
+                idn, error = "", e
+            if is_k6221_idn(idn):
+                break
+        else:
+            if error is not None:
+                raise RuntimeError(
+                    f"No *IDN? reply at {visa_addr} ({error}). If the Keithley 6221 is "
+                    "stuck in Delta Mode, press LOCAL, then EXIT (or OUTPUT OFF) on its "
+                    "front panel and click Start again.")
+            raise RuntimeError(
+                f"'{idn}' is not a Keithley Model 6221. Check that the Keithley and "
+                "temperature controller VISA addresses are not swapped.")
+        ok, problems = recover_k6221_delta(inst, log_fn=say, timeout_ms=probe_timeout_ms,
+                                           sleep_fn=sleep)
+        if not ok:
+            try:
+                armed = _parse_filter_bool(inst.query("SOUR:DELT:ARM?"))
+            except Exception:
+                armed = None
+            if armed:
+                raise K6221StillOnError(
+                    "The Keithley 6221 is still armed in Delta Mode after two recovery "
+                    "attempts. Press LOCAL, then EXIT (or OUTPUT OFF) on its front panel "
+                    f"and click Start again. ({'; '.join(problems)})")
+            say("WARN: the 6221 OFF state was not confirmed before setup; "
+                "going on with the reset.")
+        inst.timeout = work_timeout_ms
+        return inst, idn
+    except Exception:
+        try:
+            inst.close()
+        except Exception:
+            pass
+        raise
+
+
 def setup_keithley_delta(
     keithley,
     current_a,
@@ -2499,14 +2763,22 @@ def setup_keithley_delta(
     enable_6221_avg_filter=False,
 ):
     """Arm verified Keithley 6221 + 2182A for Delta Mode without addressing 2182A."""
+    say = log_fn if callable(log_fn) else print
     keithley.write("*rst; status:preset; *cls")
     nvpr = None
-    try:
-        nvpr = int(float(keithley.query("SOUR:DELT:NVPR?").strip()))
-        if nvpr != 1 and log_fn:
-            log_fn(f"WARN: SOUR:DELT:NVPR? returned {nvpr} (check 6221-2182A RS-232/Trigger link).")
-    except Exception:
-        pass
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.3)
+        try:
+            nvpr = int(float(_k6221_query(keithley, "SOUR:DELT:NVPR?")))
+        except Exception as e:
+            say(f"WARN: SOUR:DELT:NVPR? failed: {e}")
+            _clear_k6221(keithley)      # a late reply must not answer the next query
+        if nvpr == 1:
+            break
+    else:
+        say(f"WARN: SOUR:DELT:NVPR? = {nvpr} after 4 tries "
+            "(check the 6221-2182A RS-232 / Trigger Link cables).")
     filter_results = None
     if check_filters:
         filter_results = configure_delta_filters(
@@ -2517,20 +2789,55 @@ def setup_keithley_delta(
             enable_6221_avg_filter=enable_6221_avg_filter,
             log_fn=log_fn,
         )
-    keithley.write(f"SOUR:DELT:HIGH {current_a}")
-    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
-    keithley.write("SOUR:DELT:ARM")
-    time.sleep(0.8)
+    # A leftover "1" here would pass for a successful arm further down.
     try:
-        armed = int(float(keithley.query("SOUR:DELT:ARM?").strip()))
-        if armed != 1:
-            raise RuntimeError(f"Keithley 6221 failed to arm Delta Mode (SOUR:DELT:ARM? = {armed}).")
-    except RuntimeError:
-        raise
-    except Exception:
-        pass
+        armed = _k6221_query(keithley, "SOUR:DELT:ARM?")
+    except Exception as e:
+        raise RuntimeError(f"Keithley 6221: SOUR:DELT:ARM? failed before arming: {e}")
+    if _parse_filter_bool(armed) is not False:
+        raise RuntimeError(
+            f"Keithley 6221 is not disarmed before setup (SOUR:DELT:ARM? = {armed}). "
+            "Press LOCAL, then EXIT on its front panel and click Start again.")
+    keithley.write(f"SOUR:DELT:HIGH {current_a}")
+    # BENCH CHECK PENDING: the 6221 manual documents compliance as
+    # SOUR:CURR:COMP. Until a bench check shows that SOUR:DELT:PROT is
+    # accepted, the compliance limit set here is unverified (a -113 logged
+    # just below means that it was refused).
+    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
+    errors, failure = _read_k6221_errors(keithley)
+    for _code, raw in errors:
+        say(f"WARN: K6221 SYST:ERR? before arming: {raw}")
+    if failure is not None:
+        say(f"WARN: K6221 SYST:ERR? failed before arming: {failure}")
+        _clear_k6221(keithley)
+    keithley.write("SOUR:DELT:ARM")
+    armed = None
+    for wait_s in (0.8, 0.5, 0.5, 0.5):
+        time.sleep(wait_s)
+        # Session timeout and no retry on an error: a late reply to this query
+        # would be taken for the first Delta reading.
+        try:
+            armed = str(keithley.query("SOUR:DELT:ARM?")).strip()
+        except Exception as e:
+            raise RuntimeError(f"Keithley 6221 did not confirm Delta Mode: {e}")
+        if _parse_filter_bool(armed) is True:
+            break
+    errors, failure = _read_k6221_errors(keithley)
+    for _code, raw in errors:
+        say(f"WARN: K6221 SYST:ERR? after arming: {raw}")
+    if failure is not None:
+        say(f"WARN: K6221 SYST:ERR? failed after arming: {failure}")
+    text = "; ".join(raw for _code, raw in errors)
+    if any(code in K6221_FATAL_ARM_ERRORS for code, _raw in errors):
+        recover_k6221_delta(keithley, log_fn=say)
+        raise RuntimeError(f"Keithley 6221 refused Delta Mode: {text}")
+    if _parse_filter_bool(armed) is not True:
+        raise RuntimeError(
+            f"Keithley 6221 failed to arm Delta Mode (SOUR:DELT:ARM? = {armed}"
+            + (f"; {text})." if text else ")."))
     keithley.write("INIT:IMM")
     return filter_results
+# END OF K6221 DELTA RECOVERY BLOCK
 
 
 def read_keithley_delta_voltage(keithley):
@@ -2599,9 +2906,14 @@ class DeltaCCRTControlGUI:
     """Low-Resistance Delta Mode R-T (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
     PROGRAM_VERSION = "2.3.1"
+    # Window close waits this long for the worker: longer than one 25 s Delta
+    # read plus the LS350 queries around it and the shutdown writes.
+    CLOSE_WAIT_S = 60.0
+    _k6221_problems = ()         # not empty: 6221 OFF not confirmed
     LEFT_PANEL_WIDTH = 590
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
+    HEATER_UNKNOWN = "HEATER STATE UNKNOWN - CHECK LS350"
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -2660,6 +2972,7 @@ class DeltaCCRTControlGUI:
         self._scanned_resources = []
         self._plot_dirty = False
         self._closing_pending = False
+        self._heater_problems = []
         self._close_deadline = 0.0
         self._terminal_status = None
 
@@ -2678,9 +2991,6 @@ class DeltaCCRTControlGUI:
             'heater1': [], 'heater2': [],
             'watts1': [], 'watts2': [],
         }
-        for _cb in self._addr_slot_cbs().values():
-            if _cb is not None:
-                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         self.log_scale_var = tk.BooleanVar(master=self.root, value=True)
         self.show_ls340_plot_var = tk.BooleanVar(master=self.root, value=True)
         self.sub2_mode_var = tk.StringVar(master=self.root, value='temp')
@@ -2688,6 +2998,10 @@ class DeltaCCRTControlGUI:
 
         self.setup_styles()
         self.create_widgets()
+        # After create_widgets(): the address boxes do not exist before it.
+        for _cb in self._addr_slot_cbs().values():
+            if _cb is not None:
+                _cb.bind('<<ComboboxSelected>>', lambda e: self._reset_addr_tints(), add='+')
         if self._ui_ready:
             self._refresh_power_legend()
             self._refresh_states()
@@ -3922,6 +4236,7 @@ class DeltaCCRTControlGUI:
                 lst.clear()
             self._clear_plot_for_new_run()
             self.stop_event.clear()
+            self._heater_problems = []
             self.worker_done.clear()
             while not self.cmd_queue.empty():
                 self.cmd_queue.get_nowait()
@@ -3961,6 +4276,7 @@ class DeltaCCRTControlGUI:
         diag = CCRDiagnosticsFile(extra_columns=CCR_DIAG_HEATER_W_COLUMNS)
         meta = CCRRunMetadata()
         run_error = ""
+        k_stuck = False
         pending_rows = deque(maxlen=500)
         set_keep_awake(True)
         try:
@@ -4004,18 +4320,10 @@ class DeltaCCRTControlGUI:
                     except Exception as e:
                         self.data_queue.put(("log", f"WARN: LS340 heater check failed ({e}); continuing."))
 
-            k_inst = ls350.rm.open_resource(cfg['k_visa'])
-            try:
-                k_inst.timeout = max(25000, int(cfg['delay'] * 3000))
-                k_idn = k_inst.query("*IDN?").strip()
-                validate_keithley_idn(k_idn)
-            except Exception:
-                try:
-                    k_inst.close()
-                except Exception:
-                    pass
-                raise
-            keithley = k_inst
+            keithley, k_idn = connect_verified_k6221(
+                ls350.rm, cfg['k_visa'],
+                work_timeout_ms=max(25000, int(cfg['delay'] * 3000)),
+                log_fn=lambda m: self.data_queue.put(("log", m)))
             self.data_queue.put(("log", f"K6221 connected: {k_idn}"))
             filter_results = setup_keithley_delta(
                 keithley, cfg['current'], cfg['compliance'],
@@ -4133,7 +4441,7 @@ class DeltaCCRTControlGUI:
             ls350_misses = 0
             ls350_invalid = 0
             ls340_last_err = 0
-            last_htr_err = {1: 0, 2: 0}
+            htr_fault = {1: 0, 2: 0}      # first HTRST? fault of the run, kept
             stable_since = None
             reached = False
 
@@ -4211,19 +4519,38 @@ class DeltaCCRTControlGUI:
                     event_parts.append("post_switch")
                     hstate.post_switch_remaining -= 1
 
-                # Poll HTRST? on active outputs
+                # HTRST? clears itself when read (350 manual, sec. 6.6), so a 0 on
+                # the next poll does not mean that the heater is back: a fault
+                # stays latched for the run and is tagged on every row.
                 for n in run_outputs:
                     try:
                         code, msg = ls350.get_heater_status(n)
-                        if code != last_htr_err[n]:
-                            last_htr_err[n] = code
-                            if code != 0:
-                                self.data_queue.put(("log", f"ERROR LS350 Out {n} HTRST? {code}: {msg}"))
-                                event_parts.append(f"out{n}_htrst_{code}")
-                            else:
-                                self.data_queue.put(("log", f"LS350 Out {n} heater fault cleared."))
                     except Exception:
-                        pass
+                        continue
+                    if code != 0 and htr_fault[n] != code:
+                        htr_fault[n] = code
+                        self.data_queue.put(("log", f"ERROR LS350 Out {n} HTRST? {code}: {msg}"))
+                for n in (1, 2):
+                    if htr_fault[n]:
+                        event_parts.append(f"out{n}_htrst_{htr_fault[n]}")
+
+                # A tripped heater (open/short) or TLIMIT sets the range to 0 by
+                # itself. rng was read before this row's own range changes, so
+                # it is compared with what the previous rows commanded.
+                heater_trip = ""
+                for n in (1, 2):
+                    want = int(hstate.active_range.get(n, 0) or 0)
+                    if want > 0 and rng[n] == 0:
+                        try:
+                            time.sleep(0.05)
+                            rng[n] = ls350.get_heater_range(n)      # confirm once
+                        except Exception:
+                            pass
+                        if rng[n] == 0:
+                            why = (f"HTRST? {htr_fault[n]}" if htr_fault[n]
+                                   else "TLIMIT or front panel?")
+                            heater_trip = f"LS350 Out {n} is at RANGE 0, expected R{want} ({why})"
+                            event_parts.append(f"out{n}_range0_expected_R{want}")
 
                 t_valid = (not rdgst350) and math.isfinite(t_after)
                 if t_valid:
@@ -4232,7 +4559,7 @@ class DeltaCCRTControlGUI:
                     ls350_invalid += 1
                     event_parts.append(f"ls350_invalid_{ls350_invalid}")
                 cutoff_hit = (t_valid and t_after >= cfg['cutoff'])
-                if t_valid and not cutoff_hit:
+                if t_valid and not cutoff_hit and not heater_trip:
                     # Pin idle output
                     if hstate.active_output in (1, 2):
                         idle_out = 2 if hstate.active_output == 1 else 1
@@ -4422,6 +4749,12 @@ class DeltaCCRTControlGUI:
                     self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
                     break
 
+                if heater_trip:
+                    run_error = f"heater tripped: {heater_trip}"
+                    self.data_queue.put(("log", f"CRITICAL: {heater_trip}. Run stopped."))
+                    self.data_queue.put(("status", ("HEATER TRIPPED - RUN STOPPED", self.CLR_ACCENT_RED)))
+                    break
+
                 # Direction-safe tolerance + dwell arrival check
                 if t_valid:
                     if abs(t_after - cfg['target_t']) <= cfg['tol']:
@@ -4460,17 +4793,33 @@ class DeltaCCRTControlGUI:
 
         except Exception as exc:
             run_error = str(exc)
+            k_stuck = isinstance(exc, K6221StillOnError)
             self.data_queue.put(("error", str(exc)))
         finally:
             set_keep_awake(False)
-            probs = safe_shutdown(
-                ls350=ls350, ls340=ls340, keithley=keithley,
-                turn_off_ls350=True, turn_off_ls340=False, close_sessions=True,
-            )
-            if probs:
-                self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
-            else:
-                self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, K6221 cleared, sessions closed."))
+            # Heaters first; the 6221 follows whatever the Lake Shore did.
+            try:
+                probs = safe_shutdown(
+                    ls350=ls350, ls340=ls340, keithley=None,
+                    turn_off_ls350=True, turn_off_ls340=False, close_sessions=True,
+                )
+            except Exception as e:
+                probs = [f"LS350 shutdown failed: {e}"]
+            k_status, k_probs = shutdown_k6221_delta(
+                keithley, rm=ls350.rm, visa_addr=cfg['k_visa'])
+            if k_stuck:
+                k_status, k_probs = "not_confirmed", [run_error]
+            # Read by the GUI thread once worker_done is set. "never_connected"
+            # says nothing new, so an earlier unconfirmed state is kept.
+            if k_status == "not_confirmed":
+                self._k6221_problems = k_probs
+            elif k_status == "verified_off":
+                self._k6221_problems = []
+            self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
+            for line in k6221_shutdown_report(
+                    k_status, k_probs, probs, self._k6221_problems,
+                    clean_prefix="LS350 heaters OFF, ", tag="CRITICAL SHUTDOWN WARNINGS"):
+                self.data_queue.put(("log", line))
             diag.close()
             warn = meta.finish(
                 f"error: {run_error}" if run_error
@@ -4506,7 +4855,7 @@ class DeltaCCRTControlGUI:
                     self.lbl_zone_status.config(text=payload)
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF", "HEATER TRIPPED")):
                         self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
@@ -4518,14 +4867,25 @@ class DeltaCCRTControlGUI:
         if done:
             self.is_running = False
             self._redraw_plots()
-            self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
+            if self._heater_problems:
+                self.log(f"CRITICAL: {self.HEATER_UNKNOWN} ({'; '.join(self._heater_problems)})")
+                self._beep()
+                self.lbl_heater_pill.config(text=self.HEATER_UNKNOWN, bg=self.CLR_ACCENT_RED)
+                self._terminal_status = (self.HEATER_UNKNOWN, self.CLR_ACCENT_RED)
+            else:
+                self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
+            if self._k6221_problems:
+                self._beep()
+                self._terminal_status = (
+                    f"{self.HEATER_UNKNOWN} | {K6221_ON_BANNER}" if self._heater_problems
+                    else K6221_ON_BANNER, self.CLR_ACCENT_RED)
             if self._terminal_status is not None:
                 self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
             else:
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
-                self.root.destroy()
+                self._finish_close()
             return
 
         if self.is_running or not self.worker_done.is_set():
@@ -4765,17 +5125,54 @@ class DeltaCCRTControlGUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Turn heaters OFF and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
-            self.root.destroy()
+            self._finish_close()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: HEATER STATE UNKNOWN - CHECK LS350 AND K6221. "
+                     "The instrument thread has not finished its shutdown.")
+            self._beep()
+            leave = messagebox.askyesno(
+                "HEATER STATE UNKNOWN - CHECK LS350 AND K6221",
+                f"The instrument thread did not finish within {self.CLOSE_WAIT_S:g} s, "
+                "so heater OFF and source OFF are NOT confirmed.\n\n"
+                "Check the LS350 front panel now. On the K6221 press LOCAL, then "
+                "EXIT (or OUTPUT OFF).\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting for the shutdown.",
+                icon='warning', default='no')
+            if leave or self.worker_done.is_set():
+                self._finish_close(warned=leave)
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self, warned=False):
+        """Close the window; say so first if a heater or the K6221 may still be on."""
+        if getattr(self, '_close_done', False):
+            return
+        self._close_done = True
+        titles, texts = [], []
+        problems = getattr(self, '_heater_problems', None)
+        if problems:
+            titles.append("HEATER STATE UNKNOWN - CHECK LS350")
+            texts.append("Heater OFF was not confirmed:\n" + "\n".join(problems)
+                         + "\n\nCheck the LS350 front panel.")
+        if self._k6221_problems:
+            titles.append(K6221_ON_TITLE)
+            texts.append(K6221_ON_HELP + "\n\n" + "\n".join(self._k6221_problems))
+        if texts and not warned:
+            messagebox.showwarning(" / ".join(titles), "\n\n".join(texts))
+        try:
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        except tk.TclError:
+            pass
 
 
 
