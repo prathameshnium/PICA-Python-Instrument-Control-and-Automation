@@ -62,9 +62,12 @@ paste the terminal output here
 - VISA driver: [e.g. NI-VISA 2024 Q3, Keysight IO Libraries 2024, pyvisa-py]
 - GPIB interface: [e.g. NI PCI-GPIB, NI GPIB-USB-HS, Keysight 82357B, none]
 
-Optional but very helpful: open **Python Environment Diagnostics**,
-**System and Driver Diagnostics** and **Communication Interface Diagnostics**
-from the launcher, click "Save Log As..." in each, and attach the files.
+Optional but very helpful: open **Full System Diagnostics** (on the
+launcher toolbar or under **Tools → Diagnostic Tools**), step through or
+run all checks, and save the combined `.txt` or `.json` report on Step 6
+to attach here. (You can also run the individual diagnostics if you prefer.
+Note: reports include host name, file paths, and LAN neighbours — review
+before posting publicly.)
 
 ## Instrument
 

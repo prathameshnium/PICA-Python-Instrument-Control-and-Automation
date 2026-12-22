@@ -384,6 +384,7 @@ def test_should_auto_maximize_skips_scanners_and_mini_utilities():
         "pica/utils/List_Maker_GUI.py",
         "pica/utils/SCPI_Console_GUI.py",
         "pica/utils/PICA_Console_GUI.py",
+        "pica/utils/Diagnostics_Full_System_GUI.py",
         "pica/utils/Diagnostics_System_Info_GUI.py",
         "pica/cryocon/Diagnostics_CC34_GUI.py",
     ):

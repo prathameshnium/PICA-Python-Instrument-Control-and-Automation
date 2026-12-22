@@ -741,6 +741,18 @@ first.
 The launcher's **Tools** menu holds read-only checks for when an instrument
 does not show up. None of them sends a set command to an instrument.
 
+* **Full System Diagnostics** *(guided, all checks)*: steps sequentially
+  through Python Environment, System and Drivers, Communication Interfaces,
+  Connected Devices and Drivers, and the read-only VISA Instrument Scanner,
+  merging every finding into one copyable and saveable `.txt` or `.json`
+  complete context report. Also available directly on the top-right toolbar.
+  Press **Stop** at any time to pause without erasing finished steps (unstarted
+  steps remain resumable via **Run All Remaining**), or **Skip Step** on an
+  unrun step. When launched while a measurement is active
+  (`--measurement-active`), VISA enumeration in Steps 1 and 3 is unticked by
+  default, **Run All Remaining** skips Step 5, and running Step 5 individually
+  asks for confirmation first. Note that saved reports include host name, file
+  paths, and LAN neighbours — review before sharing publicly.
 * **Python Environment Check:** installed packages and whether Python is 32- or 64-bit.
 * **System and Drivers:** NI-488.2, VISA and the DLLs PICA relies on.
 * **Communication Interfaces:** the GPIB, USB, serial and LAN interfaces this PC has.
@@ -1639,6 +1651,7 @@ PICA (Root Directory)/
         utils/                  <-- Scanners, diagnostics, plotters and calculators
             Diagnostics_Comms_Interfaces_GUI.py
             Diagnostics_Connected_Devices_GUI.py
+            Diagnostics_Full_System_GUI.py
             Diagnostics_Python_Env_GUI.py
             Diagnostics_System_Info_GUI.py
             GPIB_Instrument_Scanner_GUI.py

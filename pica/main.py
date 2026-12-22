@@ -394,6 +394,9 @@ class PICALauncherApp:
         # document all of it - so what a command really does has to be
         # asked of the instrument, not read out of the wrong manual.
         "Cryocon Diagnostics": resource_path("cryocon/Diagnostics_CC34_GUI.py"),
+        # Guided all-in-one wizard: runs all five host/interface/device/bus
+        # diagnostics sequentially and exports one complete TXT / JSON report.
+        "Full System Diagnostics": resource_path("utils/Diagnostics_Full_System_GUI.py"),
         # Not an instrument at all: it checks the Python underneath PICA --
         # interpreter version and bit-ness, and every dependency against the
         # minimum the project asks for.
@@ -888,6 +891,16 @@ class PICALauncherApp:
             command=self.run_gpib_test)
         gpib_button.pack(side='right', padx=(0, 2))
         self._add_tooltip(gpib_button, "VISA/GPIB Scanner")
+
+        full_diag_button = ttk.Button(
+            toolbar,
+            text="☑",
+            width=3,
+            style='Icon.TButton',
+            command=lambda: self.launch_script(
+                self.SCRIPT_PATHS["Full System Diagnostics"]))
+        full_diag_button.pack(side='right', padx=(0, 2))
+        self._add_tooltip(full_diag_button, "Full System Diagnostics")
 
         # --- Create a scrollable area ---
         canvas = Canvas(
@@ -1454,6 +1467,7 @@ class PICALauncherApp:
 
         tool_groups = [
             ("Communication", [
+                ("Full System Diagnostics", "Full System Diagnostics"),
                 ("GPIB Scanner", "GPIB Scanner"),
                 ("VISA Instrument Scanner (Live Status)", "VISA Instrument Scanner"),
                 ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
@@ -1558,7 +1572,9 @@ class PICALauncherApp:
         if not self._confirm_second_copy(abs_path):
             return
         launch_args = (abs_path,)
-        if os.path.basename(abs_path) == "VISA_Instrument_Scanner_GUI.py":
+        basename = os.path.basename(abs_path)
+        if basename in ("VISA_Instrument_Scanner_GUI.py",
+                        "Diagnostics_Full_System_GUI.py"):
             procs = getattr(self, 'launched_processes', [])
             alive_meas = []
             for p in procs:
@@ -1572,15 +1588,16 @@ class PICALauncherApp:
                 if '/utils/' not in p_path and '/PPMS/' not in p_path:
                     alive_meas.append(p)
             if alive_meas:
-                proceed = messagebox.askyesno(
-                    "Measurement in progress",
-                    "A measurement launched from this window is still running.\n\n"
-                    "Open VISA Instrument Scanner in standby mode (auto-scan disabled "
-                    "so it will not probe the bus until you click Rescan)?",
-                    icon='warning', default='no')
-                if not proceed:
-                    self.log("VISA Instrument Scanner launch cancelled — measurement running.")
-                    return
+                if basename == "VISA_Instrument_Scanner_GUI.py":
+                    proceed = messagebox.askyesno(
+                        "Measurement in progress",
+                        "A measurement launched from this window is still running.\n\n"
+                        "Open VISA Instrument Scanner in standby mode (auto-scan disabled "
+                        "so it will not probe the bus until you click Rescan)?",
+                        icon='warning', default='no')
+                    if not proceed:
+                        self.log("VISA Instrument Scanner launch cancelled — measurement running.")
+                        return
                 launch_args = (abs_path, ["--measurement-active"])
         try:
             proc = _start_in_front(

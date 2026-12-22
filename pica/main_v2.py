@@ -1575,6 +1575,8 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
 #
 # Each entry: (menu label, SCRIPT_PATHS key).
 DIAGNOSTIC_TOOLS = [
+    ("Full System Diagnostics (guided, all checks)…",
+     "Full System Diagnostics"),
     ("VISA Instrument Scanner (Live Status)", "VISA Instrument Scanner"),
     ("Cryocon 34 Diagnostics (read-only survey)…", "Cryocon Diagnostics"),
     ("Python Environment Check (packages, 32/64-bit)…",
@@ -4245,6 +4247,7 @@ class PICALauncherV2:
         'plotter': ('', '∿'),   # area chart
         'scanner': ('', '⌁'),   # devices
         'visa_scanner': ('\uE950', '⚡'),   # Diagnostic pulse (live scanner)
+        'full_diag': ('\uE9D5', '☑'),      # Checklist (Full System Diagnostics)
         'relaunch': ('\uE72C', '↻'),       # Refresh / Relaunch
         'search': ('', '⌕'),    # magnifier
         'folder': ('', '▤'),    # open folder
@@ -5597,6 +5600,12 @@ class PICALauncherV2:
                                  command=self.open_instrument_status)
         visa_button.pack(side='right', padx=(0, 2))
         self._add_tooltip(visa_button, "Instrument Status (VISA / GPIB Live Status)")
+
+        diag_button = ttk.Button(toolbar, text=self._icon('full_diag'), width=3,
+                                 style='Icon.TButton',
+                                 command=self._launch_full_diagnostics)
+        diag_button.pack(side='right', padx=(0, 2))
+        self._add_tooltip(diag_button, "Full System Diagnostics (Guided All-in-One)")
 
         cite_button = ttk.Button(toolbar, text=self._icon('cite'), width=3,
                                  style='Icon.TButton',
@@ -9275,6 +9284,11 @@ class PICALauncherV2:
                               command=self.open_instrument_status)
         adv_visa.pack(side='right', padx=(0, 2))
         self._add_tooltip(adv_visa, "Instrument Status (VISA / GPIB Live Status)")
+        adv_diag = ttk.Button(adv_tools, text=self._icon('full_diag'), width=3,
+                              style='Icon.TButton',
+                              command=self._launch_full_diagnostics)
+        adv_diag.pack(side='right', padx=(0, 2))
+        self._add_tooltip(adv_diag, "Full System Diagnostics (Guided All-in-One)")
         adv_home = ttk.Button(adv_tools, text=self._icon('home'), width=3,
                               style='Icon.TButton', command=self._focus_main)
         adv_home.pack(side='right', padx=(0, 6))
@@ -10430,8 +10444,13 @@ class PICALauncherV2:
             return
         utility_keys = ({k for _l, k, _g in UTILITY_TOOLS}
                         | {k for _l, k in DIAGNOSTIC_TOOLS})
+        launch_argv = list(argv) if argv is not None else None
+        if script_key == "Full System Diagnostics" and self._active_measurement_processes():
+            launch_argv = list(launch_argv or [])
+            if "--measurement-active" not in launch_argv:
+                launch_argv.append("--measurement-active")
         try:
-            proc = _spawn_by_key(script_key, abs_path, argv)
+            proc = _spawn_by_key(script_key, abs_path, launch_argv)
             self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
             self._track_process(proc, script_key,
                                 is_utility=(script_key in utility_keys),
@@ -11070,12 +11089,7 @@ class PICALauncherV2:
             return
         if not self._confirm_second_copy("GPIB Scanner"):
             return
-        self.launched_processes = [
-            p for p in self.launched_processes if _is_proc_alive(p)]
-        active_measurements = [
-            p for p in self.launched_processes
-            if not getattr(p, 'pica_is_utility', False)]
-        if active_measurements:
+        if self._active_measurement_processes():
             proceed = messagebox.askyesno(
                 "Measurement in progress",
                 "A measurement launched from this window is still running.\n\n"
@@ -11090,18 +11104,17 @@ class PICALauncherV2:
         self._track_process(proc, "GPIB / VISA Scanner", is_utility=True,
                             script_key="GPIB Scanner")
 
+    def _launch_full_diagnostics(self):
+        """Launch the guided Full System Diagnostics wizard."""
+        return self.launch_script("Full System Diagnostics")
+
     def _launch_visa_scanner(self, argv=None):
         if not PYVISA_AVAILABLE:
             messagebox.showerror("Dependency Missing",
                                  "The 'pyvisa' library is required.\n\npip install pyvisa pyvisa-py")
             return None
-        self.launched_processes = [
-            p for p in self.launched_processes if _is_proc_alive(p)]
-        active_measurements = [
-            p for p in self.launched_processes
-            if not getattr(p, 'pica_is_utility', False)]
         launch_argv = list(argv) if argv else None
-        if active_measurements:
+        if self._active_measurement_processes():
             proceed = messagebox.askyesno(
                 "Measurement in progress",
                 "A measurement launched from this window is still running.\n\n"
@@ -11213,7 +11226,9 @@ class PICALauncherV2:
             ("PPMS Utilities", [("Sequence Visualizer", "Sequence Visualizer"),
                                 ("PPMS Time Estimator", "PPMS Time Estimator"),
                                 ("MD Ratio Calculator", "MD Ratio Calculator")]),
-            ("Communication", [("GPIB / VISA Scanner", self._launch_gpib_scanner),
+            ("Communication", [("Full System Diagnostics (guided, all checks)…",
+                                self._launch_full_diagnostics),
+                               ("GPIB / VISA Scanner", self._launch_gpib_scanner),
                                ("GPIB Address Book", "GPIB Address Book"),
                                ("VISA Instrument Scanner (Live Status)", self._launch_visa_scanner),
                                ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),

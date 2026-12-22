@@ -631,6 +631,16 @@ _add("Cryocon Sensor Curve Viewer",
      "VISA address; table index to read")
 
 # ---- Diagnostics ------------------------------------------------------------
+_add("Full System Diagnostics",
+     "Guided all-in-one context diagnostic wizard and system health checkup: "
+     "runs Python Environment, System and Drivers, Communication Interfaces, "
+     "Connected Devices, and the read-only VISA Instrument Scanner step by "
+     "step to debug an instrument not detected, then exports one complete "
+     "text (.txt) or JSON (.json) troubleshooting report.",
+     "none (Steps 1-4 passive; Step 5 read-only VISA bus scan)",
+     "per-step section checkboxes; click Run This Step and Next, or Run All Remaining",
+     "Steps 1-4 open no instruments or ports. Step 5 skips ASRL and secondary GPIB by default.")
+
 _add("Cryocon Diagnostics",
      "Read-only survey of a Cryo-con 34: asks the instrument what each SCPI "
      "command really does and writes a log. For when a command times out "
@@ -1448,6 +1458,11 @@ SEARCH_ALIASES = {
     'tsensing': ['t sensing', 'reads t only'],
     'control': ['t control'],
     'tcontrol': ['t control', 'controls t'],
+    'health': ['diagnostics', 'checkup'],
+    'checkup': ['diagnostics', 'health'],
+    'selftest': ['diagnostics'],
+    'debug': ['diagnostics'],
+    'troubleshoot': ['diagnostics'],
 }
 
 # Pairs (query_word, normalized_alias) that are broader conceptual expansions

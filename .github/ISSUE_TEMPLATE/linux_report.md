@@ -59,9 +59,11 @@ paste the terminal output here
 - PICA version and install method: [output of `pip show pica-suite`; or git commit if installed from source]
 - Tkinter present: [output of `python3 -c "import tkinter; print(tkinter.TkVersion)"`]
 
-Optional but very helpful: open **Python Environment Diagnostics** and
-**Communication Interface Diagnostics** from the launcher, click
-"Save Log As..." in each, and attach the two files.
+Optional but very helpful: open **Full System Diagnostics** (on the
+launcher toolbar or under **Tools → Diagnostic Tools**), run the checks,
+and save the combined `.txt` or `.json` report on Step 6 to attach here.
+(Note: reports include host name, file paths, and LAN neighbours — review
+before posting publicly.)
 
 ## VISA backend (required for instrument problems)
 

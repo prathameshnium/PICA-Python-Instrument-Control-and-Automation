@@ -5,6 +5,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
+- **Full System Diagnostics** (`pica/utils/Diagnostics_Full_System_GUI.py`): guided all-in-one diagnostic wizard that runs Python Environment, System and Drivers, Communication Interfaces, Connected Devices and Drivers, and the read-only VISA Instrument Scanner sequentially step by step (or all remaining in order), merging every finding into a copyable and saveable `.txt` or `.json` complete context report. Wired into the v1/v2 launcher toolbars, Tools → Diagnostic Tools, Advanced Options, PICA Utils (`Ctrl+U`), and `Ctrl+F` search; honours `--measurement-active` to keep active runs safe.
 - **Keithley 6221 + 2182 (non-Delta, separate GPIB)**: 9 new modules in `pica/keithley/k6221_2182/` (I-V, R vs. Time, L350/L340/CCR T-Control and T-Sensing, and CC34 T-Sensing).
 - **VISA Instrument Scanner** (`pica/utils/VISA_Instrument_Scanner_GUI.py`): standalone live-streaming VISA/GPIB scanner kept alongside the classic GPIB scanner.
 - **Delta Mode filter controls** (`pica/keithley/delta_mode/`): pre-start status check, logging, and checkboxes for 2182 Analog (`LPAS`, default OFF), 2182 Digital (`DFIL`, default ON), and 6221 Averaging (`SENS1:AVER`, default OFF), plus non-output SCPI probes in `Diagnostics_K6221_Compliance_GUI.py`.
