@@ -22,8 +22,9 @@ import sys
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE_ROOT = os.path.join(REPO_ROOT, "pica")
 
-# build/ is a copy of an older tree left by the packaging step, not source.
-SKIP_DIRS = {"build", "dist", "__pycache__", ".git", "Untracked_Stuff"}
+# build/ is a copy of an older tree left by the packaging step, not source;
+# staging/ holds local user scripts on one PC and is gitignored.
+SKIP_DIRS = {"build", "dist", "__pycache__", ".git", "Untracked_Stuff", "staging"}
 
 
 def _source_files():

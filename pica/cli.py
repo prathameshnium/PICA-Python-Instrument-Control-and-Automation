@@ -81,6 +81,7 @@ ALL_GUI_MODULES = [
     "pica.utils.PlotterUtil_GUI",
     "pica.utils.SCPI_Console_GUI",
     "pica.utils.PICA_Console_GUI",
+    "pica.utils.Module_Workbench_GUI",
     "pica.utils.Data_Stitching_GUI",
 
     # --- Added to the test registry: instantiation-verified GUI modules. ---

@@ -23,6 +23,10 @@ exclude pica/assets/LOGO/UGC_DAE_CSR.ico pica/assets/LOGO/UGC_DAE_CSR.jpeg
 # a 280 px copy of it (renamed from .jpeg to .png to match its PNG format).
 exclude pica/assets/LOGO/UGC_DAE_CSR_NBG_Full_Size.png
 recursive-include pica *.py
+# Local staged modules never ship: only the README that explains the folder.
+# (pyproject.toml keeps pica/staging out of the wheel's packages as well.)
+prune pica/staging
+include pica/staging/README.md
 recursive-include tests *.py
 prune tests/__pycache__
 

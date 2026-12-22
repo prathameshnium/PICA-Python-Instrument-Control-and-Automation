@@ -21,7 +21,8 @@ def find_python_files():
     """
     py_files = []
     pica_dir = os.path.join(project_root, 'pica')
-    for root, _, files in os.walk(pica_dir):
+    for root, dirs, files in os.walk(pica_dir):
+        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'staging')]
         for file in files:
             if file.endswith('.py'):
                 full_path = os.path.join(root, file)

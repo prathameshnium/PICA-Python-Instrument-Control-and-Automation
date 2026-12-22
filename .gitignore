@@ -107,6 +107,10 @@ pica/launcher_system.json
 # per-PC launcher data (Recently used list, future state and diagnostic
 # scratch files); never part of the repository
 pica/local_data/
+# Module Workbench: staged scripts and manifest.json belong to one PC. Only
+# the README is tracked, so the folder itself ships.
+pica/staging/*
+!pica/staging/README.md
 # stray file a PowerShell redirect to "$null" can create
 $null
 

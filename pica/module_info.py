@@ -1072,6 +1072,7 @@ UTILITY_TOOLS = [
     ("Unit Converter", "Unit Converter", "Calculators"),
     ("Ohm's Law Calculator", "Ohm's Law Calculator", "Calculators"),
     ("List Maker", "List Maker", "Calculators"),
+    ("Module Workbench", "Module Workbench", "Local Modules"),
 ]
 
 # ---- Settings dialogs ------------------------------------------------------
@@ -1187,6 +1188,13 @@ _add("List Maker",
      "into any module's custom list field.",
      "none", "start, stop and point count; cycles; options; or any pasted "
      "list")
+_add("Module Workbench",
+     "Write, clone and try out local modules in pica/staging: edit, check the "
+     "syntax, compare with any file, run with live output, and let a staged "
+     "copy stand in for a stock module (override). Stock files never change.",
+     "none itself; a staged module you run opens its own",
+     "the stock module to clone or a .py file; display name, notes; "
+     "override on or off")
 
 
 # -----------------------------------------------------------------------------

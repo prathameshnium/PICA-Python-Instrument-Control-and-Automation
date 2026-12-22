@@ -92,5 +92,8 @@ def test_preload_list_leaves_pyplot_out():
 
 def test_launcher_routes_every_launch_through_spawn_module():
     src = open(os.path.join(REPO, "pica", "main_v2.py"), encoding="utf-8").read()
-    assert "proc = _spawn_module(abs_path, argv)" in src
+    assert "proc = _spawn_by_key(script_key, abs_path, argv)" in src
+    by_key = src.split("def _spawn_by_key", 1)[1].split("\ndef ", 1)[0]
+    assert "_spawn_module(stock_path, argv)" in by_key
+    assert "_spawn_module(path, argv, staged=True)" in by_key
     assert src.count("Process(target=run_script_process") == 1   # the fallback

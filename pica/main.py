@@ -79,12 +79,17 @@ def run_script_process(script_path, argv=None):
     from pica.spawn_target import (use_pica_icon, bring_to_front_once,
                                    maximize_first_window_once,
                                    should_auto_maximize,
-                                   optimize_tk_responsiveness)
+                                   optimize_tk_responsiveness,
+                                   take_staged_flag, badge_staged_windows,
+                                   fail_staged_run)
     use_pica_icon()
     bring_to_front_once()     # open in front of the launcher, not behind it
     if should_auto_maximize(script_path):
         maximize_first_window_once()
     optimize_tk_responsiveness()
+    staged = take_staged_flag()     # only set for scripts from pica/staging/
+    if staged:
+        badge_staged_windows()
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
@@ -93,6 +98,8 @@ def run_script_process(script_path, argv=None):
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
         print(e)
         print("-------------------------")
+        if staged:
+            fail_staged_run()
 
 
 def _start_in_front(proc):
@@ -416,6 +423,7 @@ class PICALauncherApp:
         "Sequence Visualizer": resource_path("PPMS/PPMS_SeqVisualizer_GUI.py"),
         "PPMS Time Estimator": resource_path("PPMS/PPMS_TimeEstimator_GUI.py"),
         "MD Ratio Calculator": resource_path("utils/MD_Ratio_Calculator_GUI.py"),
+        "Module Workbench": resource_path("utils/Module_Workbench_GUI.py"),
     }
     SCRIPT_PATHS = _ScriptPaths(SCRIPT_PATHS)
 
@@ -1406,6 +1414,9 @@ class PICALauncherApp:
             ]),
             ("P-E Measurement", [
                 ("PE Plotter", "PE Plotter"),
+            ]),
+            ("Local Modules", [
+                ("Module Workbench", "Module Workbench"),
             ]),
         ]
         for i, (group_title, tools) in enumerate(tool_groups):

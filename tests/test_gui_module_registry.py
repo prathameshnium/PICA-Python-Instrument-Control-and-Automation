@@ -54,10 +54,12 @@ INSTANTIATION_EXCLUSIONS = {
 
 
 def discover_gui_modules():
-    """Every pica/**/*_GUI.py as a dotted module path."""
+    """Every pica/**/*_GUI.py as a dotted module path. pica/staging/ holds
+    this PC's own scripts, which are not part of PICA (nor imported here)."""
     return sorted(
         ".".join(p.relative_to(PICA_ROOT.parent).with_suffix("").parts)
         for p in PICA_ROOT.rglob("*_GUI.py")
+        if PICA_ROOT / "staging" not in p.parents
     )
 
 

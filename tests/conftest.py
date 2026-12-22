@@ -17,6 +17,11 @@ try:
 except ImportError:          # Python built without Tk: nothing to clean up
     _real_tkinter = None
 
+# The launcher tests are about the stock modules: ignore overrides this PC may
+# have switched on in pica/staging/ (tests/test_module_workbench.py turns the
+# switch off again where overrides are the subject).
+os.environ["PICA_NO_STAGED_OVERRIDES"] = "1"
+
 # ---- No windows on anybody's desktop by default -------------------------
 # Tests that put a real Tk window on screen (in this process or in a child
 # interpreter) flash dozens of PICA windows open and shut on the machine

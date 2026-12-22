@@ -38,8 +38,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 # Documented allow-list for *_GUI.py modules permitted to cross-import pica.*.
-# Empty by policy: every PICA GUI module is self-contained.
-ALLOWED_CROSS_IMPORT_GUIS = frozenset()
+# Every PICA measurement module is self-contained. The Module Workbench is part
+# of the launcher rather than a module: both have to read pica/staging/ by the
+# same rules (pica/staging_manager.py).
+ALLOWED_CROSS_IMPORT_GUIS = frozenset({"pica/utils/Module_Workbench_GUI.py"})
 
 
 def _rel(path):

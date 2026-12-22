@@ -77,6 +77,13 @@ CCR_MODULES = {
     "Step_Frequency_Scan_CCR_AlphaAN_GUI": (
         "novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py", "Alpha-AN step f-scan, CCR set temperatures"),
 }
+UTILITY_API_MODULES = {
+    "Module_Workbench_GUI": (
+        "utils/Module_Workbench_GUI.py",
+        "Module Workbench (staging, diff, snapshots, zip)",
+    ),
+}
+API_MODULES = {**CCR_MODULES, **UTILITY_API_MODULES}
 EXAMPLE = ('python RT_K2400_CCR_T_Control_GUI.py --set "Sample Name=Sample_A" '
            '--set "Ramp Rate (K/min)=2" --set "Target Temp (K)=300"')
 
@@ -180,7 +187,7 @@ def api_parse_argv(argv):
 
 def module_path(stem):
     """Module stem -> absolute path of the module file."""
-    return os.path.join(PICA_DIR, *CCR_MODULES[stem][0].split('/'))
+    return os.path.join(PICA_DIR, *API_MODULES[stem][0].split('/'))
 
 
 def split_command_line(text):
@@ -205,7 +212,7 @@ def find_module(word):
     """A word naming a module (path, file or stem, any case) -> its stem."""
     base = os.path.basename(word.replace('\\', '/'))
     stem = base[:-3] if base.lower().endswith('.py') else base
-    for known in CCR_MODULES:
+    for known in API_MODULES:
         if known.lower() == stem.lower():
             return known
     return None
@@ -226,7 +233,7 @@ def parse_console_command(text, default_stem=None):
         if words and not words[0].startswith('-'):
             stem = find_module(words[0])
             if stem is None:
-                raise ApiError(f"'{words[0]}' is not one of the CCR modules that take commands.")
+                raise ApiError(f"'{words[0]}' is not one of the CCR modules or API utilities that take commands.")
             out['stem'] = stem
             words = words[1:]
         else:
@@ -405,7 +412,7 @@ class PICAConsoleApp:
         top.grid(row=0, column=0, sticky='ew')
         top.columnconfigure(1, weight=1)
         ttk.Label(top, text="Module (if the command names none):").grid(row=0, column=0, padx=(0, 6))
-        self.module_titles = {f"{title}  [{stem}]": stem for stem, (_p, title) in CCR_MODULES.items()}
+        self.module_titles = {f"{title}  [{stem}]": stem for stem, (_p, title) in API_MODULES.items()}
         self.module_cb = ttk.Combobox(top, state='readonly', font=self.FONT_BASE,
                                       values=list(self.module_titles))
         self.module_cb.grid(row=0, column=1, sticky='ew')
@@ -474,7 +481,7 @@ class PICAConsoleApp:
         self._parsed, self._report, self._check_error = parsed, None, None
         self._preview_text = (text, self.default_stem())
         self.lbl_module.config(text=f"Module: {parsed['stem'] or '--'}"
-                               + (f"  ({CCR_MODULES[parsed['stem']][1]})" if parsed['stem'] else ""))
+                               + (f"  ({API_MODULES[parsed['stem']][1]})" if parsed['stem'] else ""))
         self.lbl_action.config(text=f"What will happen: {action_text(parsed['req'])}")
         self._fill_tree()
         if parsed['error']:

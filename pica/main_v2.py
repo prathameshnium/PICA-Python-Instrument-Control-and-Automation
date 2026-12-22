@@ -105,10 +105,12 @@ from pica.main import (
 )
 # The spawn target comes from a Tk-free module so a launched program does not
 # import tkinter, PIL and pica.main just to unpickle it (pica/spawn_target.py).
-from pica.spawn_target import (run_script_process, use_pica_icon,
-                                optimize_tk_responsiveness,
+from pica.spawn_target import (run_script_process, run_staged_process,
+                                use_pica_icon, optimize_tk_responsiveness,
                                 WarmSpare, warm_spare_enabled,
                                 allow_foreground)
+# Local modules in pica/staging/ that stand in for a stock one (Tk-free).
+from pica import staging_manager
 
 # The pre-imported spare process modules are handed to (see WarmSpare in
 # pica/spawn_target.py). main() makes it; a launcher built any other way (the
@@ -121,17 +123,22 @@ WARM_SPARE_FIRST_MS = 1200
 WARM_SPARE_REFILL_MS = 4000
 
 
-def _spawn_module(script_path, argv=None):
+def _spawn_module(script_path, argv=None, staged=False):
     """Start a module script in its own process and return the Process.
 
     Uses the warm spare when one is waiting, else a fresh process, which is
-    exactly how every launch worked before the spare existed.
+    exactly how every launch worked before the spare existed. 'staged' marks
+    a script from pica/staging/ ([STAGED] in its window titles).
     """
     spare = _warm_spare
-    proc = spare.take(script_path, argv) if spare is not None else None
+    badge = {'staged': True} if staged else {}
+    proc = spare.take(script_path, argv, **badge) if spare is not None else None
     if proc is None:
-        proc = Process(target=run_script_process,
-                       args=(script_path, list(argv or [])))
+        args = (script_path, list(argv or []))
+        if staged:
+            proc = Process(target=run_staged_process, args=args)
+        else:
+            proc = Process(target=run_script_process, args=args)
         proc.start()
     # The launcher is the foreground process at click time; pass that on so
     # the module's first window opens in front instead of behind it.
@@ -144,6 +151,31 @@ def _spawn_module(script_path, argv=None):
     return proc
 
 
+def _spawn_by_key(script_key, stock_path, argv=None):
+    """_spawn_module for a SCRIPT_PATHS key, honouring a staged override.
+
+    Without an active override (or if it cannot be used) this is a plain
+    stock launch. What happened is left on the Process as pica_staged_note
+    for _track_process to log.
+    """
+    path, staged, note = staging_manager.resolve_for_launch(
+        script_key, stock_path)
+    if staged:
+        proc = _spawn_module(path, argv, staged=True)
+        note = (f"STAGED OVERRIDE: '{script_key}' is running the local file "
+                f"{path}, not the stock module.")
+    else:
+        proc = _spawn_module(stock_path, argv)
+        if note:
+            note = f"WARNING: '{script_key}': {note}."
+    if note:
+        try:
+            proc.pica_staged_note = note
+        except AttributeError:
+            pass
+    return proc
+
+
 def launch_gpib_scanner():
     """The VISA/GPIB scanner utility in its own process (via the spare)."""
     if not UTILS_AVAILABLE or not os.path.exists(GPIB_SCANNER_PATH):
@@ -151,7 +183,7 @@ def launch_gpib_scanner():
                              f"Scanner not found at:\n{GPIB_SCANNER_PATH}")
         return None
     try:
-        return _spawn_module(GPIB_SCANNER_PATH)
+        return _spawn_by_key("GPIB Scanner", GPIB_SCANNER_PATH)
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
         return None
@@ -164,7 +196,7 @@ def launch_visa_scanner():
                              f"VISA Instrument Scanner not found at:\n{VISA_SCANNER_PATH}")
         return None
     try:
-        return _spawn_module(VISA_SCANNER_PATH)
+        return _spawn_by_key("VISA Instrument Scanner", VISA_SCANNER_PATH)
     except Exception as e:
         messagebox.showerror("Launch Error",
                              f"Failed to launch VISA Instrument Scanner: {e}")
@@ -178,7 +210,7 @@ def launch_plotter_utility():
                              f"Plotter not found at:\n{PLOTTER_PATH}")
         return None
     try:
-        return _spawn_module(PLOTTER_PATH)
+        return _spawn_by_key("Plotter Utility", PLOTTER_PATH)
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch Plotter Utility: {e}")
         return None
@@ -3569,6 +3601,7 @@ class _SearchRowList(_ScrollViewport):
 
 class PICALauncherV2:
     PROGRAM_VERSION = "2.1.0"
+    ADV_TITLE = "PICA — Advanced Options"
 
     # --- Palette: matches the v1 launcher (warm sand / cream / terracotta) ---
     CLR_APP = '#B8A392'          # tan window background (v1 CLR_BG_DARK)
@@ -3704,7 +3737,9 @@ class PICALauncherV2:
 
     def __init__(self, root):
         self.root = root
-        self.root.title(f"PICA Launcher — v{self.PROGRAM_VERSION}")
+        self._main_title = f"PICA Launcher — v{self.PROGRAM_VERSION}"
+        self.root.title(self._main_title)
+        self._staged_keys = ()          # stock keys run from pica/staging/
         self.root.geometry("1280x820")
         self.root.configure(bg=self.CLR_APP)
         # Mapped fully transparent and shown in one step once the layout has
@@ -3824,6 +3859,8 @@ class PICALauncherV2:
         self.log(f"PICA Launcher v{self.PROGRAM_VERSION} initialized.")
         # First (and only automatic) instrument scan, shortly after the UI draws.
         self.root.after(250, self.start_scan)
+        self.root.after(600, self._show_staged_overrides)
+        self.root.bind('<FocusIn>', self._show_staged_overrides, add='+')
         self._blink_tick()
         # The Instrument Status window comes up right after the launcher
         # draws, on its own timer rather than off the back of the scan: the
@@ -4140,6 +4177,9 @@ class PICALauncherV2:
         tools_menu.add_cascade(label="Diagnostic Tools",
                                menu=diagnostics_menu)
         tools_menu.add_separator()
+        # Local modules and quick-fix copies in pica/staging/.
+        tools_menu.add_command(label="Module Workbench…",
+                               command=lambda: self.launch_script("Module Workbench"))
         tools_menu.add_command(label="PICA Utils…", accelerator="Ctrl+U",
                                command=self.open_tools_popup)
         menubar.add_cascade(label="Tools", menu=tools_menu)
@@ -8114,7 +8154,10 @@ class PICALauncherV2:
         # on screen card by card, then laid out a second time when the
         # maximise arrived -- the slow, flickering open this replaces.
         win.withdraw()
-        win.title("PICA — Advanced Options")
+        win.title(self.ADV_TITLE + (
+            f"  ·  {len(self._staged_keys)} staged override(s)"
+            if self._staged_keys else ""))
+        win.bind('<FocusIn>', self._show_staged_overrides, add='+')
         win.configure(bg=self.CLR_APP)
         win.geometry(self.ADV_RESTORE_GEOMETRY)
         win.protocol("WM_DELETE_WINDOW", self._close_advanced)
@@ -8926,7 +8969,27 @@ class PICALauncherV2:
         except AttributeError:
             pass
         self.launched_processes.append(proc)
+        note = getattr(proc, 'pica_staged_note', None)
+        if isinstance(note, str):       # a staged override was involved
+            self.log(note)
         return proc
+
+    def _show_staged_overrides(self, event=None):
+        """Say in the window titles and the console which launches run a
+        staged override. Read at start-up and whenever a launcher window gets
+        the focus back (the Module Workbench may have changed them)."""
+        if event is not None and event.widget not in (self.root, self._adv_win):
+            return              # <FocusIn> of a child widget
+        keys = tuple(sorted(staging_manager.active_overrides()))
+        if keys == self._staged_keys:
+            return
+        self._staged_keys = keys
+        tag = f"  ·  {len(keys)} staged override(s)" if keys else ""
+        self.root.title(self._main_title + tag)
+        if self._adv_win is not None and self._alive(self._adv_win):
+            self._adv_win.title(self.ADV_TITLE + tag)
+        self.log(f"Staged overrides ON: {', '.join(keys)} (Tools > Module "
+                 "Workbench)." if keys else "Staged overrides: none active.")
 
     def relaunch_pica(self, advanced=None):
         """Safely relaunch PICA if no scan or measurement window is active."""
@@ -9025,11 +9088,11 @@ class PICALauncherV2:
         utility_keys = ({k for _l, k, _g in UTILITY_TOOLS}
                         | {k for _l, k in DIAGNOSTIC_TOOLS})
         try:
-            proc = _spawn_module(abs_path, argv)
+            proc = _spawn_by_key(script_key, abs_path, argv)
+            self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
             self._track_process(proc, script_key,
                                 is_utility=(script_key in utility_keys),
                                 script_key=script_key)
-            self.log(f"Launched '{os.path.basename(abs_path)}' in a new process.")
             self._remember_launch(script_key)
         except Exception as e:
             self.log(f"ERROR: Failed to launch. {e}")
@@ -9572,6 +9635,7 @@ class PICALauncherV2:
                              ("Unit Converter", "Unit Converter"),
                              ("Ohm's Law Calculator", "Ohm's Law Calculator"),
                              ("List Maker", "List Maker")]),
+            ("Local Modules", [("Module Workbench", "Module Workbench")]),
         ]
 
     def open_tools_popup(self, event=None):
@@ -9606,14 +9670,23 @@ class PICALauncherV2:
         body = tk.Frame(win, bg=self.CLR_APP)
         body.pack(fill='both', expand=True, padx=16, pady=16)
         groups = self._utils_groups()
+        # Two columns, the groups placed left / right in turn; the last one of
+        # an odd number goes below the shorter column, not on a row of its own.
+        columns = [tk.Frame(body, bg=self.CLR_APP) for _ in range(2)]
+        for i, column in enumerate(columns):
+            column.grid(row=0, column=i, sticky='nsew')
+        n_tiles = [0, 0]
         for i, (title, tools) in enumerate(groups):
+            side = (n_tiles.index(min(n_tiles))
+                    if i == len(groups) - 1 and i % 2 == 0 else i % 2)
+            n_tiles[side] += len(tools)
             # A cream card with a thin border and a terracotta rule under
             # its title, instead of a bare LabelFrame.
-            card = tk.Frame(body, bg=self.CLR_PANEL, highlightthickness=1,
+            card = tk.Frame(columns[side], bg=self.CLR_PANEL, highlightthickness=1,
                             highlightbackground=self.CLR_BORDER,
                             highlightcolor=self.CLR_BORDER, takefocus=0)
-            # 'nsew' + a weighted row: paired cards stretch to equal height.
-            card.grid(row=i // 2, column=i % 2, sticky='nsew', padx=6, pady=6)
+            # Cards share a column's spare height, so both columns end level.
+            card.pack(fill='both', expand=True, padx=6, pady=6)
             tk.Label(card, text=title.upper(), bg=self.CLR_PANEL, fg=self.CLR_ACCENT,
                      font=self.FONT_LABEL, anchor='w').pack(fill='x', padx=12, pady=(10, 4))
             tk.Frame(card, bg=self.CLR_ACCENT, height=2).pack(fill='x', padx=12, pady=(0, 8))
@@ -9622,8 +9695,7 @@ class PICALauncherV2:
                 self._util_tile(card, label, cmd).pack(fill='x', padx=12, pady=(0, 6))
             tk.Frame(card, bg=self.CLR_PANEL, height=4).pack()
         body.columnconfigure((0, 1), weight=1, uniform='t')
-        for r in range((len(groups) + 1) // 2):
-            body.rowconfigure(r, weight=1)
+        body.rowconfigure(0, weight=1)
 
         foot = tk.Frame(win, bg=self.CLR_APP)
         foot.pack(fill='x', padx=22, pady=(0, 16))

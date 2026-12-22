@@ -306,6 +306,56 @@ def maximize_first_window_once():
         pass
 
 
+# ------------------------------------------------------ staged-script badge
+# A script run from pica/staging/ (Module Workbench, or a launcher override)
+# says so in its window titles, so it is never mistaken for the stock module.
+# Off unless PICA_STAGED_BADGE=1: an ordinary launch reads one environment
+# variable and nothing is patched.
+
+STAGED_BADGE_ENV = "PICA_STAGED_BADGE"
+STAGED_TAG = "[STAGED]"
+
+
+def take_staged_flag():
+    """True if this process runs a staged script. The variable is removed, so
+    a stock tool opened from the staged window is not badged as well."""
+    return os.environ.pop(STAGED_BADGE_ENV, "") == "1"
+
+
+def badge_staged_windows():
+    """Put [STAGED] in front of every Tk / Toplevel title in this process."""
+    try:
+        import tkinter
+        if getattr(tkinter.Wm, "_pica_staged", False):
+            return
+        original_title = tkinter.Wm.wm_title
+        original_init = tkinter.Tk.__init__
+
+        def tagged_title(self, string=None):
+            if string is not None and STAGED_TAG not in str(string):
+                string = f"{STAGED_TAG} {string}"
+            return original_title(self, string)
+
+        def init_with_badge(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            try:
+                self.wm_title(self.wm_title())  # a window that never sets one
+            except Exception:
+                pass
+        tkinter.Wm.wm_title = tkinter.Wm.title = tagged_title
+        tkinter.Tk.__init__ = init_with_badge
+        tkinter.Wm._pica_staged = True
+    except Exception:
+        pass
+
+
+def fail_staged_run():
+    """After a staged script raised: full traceback and exit code 1."""
+    import traceback
+    traceback.print_exc()
+    raise SystemExit(1)
+
+
 # -------------------------------------------- global Tk / Matplotlib tuning
 # Low-risk global patches applied once per process without modifying each GUI:
 #   1. Default tk.PanedWindow(opaqueresize=False) so sash dragging does not
@@ -952,6 +1002,9 @@ def run_script_process(script_path, argv=None):
     if should_auto_maximize(script_path):
         maximize_first_window_once()
     optimize_tk_responsiveness()
+    staged = take_staged_flag()     # only set for scripts from pica/staging/
+    if staged:
+        badge_staged_windows()
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
@@ -960,6 +1013,15 @@ def run_script_process(script_path, argv=None):
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
         print(e)
         print("-------------------------")
+        if staged:
+            fail_staged_run()
+
+
+def run_staged_process(script_path, argv=None):
+    """run_script_process for a script from pica/staging/: [STAGED] in the
+    window titles, and a full traceback if it fails."""
+    os.environ[STAGED_BADGE_ENV] = "1"
+    run_script_process(script_path, argv)
 
 
 # ------------------------------------------------------------ warm spare
@@ -1036,7 +1098,8 @@ def _prewarm():
 def warm_spare_main(conn):
     """Process target of the spare: preload, then wait for one script.
 
-    The launcher sends (script_path, argv); closing the pipe instead (the
+    The launcher sends (script_path, argv), with a third item for a staged
+    script; closing the pipe instead (the
     launcher quit or replaced the spare) ends the process quietly.
     """
     _prewarm()
@@ -1051,8 +1114,11 @@ def warm_spare_main(conn):
             pass
     if not job:
         return
-    script_path, argv = job
-    run_script_process(script_path, argv)
+    script_path, argv = job[:2]
+    if len(job) > 2:                # (script_path, argv, "staged")
+        run_staged_process(script_path, argv)
+    else:
+        run_script_process(script_path, argv)
 
 
 class WarmSpare:
@@ -1095,7 +1161,7 @@ class WarmSpare:
             return
         self._proc, self._conn = proc, writer
 
-    def take(self, script_path, argv=None):
+    def take(self, script_path, argv=None, staged=False):
         """Hand a script to the spare and return its Process, or None.
 
         The spare may still be importing; it runs the script as soon as it
@@ -1108,7 +1174,8 @@ class WarmSpare:
         try:
             if not proc.is_alive():
                 raise OSError("spare exited")
-            conn.send((script_path, list(argv or [])))
+            job = (script_path, list(argv or []))
+            conn.send(job + ("staged",) if staged else job)
             conn.close()
             return proc
         except Exception:
