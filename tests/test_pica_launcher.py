@@ -74,6 +74,7 @@ def test_resource_path_resolution_and_meipass(monkeypatch):
     parent_traversal = pica_main.resource_path("keithley/../README.md")
     assert os.path.samefile(
         parent_traversal, os.path.join(project_root, "README.md"))
+    assert "keithley" not in parent_traversal.replace("\\", "/").split("/")
 
     # Fallback when _RESOURCE_PARENT_TOP is unavailable matches fast path.
     monkeypatch.setattr(pica_main, "_RESOURCE_PARENT_TOP", None)

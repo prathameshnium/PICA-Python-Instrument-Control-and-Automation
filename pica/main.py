@@ -197,19 +197,23 @@ def resource_path(relative_path):
         base_path = sys._MEIPASS
         return os.path.join(base_path, relative_path)
     except Exception:
-        installed_path = os.path.join(_RESOURCE_SCRIPT_DIR, relative_path)
-        if (_RESOURCE_PARENT_TOP is not None
-                and isinstance(relative_path, str)
-                and not os.path.isabs(relative_path)):
+        if isinstance(relative_path, str) and not os.path.isabs(relative_path):
             parts = relative_path.replace('\\', '/').split('/')
-            top = parts[0]
-            if (top not in ('', '.', '..')
-                    and '..' not in parts
-                    and os.path.normcase(top) not in _RESOURCE_PARENT_TOP):
-                # Top-level entry is absent from the parent directory, so
-                # dev_path cannot exist and both remaining checks return
-                # installed_path.
-                return installed_path
+            if '..' in parts:
+                relative_path = os.path.normpath(relative_path)
+                parts = relative_path.replace('\\', '/').split('/')
+            installed_path = os.path.join(_RESOURCE_SCRIPT_DIR, relative_path)
+            if _RESOURCE_PARENT_TOP is not None:
+                top = parts[0]
+                if (top not in ('', '.', '..')
+                        and '..' not in parts
+                        and os.path.normcase(top) not in _RESOURCE_PARENT_TOP):
+                    # Top-level entry is absent from the parent directory, so
+                    # dev_path cannot exist and both remaining checks return
+                    # installed_path.
+                    return installed_path
+        else:
+            installed_path = os.path.join(_RESOURCE_SCRIPT_DIR, relative_path)
 
         dev_path = os.path.join(_RESOURCE_PARENT_DIR, relative_path)
 
