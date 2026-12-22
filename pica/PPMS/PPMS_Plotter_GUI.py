@@ -31,11 +31,40 @@ from multiprocessing import Process
 import multiprocessing
 import subprocess
 
-try:
-    from PIL import Image, ImageTk
-    PIL_AVAILABLE = True
-except ImportError:
-    PIL_AVAILABLE = False
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
+
+import importlib.util
+
+# Pillow is only a fallback when pre-scaled PNGs are absent; avoid importing it at startup.
+PIL_AVAILABLE = importlib.util.find_spec("PIL") is not None
 
 
 def run_script_process(script_path):
@@ -413,12 +442,7 @@ class PPMSPlotterGUI:
     MH_RAMP = ['#86b6ef', '#6da7ec', '#5598e7', '#3987e5', '#2a78d6',
                '#256abf', '#1c5cab', '#184f95', '#104281', '#0d366b']
 
-    try:
-        SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
-    except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
+    LOGO_FILE_PATH = _pica_logo_path()
 
     def __init__(self, root):
         self.root = root
@@ -504,15 +528,30 @@ class PPMSPlotterGUI:
 
         center_header_frame = tk.Frame(header, bg=self.CLR_HEADER)
         center_header_frame.grid(row=0, column=1, sticky='ew')
-        logo_canvas = Canvas(center_header_frame, width=60, height=60,
+        logo_canvas = Canvas(center_header_frame, width=64, height=64,
                              bg=self.CLR_HEADER, highlightthickness=0)
         logo_canvas.pack(side='left', pady=10)
-        if PIL_AVAILABLE and os.path.exists(self.LOGO_FILE_PATH):
+        if self.LOGO_FILE_PATH and os.path.exists(self.LOGO_FILE_PATH):
             try:
-                img = Image.open(self.LOGO_FILE_PATH).resize(
-                    (60, 60), Image.Resampling.LANCZOS)
-                self.logo_image = ImageTk.PhotoImage(img)
-                logo_canvas.create_image(30, 30, image=self.logo_image)
+                photo = None
+                try:
+                    from pica.logo import load_logo_photo
+                    photo = load_logo_photo(logo_canvas, 64, self.LOGO_FILE_PATH)
+                except Exception:
+                    photo = None
+                if photo is None:
+                    stem, _ext = os.path.splitext(self.LOGO_FILE_PATH)
+                    prescaled = f"{stem}_64.png"
+                    if os.path.isfile(prescaled):
+                        photo = tk.PhotoImage(file=prescaled, master=logo_canvas)
+                if photo is None and PIL_AVAILABLE:
+                    from PIL import Image, ImageTk
+                    img = Image.open(self.LOGO_FILE_PATH).resize(
+                        (64, 64), Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(img, master=logo_canvas)
+                if photo is not None:
+                    self.logo_image = photo
+                    logo_canvas.create_image(32, 32, image=self.logo_image)
             except Exception as e:
                 self.log(f"Warning: Could not load logo. {e}")
         institute_frame = tk.Frame(center_header_frame, bg=self.CLR_HEADER)
@@ -1049,9 +1088,9 @@ class PPMSPlotterGUI:
             data = self.file_data_cache[fp]['data']
             headers, cols = data['headers'], data['cols']
             t_col = find_column(headers, 'Time Stamp (sec)')
-            if t_col is None:
-                self.log(f"'{os.path.basename(fp)}': no Time Stamp column — "
-                         "skipped in Sequence Overview.")
+            if t_col is None or not np.isfinite(cols[t_col]).any():
+                self.log(f"'{os.path.basename(fp)}': no finite Time Stamp "
+                         "values — skipped in Sequence Overview.")
                 continue
             t_h = (cols[t_col] - np.nanmin(cols[t_col])) / 3600.0
             stem = self._shorten_label(
@@ -1181,11 +1220,11 @@ class PPMSPlotterGUI:
             headers, cols = data['headers'], data['cols']
             chi_p, chi_pp = find_ac_columns(headers)
             t_col = find_column(headers, 'Temperature (K)')
-            if not chi_p or not t_col:
+            if (not chi_p and not chi_pp) or not t_col:
                 self.log(f"'{os.path.basename(fp)}': no AC susceptibility "
                          "columns found — skipped in AC χ mode.")
                 continue
-            self._ac_ylabel = chi_p + (" / g" if per_gram else "")
+            self._ac_ylabel = (chi_p or chi_pp) + (" / g" if per_gram else "")
             stem = self._shorten_label(
                 os.path.splitext(os.path.basename(fp))[0], 20)
             mass_g = self._mass_grams(fp) if per_gram else 1.0

@@ -29,6 +29,7 @@
 '''
 
 import builtins
+from collections import deque
 import io
 import json
 import keyword
@@ -665,7 +666,7 @@ class ModuleWorkbenchApp:
         self._run = None
         self._last_run = None
         self._output = []               # full forensic transcript (header + lines + footer)
-        self._raw_output = []           # raw child stdout/stderr lines (for --check JSON)
+        self._raw_output = deque(maxlen=MAX_OUTPUT_LINES)  # raw child stdout/stderr lines (for --check JSON)
         self._diff_text = ""
         self._diff_hunks = []
         self._diff_hunk_pos = -1
@@ -780,11 +781,20 @@ class ModuleWorkbenchApp:
     def create_widgets(self):
         self.stock = load_stock_modules()
 
-        # Top header bar with live override count pill and quick Run / Zip actions.
+        # Top header bar with institute badge, live override count pill and quick Run / Zip actions.
         header = tk.Frame(self.root, bg=self.CLR_PANEL, bd=0)
         header.pack(side='top', fill='x')
+        self._header_logo_image = None
+        try:
+            from pica.logo import load_logo_photo
+            self._header_logo_image = load_logo_photo(header, 32)
+        except Exception:
+            self._header_logo_image = None
+        if self._header_logo_image is not None:
+            tk.Label(header, image=self._header_logo_image, bg=self.CLR_PANEL,
+                     bd=0).pack(side='left', padx=(10, 0), pady=4)
         tk.Label(header, text="Module Workbench", bg=self.CLR_PANEL, fg=self.CLR_ACCENT,
-                 font=self.FONT_TITLE).pack(side='left', padx=(12, 6), pady=6)
+                 font=self.FONT_TITLE).pack(side='left', padx=(10, 6), pady=6)
         tk.Label(header, text="pica/staging  ·  Paste directly, diff, snapshot, or bundle",
                  bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL).pack(side='left', padx=4)
 
@@ -1628,8 +1638,9 @@ class ModuleWorkbenchApp:
         win, body = self._dialog("New or imported module")
         name = tk.StringVar(master=win)
         ttk.Label(body, justify='left', text=(
-            "File name in pica/staging. For a script that finds PICA files through '..',\n"
-            "add folders to match its depth, e.g. k2400/my_module.py.")).pack(anchor='w')
+            "File name in pica/staging. Logos resolve at any depth via pica.logo /\n"
+            "_pica_logo_path(); add subfolders only if your script locates shared\n"
+            "utilities (plotter, scanner) through '..', e.g. k2400/my_module.py.")).pack(anchor='w')
         entry = ttk.Entry(body, textvariable=name, font=self.FONT_BASE, width=56)
         entry.pack(fill='x', pady=8)
         bar = ttk.Frame(body, style='Panel.TFrame')
@@ -2855,7 +2866,7 @@ class ModuleWorkbenchApp:
 
     def clear_output(self):
         self._output = []
-        self._raw_output = []
+        self._raw_output = deque(maxlen=MAX_OUTPUT_LINES)
         self.output.config(state='normal')
         self.output.delete('1.0', 'end')
         self.output.config(state='disabled')

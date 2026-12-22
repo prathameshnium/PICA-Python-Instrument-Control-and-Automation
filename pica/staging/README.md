@@ -27,9 +27,10 @@ The copy goes to the same **depth** below `pica/` as the original:
 | `pica/keithley/k2400/X.py` | `pica/staging/k2400/X.py` |
 | `pica/keithley/k6517b/High_Resistance/X.py` | `pica/staging/k6517b/High_Resistance/X.py` |
 
-This matters because PICA modules find their logo, the plotter and the scanner
-through relative paths (`..`, `../..`). At the same depth those still lead to
-`pica/`. If you copy a file here by hand, keep the depth too.
+Institute logos now resolve at any depth via `pica.logo` / `_pica_logo_path()`,
+but stock modules still find the plotter and the scanner through relative paths
+(`..`, `../..`). At the same depth those still lead to `pica/`. If you copy a
+file here by hand, keep the depth too.
 
 ## Overrides: running the copy from the launcher
 

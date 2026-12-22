@@ -11,7 +11,8 @@ Covers three invariant groups without importing Tk windows or touching hardware:
      - zero `from pica...`, `import pica.<submod>`, relative (`from .`), or
        `importlib.import_module("pica...")` cross-imports across all GUI modules
        (bare `import pica` / `import pica as _pica_pkg` for version/path lookup
-       remains allowed)
+       and explicitly allow-listed zero-dependency leaf helpers in
+       `ALLOWED_CROSS_IMPORT_TARGETS`, currently only `pica.logo`, remain allowed)
   3. Launcher, registry, and documentation drift guards:
      - `main_v2.CATALOG` / `QUICK_CATALOG` agree with `PICALauncherV2.SCRIPT_PATHS`,
        `module_info.MODULE_INFO`, and `cli.ALL_GUI_MODULES` (deliberately
@@ -48,6 +49,22 @@ def _is_staged(path):
 # of the launcher rather than a module: both have to read pica/staging/ by the
 # same rules (pica/staging_manager.py).
 ALLOWED_CROSS_IMPORT_GUIS = frozenset({"pica/utils/Module_Workbench_GUI.py"})
+
+# Documented allow-list of zero-dependency leaf modules under `pica.*` that
+# `*_GUI.py` modules are permitted to import.
+#
+# Why `pica.logo` is explicitly allowed while all other `pica.*` cross-imports
+# remain strictly blocked:
+#   1. Leaf module / zero dependencies: `pica/logo.py` imports only Python
+#      stdlib `os` and `sys` at import time (no Tk, Pillow, VISA, or other
+#      `pica.*` modules), so it adds zero startup overhead and cannot pull in
+#      launcher or instrument code.
+#   2. Standalone portability preserved: GUI modules import `pica.logo` inside
+#      a `try/except` with a built-in walk-up fallback (`_pica_logo_path()`),
+#      so copying any `*_GUI.py` file outside the repo still runs standalone.
+#   3. Strict guard intact: every other `from pica.*` / `import pica.*` import
+#      (e.g. `pica.main`, `pica.utils`, `pica.keithley`) is still rejected.
+ALLOWED_CROSS_IMPORT_TARGETS = frozenset({"pica.logo"})
 
 
 def _rel(path):
@@ -105,13 +122,13 @@ def _scan_pica_ast():
                         gui_cross_imports.append(
                             (rel, node.lineno, f"from {dots}{mod} import ...")
                         )
-                    elif mod == "pica" or mod.startswith("pica."):
+                    elif (mod == "pica" or mod.startswith("pica.")) and mod not in ALLOWED_CROSS_IMPORT_TARGETS:
                         gui_cross_imports.append(
                             (rel, node.lineno, f"from {mod} import ...")
                         )
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name.startswith("pica."):
+                        if alias.name.startswith("pica.") and alias.name not in ALLOWED_CROSS_IMPORT_TARGETS:
                             gui_cross_imports.append(
                                 (rel, node.lineno, f"import {alias.name}")
                             )
@@ -355,7 +372,8 @@ def test_gui_modules_never_cross_import_pica():
     ]
     assert not offenders, (
         "GUI modules must remain self-contained (no `from pica...`, `import pica.*`, "
-        "relative imports, or `importlib.import_module('pica...')`):\n  "
+        "relative imports, or `importlib.import_module('pica...')`, except "
+        f"allow-listed leaf targets {sorted(ALLOWED_CROSS_IMPORT_TARGETS)}):\n  "
         + "\n  ".join(offenders)
     )
 

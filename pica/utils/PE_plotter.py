@@ -13,11 +13,40 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 import matplotlib as mpl
 
-try:
-    from PIL import Image, ImageTk
-    PIL_AVAILABLE = True
-except ImportError:
-    PIL_AVAILABLE = False
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
+
+import importlib.util
+
+# Pillow is only a fallback when pre-scaled PNGs are absent; avoid importing it at startup.
+PIL_AVAILABLE = importlib.util.find_spec("PIL") is not None
 
 
 class PEPlotterAppGUI:
@@ -36,11 +65,7 @@ class PEPlotterAppGUI:
     FONT_BASE = ('Segoe UI', 10)
     FONT_TITLE = ('Segoe UI', 12, 'bold')
 
-    try:
-        SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        LOGO_FILE_PATH = os.path.join(SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
-    except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
+    LOGO_FILE_PATH = _pica_logo_path()
 
     def __init__(self, root):
         self.root = root
@@ -103,14 +128,31 @@ class PEPlotterAppGUI:
         center_header_frame = tk.Frame(header, bg=self.CLR_HEADER)
         center_header_frame.grid(row=0, column=1, sticky='ew')
         
-        logo_canvas = Canvas(center_header_frame, width=60, height=60, bg=self.CLR_HEADER, highlightthickness=0)
+        logo_canvas = Canvas(center_header_frame, width=64, height=64, bg=self.CLR_HEADER, highlightthickness=0)
         logo_canvas.pack(side='left', pady=10)
-        
-        if PIL_AVAILABLE and os.path.exists(self.LOGO_FILE_PATH):
+
+        if self.LOGO_FILE_PATH and os.path.exists(self.LOGO_FILE_PATH):
             try:
-                img = Image.open(self.LOGO_FILE_PATH).resize((60, 60), Image.Resampling.LANCZOS)
-                self.logo_image = ImageTk.PhotoImage(img)
-                logo_canvas.create_image(30, 30, image=self.logo_image)
+                photo = None
+                try:
+                    from pica.logo import load_logo_photo
+                    photo = load_logo_photo(logo_canvas, 64, self.LOGO_FILE_PATH)
+                except Exception:
+                    photo = None
+                if photo is None:
+                    stem, _ext = os.path.splitext(self.LOGO_FILE_PATH)
+                    prescaled = f"{stem}_64.png"
+                    if os.path.isfile(prescaled):
+                        photo = tk.PhotoImage(file=prescaled, master=logo_canvas)
+                if photo is None:
+                    if PIL_AVAILABLE:
+                        from PIL import Image, ImageTk
+                        img = Image.open(self.LOGO_FILE_PATH).resize((64, 64), Image.Resampling.LANCZOS)
+                        photo = ImageTk.PhotoImage(img, master=logo_canvas)
+                    else:
+                        photo = tk.PhotoImage(file=self.LOGO_FILE_PATH, master=logo_canvas)
+                self.logo_image = photo
+                logo_canvas.create_image(32, 32, image=self.logo_image)
             except Exception as e:
                 self.log(f"Warning: Could not load logo. {e}")
                 
@@ -246,7 +288,7 @@ class PEPlotterAppGUI:
         data_sep = None
         headers = []
 
-        with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+        with open(filepath, 'r', encoding='utf-8-sig', errors='replace') as f:
             for line in f:
                 line_clean = line.strip()
                 if not line_clean: continue
@@ -376,6 +418,14 @@ class PEPlotterAppGUI:
             del self.file_ui_elements[path]
             del self.file_data_cache[path]
             self.log(f"Removed: {os.path.basename(path)}")
+        if self.file_data_cache:
+            first_cols = list(next(iter(self.file_data_cache.values()))['data'])
+            self._update_dropdowns(first_cols)
+        else:
+            self.x_col_cb['values'] = []
+            self.y_col_cb['values'] = []
+            self.x_col_cb.set('')
+            self.y_col_cb.set('')
         self.plot_data()
 
     def _update_dropdowns(self, columns):
@@ -385,11 +435,15 @@ class PEPlotterAppGUI:
         self.x_col_cb['values'] = columns
         self.y_col_cb['values'] = columns
 
-        if not current_x:
-            default_x = next((c for c in columns if 'Voltage' in c or 'Field' in c), columns[0])
+        if not columns:
+            self.x_col_cb.set('')
+            self.y_col_cb.set('')
+            return
+        if not current_x or current_x not in columns:
+            default_x = next((c for c in columns if 'Voltage' in str(c) or 'Field' in str(c)), columns[0])
             self.x_col_cb.set(default_x)
-        if not current_y:
-            default_y = next((c for c in columns if 'Polarization' in c), columns[1] if len(columns)>1 else columns[0])
+        if not current_y or current_y not in columns:
+            default_y = next((c for c in columns if 'Polarization' in str(c)), columns[1] if len(columns) > 1 else columns[0])
             self.y_col_cb.set(default_y)
 
     @staticmethod

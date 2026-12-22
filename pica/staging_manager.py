@@ -76,8 +76,11 @@ def staged_path(rel_path, staging_dir=None):
         return None
     base = _staging_dir(staging_dir)
     path = os.path.normpath(os.path.join(base, *rel_path.split("/")))
+    real_base = os.path.realpath(base)
+    real_path = os.path.realpath(path)
     try:
-        inside = os.path.commonpath([base, path]) == base
+        inside = (os.path.commonpath([base, path]) == base
+                  and os.path.commonpath([real_base, real_path]) == real_base)
     except ValueError:              # another drive
         return None
     return path if inside else None
@@ -114,9 +117,11 @@ def free_rel_path(rel_path, staging_dir=None):
 def clone_rel_path(stock_path, filename=None, pica_dir=None):
     """Where a clone of stock_path goes, relative to the staging folder.
 
-    PICA modules find their logo and the shared utilities through '..' from
-    their own folder, so a clone must sit as deep under pica/ as its original.
-    The first folder is swapped for 'staging' and the rest is kept:
+    Institute logos resolve depth-independently via ``pica.logo`` /
+    ``_pica_logo_path()``, but stock modules still locate shared utilities
+    (``PlotterUtil_GUI.py``, ``VISA_Instrument_Scanner_GUI.py``) through '..'
+    from their own folder, so a clone must sit as deep under pica/ as its
+    original. The first folder is swapped for 'staging' and the rest is kept:
 
         lakeshore/X.py                  -> X.py
         keithley/k2400/X.py             -> k2400/X.py
@@ -190,13 +195,21 @@ def read_manifest(staging_dir=None):
 
 def write_manifest(modules, staging_dir=None):
     """Replace manifest.json in one step. A manifest that could not be read
-    is first kept as manifest.json.damaged, never silently lost."""
+    is first preserved as manifest.json.damaged (rotating any prior backup to
+    a timestamped copy) so a damaged manifest is never silently lost."""
     path = manifest_path(staging_dir)
     if read_manifest(staging_dir)[1]:
+        damaged = path + ".damaged"
         try:
-            os.replace(path, path + ".damaged")
-        except OSError:
-            pass
+            if os.path.exists(damaged):
+                from datetime import datetime
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                os.replace(damaged, f"{damaged}.{stamp}")
+            os.replace(path, damaged)
+        except OSError as e:
+            raise StagingError(
+                f"Refusing to overwrite damaged {MANIFEST_NAME} because a "
+                f"backup could not be saved:\n{e}") from e
     data = {"version": MANIFEST_VERSION, "modules": modules}
     text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
     _write_bytes(path, (text + "\n").encode("utf-8"))
@@ -430,14 +443,51 @@ def clone_module(script_key, stock_path, filename=None, display_name=None,
 
 
 NEW_MODULE_TEMPLATE = '''"""Local PICA module: say here what it does."""
+import os
+import sys
 import tkinter as tk
 from tkinter import ttk
+
+
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG_64.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = os.path.join(base, *parts)
+            if os.path.isfile(cand):
+                return cand
+    here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = os.path.join(here, *parts)
+            if os.path.isfile(cand):
+                return cand
+        parent = os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
 
 
 def main():
     root = tk.Tk()
     root.title("My module")
-    ttk.Label(root, text="Hello from pica/staging").pack(padx=40, pady=40)
+    logo_path = _pica_logo_path("UGC_DAE_CSR_NBG_64.png")
+    if logo_path:
+        try:
+            root._logo_image = tk.PhotoImage(file=logo_path, master=root)
+            ttk.Label(root, image=root._logo_image).pack(pady=(20, 6))
+        except tk.TclError:
+            pass
+    ttk.Label(root, text="Hello from pica/staging").pack(padx=40, pady=(6, 24))
     root.mainloop()
 
 
@@ -791,7 +841,12 @@ def parse_unified_diff(diff_text):
             if last_kind in ("+", " "):
                 cur["no_eof_new"] = True
             continue
-        if raw.startswith(("diff --git ", "--- ", "+++ ")):
+        old_seen = sum(1 for k, _ in cur["lines"] if k in (" ", "-"))
+        new_seen = sum(1 for k, _ in cur["lines"] if k in (" ", "+"))
+        hunk_complete = (old_seen >= cur["old_count"]
+                         and new_seen >= cur["new_count"])
+        if raw.startswith("diff --git ") or (
+                hunk_complete and raw.startswith(("--- ", "+++ "))):
             # Start of next file header or trailing header.
             if cur["lines"]:
                 hunks.append(cur)
@@ -799,9 +854,7 @@ def parse_unified_diff(diff_text):
             continue
         if raw == "":
             # Trailing blank line after the last hunk or empty context line.
-            old_seen = sum(1 for k, _ in cur["lines"] if k in (" ", "-"))
-            new_seen = sum(1 for k, _ in cur["lines"] if k in (" ", "+"))
-            if old_seen >= cur["old_count"] and new_seen >= cur["new_count"]:
+            if hunk_complete:
                 continue
             cur["lines"].append((" ", ""))
             last_kind = " "
@@ -895,9 +948,14 @@ def apply_unified_diff(source_text, diff_text, fuzz=40):
     if not out_lines:
         patched = ""
     else:
-        patched = "\n".join(out_lines) + ("\n" if (trailing_nl or not had_trailing_nl and source_text == "") else "")
-        if not had_trailing_nl and source_text and not any(h["no_eof_old"] for h in hunks):
-            patched = "\n".join(out_lines)
+        any_no_eof_new = any(h["no_eof_new"] for h in hunks)
+        if source_text == "":
+            want_nl = not any_no_eof_new
+        else:
+            want_nl = trailing_nl
+            if not had_trailing_nl and not any(h["no_eof_old"] for h in hunks):
+                want_nl = False
+        patched = "\n".join(out_lines) + ("\n" if want_nl else "")
     return patched, {
         "hunks": len(hunks),
         "added": total_added,
