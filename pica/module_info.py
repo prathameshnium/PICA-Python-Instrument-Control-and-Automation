@@ -1077,7 +1077,7 @@ UTILITY_TOOLS = [
     ("VISA Instrument Scanner", "VISA Instrument Scanner", "Communication"),
     ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)", "Communication"),
     ("SCPI Console", "SCPI Console", "Communication"),
-    ("PICA Console (CCR commands)", "PICA Console", "Communication"),
+    ("PICA Parameter API Console", "PICA Console", "Communication"),
     ("Quick Calc", "Quick Calc", "Calculators"),
     ("Time Utility", "Time Utility", "Calculators"),
     ("Unit Converter", "Unit Converter", "Calculators"),
@@ -1165,7 +1165,8 @@ _add("SCPI Console",
      "the one instrument you pick", "instrument address; timeout (ms); "
      "line terminator; the commands you type")
 _add("PICA Console",
-     "Paste one parameter-API command for a CCR module, see what it will do "
+     "PICA Parameter API Console: paste one Parameter API command for a CCR "
+     "or mapped non-CCR module, inspect its fields, see what it will do "
      "(target module, each field's old and new value, fill only or fill and "
      "Start), then launch the module with it. Never talks to an instrument. "
      "Experimental, not yet used in the lab.",

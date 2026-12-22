@@ -1450,7 +1450,7 @@ class PICALauncherApp:
                 ("VISA Instrument Scanner (Live Status)", "VISA Instrument Scanner"),
                 ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
                 ("SCPI Console", "SCPI Console"),
-                ("PICA Console (CCR commands)", "PICA Console"),
+                ("PICA Parameter API Console", "PICA Console"),
             ]),
             ("Data Tools", [
                 ("Data Stitching", "Data Stitching"),

@@ -1,8 +1,9 @@
 '''
 ===============================================================================
- PROGRAM:      PICA Console
- PURPOSE:      Paste one parameter-API command for a CCR module, see exactly
-               what it will do, then launch the module with it (Issue #53 X).
+ PROGRAM:      PICA Parameter API Console
+ PURPOSE:      Paste one Parameter API command for any supported CCR, non-CCR,
+               or utility module, see exactly what it will do, inspect its
+               available API fields, and launch the module with it (Issue #53 X).
 
                A command looks like what you would type at a prompt:
                  python RT_K2400_CCR_T_Control_GUI.py --set "Sample Name=Sample_A"
@@ -20,7 +21,8 @@
                module in its own process with the command line.
 
                The console never talks to an instrument: it has no VISA code
-               at all. Only the _CCR modules take these commands.
+               at all. Supports the _CCR modules, mapped non-CCR modules (via
+               pica/utils/parameter_api_runner.py), and API utilities.
  AUTHOR:       Prathamesh Deshmukh
  VERSION:      V: 1.0 (20 Dec 2026). Experimental: not yet used in the lab.
 ===============================================================================
@@ -116,13 +118,28 @@ CCR_MODULES = {
     "Step_Frequency_Scan_CCR_AlphaAN_GUI": (
         "novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py", "Alpha-AN step f-scan, CCR set temperatures"),
 }
+MAPPED_API_MODULES = {
+    "IV_K2400_GUI": (
+        "keithley/k2400/IV_K2400_GUI.py",
+        "K2400 I-V sweep",
+    ),
+    "RT_K2400_L350_T_Control_GUI": (
+        "keithley/k2400/RT_K2400_L350_T_Control_GUI.py",
+        "K2400 + LS350 R-T active",
+    ),
+    "Step_Frequency_Scan_E4980A_GUI": (
+        "keysight/Step_Frequency_Scan_E4980A_GUI.py",
+        "E4980A + LS350 step f-scan",
+    ),
+}
 UTILITY_API_MODULES = {
     "Module_Workbench_GUI": (
         "utils/Module_Workbench_GUI.py",
         "Module Workbench (staging, diff, snapshots, zip)",
     ),
 }
-API_MODULES = {**CCR_MODULES, **UTILITY_API_MODULES}
+API_MODULES = {**CCR_MODULES, **MAPPED_API_MODULES, **UTILITY_API_MODULES}
+RUNNER_PATH = os.path.join(PICA_DIR, "utils", "parameter_api_runner.py")
 EXAMPLE = ('python RT_K2400_CCR_T_Control_GUI.py --set "Sample Name=Sample_A" '
            '--set "Ramp Rate (K/min)=2" --set "Target Temp (K)=300"')
 
@@ -272,7 +289,10 @@ def parse_console_command(text, default_stem=None):
         if words and not words[0].startswith('-'):
             stem = find_module(words[0])
             if stem is None:
-                raise ApiError(f"'{words[0]}' is not one of the CCR modules or API utilities that take commands.")
+                raise ApiError(
+                    f"'{words[0]}' is not one of the CCR modules, mapped modules, "
+                    "or API utilities that take commands."
+                )
             out['stem'] = stem
             words = words[1:]
         else:
@@ -311,6 +331,8 @@ def check_argv(stem, args):
         if words[i].startswith(('--set=', '--cmd=')):
             keep.append(words[i])
         i += 1
+    if stem in MAPPED_API_MODULES:
+        return [sys.executable, RUNNER_PATH, stem, '--check', '--json'] + keep
     return [sys.executable, module_path(stem), '--check', '--json'] + keep
 
 
@@ -323,6 +345,8 @@ _LAUNCH_RUNNER = (
 
 
 def launch_argv(stem, args):
+    if stem in MAPPED_API_MODULES:
+        return [sys.executable, RUNNER_PATH, stem, '--source', 'console'] + list(args)
     pkg_parent = os.path.dirname(PICA_DIR)
     return [sys.executable, "-c", _LAUNCH_RUNNER, pkg_parent,
             module_path(stem)] + list(args)
@@ -344,7 +368,7 @@ def run_check(stem, args, timeout=CHECK_TIMEOUT_S):
     """Run the module's --check in its own hidden process -> (report, error)."""
     argv = check_argv(stem, args)
     try:
-        done = subprocess.run(argv, cwd=os.path.dirname(argv[1]), capture_output=True,
+        done = subprocess.run(argv, cwd=os.path.dirname(module_path(stem)), capture_output=True,
                               text=True, timeout=timeout,
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.SubprocessError) as e:
@@ -378,10 +402,26 @@ def preview_rows(req, report=None):
     return rows
 
 
+def field_list_rows(report):
+    """-> [(field, current value, choices / unit, state)] for List Fields view."""
+    rows = []
+    for f in (report or {}).get('fields', []):
+        meta = []
+        if f.get('unit'):
+            meta.append(f"unit: {f['unit']}")
+        choices = f.get('choices') or []
+        if choices:
+            shown = ", ".join(str(c) for c in choices[:6]) + (" ..." if len(choices) > 6 else "")
+            meta.append(f"choices: {shown}")
+        state = "greyed out" if f.get('disabled') else "ready"
+        rows.append((f.get('name', ''), f.get('value', ''), "; ".join(meta), state))
+    return rows
+
+
 # ------------------------------------------------------------------ the window
 
 class PICAConsoleApp:
-    """Paste a command, preview it, launch the module with it."""
+    """Paste an API command, inspect fields, preview changes, and launch."""
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -401,7 +441,7 @@ class PICAConsoleApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title(f"PICA Console v{PROGRAM_VERSION}")
+        self.root.title(f"PICA Parameter API Console v{PROGRAM_VERSION}")
         self.root.configure(bg=self.CLR_BG_DARK)
         self.root.geometry("1000x640")
         self.root.minsize(820, 520)
@@ -412,6 +452,7 @@ class PICAConsoleApp:
         self._report = None          # its --check report (None until it is back)
         self._check_error = None
         self._preview_text = None    # the command text the preview was made from
+        self._check_mode = "preview"  # "preview" or "fields"
         self.setup_styles()
         self.create_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -445,10 +486,10 @@ class PICAConsoleApp:
     def create_widgets(self):
         header = tk.Frame(self.root, bg=self.CLR_HEADER)
         header.pack(side='top', fill='x')
-        tk.Label(header, text="PICA Console", bg=self.CLR_HEADER, fg=self.CLR_ACCENT_GOLD,
+        tk.Label(header, text="PICA Parameter API Console", bg=self.CLR_HEADER, fg=self.CLR_ACCENT_GOLD,
                  font=self.FONT_TITLE).pack(side='left', padx=12, pady=8)
-        tk.Label(header, text="Fill a CCR module from one command. Nothing is sent to an "
-                              "instrument from this window.",
+        tk.Label(header, text="Run Parameter API commands across CCR and non-CCR modules. Nothing is sent "
+                              "to an instrument from this window.",
                  bg=self.CLR_HEADER, fg=self.CLR_FG_LIGHT, font=self.FONT_SMALL).pack(side='left', padx=6)
         tk.Label(header, text=f"Version: {PROGRAM_VERSION}", bg=self.CLR_HEADER, fg=self.CLR_FG_LIGHT,
                  font=self.FONT_BASE).pack(side='right', padx=12, pady=8)
@@ -461,14 +502,14 @@ class PICAConsoleApp:
         top = ttk.Frame(main)
         top.grid(row=0, column=0, sticky='ew')
         top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="Module (if the command names none):").grid(row=0, column=0, padx=(0, 6))
+        ttk.Label(top, text="API Module (CCR / non-CCR / utility):").grid(row=0, column=0, padx=(0, 6))
         self.module_titles = {f"{title}  [{stem}]": stem for stem, (_p, title) in API_MODULES.items()}
         self.module_cb = ttk.Combobox(top, state='readonly', font=self.FONT_BASE,
                                       values=list(self.module_titles))
         self.module_cb.grid(row=0, column=1, sticky='ew')
         self.module_cb.bind('<<ComboboxSelected>>', lambda e: self._invalidate())
 
-        ttk.Label(main, text="Command (paste it here):").grid(row=1, column=0, sticky='w', pady=(10, 2))
+        ttk.Label(main, text="Parameter API command (paste or edit here):").grid(row=1, column=0, sticky='w', pady=(10, 2))
         self.cmd_text = tk.Text(main, height=4, wrap='word', font=self.FONT_MONO,
                                 bg=self.CLR_INPUT_BG, fg=self.CLR_TEXT_DARK, relief='solid', borderwidth=1)
         self.cmd_text.grid(row=2, column=0, sticky='ew')
@@ -478,6 +519,8 @@ class PICAConsoleApp:
         bar.grid(row=3, column=0, sticky='ew', pady=8)
         self.preview_btn = ttk.Button(bar, text="Preview", style='App.TButton', command=self.preview)
         self.preview_btn.pack(side='left')
+        self.list_fields_btn = ttk.Button(bar, text="List Fields", style='App.TButton', command=self.list_fields)
+        self.list_fields_btn.pack(side='left', padx=(8, 0))
         self.launch_btn = ttk.Button(bar, text="Launch module", style='Go.TButton', command=self.launch)
         self.launch_btn.pack(side='left', padx=8)
         ttk.Button(bar, text="Example", style='App.TButton', command=self._insert_example).pack(side='left')
@@ -526,6 +569,7 @@ class PICAConsoleApp:
     def preview(self):
         """Parse, show the preview, and start the module's hidden check."""
         self._clear_status()
+        self._check_mode = "preview"
         text = self.command_text()
         parsed = parse_console_command(text, self.default_stem())
         self._parsed, self._report, self._check_error = parsed, None, None
@@ -542,6 +586,32 @@ class PICAConsoleApp:
                  "to any instrument)...")
         threading.Thread(target=self._check_worker, args=(parsed['stem'], parsed['args']),
                          daemon=True).start()
+        self._schedule_poll()
+        self._refresh_buttons()
+
+    def list_fields(self):
+        """Inspect all Parameter API fields for the selected CCR or non-CCR module."""
+        self._clear_status()
+        self._check_mode = "fields"
+        stem = self.default_stem()
+        if not stem:
+            parsed = parse_console_command(self.command_text(), None)
+            stem = parsed.get('stem')
+        self._parsed, self._report, self._check_error = None, None, None
+        self._preview_text = None
+        if not stem:
+            self.lbl_module.config(text="Module: --")
+            self.lbl_action.config(text="What will happen: Pick a module or name one in the command first.")
+            self.tree.delete(*self.tree.get_children())
+            self.say("ERROR: Pick an API module from the list or name one in the command.", 'err')
+            self._refresh_buttons()
+            return
+        self.lbl_module.config(text=f"Module: {stem}  ({API_MODULES[stem][1]})")
+        self.lbl_action.config(text="What will happen: Listing all Parameter API fields (dry run only).")
+        self.tree.delete(*self.tree.get_children())
+        self.say(f"Listing Parameter API fields for {stem} (hidden window, no Start, nothing sent "
+                 "to any instrument)...")
+        threading.Thread(target=self._check_worker, args=(stem, []), daemon=True).start()
         self._schedule_poll()
         self._refresh_buttons()
 
@@ -563,11 +633,59 @@ class PICAConsoleApp:
         self.show_check(report, error)
 
     def show_check(self, report, error):
-        """Put the module's check report into the preview."""
+        """Put the module's check report into the preview or field-list view."""
+        if self._check_mode == "fields":
+            self._report, self._check_error = report, error
+            self.tree.delete(*self.tree.get_children())
+            if error:
+                self.say(f"ERROR: {error}", 'err')
+            elif report is not None:
+                for row in field_list_rows(report):
+                    self.tree.insert('', 'end', values=row)
+                n_fields = len(report.get('fields', []))
+                start_note = ""
+                if report.get('start_allowed') is False:
+                    start_note = " (--start not yet enabled; pre-fill mode only)"
+                self.say(f"Found {n_fields} Parameter API field(s){start_note}.", 'ok')
+            self._refresh_buttons()
+            return
+
+        mapped_start_req = bool(
+            self._parsed
+            and self._parsed.get('stem') in MAPPED_API_MODULES
+            and self._parsed.get('req')
+            and self._parsed['req'].get('start')
+        )
+        if mapped_start_req and (error or report is None or report.get('start_allowed') is not True):
+            if report is not None and report.get('start_allowed') is False:
+                block_msg = (
+                    f"--start is not yet enabled for '{self._parsed['stem']}' "
+                    "(bench validation required). Remove --start to launch with fields pre-filled."
+                )
+            else:
+                block_msg = (
+                    f"--start blocked for '{self._parsed['stem']}': "
+                    "the safety check did not confirm start_allowed=True."
+                )
+            if report is not None:
+                errs = list(report.get('errors', []))
+                errs.append(block_msg)
+                report = dict(report, errors=errs)
+            self._report, self._check_error = report, error
+            if error:
+                self.say(f"ERROR: {error}", 'err')
+            self.say(f"ERROR: {block_msg}", 'err')
+            self.say("Fix the command and press Preview again. Nothing will be launched.", 'err')
+            self._fill_tree()
+            self._refresh_buttons()
+            return
+
         self._report, self._check_error = report, error
         if error:
             self.say(f"WARNING: {error} The preview above is from the console's own parser only.", 'err')
         else:
+            for w in report.get('warnings', []):
+                self.say(f"WARNING: {w}", 'err')
             for e in report.get('errors', []):
                 self.say(f"ERROR: {e}", 'err')
             if not report.get('errors'):
@@ -589,6 +707,11 @@ class PICAConsoleApp:
         p = self._parsed
         if not p or p['error'] or self._preview_text != (self.command_text(), self.default_stem()):
             return False
+        if p['stem'] in MAPPED_API_MODULES and p['req']['start']:
+            # Fail-closed for mapped modules requesting --start.
+            if self._report is None or self._report.get('start_allowed') is not True:
+                return False
+            return not self._report.get('errors')
         if self._report is None:
             return self._check_error is not None      # check could not run: parser preview only
         return not self._report.get('errors')

@@ -4203,7 +4203,7 @@ class PICALauncherV2:
         tools_menu.add_command(label="GPIB Scanner (32-bit, no VISA)",
                                command=lambda: self.launch_script("GPIB Scanner (32-bit)"))
         tools_menu.add_command(label="SCPI Console", command=lambda: self.launch_script("SCPI Console"))
-        tools_menu.add_command(label="PICA Console (CCR commands)",
+        tools_menu.add_command(label="PICA Parameter API Console",
                                command=lambda: self.launch_script("PICA Console"))
         tools_menu.add_command(label="Plotter Utility", command=self._launch_plotter_utility)
         tools_menu.add_command(label="Data Stitching",
@@ -9714,7 +9714,7 @@ class PICALauncherV2:
                                ("VISA Instrument Scanner (Live Status)", self._launch_visa_scanner),
                                ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
                                ("SCPI Console", "SCPI Console"),
-                               ("PICA Console (CCR commands)", "PICA Console")]),
+                               ("PICA Parameter API Console", "PICA Console")]),
             ("Calculators", [("Quick Calc", "Quick Calc"),
                              ("Time Utility", "Time Utility"),
                              ("Unit Converter", "Unit Converter"),

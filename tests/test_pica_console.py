@@ -98,7 +98,7 @@ def test_parse_errors_are_messages_not_exceptions():
     c = console()
     cases = {
         '--set "Sample Name=A"': "No module",
-        'RT_K2400_L350_T_Control_GUI --start': "not one of the CCR modules",
+        'IV_K2400_K2182_GUI --start': "not one of the CCR modules",
         'RT_K2400_CCR_T_Control_GUI': "Nothing to do",
         'RT_K2400_CCR_T_Control_GUI --set "Sample Name=A': "Could not split",
         'RT_K2400_CCR_T_Control_GUI --bogus': "Unknown argument",
@@ -304,6 +304,127 @@ def test_default_logs_folder_matches_console_log(monkeypatch, tmp_path):
     custom = str(tmp_path / "custom_logs")
     monkeypatch.setenv("PICA_LOG_DIR", custom)
     assert c._default_logs_folder() == console_log.default_logs_folder(create=False)
+
+
+def test_mapped_modules_route_through_external_runner():
+    c = console()
+    assert set(c.MAPPED_API_MODULES) == {
+        "IV_K2400_GUI",
+        "RT_K2400_L350_T_Control_GUI",
+        "Step_Frequency_Scan_E4980A_GUI",
+    }
+    p = c.parse_console_command(
+        'IV_K2400_GUI --set "Sample Name=S1" --set "Max Current (uA)=100"'
+    )
+    assert p["error"] is None and p["stem"] == "IV_K2400_GUI"
+
+    chk = c.check_argv("IV_K2400_GUI", p["args"] + ["--start"])
+    assert chk[0] == sys.executable
+    assert chk[1] == c.RUNNER_PATH
+    assert chk[2:5] == ["IV_K2400_GUI", "--check", "--json"]
+    assert "--start" not in chk
+
+    ln = c.launch_argv("IV_K2400_GUI", p["args"])
+    assert ln[0] == sys.executable
+    assert ln[1] == c.RUNNER_PATH
+    assert ln[2:5] == ["IV_K2400_GUI", "--source", "console"]
+    assert ln[5:] == p["args"]
+
+
+def test_window_blocks_start_when_runner_reports_start_allowed_false():
+    c, app, _root = _app()
+    _type(app, 'IV_K2400_GUI --set "Sample Name=S1" --start')
+    report = {
+        "module": "IV_K2400_GUI",
+        "start_allowed": False,
+        "sets": [{"name": "Sample Name", "old": "", "new": "S1"}],
+        "errors": [],
+        "fields": [],
+        "started": False,
+    }
+    _run_preview(c, app, (report, None))
+    assert not app.can_launch()
+    assert "--start is not yet enabled" in _status(app)
+
+
+def test_window_blocks_mapped_start_fail_closed_when_check_fails_or_missing_flag():
+    c, app, _root = _app()
+    _type(app, 'IV_K2400_GUI --set "Sample Name=S1" --start')
+    # Case 1: check timed out / errored -> MUST NOT allow launch (fail-closed, H4)
+    _run_preview(c, app, (None, "The check could not run: timeout"))
+    assert not app.can_launch()
+    assert "--start blocked" in _status(app)
+
+    # Case 2: report missing start_allowed key -> MUST NOT allow launch (fail-closed, H4)
+    _type(app, 'IV_K2400_GUI --set "Sample Name=S2" --start')
+    report_missing = {
+        "module": "IV_K2400_GUI",
+        "sets": [{"name": "Sample Name", "old": "", "new": "S2"}],
+        "errors": [],
+        "fields": [],
+        "started": False,
+    }
+    _run_preview(c, app, (report_missing, None))
+    assert not app.can_launch()
+    assert "--start blocked" in _status(app)
+
+
+def test_window_allows_fill_only_launch_when_start_allowed_false():
+    c, app, _root = _app()
+    _type(app, 'IV_K2400_GUI --set "Sample Name=S1"')
+    report = {
+        "module": "IV_K2400_GUI",
+        "start_allowed": False,
+        "sets": [{"name": "Sample Name", "old": "", "new": "S1"}],
+        "errors": [],
+        "fields": [],
+        "started": False,
+    }
+    _run_preview(c, app, (report, None))
+    assert app.can_launch()
+    with mock.patch.object(c.subprocess, "Popen") as popen:
+        app.launch()
+    argv = popen.call_args[0][0]
+    kwargs = popen.call_args[1]
+    assert argv[1] == c.RUNNER_PATH
+    assert argv[2:5] == ["IV_K2400_GUI", "--source", "console"]
+    assert kwargs["cwd"] == os.path.dirname(c.module_path("IV_K2400_GUI"))
+
+
+def test_window_ui_has_api_branding_and_list_fields_works_for_ccr_and_non_ccr():
+    c, app, _root = _app()
+    src = sup.read_text(CONSOLE_REL)
+    assert "PICA Parameter API Console" in src
+    assert hasattr(app, "list_fields_btn")
+
+    # List Fields on a non-CCR mapped module
+    for label, stem in app.module_titles.items():
+        if stem == "IV_K2400_GUI":
+            app.module_cb.set(label)
+            break
+    fields_rep = {
+        "module": "IV_K2400_GUI",
+        "start_allowed": False,
+        "fields": [
+            {"name": "Max Current (uA)", "value": "", "unit": "uA", "choices": [], "disabled": False},
+            {"name": "Terminals", "value": "Rear", "unit": "", "choices": ["Rear", "Front"], "disabled": False},
+        ],
+        "sets": [],
+        "errors": [],
+    }
+    with mock.patch.object(c, "run_check", return_value=(fields_rep, None)), \
+            mock.patch.object(c.threading, "Thread") as thread:
+        app.list_fields()
+        target = thread.call_args[1]["target"]
+        args = thread.call_args[1]["args"]
+        assert args == ("IV_K2400_GUI", [])
+        target(*args)
+    app._poll_results()
+    rows = [app.tree.item(i)["values"] for i in app.tree.get_children()]
+    assert rows[0][0] == "Max Current (uA)" and "unit: uA" in rows[0][2]
+    assert rows[1][0] == "Terminals" and "Rear, Front" in rows[1][2]
+    assert "Found 2 Parameter API field(s)" in _status(app)
+    assert not app.can_launch()
 
 
 if __name__ == "__main__":
