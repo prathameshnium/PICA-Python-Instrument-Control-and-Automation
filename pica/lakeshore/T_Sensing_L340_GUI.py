@@ -39,7 +39,9 @@ Commands used (all verified against the Model 340 User's Manual, Chapter 9):
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import math
 import os
+import re
 import time
 import traceback
 import threading
@@ -194,6 +196,11 @@ def describe_reading_status(status):
 LAKESHORE340_ADDRESS_HINT = "::19::"
 
 
+def _sanitize_filename(name):
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(name).strip()).strip('._')
+    return cleaned or "sample"
+
+
 class Lakeshore340_Backend:
     """Passive monitor for the Lake Shore Model 340.
 
@@ -206,15 +213,24 @@ class Lakeshore340_Backend:
 
     def __init__(self, visa_address, resource_manager=None):
         self.instrument = None
+        self.idn = ""
         rm = resource_manager or pyvisa.ResourceManager()
-        self.instrument = rm.open_resource(visa_address)
-        self.instrument.timeout = 10000
-        # The 340 answers with <CR><LF> and EOI by default (IEEE command,
-        # printed 9-33); '\n' as read terminator is what the curve loader
-        # uses on the lab's 340 and it works.
-        self.instrument.read_termination = '\n'
-        self.instrument.write_termination = '\n'
-        self.idn = self.instrument.query('*IDN?').strip()
+        inst = rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            # The 340 answers with <CR><LF> and EOI by default (IEEE command,
+            # printed 9-33); '\n' as read terminator is what the curve loader
+            # uses on the lab's 340 and it works.
+            inst.read_termination = '\n'
+            inst.write_termination = '\n'
+            self.idn = inst.query('*IDN?').strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        self.instrument = inst
         print(f"Lakeshore Connected: {self.idn}")
 
     def is_model_340(self):
@@ -761,6 +777,10 @@ class TempMonitorGUI:
             pass
 
     def start_measurement(self):
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            self.log("Previous worker is still shutting down; please wait.")
+            return
         try:
             params = {
                 'sample_name': self.entries["Sample Name"].get().strip(),
@@ -773,8 +793,8 @@ class TempMonitorGUI:
                     or not self.file_location_path):
                 raise ValueError(
                     "Log file name, VISA address and save location are required.")
-            if params['delay'] <= 0:
-                raise ValueError("Logging delay must be positive.")
+            if not (math.isfinite(params['delay']) and params['delay'] > 0):
+                raise ValueError("Logging delay must be a finite positive number.")
 
             self.backend = Lakeshore340_Backend(params['lakeshore_visa'])
             self.log(f"Connected: {self.backend.idn}")
@@ -795,11 +815,12 @@ class TempMonitorGUI:
                      f"(input {params['sensor']})")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_Temp_passive.dat"
+            safe_name = _sanitize_filename(params['sample_name'])
+            file_name = f"{safe_name}_{ts}_Temp_passive.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 writer.writerow([f"# Log File: {params['sample_name']}"])
                 writer.writerow([f"# Instrument: {self.backend.idn}"])
@@ -809,6 +830,8 @@ class TempMonitorGUI:
                 writer.writerow(
                     ["Timestamp", "Elapsed Time (s)", "Temperature (K)",
                      "Heater Output (%)", "Reading Status"])
+                f.flush()
+                os.fsync(f.fileno())
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
@@ -855,20 +878,37 @@ class TempMonitorGUI:
                 stop_event.set()
             worker = getattr(self, 'measurement_thread', None)
             if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-                worker.join(timeout=5.0)
+                worker.join(timeout=12.0)
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
             self.log(reason)
-            self.start_button.config(state='normal')
             self.stop_button.config(state='disabled')
-            self.heater_off_cb.config(state='normal')
-            self.sensor_cb.config(state='readonly')
-            if self.backend:
-                self.backend.close()
-                self.backend = None
-            # No dialog here: an unattended run must not end behind a modal.
-            self.log("Logging stopped and instrument disconnected. "
-                     "Heater state was not touched at stop.")
+            if worker is not None and worker.is_alive():
+                self.log("WARN: worker still waiting on VISA; deferring disconnect until it exits.")
+                if hasattr(self, 'root'):
+                    self.root.after(200, self._finalize_stop_when_worker_exits)
+                return
+            self._finalize_stopped_state()
+
+    def _finalize_stopped_state(self):
+        self.start_button.config(state='normal')
+        self.stop_button.config(state='disabled')
+        self.heater_off_cb.config(state='normal')
+        self.sensor_cb.config(state='readonly')
+        if self.backend:
+            self.backend.close()
+            self.backend = None
+        # No dialog here: an unattended run must not end behind a modal.
+        self.log("Logging stopped and instrument disconnected. "
+                 "Heater state was not touched at stop.")
+
+    def _finalize_stop_when_worker_exits(self):
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            if hasattr(self, 'root'):
+                self.root.after(200, self._finalize_stop_when_worker_exits)
+            return
+        self._finalize_stopped_state()
 
     def _measurement_worker(self):
         """Worker thread for handling blocking instrument calls."""
@@ -916,13 +956,16 @@ class TempMonitorGUI:
                 else:
                     self.log(f"T:{temp:.3f} K")
 
-                with open(self.data_filepath, 'a', newline='') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([datetime.now().strftime(
-                        '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}",
-                        f"{htr:.1f}", status])
-                    f.flush()
-                    os.fsync(f.fileno())
+                try:
+                    with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                        writer = csv.writer(f)
+                        writer.writerow([datetime.now().strftime(
+                            '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}",
+                            f"{htr:.1f}", status])
+                        f.flush()
+                        os.fsync(f.fileno())
+                except OSError as e:
+                    self.log(f"WARN: CSV write failed: {e}")
 
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
@@ -931,9 +974,9 @@ class TempMonitorGUI:
 
         except queue.Empty:
             pass
-
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            if self.is_running:
+                self.root.after(200, self._process_data_queue)
 
     def _refresh_plot(self, force=False):
         now = time.monotonic()
@@ -996,7 +1039,8 @@ class TempMonitorGUI:
             self.log(f"Save location set to: {path}")
 
     def _on_closing(self):
-        if self.is_running:
+        worker = getattr(self, 'measurement_thread', None)
+        if self.is_running or (worker is not None and worker.is_alive()):
             if messagebox.askyesno("Exit",
                                    "Measurement running. Stop and exit?"):
                 self.stop_measurement()
@@ -1004,6 +1048,7 @@ class TempMonitorGUI:
         else:
             if self.backend:
                 self.backend.close()
+                self.backend = None
             self.root.destroy()
 
 

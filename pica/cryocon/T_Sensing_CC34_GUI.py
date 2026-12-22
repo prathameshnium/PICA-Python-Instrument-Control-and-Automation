@@ -38,6 +38,7 @@ common to the Model 32/32B/34 family:
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import math
 import os
 import re
 import time
@@ -1214,16 +1215,26 @@ class TempMonitorGUI:
             self.data_queue.put(f"LOG:{message}")
 
     def start_measurement(self):
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            self.log("Previous worker is still shutting down; please wait.")
+            return
         try:
+            sample_raw = self.entries["Sample Name"].get().strip()
+            delay_val = float(self.entries["Delay"].get())
+            visa_addr = self.cryocon_cb.get()
+            channel = self.channel_cb.get()
             params = {
-                'sample_name': self.entries["Sample Name"].get(),
-                'delay': float(self.entries["Delay"].get()),
-                'cryocon_visa': self.cryocon_cb.get(),
-                'channel': self.channel_cb.get(),
+                'sample_name': sample_raw,
+                'delay': delay_val,
+                'cryocon_visa': visa_addr,
+                'channel': channel,
             }
-            if not all(params.values()) or not self.file_location_path:
+            if not sample_raw or not visa_addr or not channel or not self.file_location_path:
                 raise ValueError(
                     "All fields, VISA address, and save location are required.")
+            if not (math.isfinite(delay_val) and delay_val > 0.0):
+                raise ValueError("Logging delay must be a finite positive number.")
 
             self.backend = Cryocon34_Backend(
                 params['cryocon_visa'], channel=params['channel'],
@@ -1235,11 +1246,12 @@ class TempMonitorGUI:
                      f"{params['channel']})")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_Temp_passive.dat"
+            safe_name = re.sub(r'[^A-Za-z0-9._-]+', '_', sample_raw).strip('._') or 'sample'
+            file_name = f"{safe_name}_{ts}_Temp_passive.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 writer.writerow([f"# Log File: {params['sample_name']}"])
                 writer.writerow([f"# Instrument: Cryocon 34 at "
@@ -1247,6 +1259,8 @@ class TempMonitorGUI:
                                  f"{params['channel']} (read only)"])
                 writer.writerow(
                     ["Timestamp", "Elapsed Time (s)", "Temperature (K)"])
+                f.flush()
+                os.fsync(f.fileno())
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
@@ -1267,6 +1281,7 @@ class TempMonitorGUI:
 
             self.log("Starting passive data logging...")
             self.start_time = time.time()
+            self._start_monotonic = time.monotonic()
             self.sensor_faults = 0
 
             self.measurement_thread = threading.Thread(
@@ -1283,7 +1298,7 @@ class TempMonitorGUI:
                 self.backend.close()
                 self.backend = None
 
-    def stop_measurement(self):
+    def stop_measurement(self, reason="Measurement stopped by user."):
         if self.is_running:
             self.is_running = False
             stop_event = getattr(self, '_stop_event', None)
@@ -1291,17 +1306,33 @@ class TempMonitorGUI:
                 stop_event.set()
             worker = getattr(self, 'measurement_thread', None)
             if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-                worker.join(timeout=5.0)
+                worker.join(timeout=12.0)
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
-            self.log("Measurement stopped by user.")
-            self.start_button.config(state='normal')
+            self.log(reason)
             self.stop_button.config(state='disabled')
-            if self.backend:
-                self.backend.close()
-                self.backend = None
-            messagebox.showinfo(
-                "Info", "Logging stopped and instrument disconnected.")
+            if worker is not None and worker.is_alive():
+                self.log("WARN: worker still waiting on VISA; deferring disconnect until it exits.")
+                if hasattr(self, 'root'):
+                    self.root.after(200, self._finalize_stop_when_worker_exits)
+                return
+            self._finalize_stopped_state()
+
+    def _finalize_stopped_state(self):
+        self.start_button.config(state='normal')
+        self.stop_button.config(state='disabled')
+        if self.backend:
+            self.backend.close()
+            self.backend = None
+        self.log("Logging stopped and instrument disconnected.")
+
+    def _finalize_stop_when_worker_exits(self):
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            if hasattr(self, 'root'):
+                self.root.after(200, self._finalize_stop_when_worker_exits)
+            return
+        self._finalize_stopped_state()
 
     def _measurement_worker(self):
         """Worker thread for handling blocking instrument calls.
@@ -1315,12 +1346,16 @@ class TempMonitorGUI:
         """
         delay_s = float(getattr(self, '_delay_s', 1.0))
         stop_event = getattr(self, '_stop_event', None)
+        start_mono = getattr(self, '_start_monotonic', None)
         comm_failures = 0
         while self.is_running:
             try:
                 temp = self.backend.read_temperature_tolerant()
                 comm_failures = 0
-                elapsed = time.time() - self.start_time
+                if start_mono is not None:
+                    elapsed = time.monotonic() - start_mono
+                else:
+                    elapsed = time.time() - self.start_time
                 self.data_queue.put((elapsed, temp))
                 if stop_event is not None:
                     stop_event.wait(delay_s)
@@ -1337,6 +1372,8 @@ class TempMonitorGUI:
                     f"LOG:Communication error ({type(e).__name__}); "
                     f"reconnect attempt {comm_failures} of "
                     f"{CRYOCON_WORKER_RETRIES}.")
+                if not self.is_running:
+                    break
                 try:
                     self.backend.reconnect()
                 except Exception:
@@ -1353,33 +1390,26 @@ class TempMonitorGUI:
                     self.log(data[4:])
                     continue
 
-                # The worker sends (exception, formatted traceback). Calling
-                # traceback.format_exc() here would print 'NoneType: None',
-                # because no exception is live in this thread -- that is
-                # exactly what hid the original fault.
                 if isinstance(data, tuple) and data and isinstance(
                         data[0], Exception):
                     exc, tb_text = data[0], data[1]
                     self.log(f"RUNTIME ERROR in worker thread: {exc}")
                     self.log(tb_text)
-                    self.stop_measurement()
-                    messagebox.showerror(
-                        "Runtime Error", f"{exc}\n\nSee console for detail.")
+                    if hasattr(self, 'temp_label_var'):
+                        self.temp_label_var.set("ERROR")
+                    self.stop_measurement(
+                        reason=f"Logging stopped after a communication error: {exc}")
                     return
                 if isinstance(data, Exception):
                     self.log(f"RUNTIME ERROR in worker thread: {data}")
-                    self.stop_measurement()
-                    messagebox.showerror(
-                        "Runtime Error", f"{data}\n\nSee console for detail.")
+                    if hasattr(self, 'temp_label_var'):
+                        self.temp_label_var.set("ERROR")
+                    self.stop_measurement(
+                        reason=f"Logging stopped after a communication error: {data}")
                     return
 
                 elapsed, temp = data
 
-                # NaN means the sensor did not read (dashes or dots). Skip
-                # the point entirely: writing 0 K, or the last good value,
-                # would put a number in the file that was never measured.
-                # No messagebox -- an unattended run must not stop on a
-                # dialog. The log says it, throttled, and the run continues.
                 if temp != temp:
                     self.sensor_faults += 1
                     self.temp_label_var.set("sensor fault")
@@ -1399,10 +1429,15 @@ class TempMonitorGUI:
                 self.temp_label_var.set(f"{temp:.4f} K")
                 self.log(f"T:{temp:.3f} K")
 
-                with open(self.data_filepath, 'a', newline='') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([datetime.now().strftime(
-                        '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}"])
+                try:
+                    with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                        writer = csv.writer(f)
+                        writer.writerow([datetime.now().strftime(
+                            '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}"])
+                        f.flush()
+                        os.fsync(f.fileno())
+                except OSError as e:
+                    self.log(f"WARN: CSV write failed: {e}")
 
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
@@ -1411,9 +1446,9 @@ class TempMonitorGUI:
 
         except queue.Empty:
             pass  # This is normal
-
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            if self.is_running:
+                self.root.after(200, self._process_data_queue)
 
     def _refresh_plot(self, force=False):
         now = time.monotonic()
@@ -1499,7 +1534,8 @@ class TempMonitorGUI:
             self.log(f"Save location set to: {path}")
 
     def _on_closing(self):
-        if self.is_running:
+        worker = getattr(self, 'measurement_thread', None)
+        if self.is_running or (worker is not None and worker.is_alive()):
             if messagebox.askyesno("Exit",
                                    "Measurement running. Stop and exit?"):
                 self.stop_measurement()
@@ -1507,6 +1543,7 @@ class TempMonitorGUI:
         else:
             if self.backend:
                 self.backend.close()
+                self.backend = None
             self.root.destroy()
 
 

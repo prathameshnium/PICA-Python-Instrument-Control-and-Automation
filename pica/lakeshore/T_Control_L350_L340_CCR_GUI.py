@@ -3724,7 +3724,7 @@ class CCRTempControlGUI:
         self._set_state(self.hold_keep_rb, idle)
         self._set_state(self.browse_btn, idle)
         self._set_state(self.start_button, idle and not self._idn_busy)
-        self._set_state(self.stop_button, running)
+        self._set_state(self.stop_button, running or getattr(self, '_heater_off_unconfirmed', False))
 
         # Show only the active PID mode frame to keep the panel clean and scannable
         if fixed:
@@ -4911,6 +4911,7 @@ class CCRTempControlGUI:
             self._update_pid_tile()
             set_keep_awake(True)
             self.ls340_last_logged_err = 0
+            self._heater_off_unconfirmed = False
             self.is_running = True
             self._set_status(
                 f"RAMPING TO {target:g} K @ {rate:g} K/min", self.CLR_OK_GREEN
@@ -4922,12 +4923,18 @@ class CCRTempControlGUI:
             self.log(f"ERROR starting ramp: {e}")
             set_keep_awake(False)
             self.is_running = False
-            if touched and self.ls350.is_connected:
-                probs = self.ls350.safe_off(outputs=touched, verify=True)
-                if probs:
-                    self.log(f"CRITICAL: partial-start heater-off issues: {'; '.join(probs)}")
+            if touched:
+                if self.ls350.is_connected:
+                    probs = self.ls350.safe_off(outputs=touched, verify=True)
+                    if probs:
+                        self._heater_off_unconfirmed = True
+                        self.log(f"CRITICAL: partial-start heater-off issues: {'; '.join(probs)}")
+                    else:
+                        self._heater_off_unconfirmed = False
+                        self.log("Partial start aborted cleanly: both LS350 heaters OFF.")
                 else:
-                    self.log("Partial start aborted cleanly: both LS350 heaters OFF.")
+                    self._heater_off_unconfirmed = True
+                    self.log("CRITICAL: partial-start aborted while LS350 disconnected; heater state unknown.")
             self._close_data_file(status=f"start failed: {e}")
             self._refresh_states()
             if self.ls350.is_connected:
@@ -4940,13 +4947,20 @@ class CCRTempControlGUI:
         self._cancel_poll()
         set_keep_awake(False)
         ok = True
-        if turn_off and self.ls350.is_connected:
-            probs = self.ls350.safe_off(outputs=(1, 2), verify=True)
-            if probs:
+        if turn_off:
+            if self.ls350.is_connected:
+                probs = self.ls350.safe_off(outputs=(1, 2), verify=True)
+                if probs:
+                    ok = False
+                    self._heater_off_unconfirmed = True
+                    self.log(f"CRITICAL WARNING during heater shutdown: {'; '.join(probs)}")
+                else:
+                    self._heater_off_unconfirmed = False
+                    self.log("Both LS350 heaters OFF (RANGE 0 verified, RAMP 0, MOUT 0).")
+            elif was_running or self._heater_off_unconfirmed:
                 ok = False
-                self.log(f"CRITICAL WARNING during heater shutdown: {'; '.join(probs)}")
-            else:
-                self.log("Both LS350 heaters OFF (RANGE 0 verified, RAMP 0, MOUT 0).")
+                self._heater_off_unconfirmed = True
+                self.log("CRITICAL WARNING: LS350 disconnected during heater shutdown; heater state unknown.")
         if was_running:
             self._csv_note(reason)
         self._close_data_file(status=reason)
@@ -4961,6 +4975,7 @@ class CCRTempControlGUI:
         self._refresh_states()
         if self.ls350.is_connected:
             self._schedule_poll(self.IDLE_POLL_MS)
+        return ok
 
     # ------------------------------------------------------- polling & handover
 
@@ -5664,7 +5679,27 @@ class CCRTempControlGUI:
         if self.is_running:
             if not self._ask("Exit", "CCR ramp is active. Turn heaters OFF and exit?"):
                 return
-            self.stop_ramp(reason="Window closed by user", turn_off=True)
+            ok = self.stop_ramp(reason="Window closed by user", turn_off=True)
+            if not ok:
+                self._heater_off_unconfirmed = True
+                if not messagebox.askyesno(
+                    "HEATER OFF NOT CONFIRMED",
+                    "Could NOT confirm both Lake Shore 350 heaters are OFF!\n\n"
+                    "Check the LS350 front panel and turn heaters OFF manually.\n\n"
+                    "Close the window anyway?",
+                ):
+                    return
+        elif getattr(self, '_heater_off_unconfirmed', False):
+            ok = self.stop_ramp(reason="Retrying heater-off before exit", turn_off=True)
+            if not ok:
+                self._heater_off_unconfirmed = True
+                if not messagebox.askyesno(
+                    "HEATER OFF NOT CONFIRMED",
+                    "Heater-off is STILL not confirmed on the Lake Shore 350!\n\n"
+                    "Check the LS350 front panel and turn heaters OFF manually.\n\n"
+                    "Close the window anyway?",
+                ):
+                    return
         self._cancel_poll()
         set_keep_awake(False)
         safe_shutdown(self.ls350, self.ls340, turn_off_ls350=False, close_sessions=True)

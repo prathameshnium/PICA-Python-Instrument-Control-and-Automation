@@ -47,6 +47,7 @@ Model 340 vs Model 350: what changed in this port and why
 
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
+import math
 import os
 import traceback
 from datetime import datetime
@@ -362,11 +363,19 @@ class Lakeshore340Backend:
             raise ConnectionError(
                 "PyVISA ResourceManager not available. "
                 "Install pyvisa and a VISA backend (NI-VISA or pyvisa-py).")
-        self.lakeshore = self.rm.open_resource(visa_address)
-        self.lakeshore.timeout = 10000
-        self.lakeshore.read_termination = '\n'
-        self.lakeshore.write_termination = '\n'
-        self.idn = self.lakeshore.query('*IDN?').strip()
+        inst = self.rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            inst.read_termination = '\n'
+            inst.write_termination = '\n'
+            self.idn = inst.query('*IDN?').strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        self.lakeshore = inst
         return self.idn
 
     def is_model_340(self):
@@ -410,11 +419,12 @@ class Lakeshore340Backend:
     # PID <loop>,<P>,<I>,<D>;  P 0-1000, I 0-1000, D 0-1000 (spec 1.7.2)
 
     def set_pid(self, loop, p, i, d):
-        if not (0 <= p <= 1000):
+        p_f, i_f, d_f = float(p), float(i), float(d)
+        if not (math.isfinite(p_f) and 0 <= p_f <= 1000):
             raise ValueError(f"P must be 0-1000 on a Model 340, got {p}")
-        if not (0 <= i <= 1000):
+        if not (math.isfinite(i_f) and 0 <= i_f <= 1000):
             raise ValueError(f"I must be 0-1000 on a Model 340, got {i}")
-        if not (0 <= d <= 1000):
+        if not (math.isfinite(d_f) and 0 <= d_f <= 1000):
             raise ValueError(f"D must be 0-1000 on a Model 340, got {d}")
         cmd = f"PID {loop},{p},{i},{d}"
         self._write(cmd)
@@ -428,6 +438,9 @@ class Lakeshore340Backend:
 
     def set_setpoint_immediate(self, loop, value):
         """RAMP off, then SETP so the change takes effect at once."""
+        val_f = float(value)
+        if not (math.isfinite(val_f) and val_f >= 0):
+            raise ValueError(f"Setpoint must be finite and >= 0, got {value}")
         self._write(f"RAMP {loop},0,0")
         cmd = f"SETP {loop},{value}"
         self._write(cmd)
@@ -440,7 +453,11 @@ class Lakeshore340Backend:
         temperature.  If the two differ by a lot, set the setpoint to the
         present temperature first ("Setpoint = current T" button).
         """
-        if not (0.1 <= rate_k_per_min <= 100):
+        val_f = float(value)
+        rate_f = float(rate_k_per_min)
+        if not (math.isfinite(val_f) and val_f >= 0):
+            raise ValueError(f"Setpoint must be finite and >= 0, got {value}")
+        if not (math.isfinite(rate_f) and 0.1 <= rate_f <= 100):
             raise ValueError(
                 f"Ramp rate must be 0.1-100 K/min on a Model 340, "
                 f"got {rate_k_per_min}")
@@ -537,17 +554,24 @@ class Lakeshore340Backend:
         """Read-modify-write so an unspecified field keeps its value."""
         cur = self.get_control_limits(loop)
         if sp_limit is not None:
-            if sp_limit < 0:
-                raise ValueError("setpoint limit cannot be negative")
-            cur['sp_limit'] = float(sp_limit)
+            sp_f = float(sp_limit)
+            if not (math.isfinite(sp_f) and sp_f >= 0):
+                raise ValueError("setpoint limit must be finite and non-negative")
+            cur['sp_limit'] = sp_f
         if max_range is not None:
             if not (0 <= int(max_range) <= 5):
                 raise ValueError("max range must be 0-5")
             cur['max_range'] = int(max_range)
         if pos_slope is not None:
-            cur['pos_slope'] = float(pos_slope)
+            ps_f = float(pos_slope)
+            if not (math.isfinite(ps_f) and ps_f >= 0):
+                raise ValueError("positive slope limit must be finite and non-negative")
+            cur['pos_slope'] = ps_f
         if neg_slope is not None:
-            cur['neg_slope'] = float(neg_slope)
+            ns_f = float(neg_slope)
+            if not (math.isfinite(ns_f) and ns_f >= 0):
+                raise ValueError("negative slope limit must be finite and non-negative")
+            cur['neg_slope'] = ns_f
         if max_current is not None:
             if int(max_current) not in self.MAX_CURRENT_CODES:
                 raise ValueError("max current code must be 1-5")
@@ -612,10 +636,13 @@ class Lakeshore340Backend:
         return self._query(f"INTYPE? {channel}")
 
     def set_input_curve(self, channel, curve):
+        ch = str(channel).strip().upper()
+        if ch not in ('A', 'B', 'C', 'D'):
+            raise ValueError(f"Input channel must be A, B, C, or D, got {channel!r}")
         if not (0 <= int(curve) <= 60):
             raise ValueError("curve must be 0 (none), 1-20 standard, "
                              "21-60 user on a Model 340")
-        cmd = f"INCRV {channel},{int(curve)}"
+        cmd = f"INCRV {ch},{int(curve)}"
         self._write(cmd)
         return cmd
 
@@ -625,7 +652,8 @@ class Lakeshore340Backend:
     # -- Manual output (MOUT, printed 9-38) --
 
     def set_manual_output(self, loop, value):
-        if not (0 <= value <= 100):
+        value = float(value)
+        if not (math.isfinite(value) and 0 <= value <= 100):
             raise ValueError(f"Manual output must be 0-100%, got {value}")
         cmd = f"MOUT {loop},{value}"
         self._write(cmd)
@@ -664,10 +692,24 @@ class Lakeshore340Backend:
     # ZONE <loop>,<zone>,<top>,<P>,<I>,<D>,<mout>,<range>
 
     def set_zone(self, loop, zone, top, p, i, d, mout=0, range_val=0):
-        if not (1 <= int(zone) <= 10):
+        loop, zone, range_val = int(loop), int(zone), int(range_val)
+        top_f, p_f, i_f, d_f, mout_f = float(top), float(p), float(i), float(d), float(mout)
+        if loop not in (1, 2):
+            raise ValueError(f"loop must be 1 or 2, got {loop}")
+        if not (1 <= zone <= 10):
             raise ValueError("zone number must be 1-10")
-        cmd = (f"ZONE {loop},{int(zone)},{top},{p},{i},{d},"
-               f"{mout},{int(range_val)}")
+        if not all(math.isfinite(v) for v in (top_f, p_f, i_f, d_f, mout_f)):
+            raise ValueError("All zone numeric parameters must be finite.")
+        if top_f < 0:
+            raise ValueError(f"zone top temperature must be >= 0, got {top_f}")
+        if not (0 <= p_f <= 1000 and 0 <= i_f <= 1000 and 0 <= d_f <= 1000):
+            raise ValueError(f"zone PID must be 0-1000 on a Model 340, got {p_f},{i_f},{d_f}")
+        if not (0 <= mout_f <= 100):
+            raise ValueError(f"zone MOUT must be 0-100%, got {mout_f}")
+        if not (0 <= range_val <= 5):
+            raise ValueError(f"zone range must be 0-5, got {range_val}")
+        cmd = (f"ZONE {loop},{zone},{top},{p},{i},{d},"
+               f"{mout},{range_val}")
         self._write(cmd)
         return cmd
 
@@ -2567,16 +2609,20 @@ class DirectControlGUI:
 
     def _on_closing(self):
         if self.is_connected:
+            was_polling = self.polling_active
+            self._stop_polling()
             if messagebox.askyesno(
                     "Exit",
                     "You are still connected to the instrument.\n\n"
                     "Disconnecting is non-destructive: the instrument keeps "
                     "all settings and continues operating.\n\n"
                     "Disconnect and exit?"):
-                self._stop_polling()
                 self.backend.disconnect()
                 self.root.destroy()
+            elif was_polling and self.is_connected:
+                self._start_polling()
         else:
+            self._stop_polling()
             self.root.destroy()
 
 

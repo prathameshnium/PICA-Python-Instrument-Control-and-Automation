@@ -3709,12 +3709,24 @@ class CCRTempMonitorGUI:
             return ""
         notes = []
         if mode.startswith("Enforce"):
+            readback = {1: r1, 2: r2}
             for n, rng in ((1, r1), (2, r2)):
                 if at_start or rng != 0:
-                    self.ls350.set_heater_range(n, 0)
-                    if rng != 0:
+                    try:
+                        self.ls350.set_heater_range(n, 0)
+                    except Exception as e:
+                        notes.append(f"WARN LS350 Out{n} RANGE {n},0 failed: {e}")
+                    try:
+                        rb = self.ls350.get_heater_range(n)
+                    except Exception as e:
+                        rb = rng
+                        notes.append(f"WARN LS350 Out{n} RANGE? readback failed: {e}")
+                    readback[n] = rb
+                    if rb != 0:
+                        notes.append(f"WARN LS350 Out{n} STILL ON (R{rb}) after RANGE {n},0")
+                    elif rng != 0:
                         notes.append(f"LS350 Out{n} forced OFF (was R{rng})")
-            r1, r2 = 0, 0
+            r1, r2 = readback[1], readback[2]
             analog = self.ls350.check_analog_outputs_active()
             if analog:
                 notes.append(f"WARN LS350 analog out {analog} active")

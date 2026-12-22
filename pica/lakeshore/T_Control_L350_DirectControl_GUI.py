@@ -26,6 +26,7 @@ Instrument specs confirmed from manual:
 
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
+import math
 import os
 import traceback
 from datetime import datetime
@@ -198,6 +199,18 @@ class Lakeshore350Backend:
         'D': 4,
     }
 
+    # --- Model / status constants ---
+    MODEL_TOKENS = ("MODEL350", "MODEL 350")
+    HEATER_ERRORS = {
+        0: "No error",
+        1: "Heater open load",
+        2: "Heater short (Output 1) / compliance (Output 2)",
+    }
+    RDGST_BITS = (
+        (1, "invalid reading"), (16, "temp underrange"), (32, "temp overrange"),
+        (64, "sensor units zero"), (128, "sensor units overrange"),
+    )
+
     # --- Output mode codes for OUTMODE command (Manual Section 6.6.4) ---
     OUTPUT_MODES = {
         0: "Off",
@@ -210,6 +223,7 @@ class Lakeshore350Backend:
 
     def __init__(self):
         self.lakeshore = None
+        self.idn = ""
         self.rm = None
         if pyvisa:
             try:
@@ -222,20 +236,42 @@ class Lakeshore350Backend:
 
     # -- Connection management --
 
+    def is_model_350(self):
+        idn = str(getattr(self, "idn", "")).upper().replace(' ', '')
+        return any(tok.replace(' ', '') in idn for tok in self.MODEL_TOKENS)
+
     def connect(self, visa_address):
         """
-        Open VISA connection and query *IDN?.
+        Open VISA connection, query *IDN?, and verify MODEL350.
         Returns the identification string.
         """
         if not self.rm:
             raise ConnectionError(
                 "PyVISA ResourceManager not available. "
                 "Install pyvisa and a VISA backend (NI-VISA or pyvisa-py).")
-        self.lakeshore = self.rm.open_resource(visa_address)
-        self.lakeshore.timeout = 10000
-        self.lakeshore.read_termination = '\n'
-        self.lakeshore.write_termination = '\n'
-        idn = self.lakeshore.query('*IDN?').strip()
+        inst = self.rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            inst.read_termination = '\n'
+            inst.write_termination = '\n'
+            idn = inst.query('*IDN?').strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        norm = idn.upper().replace(' ', '')
+        if not any(tok.replace(' ', '') in norm for tok in self.MODEL_TOKENS):
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"'{idn}' is not a Lake Shore Model 350. Refusing to connect "
+                "350 Direct Control to a different instrument.")
+        self.lakeshore = inst
+        self.idn = idn
         return idn
 
     def disconnect(self):
@@ -282,13 +318,14 @@ class Lakeshore350Backend:
 
     def set_pid(self, output, p, i, d):
         """Set PID values for the given output (1 or 2)."""
-        if not (0 <= p <= 9999):
+        p, i, d = float(p), float(i), float(d)
+        if not (math.isfinite(p) and 0 <= p <= 9999):
             raise ValueError(
                 f"P must be 0-9999, got {p}")
-        if not (0 <= i <= 1000):
+        if not (math.isfinite(i) and 0 <= i <= 1000):
             raise ValueError(
                 f"I must be 0-1000, got {i}")
-        if not (0 <= d <= 200):
+        if not (math.isfinite(d) and 0 <= d <= 200):
             raise ValueError(
                 f"D must be 0-200, got {d}")
         cmd = f"PID {output},{p},{i},{d}"
@@ -310,6 +347,9 @@ class Lakeshore350Backend:
         First disables any active ramp via RAMP <output>,0,0,
         then sends SETP <output>,<value>.
         """
+        value = float(value)
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"Setpoint must be finite and >= 0, got {value}")
         # Disable ramp so setpoint takes effect immediately
         self._write(f"RAMP {output},0,0")
         cmd = f"SETP {output},{value}"
@@ -322,7 +362,11 @@ class Lakeshore350Backend:
         Sends RAMP <output>,1,<rate> then SETP <output>,<value>.
         Rate: 0.001 to 100 K/min.
         """
-        if not (0.001 <= rate_k_per_min <= 100):
+        value = float(value)
+        rate_k_per_min = float(rate_k_per_min)
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"Setpoint must be finite and >= 0, got {value}")
+        if not (math.isfinite(rate_k_per_min) and 0.001 <= rate_k_per_min <= 100):
             raise ValueError(
                 f"Ramp rate must be 0.001-100 K/min, got {rate_k_per_min}")
         self._write(f"RAMP {output},1,{rate_k_per_min}")
@@ -371,7 +415,8 @@ class Lakeshore350Backend:
 
     def set_temp_limit(self, channel, limit):
         """Set over-temperature limit in K for input A-D (0 disables)."""
-        if not (0 <= limit <= 2999):
+        limit = float(limit)
+        if not (math.isfinite(limit) and 0 <= limit <= 2999):
             raise ValueError(
                 f"Temperature limit must be 0-2999 K, got {limit}")
         cmd = f"TLIMIT {channel},{limit}"
@@ -382,7 +427,7 @@ class Lakeshore350Backend:
         """Query over-temperature limit for input A-D. Returns float K."""
         return float(self._query(f"TLIMIT? {channel}"))
 
-    # -- Temperature readings (Manual: KRDG? / SRDG? commands) --
+    # -- Temperature readings (Manual: KRDG? / SRDG? / RDGST? commands) --
     # KRDG? <channel>  -> temperature in Kelvin
     # SRDG? <channel>  -> raw sensor reading
 
@@ -394,12 +439,23 @@ class Lakeshore350Backend:
         """Query raw sensor reading for channel A, B, C, or D."""
         return float(self._query(f"SRDG? {channel}"))
 
-    # -- Heater output (Manual: HTR? command) --
+    def get_reading_status(self, channel):
+        """Query RDGST? <channel> -> (code, human-readable text)."""
+        code = int(float(self._query(f"RDGST? {channel}")))
+        text = ", ".join(n for bit, n in self.RDGST_BITS if code & bit)
+        return code, text
+
+    # -- Heater output & status (Manual: HTR? / HTRST? commands) --
     # HTR? <output>  -> heater output percentage
 
     def get_heater_output(self, output):
         """Query heater output percentage for output 1 or 2."""
         return float(self._query(f"HTR? {output}"))
+
+    def get_heater_status(self, output):
+        """Query HTRST? <output> -> (code, description)."""
+        code = int(float(self._query(f"HTRST? {output}")))
+        return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
     @classmethod
     def _input_number(cls, channel):
@@ -514,7 +570,30 @@ class Lakeshore350Backend:
 
     def set_zone(self, output, zone, upper_bound, p, i, d,
                  mout=0, range_val=0, input_num=0, rate=0):
-        """Define one entry in the instrument zone table."""
+        """Define one entry in the instrument zone table (bounds-checked)."""
+        output, zone = int(output), int(zone)
+        range_val, input_num = int(range_val), int(input_num)
+        ub_f, p_f, i_f, d_f, mout_f, rate_f = (
+            float(upper_bound), float(p), float(i), float(d), float(mout), float(rate)
+        )
+        if output not in (1, 2):
+            raise ValueError(f"Zone output must be 1 or 2, got {output}")
+        if not (1 <= zone <= 10):
+            raise ValueError(f"Zone number must be 1-10, got {zone}")
+        if not all(math.isfinite(v) for v in (ub_f, p_f, i_f, d_f, mout_f, rate_f)):
+            raise ValueError("All zone numeric parameters must be finite.")
+        if ub_f < 0:
+            raise ValueError(f"Zone upper bound must be >= 0, got {ub_f}")
+        if not (0 <= p_f <= 9999 and 0 <= i_f <= 1000 and 0 <= d_f <= 200):
+            raise ValueError(f"Zone PID out of range: P={p_f}, I={i_f}, D={d_f}")
+        if not (0 <= mout_f <= 100):
+            raise ValueError(f"Zone MOUT must be 0-100%, got {mout_f}")
+        if not (0 <= range_val <= 5):
+            raise ValueError(f"Zone range must be 0-5, got {range_val}")
+        if not (0 <= input_num <= 4):
+            raise ValueError(f"Zone input number must be 0-4, got {input_num}")
+        if not (0 <= rate_f <= 100):
+            raise ValueError(f"Zone ramp rate must be 0-100 K/min, got {rate_f}")
         cmd = (f"ZONE {output},{zone},{upper_bound},{p},{i},{d},"
                f"{mout},{range_val},{input_num},{rate}")
         self._write(cmd)
@@ -530,7 +609,8 @@ class Lakeshore350Backend:
 
     def set_manual_output(self, output, value):
         """Set manual output percentage (0-100%)."""
-        if not (0 <= value <= 100):
+        value = float(value)
+        if not (math.isfinite(value) and 0 <= value <= 100):
             raise ValueError(
                 f"Manual output must be 0-100%, got {value}")
         cmd = f"MOUT {output},{value}"
@@ -583,8 +663,14 @@ class Lakeshore350Backend:
     # curve: 0=none, 1-20=standard, 21-59=user
 
     def set_input_curve(self, channel, curve):
-        """Set calibration curve for an input."""
-        cmd = f"INCRV {channel},{curve}"
+        """Set calibration curve for an input (0=none, 1-20 standard, 21-59 user)."""
+        ch = str(channel).strip().upper()
+        if ch not in ('A', 'B', 'C', 'D'):
+            raise ValueError(f"Input channel must be A, B, C, or D, got {channel!r}")
+        curve = int(curve)
+        if not (0 <= curve <= 59):
+            raise ValueError(f"Curve must be 0-59 on a Model 350, got {curve}")
+        cmd = f"INCRV {ch},{curve}"
         self._write(cmd)
         return cmd
 
@@ -2595,7 +2681,12 @@ class DirectControlGUI:
             self.log("ERROR: Unknown output mode.")
             return
 
-        output = int(self.outmode_output_var.get())
+        try:
+            output = int(self.outmode_output_var.get())
+        except ValueError:
+            self.log("ERROR: Output number must be an integer.")
+            messagebox.showerror("Invalid Input", "Output number must be an integer.")
+            return
         input_ch = self.outmode_input_var.get()
 
         self._safe_command(
@@ -2608,7 +2699,12 @@ class DirectControlGUI:
         """Send input filter configuration."""
         channel = self.filter_ch_var.get()
         on_off = 1 if self.filter_on_var.get() == 'On' else 0
-        points = int(self.filter_points_var.get())
+        try:
+            points = int(self.filter_points_var.get())
+        except ValueError:
+            self.log("ERROR: Filter points must be an integer.")
+            messagebox.showerror("Invalid Input", "Filter points must be an integer (2-64).")
+            return
 
         self._safe_command(
             f"Set Filter (Ch {channel}): "
@@ -2700,19 +2796,31 @@ class DirectControlGUI:
             for ch in ['A', 'B', 'C', 'D']:
                 try:
                     temp = self.backend.get_temperature(ch)
+                    rd_code, rd_txt = self.backend.get_reading_status(ch)
+                    suffix = f" [{rd_txt}]" if rd_code else ""
                     self.status_labels[f'temp_{ch}'].config(
-                        text=f"{temp:.3f} K")
+                        text=f"{temp:.3f} K{suffix}")
                 except Exception:
                     self.status_labels[f'temp_{ch}'].config(
                         text="Error")
 
-            # Heater outputs
+            # Heater outputs + HTRST? fault monitoring
+            last_htr_err = getattr(self, '_last_htr_err', {1: 0, 2: 0})
+            self._last_htr_err = last_htr_err
             for out in ['1', '2']:
+                out_i = int(out)
                 try:
-                    htr = self.backend.get_heater_output(
-                        int(out))
+                    htr = self.backend.get_heater_output(out_i)
+                    h_code, h_txt = self.backend.get_heater_status(out_i)
+                    if h_code != last_htr_err.get(out_i, 0):
+                        last_htr_err[out_i] = h_code
+                        if h_code != 0:
+                            self.log(f"HEATER ERROR Out{out_i} HTRST? {h_code}: {h_txt}")
+                        else:
+                            self.log(f"Out{out_i} heater error cleared.")
+                    suffix = f" [ERR:{h_code}]" if h_code else ""
                     self.status_labels[f'heater_{out}'].config(
-                        text=f"{htr:.1f} %")
+                        text=f"{htr:.1f} %{suffix}")
                 except Exception:
                     self.status_labels[f'heater_{out}'].config(
                         text="Error")
@@ -2799,8 +2907,10 @@ class DirectControlGUI:
     # -----------------------------------------------------------------------
 
     def _on_closing(self):
-        """Handle window close event."""
+        """Handle window close event (stop polling BEFORE confirmation dialog)."""
         if self.is_connected:
+            was_polling = self.polling_active
+            self._stop_polling()
             if messagebox.askyesno(
                     "Exit",
                     "You are still connected to the instrument.\n\n"
@@ -2808,10 +2918,12 @@ class DirectControlGUI:
                     "instrument will retain all settings and "
                     "continue operating.\n\n"
                     "Disconnect and exit?"):
-                self._stop_polling()
                 self.backend.disconnect()
                 self.root.destroy()
+            elif was_polling and self.is_connected:
+                self._start_polling()
         else:
+            self._stop_polling()
             self.root.destroy()
 
 

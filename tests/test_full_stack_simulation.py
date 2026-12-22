@@ -123,8 +123,12 @@ class TestDeepSimulation(unittest.TestCase):
                 
                 write_calls = [str(c) for c in spy_instr.write.mock_calls]
 
-                self.assertTrue(any("HTRSET" in c for c in write_calls), "HTRSET command not found")
-                print("   -> Verified: Heater Configured (HTRSET)")
+                self.assertFalse(
+                    any("HTRSET" in c for c in write_calls),
+                    "Unsafe blind HTRSET write should not overwrite front-panel heater config",
+                )
+                self.assertTrue(any("SETP 1," in c for c in write_calls), "SETP command not found")
+                print("   -> Verified: Front-panel HTRSET preserved and SETP sent")
 
                 self.assertTrue(
                     any("RANGE 1,0" in c for c in write_calls),

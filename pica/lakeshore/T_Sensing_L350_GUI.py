@@ -7,7 +7,9 @@ Legacy tag: v4 (old file-series number; current version is PROGRAM_VERSION)
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import math
 import os
+import re
 import time
 import traceback
 import threading
@@ -132,15 +134,69 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # --- BACKEND INSTRUMENT CONTROL ---
 # -------------------------------------------------------------------------------
 
+RDGST_BITS = (
+    (1, "invalid reading"),
+    (16, "temp underrange"),
+    (32, "temp overrange"),
+    (64, "sensor units zero"),
+    (128, "sensor units overrange"),
+)
+
+
+def describe_reading_status(status):
+    """Turn an RDGST? integer into readable text ('' when the reading is good)."""
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return f"unparseable status '{status}'"
+    if status < 0:
+        return "status query failed"
+    if status == 0:
+        return ""
+    names = [name for bit, name in RDGST_BITS if status & bit]
+    return ", ".join(names) if names else f"unknown bit(s) {status}"
+
+
+def _sanitize_filename(name):
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(name).strip()).strip('._')
+    return cleaned or "sample"
+
+
 class Lakeshore350_Backend:
     """A class to passively monitor the Lakeshore Model 350 Temperature Controller."""
 
-    def __init__(self, visa_address):
+    MODEL_TOKENS = ("MODEL350", "MODEL 350")
+
+    def __init__(self, visa_address, resource_manager=None):
         self.instrument = None
-        rm = pyvisa.ResourceManager()
-        self.instrument = rm.open_resource(visa_address)
-        self.instrument.timeout = 10000
-        print(f"Lakeshore Connected: {self.instrument.query('*IDN?').strip()}")
+        self.idn = ""
+        rm = resource_manager or pyvisa.ResourceManager()
+        inst = rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            idn = inst.query('*IDN?').strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        norm = idn.upper().replace(' ', '')
+        if not any(tok.replace(' ', '') in norm for tok in self.MODEL_TOKENS):
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"'{visa_address}' answered '{idn}', which is not a Lake Shore "
+                "Model 350. Pick the Model 350 address.")
+        self.instrument = inst
+        self.idn = idn
+        print(f"Lakeshore Connected: {self.idn}")
+
+    def is_model_350(self):
+        idn = str(getattr(self, 'idn', '')).upper().replace(' ', '')
+        return any(tok.replace(' ', '') in idn for tok in self.MODEL_TOKENS)
 
     def configure_for_monitoring(self):
         """Clear the instrument's status registers without changing settings.
@@ -156,6 +212,10 @@ class Lakeshore350_Backend:
     def get_temperature(self, sensor='A'):
         """Reads the temperature from a specified sensor."""
         return float(self.instrument.query(f'KRDG? {sensor}').strip())
+
+    def get_reading_status(self, sensor='A'):
+        """RDGST? <input> -> bit-weighted status (0 = good)."""
+        return int(float(self.instrument.query(f'RDGST? {sensor}').strip()))
 
     def close(self):
         """Closes the connection to the instrument."""
@@ -702,30 +762,42 @@ class TempMonitorGUI:
         self.console_widget.config(state='disabled')
 
     def start_measurement(self):
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            self.log("Previous worker is still shutting down; please wait.")
+            return
         try:
+            sample_raw = self.entries["Sample Name"].get().strip()
+            delay_val = float(self.entries["Delay"].get())
+            visa_addr = self.lakeshore_cb.get()
             params = {
-                'sample_name': self.entries["Sample Name"].get(),
-                'delay': float(self.entries["Delay"].get()),
-                'lakeshore_visa': self.lakeshore_cb.get()
+                'sample_name': sample_raw,
+                'delay': delay_val,
+                'lakeshore_visa': visa_addr,
             }
-            if not all(params.values()) or not self.file_location_path:
+            if not sample_raw or not visa_addr or not self.file_location_path:
                 raise ValueError(
                     "All fields, VISA address, and save location are required.")
+            if not (math.isfinite(delay_val) and delay_val > 0.0):
+                raise ValueError("Logging delay must be a finite positive number.")
 
             self.backend = Lakeshore350_Backend(params['lakeshore_visa'])
             self.backend.configure_for_monitoring()
             self.log(f"Backend initialized for: {params['sample_name']}")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_Temp_passive.dat"
+            safe_name = _sanitize_filename(params['sample_name'])
+            file_name = f"{safe_name}_{ts}_Temp_passive.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 writer.writerow([f"# Log File: {params['sample_name']}"])
                 writer.writerow(
-                    ["Timestamp", "Elapsed Time (s)", "Temperature (K)"])
+                    ["Timestamp", "Elapsed Time (s)", "Temperature (K)", "Reading Status"])
+                f.flush()
+                os.fsync(f.fileno())
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
@@ -761,7 +833,7 @@ class TempMonitorGUI:
                 self.backend.close()
                 self.backend = None
 
-    def stop_measurement(self):
+    def stop_measurement(self, reason="Measurement stopped by user."):
         if self.is_running:
             self.is_running = False
             stop_event = getattr(self, '_stop_event', None)
@@ -769,17 +841,33 @@ class TempMonitorGUI:
                 stop_event.set()
             worker = getattr(self, 'measurement_thread', None)
             if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-                worker.join(timeout=5.0)
+                worker.join(timeout=12.0)
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
-            self.log("Measurement stopped by user.")
-            self.start_button.config(state='normal')
+            self.log(reason)
             self.stop_button.config(state='disabled')
-            if self.backend:
-                self.backend.close()
-                self.backend = None
-            messagebox.showinfo(
-                "Info", "Logging stopped and instrument disconnected.")
+            if worker is not None and worker.is_alive():
+                self.log("WARN: worker still waiting on VISA; deferring disconnect until it exits.")
+                if hasattr(self, 'root'):
+                    self.root.after(200, self._finalize_stop_when_worker_exits)
+                return
+            self._finalize_stopped_state()
+
+    def _finalize_stopped_state(self):
+        self.start_button.config(state='normal')
+        self.stop_button.config(state='disabled')
+        if self.backend:
+            self.backend.close()
+            self.backend = None
+        self.log("Logging stopped and instrument disconnected.")
+
+    def _finalize_stop_when_worker_exits(self):
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            if hasattr(self, 'root'):
+                self.root.after(200, self._finalize_stop_when_worker_exits)
+            return
+        self._finalize_stopped_state()
 
     def _measurement_worker(self):
         """Worker thread for handling blocking instrument calls."""
@@ -788,8 +876,14 @@ class TempMonitorGUI:
         while self.is_running:
             try:
                 temp = self.backend.get_temperature()
+                status = 0
+                if hasattr(self.backend, 'get_reading_status'):
+                    try:
+                        status = self.backend.get_reading_status()
+                    except Exception:
+                        status = -1
                 elapsed = time.time() - self.start_time
-                self.data_queue.put((elapsed, temp))
+                self.data_queue.put((elapsed, temp, status))
                 if stop_event is not None:
                     stop_event.wait(delay_s)
                 else:
@@ -810,19 +904,33 @@ class TempMonitorGUI:
                     self.log("RUNTIME ERROR in worker thread:\n" + "".join(
                         traceback.format_exception(
                             type(data), data, data.__traceback__)))
-                    self.stop_measurement()
-                    messagebox.showerror(
-                        "Runtime Error", "A critical error occurred. Check console.")
+                    if hasattr(self, 'temp_label_var'):
+                        self.temp_label_var.set("ERROR")
+                    self.stop_measurement(
+                        reason="Logging stopped after a runtime error.")
                     return
 
-                elapsed, temp = data
+                if len(data) == 3:
+                    elapsed, temp, status = data
+                else:
+                    elapsed, temp = data
+                    status = 0
+                status_text = describe_reading_status(status)
                 self.temp_label_var.set(f"{temp:.4f} K")
-                self.log(f"T:{temp:.3f} K")
+                if status_text:
+                    self.log(f"T:{temp:.3f} K   [RDGST {status}: {status_text}]")
+                else:
+                    self.log(f"T:{temp:.3f} K")
 
-                with open(self.data_filepath, 'a', newline='') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([datetime.now().strftime(
-                        '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}"])
+                try:
+                    with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                        writer = csv.writer(f)
+                        writer.writerow([datetime.now().strftime(
+                            '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}", status])
+                        f.flush()
+                        os.fsync(f.fileno())
+                except OSError as e:
+                    self.log(f"WARN: CSV write failed: {e}")
 
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
@@ -831,9 +939,9 @@ class TempMonitorGUI:
 
         except queue.Empty:
             pass  # This is normal
-
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            if self.is_running:
+                self.root.after(200, self._process_data_queue)
 
     def _refresh_plot(self, force=False):
         now = time.monotonic()
@@ -890,7 +998,8 @@ class TempMonitorGUI:
             self.log(f"Save location set to: {path}")
 
     def _on_closing(self):
-        if self.is_running:
+        worker = getattr(self, 'measurement_thread', None)
+        if self.is_running or (worker is not None and worker.is_alive()):
             if messagebox.askyesno("Exit",
                                    "Measurement running. Stop and exit?"):
                 self.stop_measurement()
@@ -898,6 +1007,7 @@ class TempMonitorGUI:
         else:
             if self.backend:
                 self.backend.close()
+                self.backend = None
             self.root.destroy()
 
 

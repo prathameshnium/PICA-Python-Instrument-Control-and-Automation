@@ -3,6 +3,8 @@
 # Purpose:      Automate and log a linear temperature ramp with live plotting.
 '''
 import pyvisa
+import math
+import os
 import time
 import csv
 import matplotlib.pyplot as plt
@@ -14,31 +16,48 @@ from datetime import datetime
 VISA_ADDRESS = "GPIB1::12::INSTR"
 SENSOR_INPUT = 'A'        # Sensor input to monitor (A, B, C, or D)
 HEATER_OUTPUT = 1         # Control output loop for the heater (1 or 2)
-
-# Heater hardware configuration (refer to your setup)
-# For 'HTRSET' command, resistance is an integer code: 1=25Ω, 2=50Ω
-HEATER_RESISTANCE_CODE = 1  # Using 25Ω setting
-# For 'HTRSET', max_current is an integer code: 1=0.707A, 2=1A, 3=1.414A,
-# 4=1.732A
-MAX_HEATER_CURRENT_CODE = 2  # Using 1A max
+MAX_INVALID_READINGS = 10
+DEFAULT_STABILIZE_TIMEOUT_S = 3600.0
 
 
 class Lakeshore350:
     """A class to control the Lakeshore Model 350 Temperature Controller."""
 
-    def __init__(self, visa_address):
+    MODEL_TOKENS = ("MODEL350", "MODEL 350")
+
+    def __init__(self, visa_address, resource_manager=None):
         """
-        Initializes the connection to the instrument.
+        Initializes the connection to the instrument and verifies *IDN?.
         Args:
             visa_address (str): The VISA resource string for the instrument.
         """
         self.instrument = None
+        self.idn = ""
+        self.heater_off_confirmed = False
         try:
             print("Connecting to instrument...")
-            rm = pyvisa.ResourceManager()
-            self.instrument = rm.open_resource(visa_address)
-            self.instrument.timeout = 10000  # 10 second timeout
-            idn = self.instrument.query('*IDN?').strip()
+            rm = resource_manager or pyvisa.ResourceManager()
+            inst = rm.open_resource(visa_address)
+            try:
+                inst.timeout = 10000  # 10 second timeout
+                idn = inst.query('*IDN?').strip()
+            except Exception:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                raise
+            norm_idn = idn.upper().replace(' ', '')
+            if not any(tok.replace(' ', '') in norm_idn for tok in self.MODEL_TOKENS):
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                raise ConnectionError(
+                    f"Instrument at {visa_address} is not a Lake Shore Model 350: {idn!r}"
+                )
+            self.instrument = inst
+            self.idn = idn
             print(f"Successfully connected to: {idn}")
         except pyvisa.errors.VisaIOError as e:
             print(
@@ -48,12 +67,10 @@ class Lakeshore350:
             raise ConnectionError("Failed to connect to Lakeshore 350.") from e
 
     def reset_and_clear(self):
-        """Resets the instrument and clears the status registers."""
-        print("Resetting instrument to a known state...")
-        self.instrument.write('*RST')
-        time.sleep(0.5)
+        """Clears the status registers without sending *RST (preserves live config)."""
+        print("Clearing instrument status registers (*CLS; no *RST)...")
         self.instrument.write('*CLS')
-        time.sleep(1)
+        time.sleep(0.5)
 
     def setup_heater(self, output, resistance_code, max_current_code):
         """
@@ -124,12 +141,17 @@ class Lakeshore350:
             sensor (str): The sensor input ('A', 'B', 'C', or 'D').
 
         Returns:
-            float: The temperature in Kelvin, or float('nan') on error.
+            float: The temperature in Kelvin, or float('nan') on error/invalid reading.
         """
         try:
             temp_str = self.instrument.query(f'KRDG? {sensor}').strip()
-            return float(temp_str)
-        except (pyvisa.errors.VisaIOError, ValueError) as e:
+            val = float(temp_str)
+            if not math.isfinite(val) or val <= 0.0:
+                print(
+                    f"Warning: Non-finite or non-positive temperature from sensor {sensor}: {temp_str!r}")
+                return float('nan')
+            return val
+        except (pyvisa.errors.VisaIOError, ValueError, Exception) as e:
             print(
                 f"Warning: Could not read temperature from sensor {sensor}. Error: {e}")
             return float('nan')  # Return Not-a-Number on error
@@ -147,25 +169,63 @@ class Lakeshore350:
         try:
             output_str = self.instrument.query(f'HTR? {output}').strip()
             return float(output_str)
-        except (pyvisa.errors.VisaIOError, ValueError) as e:
+        except (pyvisa.errors.VisaIOError, ValueError, Exception) as e:
             print(
                 f"Warning: Could not read heater output {output}. Error: {e}")
             return float('nan')
 
+    def stop_ramp(self, output=HEATER_OUTPUT):
+        """Turn heater OFF first (with retry + RANGE? verify), then disable RAMP.
+
+        Returns True iff RANGE? readback confirmed 0.
+        """
+        if not self.instrument:
+            self.heater_off_confirmed = False
+            return False
+        confirmed = False
+        for attempt in range(2):
+            try:
+                self.instrument.write(f'RANGE {output},0')
+                time.sleep(0.2)
+                rb = int(float(self.instrument.query(f'RANGE? {output}').strip()))
+                if rb == 0:
+                    confirmed = True
+                    break
+                print(f"Warning: RANGE? {output} read back {rb} (expected 0).")
+            except Exception as e:
+                print(f"Warning: RANGE {output},0 attempt {attempt + 1} failed: {e}")
+            if attempt == 0:
+                try:
+                    if hasattr(self.instrument, 'clear'):
+                        self.instrument.clear()
+                except Exception:
+                    pass
+                time.sleep(0.2)
+        try:
+            self.instrument.write(f'RAMP {output},0,0')
+        except Exception as e:
+            print(f"Warning: RAMP {output},0,0 failed: {e}")
+        self.heater_off_confirmed = confirmed
+        if not confirmed:
+            print(f"CRITICAL WARNING: Could NOT confirm heater output {output} is OFF! Check front panel.")
+        return confirmed
+
     def close(self):
-        """Safely shuts down the heater and closes the instrument connection."""
+        """Safely shuts down the heater (RANGE 1,0 verified, then RAMP 1,0,0) and closes VISA."""
+        confirmed = False
         if self.instrument:
             print("\n--- Safely shutting down instrument ---")
             try:
                 print("Turning off heater...")
-                self.set_heater_range(HEATER_OUTPUT, 'off')
-                time.sleep(0.5)
+                confirmed = self.stop_ramp(HEATER_OUTPUT)
+                time.sleep(0.2)
                 self.instrument.close()
                 print("VISA connection closed.")
-            except pyvisa.errors.VisaIOError as e:
+            except Exception as e:
                 print(f"Error during shutdown: {e}")
             finally:
                 self.instrument = None
+        return confirmed
 
 
 def get_user_parameters():
@@ -178,12 +238,15 @@ def get_user_parameters():
             safety_cutoff = float(
                 input("Enter SAFETY CUTOFF temperature (K): "))
 
-            if not (start_temp < end_temp < safety_cutoff):
-                print(
-                    "Error: Temperatures must be in ascending order (start < end < cutoff). Please try again.")
+            if not all(math.isfinite(v) for v in (start_temp, end_temp, rate, safety_cutoff)):
+                print("Error: All parameters must be finite numbers. Please try again.")
                 continue
-            if rate <= 0:
-                print("Error: Ramp rate must be positive. Please try again.")
+            if not (0.0 < start_temp < end_temp < safety_cutoff):
+                print(
+                    "Error: Temperatures must be positive and in ascending order (0 < start < end < cutoff). Please try again.")
+                continue
+            if not (0.001 <= rate <= 100.0):
+                print("Error: Ramp rate must be between 0.001 and 100 K/min. Please try again.")
                 continue
             return start_temp, end_temp, rate, safety_cutoff
         except ValueError:
@@ -192,12 +255,18 @@ def get_user_parameters():
 
 def _get_filename_from_user():
     root = tk.Tk()
-    root.withdraw()
-    filename = filedialog.asksaveasfilename(
-        defaultextension=".csv",
-        filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
-        title="Select file to save temperature data"
-    )
+    try:
+        root.withdraw()
+        filename = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            title="Select file to save temperature data"
+        )
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
     if not filename:
         print("No file selected. Exiting.")
         return None
@@ -207,8 +276,7 @@ def _get_filename_from_user():
 def _initialize_instrument_and_plot(start_temp):
     controller = Lakeshore350(VISA_ADDRESS)
     controller.reset_and_clear()
-    controller.setup_heater(
-        HEATER_OUTPUT, HEATER_RESISTANCE_CODE, MAX_HEATER_CURRENT_CODE)
+    # Do NOT overwrite the cryostat's HTRSET configuration unconditionally.
 
     plt.ion()
     fig, ax = plt.subplots()
@@ -221,17 +289,54 @@ def _initialize_instrument_and_plot(start_temp):
     return controller, fig, ax, line, time_data, temp_data
 
 
-def _stabilize_temperature(controller, start_temp):
+def _stabilize_temperature(
+        controller, start_temp, safety_cutoff=None,
+        timeout_s=DEFAULT_STABILIZE_TIMEOUT_S, max_invalid=MAX_INVALID_READINGS):
+    if not (math.isfinite(start_temp) and start_temp > 0.0):
+        raise ValueError(f"Invalid start temperature: {start_temp}")
+    if safety_cutoff is not None and not math.isfinite(safety_cutoff):
+        raise ValueError(f"Invalid safety cutoff: {safety_cutoff}")
+
     print(f"\nMoving to start temperature of {start_temp} K...")
+    controller.setup_ramp(HEATER_OUTPUT, 0, ramp_on=False)
     controller.set_setpoint(HEATER_OUTPUT, start_temp)
     controller.set_heater_range(HEATER_OUTPUT, 'medium')
 
+    invalid_count = 0
+    t_start = time.monotonic()
     while True:
         current_temp = controller.get_temperature(SENSOR_INPUT)
+        if not math.isfinite(current_temp) or current_temp <= 0.0:
+            invalid_count += 1
+            print(
+                f"\nWarning: Invalid temperature reading ({invalid_count}/{max_invalid}) during stabilization."
+            )
+            if invalid_count >= max_invalid:
+                controller.stop_ramp(HEATER_OUTPUT)
+                raise RuntimeError(
+                    f"Aborted stabilization after {invalid_count} consecutive invalid/non-finite readings."
+                )
+            time.sleep(2)
+            continue
+
+        invalid_count = 0
         print(f"Stabilizing... Current Temp: {current_temp:.4f} K", end='\r')
+
+        if safety_cutoff is not None and current_temp >= safety_cutoff:
+            controller.stop_ramp(HEATER_OUTPUT)
+            raise RuntimeError(
+                f"SAFETY CUTOFF REACHED during stabilization: {current_temp:.4f} K >= {safety_cutoff} K"
+            )
+
         if abs(current_temp - start_temp) < 0.1:
             print(f"\nStabilized at {start_temp} K.")
             break
+
+        if timeout_s is not None and (time.monotonic() - t_start) > timeout_s:
+            controller.stop_ramp(HEATER_OUTPUT)
+            raise TimeoutError(
+                f"Stabilization timed out after {timeout_s:.0f} s (last T={current_temp:.4f} K)."
+            )
         time.sleep(2)
 
 
@@ -245,25 +350,52 @@ def _start_ramp_and_log_header(controller, end_temp, rate, filename):
         print("Heating is disabled by variable. Exiting.")
         return False
 
-    with open(filename, 'w', newline='') as file:
+    with open(filename, 'w', newline='', encoding='utf-8') as file:
         writer = csv.writer(file)
         writer.writerow(["Timestamp", "Elapsed Time (s)", "Temperature (K)", "Heater Output (%)"])
+        file.flush()
+        try:
+            os.fsync(file.fileno())
+        except (OSError, TypeError, ValueError, AttributeError):
+            pass
     return True
 
 
 def _run_experiment_loop(
         controller, start_time, filename, safety_cutoff, end_temp,
-        fig, ax, line, time_data, temp_data, last_temp, last_time):
+        fig, ax, line, time_data, temp_data, last_temp, last_time,
+        max_invalid=MAX_INVALID_READINGS):
+    if not (math.isfinite(safety_cutoff) and math.isfinite(end_temp)):
+        controller.stop_ramp(HEATER_OUTPUT)
+        raise ValueError("safety_cutoff and end_temp must be finite numbers.")
+
+    invalid_count = 0
     while True:
-        elapsed_time = time.time() - start_time
+        now_t = time.time()
+        elapsed_time = now_t - start_time
         current_temp = controller.get_temperature(SENSOR_INPUT)
         heater_output = controller.get_heater_output(HEATER_OUTPUT)
 
+        if not math.isfinite(current_temp) or current_temp <= 0.0:
+            invalid_count += 1
+            print(
+                f"\nWarning: Invalid/non-finite temperature reading ({invalid_count}/{max_invalid})."
+            )
+            if invalid_count >= max_invalid:
+                controller.stop_ramp(HEATER_OUTPUT)
+                raise RuntimeError(
+                    f"Aborted ramp after {invalid_count} consecutive invalid/non-finite readings."
+                )
+            time.sleep(2)
+            continue
+
+        invalid_count = 0
         inst_rate = 0.0
-        if elapsed_time > 0 and (time.time() - last_time) > 0.1:
-            rate_k_per_s = (current_temp - last_temp) / (time.time() - last_time)
+        dt = now_t - last_time
+        if elapsed_time > 0 and dt > 0.1 and math.isfinite(last_temp):
+            rate_k_per_s = (current_temp - last_temp) / dt
             inst_rate = rate_k_per_s * 60
-        last_temp, last_time = current_temp, time.time()
+        last_temp, last_time = current_temp, now_t
 
         status_str = (
             f"Time: {elapsed_time:8.2f}s | "
@@ -273,12 +405,20 @@ def _run_experiment_loop(
         )
         print(status_str, end='\r')
 
-        with open(filename, 'a', newline='') as file:
-            writer = csv.writer(file)
-            writer.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                             f"{elapsed_time:.2f}",
-                             f"{current_temp:.4f}",
-                             f"{heater_output:.2f}"])
+        try:
+            with open(filename, 'a', newline='', encoding='utf-8') as file:
+                writer = csv.writer(file)
+                writer.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                 f"{elapsed_time:.2f}",
+                                 f"{current_temp:.4f}",
+                                 f"{heater_output:.2f}"])
+                file.flush()
+                try:
+                    os.fsync(file.fileno())
+                except (OSError, TypeError, ValueError, AttributeError):
+                    pass
+        except OSError as e:
+            print(f"\nWarning: CSV write failed: {e}")
 
         time_data.append(elapsed_time)
         temp_data.append(current_temp)
@@ -320,7 +460,7 @@ def main():
         start_temp)
 
     try:
-        _stabilize_temperature(controller, start_temp)
+        _stabilize_temperature(controller, start_temp, safety_cutoff=safety_cutoff)
 
         if not _start_ramp_and_log_header(controller, end_temp, rate, filename):
             return

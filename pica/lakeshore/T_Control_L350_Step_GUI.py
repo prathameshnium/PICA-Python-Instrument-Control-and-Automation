@@ -121,8 +121,21 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # -------------------------------------------------------------------------------
 
 class Lakeshore_Backend:
+    MODEL_TOKENS = ("MODEL350", "MODEL 350")
+    HEATER_ERRORS = {
+        0: "No error",
+        1: "Heater open load",
+        2: "Heater short (Output 1) / compliance (Output 2)",
+    }
+    RDGST_BITS = (
+        (1, "invalid reading"), (16, "temp underrange"), (32, "temp overrange"),
+        (64, "sensor units zero"), (128, "sensor units overrange"),
+    )
+
     def __init__(self):
         self.lakeshore = None
+        self.idn = ""
+        self.heater_off_confirmed = True
         if pyvisa:
             try:
                 self.rm = pyvisa.ResourceManager()
@@ -132,13 +145,36 @@ class Lakeshore_Backend:
         else:
             self.rm = None
 
+    def is_model_350(self):
+        idn = str(getattr(self, "idn", "")).upper().replace(" ", "")
+        return any(tok.replace(" ", "") in idn for tok in self.MODEL_TOKENS)
+
     def connect(self, visa_address):
         if not self.rm:
             raise ConnectionError("PyVISA is not available.")
-        self.lakeshore = self.rm.open_resource(visa_address)
-        self.lakeshore.timeout = 10000
-        self.lakeshore.write("*CLS")  # clear status once; do NOT *RST mid-run
-        idn = self.lakeshore.query("*IDN?").strip()
+        inst = self.rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            inst.write("*CLS")  # clear status once; do NOT *RST mid-run
+            idn = inst.query("*IDN?").strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        norm = idn.upper().replace(" ", "")
+        if not any(tok.replace(" ", "") in norm for tok in self.MODEL_TOKENS):
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"'{idn}' is not a Lake Shore Model 350. Refusing to send "
+                "Model 350 commands (RANGE 1,n / HTR? 1) to a different instrument."
+            )
+        self.lakeshore = inst
+        self.idn = idn
         return idn
 
     @staticmethod
@@ -186,10 +222,26 @@ class Lakeshore_Backend:
         time.sleep(0.1)
         self.lakeshore.write(f"SETP 1,{setpoint}")  # now the change is ramped
 
+    def set_ramp_rate(self, rate):
+        rate = float(rate)
+        if not (math.isfinite(rate) and 0.001 <= rate <= 100.0):
+            raise ValueError(
+                f"Ramp rate must be 0.001-100 K/min on a Model 350, got {rate}"
+            )
+        self.lakeshore.write(f"RAMP 1,1,{rate}")
+
     def set_heater_range(self, output, heater_range):
         """Set heater range from string ('High', '5 (Max)') or number (5)."""
         range_code = self.range_code(heater_range)
         self.lakeshore.write(f"RANGE {output},{range_code}")
+
+    def get_reading_status(self, sensor="A"):
+        code = int(float(self.lakeshore.query(f"RDGST? {sensor}").strip()))
+        return ", ".join(n for bit, n in self.RDGST_BITS if code & bit)
+
+    def get_heater_status(self, output=1):
+        code = int(float(self.lakeshore.query(f"HTRST? {output}").strip()))
+        return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
     def get_status(self):
         temp = float(self.lakeshore.query("KRDG? A").strip())
@@ -198,27 +250,59 @@ class Lakeshore_Backend:
         return temp, resistance, htr_output
 
     def stop_ramp(self):
-        if self.lakeshore:
+        """Turn heater OFF first (RANGE 1,0 with retry + RANGE? 1 verify),
+        then disable RAMP (RAMP 1,0,0). Returns True iff heater-off confirmed."""
+        if not self.lakeshore:
+            self.heater_off_confirmed = False
+            return False
+        confirmed = False
+        for attempt in range(2):
             try:
-                self.lakeshore.write("RAMP 1,0,0")
-                self.set_heater_range(1, "off")
-                print("  Lakeshore ramp stopped and heater turned off.")
+                self.lakeshore.write("RANGE 1,0")
+                time.sleep(0.1)
+                rb = int(float(self.lakeshore.query("RANGE? 1").strip()))
+                if rb == 0:
+                    confirmed = True
+                    break
+                print(f"  Warning: RANGE? 1 read back {rb} (expected 0).")
             except Exception as e:
-                print(f"  Warning: Could not fully stop ramp. {e}")
+                print(f"  Warning: RANGE 1,0 attempt {attempt + 1} failed: {e}")
+            if attempt == 0:
+                try:
+                    if hasattr(self.lakeshore, "clear"):
+                        self.lakeshore.clear()
+                except Exception:
+                    pass
+                time.sleep(0.1)
+        try:
+            self.lakeshore.write("RAMP 1,0,0")
+        except Exception as e:
+            print(f"  Warning: RAMP 1,0,0 failed. {e}")
+        self.heater_off_confirmed = confirmed
+        if confirmed:
+            print("  Lakeshore ramp stopped and heater confirmed OFF.")
+        else:
+            print("  CRITICAL WARNING: Could NOT confirm heater is OFF!")
+        return confirmed
 
     def shutdown(self):
+        confirmed = True
         if self.lakeshore:
             try:
-                self.stop_ramp()
+                confirmed = self.stop_ramp()
                 self.lakeshore.close()
             except Exception as e:
                 print(f"  Warning: Error during Lakeshore shutdown. {e}")
+                confirmed = False
             finally:
                 self.lakeshore = None
+        return confirmed
 
     def set_pid(self, output, p, i, d):
         """Set PID values for the given output (1 or 2)."""
-        if not (0 <= p <= 9999 and 0 <= i <= 1000 and 0 <= d <= 200):
+        p, i, d = float(p), float(i), float(d)
+        if not (all(math.isfinite(v) for v in (p, i, d))
+                and 0 <= p <= 9999 and 0 <= i <= 1000 and 0 <= d <= 200):
             raise ValueError("PID values out of range.")
         self.lakeshore.write(f"PID {output},{p},{i},{d}")
 
@@ -235,6 +319,8 @@ class Lakeshore_Backend:
 
 class TempControlGUI:
     PROGRAM_VERSION = "9.4-Step"
+    MAX_INVALID_READINGS = 10
+    DEFAULT_MAX_TEMP_K = 340.0
     CLR_BG_DARK = "#B8A392"
     CLR_HEADER = "#E5DCD3"
     CLR_FG_LIGHT = "#2C2825"
@@ -266,6 +352,7 @@ class TempControlGUI:
         self.measurement_thread = None
         self.gui_queue = queue.Queue()
         self.proceed_event = threading.Event()
+        self._stop_event = threading.Event()
 
         self.logo_image = None
         self.backend = Lakeshore_Backend()
@@ -642,6 +729,7 @@ class TempControlGUI:
         )
         self.heater_cb.grid(row=2, column=1, columnspan=2, sticky="ew", padx=5)
         self.heater_cb.bind("<<ComboboxSelected>>", self._on_heater_range_changed)
+        self._create_grid_entry(frame, "Max Temp (K):", "max_temp", "340", 2, 3)
 
         ttk.Label(frame, text="VISA Addr:").grid(
             row=3, column=0, sticky="w", padx=5, pady=5
@@ -1053,10 +1141,13 @@ class TempControlGUI:
             p = float(self.pid_p_entry.get())
             i = float(self.pid_i_entry.get())
             d = float(self.pid_d_entry.get())
+            if not (all(math.isfinite(v) for v in (p, i, d))
+                    and 0 <= p <= 9999 and 0 <= i <= 1000 and 0 <= d <= 200):
+                raise ValueError("PID must be finite and within P:0-9999, I:0-1000, D:0-200.")
             self.live_pid_update = {"action": "send", "values": (p, i, d)}
             self.log(f"Queued PID SEND: P={p}, I={i}, D={d}")
-        except ValueError:
-            messagebox.showerror("Invalid Input", "P, I, D must be numeric.")
+        except ValueError as e:
+            messagebox.showerror("Invalid Input", str(e))
 
     def _read_pid(self):
         """Queue a request to read PID values from the worker thread."""
@@ -1067,6 +1158,26 @@ class TempControlGUI:
             return
         self.live_pid_update = {"action": "read"}
         self.log("Queued PID READ request.")
+
+    def _validate_live_updates(self, updates):
+        """Validate live parameter updates; returns cleaned dict or raises ValueError."""
+        cleaned = {}
+        for k, raw in updates.items():
+            val = float(raw)
+            if not math.isfinite(val):
+                raise ValueError(f"Parameter '{k}' must be a finite number.")
+            if k == "delay" and val <= 0:
+                raise ValueError("Poll delay must be > 0.")
+            if k == "dwell" and val < 0:
+                raise ValueError("Dwell time cannot be negative.")
+            if k == "tol" and val <= 0:
+                raise ValueError("Tolerance must be > 0.")
+            if k == "rate" and not (0.001 <= val <= 100.0):
+                raise ValueError("Ramp rate must be 0.001-100 K/min.")
+            if k == "max_temp" and val <= 0:
+                raise ValueError("Max Temp must be > 0 K.")
+            cleaned[k] = val
+        return cleaned
 
     def _send_live_updates(self):
         """Validate unlocked fields and queue a parameter update."""
@@ -1088,14 +1199,13 @@ class TempControlGUI:
                     updates[key] = float(widgets["entry"].get())
 
             if updates:
+                updates = self._validate_live_updates(updates)
                 self.live_param_update = updates
                 self.log(f"Queued live parameter update: {updates}")
             else:
                 self.log("No unlocked parameters to update.")
-        except ValueError:
-            messagebox.showerror(
-                "Invalid Input", "All unlocked parameter values must be numeric."
-            )
+        except ValueError as e:
+            messagebox.showerror("Invalid Input", str(e))
 
     def _close_data_file(self):
         f = getattr(self, "data_file", None)
@@ -1111,6 +1221,11 @@ class TempControlGUI:
 
     # --- MAIN LOGIC ---
     def start_sequence(self):
+        if self.measurement_thread and self.measurement_thread.is_alive():
+            messagebox.showwarning(
+                "Busy", "Previous sequence is still shutting down. Please wait."
+            )
+            return
         setpoints = list(self.listbox.get(0, tk.END))
         if not setpoints:
             messagebox.showwarning(
@@ -1121,8 +1236,16 @@ class TempControlGUI:
 
         try:
             self.params = self._validate_and_get_params()
+            floats = [float(x) for x in setpoints]
+            if not all(math.isfinite(x) and x > 0 for x in floats):
+                raise ValueError("All setpoints must be finite positive temperatures (K).")
+            too_hot = [x for x in floats if x > self.params["max_temp"]]
+            if too_hot:
+                raise ValueError(
+                    f"Setpoint(s) {too_hot} K exceed Max Temp ({self.params['max_temp']:g} K)."
+                )
             with self.setpoint_lock:
-                self.setpoint_floats = [float(x) for x in setpoints]
+                self.setpoint_floats = floats
                 self.current_step_index = 0
         except Exception as e:
             messagebox.showerror("Configuration Error", str(e))
@@ -1142,6 +1265,7 @@ class TempControlGUI:
 
         self.start_time = time.time()
         self.proceed_event.clear()
+        self._stop_event.clear()
 
         os.makedirs("data", exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1174,34 +1298,45 @@ class TempControlGUI:
         self.log("ABORT INITIATED BY USER.")
         self.is_running = False
         self.proceed_event.set()
-        # The hardware stop happens on the WORKER thread (its finally
-        # block): the pyvisa session is not thread-safe, so writing to it
-        # here could collide with an in-flight worker query.
-        self.set_ui_state(running=False)
-        self._update_status_ui("SEQUENCE ABORTED", self.CLR_ACCENT_RED)
-        messagebox.showinfo(
-            "Ramp Stopped", "Hardware ramp stopped and sequence aborted."
-        )
+        stop_ev = getattr(self, "_stop_event", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        # Keep Start disabled until the worker exits (worker_done re-enables UI).
+        self.stop_button.config(state="disabled")
+        self._update_status_ui("STOPPING...", self.CLR_ACCENT_RED)
 
     def _validate_and_get_params(self):
+        max_temp_val = (
+            float(self.entries["max_temp"]["entry"].get())
+            if "max_temp" in self.entries
+            else self.DEFAULT_MAX_TEMP_K
+        )
         params = {
             "tol": float(self.entries["tol"]["entry"].get()),
             "rate": float(self.entries["rate"]["entry"].get()),
             "delay": float(self.entries["delay"]["entry"].get()),
             "dwell": float(self.entries["dwell"]["entry"].get()),
+            "max_temp": max_temp_val,
             "heater_range": self.heater_range_var.get().split()[0],
             "ls_visa": self.ls_cb.get(),
         }
+        for k in ("tol", "rate", "delay", "dwell", "max_temp"):
+            if not math.isfinite(params[k]):
+                raise ValueError(f"Parameter '{k}' must be a finite number.")
         if not params["ls_visa"]:
             raise ValueError("Please select a VISA address.")
-        if params["rate"] <= 0:
-            raise ValueError("Ramp rate must be positive.")
+        if not (0.001 <= params["rate"] <= 100.0):
+            raise ValueError("Ramp rate must be 0.001-100 K/min on a Model 350.")
+        if int(params["heater_range"]) == 0:
+            raise ValueError("Heater range 0 (Off) cannot ramp. Pick 1-5.")
         if params["tol"] <= 0:
             raise ValueError("Tolerance must be positive.")
         if params["dwell"] < 0:
             raise ValueError("Dwell time cannot be negative.")
         if params["delay"] <= 0:
             raise ValueError("Poll delay must be positive.")
+        if params["max_temp"] <= 0:
+            raise ValueError("Max Temp must be positive.")
         return params
 
     def set_ui_state(self, running: bool):
@@ -1306,11 +1441,36 @@ class TempControlGUI:
                     self.pid_preset_var.set("Custom")
 
                 elif msg_type == "sequence_complete":
-                    self.set_ui_state(running=False)
                     messagebox.showinfo(
                         "Sequence Complete",
                         "All setpoints measured successfully.",
                     )
+
+                elif msg_type == "sequence_failed":
+                    self._update_status_ui(
+                        "ERROR: SEQUENCE STOPPED (SEE CONSOLE)",
+                        self.CLR_ACCENT_RED,
+                    )
+                    self._beep()
+
+                elif msg_type == "worker_done":
+                    self.set_ui_state(running=False)
+                    if not msg.get("heater_confirmed", True):
+                        self._update_status_ui(
+                            "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
+                            self.CLR_ACCENT_RED,
+                        )
+                        self._beep()
+                    elif msg.get("had_error", False):
+                        pass  # Keep error banner
+                    elif msg.get("completed", False):
+                        self._update_status_ui("READY TO START", self.CLR_HEADER)
+                        messagebox.showinfo(
+                            "Sequence Complete",
+                            "All setpoints measured successfully.",
+                        )
+                    else:
+                        self._update_status_ui("SEQUENCE STOPPED", self.CLR_ACCENT_RED)
 
         except queue.Empty:
             pass
@@ -1374,11 +1534,35 @@ class TempControlGUI:
 
         self.canvas.draw_idle()
 
+    def _wait_poll_delay(self, delay):
+        ev = getattr(self, "_stop_event", None)
+        if ev is not None:
+            ev.wait(delay)
+        else:
+            time.sleep(delay)
+
     def _hardware_worker_loop(self):
+        had_error = False
+        completed = False
         try:
             self._put_gui_msg("log", text="Connecting to Lakeshore...")
             idn = self.backend.connect(self.params["ls_visa"])
             self._put_gui_msg("log", text=f"Connected: {idn}")
+            last_htr_error = 0
+            try:
+                code, text = self.backend.get_heater_status(1)
+                last_htr_error = code
+                if code != 0:
+                    raise RuntimeError(
+                        f"Heater error HTRST? 1 = {code}: {text}. "
+                        "Fix the heater circuit before ramping."
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+            consecutive_invalid = 0
 
             # --- Feature 3: index-based loop over the SHARED setpoint list,
             # so the GUI can append/remove upcoming steps mid-run. ---
@@ -1390,6 +1574,12 @@ class TempControlGUI:
                         break
                     target = self.setpoint_floats[step_index]
                     self.current_step_index = step_index
+
+                max_temp = self.params.get("max_temp", self.DEFAULT_MAX_TEMP_K)
+                if not math.isfinite(target) or target > max_temp:
+                    raise ValueError(
+                        f"Step target {target} K exceeds Max Temp ({max_temp:g} K)."
+                    )
 
                 self._put_gui_msg(
                     "log",
@@ -1406,11 +1596,6 @@ class TempControlGUI:
                     target, self.params["rate"], self.params["heater_range"], temp_now
                 )
 
-                # FIX (4b): stabilization now requires BOTH a continuous
-                # wall-clock dwell AND a minimum number of consecutive
-                # in-band polls, so a single transient overshoot/undershoot
-                # that merely clips the tolerance band cannot trigger a
-                # premature "Stabilized" declaration.
                 stable_start_time = None
                 consecutive_in_band = 0
                 min_consecutive = max(3, int(self.params["dwell"] / self.params["delay"] * 0.9))
@@ -1437,53 +1622,112 @@ class TempControlGUI:
                                 text=f"Failed to switch heater range: {e}",
                             )
 
-                    # 1b. Process Live Parameter Updates
+                    # 1b. Process Live Parameter Updates (validated)
                     if self.live_param_update is not None:
-                        updates = self.live_param_update
+                        raw_updates = self.live_param_update
                         self.live_param_update = None
-                        self.params.update(updates)
-                        self._put_gui_msg(
-                            "log", text=f"Live parameters applied: {updates}"
-                        )
-                        if "dwell" in updates or "delay" in updates:
-                            min_consecutive = max(
-                                3, int(self.params["dwell"] / self.params["delay"] * 0.9)
+                        try:
+                            updates = self._validate_live_updates(raw_updates)
+                        except ValueError as e:
+                            self._put_gui_msg(
+                                "log",
+                                text=f"Rejected invalid live parameter update: {e}",
                             )
-                        if "rate" in updates:
-                            try:
-                                self.backend.lakeshore.write(
-                                    f"RAMP 1,1,{updates['rate']}"
-                                )
+                            updates = None
+                        if updates:
+                            if "rate" in updates:
+                                try:
+                                    self.backend.set_ramp_rate(updates["rate"])
+                                    self._put_gui_msg(
+                                        "log",
+                                        text=f"Ramp rate updated to {updates['rate']} K/min.",
+                                    )
+                                except Exception as e:
+                                    self._put_gui_msg(
+                                        "log",
+                                        text=f"Failed to update ramp rate: {e}",
+                                    )
+                                    updates.pop("rate", None)
+                            if updates:
+                                self.params.update(updates)
                                 self._put_gui_msg(
-                                    "log",
-                                    text=f"Ramp rate updated to {updates['rate']} K/min.",
+                                    "log", text=f"Live parameters applied: {updates}"
                                 )
-                            except Exception as e:
-                                self._put_gui_msg(
-                                    "log",
-                                    text=f"Failed to update ramp rate: {e}",
-                                )
+                                if "dwell" in updates or "delay" in updates:
+                                    min_consecutive = max(
+                                        3, int(self.params["dwell"] / self.params["delay"] * 0.9)
+                                    )
 
-                    # 1c. Process PID Updates
+                    # 1c. Process PID Updates (guarded against ValueError / VISA errors)
                     if self.live_pid_update is not None:
                         req = self.live_pid_update
                         self.live_pid_update = None
-                        if req["action"] == "send":
-                            p, i, d = req["values"]
-                            self.backend.set_pid(1, p, i, d)
-                            self._put_gui_msg(
-                                "log", text=f"PID sent: P={p}, I={i}, D={d}"
-                            )
-                        elif req["action"] == "read":
-                            p, i, d = self.backend.get_pid(1)
-                            self._put_gui_msg(
-                                "pid_read_result", values=(p, i, d)
-                            )
+                        try:
+                            if req["action"] == "send":
+                                p, i, d = req["values"]
+                                self.backend.set_pid(1, p, i, d)
+                                self._put_gui_msg(
+                                    "log", text=f"PID sent: P={p}, I={i}, D={d}"
+                                )
+                            elif req["action"] == "read":
+                                p, i, d = self.backend.get_pid(1)
+                                self._put_gui_msg(
+                                    "pid_read_result", values=(p, i, d)
+                                )
+                        except Exception as e:
+                            self._put_gui_msg("log", text=f"PID update failed: {e}")
 
-                    # 2. Get hardware status
+                    # 2. Get hardware status + RDGST? / HTRST?
                     temp, resistance, htr = self.backend.get_status()
+                    rd_status = ""
+                    try:
+                        rd_status = self.backend.get_reading_status("A")
+                    except Exception:
+                        pass
+                    try:
+                        code, text = self.backend.get_heater_status(1)
+                        if code != last_htr_error:
+                            last_htr_error = code
+                            if code != 0:
+                                self._put_gui_msg(
+                                    "log", text=f"HEATER ERROR HTRST? 1 = {code}: {text}"
+                                )
+                                self._put_gui_msg(
+                                    "status",
+                                    text=f"HEATER ERROR {code}: {text}",
+                                    color=self.CLR_ACCENT_RED,
+                                )
+                            else:
+                                self._put_gui_msg("log", text="Heater error cleared (HTRST? 1 = 0).")
+                    except Exception:
+                        pass
+
                     elapsed = time.time() - self.start_time
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                    # 2b. Check non-finite / invalid reading & software max_temp cutoff
+                    if (not math.isfinite(temp)) or bool(rd_status):
+                        consecutive_invalid += 1
+                        reason_txt = rd_status or "non-finite reading"
+                        self._put_gui_msg(
+                            "log",
+                            text=f"T:{temp} K   [{reason_txt}] "
+                                 f"({consecutive_invalid}/{self.MAX_INVALID_READINGS})",
+                        )
+                        if consecutive_invalid >= self.MAX_INVALID_READINGS:
+                            raise RuntimeError(
+                                f"Aborted after {consecutive_invalid} consecutive "
+                                f"invalid sensor readings ({reason_txt})."
+                            )
+                        self._wait_poll_delay(self.params["delay"])
+                        continue
+                    consecutive_invalid = 0
+
+                    max_temp = self.params.get("max_temp", self.DEFAULT_MAX_TEMP_K)
+                    if (not math.isfinite(max_temp)) or temp >= max_temp:
+                        raise RuntimeError(
+                            f"SAFETY CUTOFF: T={temp:.3f} K >= Max Temp {max_temp:g} K."
+                        )
 
                     # 3. Store and commit data
                     self.data_storage["time"].append(elapsed)
@@ -1553,9 +1797,6 @@ class TempControlGUI:
                                     self._put_gui_msg("handshake_ready")
                                     phase = "WAITING"
                         else:
-                            # Any single excursion fully resets the dwell —
-                            # this is what prevents a transient overshoot
-                            # from counting toward stabilization.
                             consecutive_in_band = 0
                             if phase == "SOAKING":
                                 self._put_gui_msg(
@@ -1571,58 +1812,95 @@ class TempControlGUI:
                                 phase = "RAMPING"
 
                     elif phase == "WAITING":
-                        # Optional additional hold after stabilization, if
-                        # the user still wants a post-stable soak period.
                         if self.proceed_event.is_set():
                             self.proceed_event.clear()
                             break
 
                     # 5. Delay before next poll
-                    time.sleep(self.params["delay"])
+                    self._wait_poll_delay(self.params["delay"])
 
                 step_index += 1
 
             if self.is_running:
+                completed = True
                 self._put_gui_msg("log", text="Measurement Sequence Complete.")
-                self._put_gui_msg(
-                    "status", text="READY TO START", color=self.CLR_HEADER
-                )
-                self._put_gui_msg("sequence_complete")
-                self.backend.stop_ramp()
                 self.is_running = False
 
         except Exception as e:
+            had_error = True
             self._put_gui_msg(
                 "log",
                 text=f"CRITICAL ERROR IN HARDWARE THREAD: {e}\n{traceback.format_exc()}",
             )
-            # Queue the completion message BEFORE flipping is_running, so
-            # the GUI poller cannot stop between the two and drop it
-            # (which would leave the Start button disabled forever).
-            self._put_gui_msg("sequence_complete")
+            self._put_gui_msg("sequence_failed", error=str(e))
             self.is_running = False
         finally:
-            # Hardware stop always runs here, on the worker thread — this
-            # also covers the user-Stop path (stop_ramp no longer touches
-            # the VISA session from the GUI thread).
-            self.backend.stop_ramp()
+            # Hardware stop and VISA close always run here, on the worker thread.
+            heater_confirmed = self.backend.shutdown()
             self._close_data_file()
+            self.is_running = False
+            self._put_gui_msg(
+                "worker_done",
+                heater_confirmed=heater_confirmed,
+                had_error=had_error,
+                completed=completed,
+            )
 
     def _on_closing(self):
-        if self.is_running and messagebox.askyesno(
-            "Exit", "A sequence is active. Stop hardware and exit?"
-        ):
-            self.stop_ramp()
-            time.sleep(0.5)
-            if self.measurement_thread and self.measurement_thread.is_alive():
-                self.measurement_thread.join(timeout=2.0)
-            if self.measurement_thread and self.measurement_thread.is_alive():
-                # Worker stuck (e.g. slow VISA read): its finally block may
-                # never run, so force the heater off before the window dies.
+        t = getattr(self, "measurement_thread", None)
+        if self.is_running or (t is not None and t.is_alive()):
+            if messagebox.askyesno(
+                "Exit", "A sequence is active. Stop hardware and exit?"
+            ):
+                self.stop_ramp()
+                self._close_deadline = time.time() + 15.0
+                self._poll_worker_exit_then_destroy()
+        else:
+            if not getattr(self.backend, "heater_off_confirmed", True):
+                if getattr(self.backend, "lakeshore", None) is not None:
+                    try:
+                        self.backend.stop_ramp()
+                    except Exception:
+                        pass
+                if not getattr(self.backend, "heater_off_confirmed", True):
+                    if not messagebox.askyesno(
+                        "HEATER OFF NOT CONFIRMED",
+                        "Could NOT confirm the Lake Shore 350 heater is OFF!\n\n"
+                        "Check the instrument front panel and turn the heater OFF manually.\n\n"
+                        "Close the window anyway?",
+                    ):
+                        return
+            self.root.destroy()
+
+    def _poll_worker_exit_then_destroy(self):
+        t = getattr(self, "measurement_thread", None)
+        if t is not None and t.is_alive() and time.time() < self._close_deadline:
+            self.root.after(200, self._poll_worker_exit_then_destroy)
+            return
+        if t is not None and t.is_alive():
+            self.log("WARNING: worker did not exit within timeout; HEATER STATE UNKNOWN.")
+            if not messagebox.askyesno(
+                "HEATER STATE UNKNOWN",
+                "The hardware worker did not finish shutting down within the timeout.\n\n"
+                "Check the Lake Shore 350 front panel to verify the heater is OFF.\n\n"
+                "Close the window anyway?",
+            ):
+                self._close_deadline = time.time() + 15.0
+                self.root.after(200, self._poll_worker_exit_then_destroy)
+                return
+            try:
                 self.backend.stop_ramp()
-            self.root.destroy()
-        elif not self.is_running:
-            self.root.destroy()
+            except Exception:
+                pass
+        elif not getattr(self.backend, "heater_off_confirmed", True):
+            if not messagebox.askyesno(
+                "HEATER OFF NOT CONFIRMED",
+                "Could NOT confirm the Lake Shore 350 heater is OFF!\n\n"
+                "Check the instrument front panel and turn the heater OFF manually.\n\n"
+                "Close the window anyway?",
+            ):
+                return
+        self.root.destroy()
 
 
 if __name__ == "__main__":

@@ -4775,13 +4775,51 @@ class CryoconSelfTestWindow:
             except Exception:
                 pass
             self.after_id = None
-        if self.saved_timeout is not None:
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5.0)
+        if worker is None or not worker.is_alive():
+            if self.saved_timeout is not None:
+                try:
+                    self.link.instrument.timeout = self.saved_timeout
+                except Exception:
+                    pass
+                self.saved_timeout = None
+            self._resume_parent_polling()
+        else:
+            saved_tmo = self.saved_timeout
+            self.saved_timeout = None
+            link = self.link
+            resume_fn = self._resume_parent_polling
+            parent = self.parent
+
+            def _deferred_restore():
+                if worker.is_alive():
+                    try:
+                        parent.root.after(200, _deferred_restore)
+                    except Exception:
+                        pass
+                    return
+                if saved_tmo is not None:
+                    try:
+                        link.instrument.timeout = saved_tmo
+                    except Exception:
+                        pass
+                try:
+                    resume_fn()
+                except Exception:
+                    pass
+
             try:
-                self.link.instrument.timeout = self.saved_timeout
+                parent.log(
+                    "WARN: Self-test worker still exiting; deferring timeout/polling restore until it exits."
+                )
             except Exception:
                 pass
-            self.saved_timeout = None
-        self._resume_parent_polling()
+            try:
+                parent.root.after(200, _deferred_restore)
+            except Exception:
+                pass
         self.parent._self_test_window = None
         self.win.destroy()
 

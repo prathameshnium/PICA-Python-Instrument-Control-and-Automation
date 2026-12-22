@@ -698,7 +698,10 @@ class CryoconWriteGate:
 
     @staticmethod
     def is_allowed(command):
-        text = str(command).strip()
+        raw = str(command)
+        if any(ch in raw for ch in (";", "\n", "\r")):
+            return False
+        text = raw.strip()
         return any(text == allowed.strip() if allowed.endswith(" ") is False
                    else text.startswith(allowed)
                    for allowed in CC34_ALLOWED_WRITES)
@@ -2550,13 +2553,17 @@ class DiagnosticsGUI:
             except Exception:
                 pass
             self.after_id = None
-        self._restore_timeout()
-        if self.link:
-            try:
-                self.link.close()
-            except Exception:
-                pass
-            self.link = None
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5.0)
+        if worker is None or not worker.is_alive():
+            self._restore_timeout()
+            if self.link:
+                try:
+                    self.link.close()
+                except Exception:
+                    pass
+                self.link = None
         self.root.destroy()
 
 

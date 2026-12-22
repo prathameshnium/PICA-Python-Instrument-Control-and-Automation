@@ -103,6 +103,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, Canvas
 import os
 import csv
+import math
 import time
 import traceback
 from datetime import datetime
@@ -455,12 +456,13 @@ def generate_equal_zones(n_segments, t_min=ZONE_T_MIN, t_max=ZONE_T_MAX,
 
 def validate_pid(p, i, d):
     """Model 340 PID limits: 0-1000 each."""
-    if not (0 <= p <= 1000 and 0 <= i <= 1000 and 0 <= d <= 1000):
+    if not (math.isfinite(p) and math.isfinite(i) and math.isfinite(d)
+            and 0 <= p <= 1000 and 0 <= i <= 1000 and 0 <= d <= 1000):
         raise ValueError("PID values must be 0-1000 on a Model 340.")
 
 
 def validate_mout(value):
-    if not 0 <= value <= 100:
+    if not (math.isfinite(value) and 0 <= value <= 100):
         raise ValueError(f"Manual output must be 0-100 %, got {value:g}")
 
 
@@ -555,11 +557,19 @@ class Lakeshore340_Backend:
     def connect(self, visa_address):
         if not self.rm:
             raise ConnectionError("PyVISA is not available.")
-        self.lakeshore = self.rm.open_resource(visa_address)
-        self.lakeshore.timeout = 10000
-        self.lakeshore.read_termination = '\n'
-        self.lakeshore.write_termination = '\n'
-        self.idn = self.lakeshore.query('*IDN?').strip()
+        inst = self.rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            inst.read_termination = '\n'
+            inst.write_termination = '\n'
+            self.idn = inst.query('*IDN?').strip()
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        self.lakeshore = inst
         print(f"  Lakeshore Connected: {self.idn}")
         return self.idn
 
@@ -862,17 +872,40 @@ class Lakeshore340_Backend:
 
     # -- stop --
 
-    def stop_ramp(self):
-        """Heater off (RANGE 0, sent first and on its own), then RAMP off.
+    def stop_ramp(self, verify=False):
+        """Heater off (RANGE 0, sent first and on its own, with retry on error
+        and optional RANGE? verification), then RAMP off.
         The loop stays enabled (harmless at range 0).  Returns a list of
-        problems; empty means RANGE 0 was sent."""
+        problems; empty means RANGE 0 succeeded."""
         if not self.lakeshore:
             return ["not connected: RANGE 0 not sent"]
         problems = []
-        try:
-            self._write('RANGE 0')
-        except Exception as e:
-            problems.append(f"RANGE 0 failed: {e}")
+        ok = False
+        last_err = None
+        for attempt in range(2):
+            try:
+                self._write('RANGE 0')
+                if verify:
+                    rb = self.get_heater_range()
+                    if rb != 0:
+                        last_err = RuntimeError(f"RANGE? read back {rb} (expected 0)")
+                    else:
+                        ok = True
+                        break
+                else:
+                    ok = True
+                    break
+            except Exception as e:
+                last_err = e
+            if attempt == 0:
+                try:
+                    if hasattr(self.lakeshore, 'clear'):
+                        self.lakeshore.clear()
+                except Exception:
+                    pass
+                time.sleep(0.1)
+        if not ok:
+            problems.append(f"RANGE 0 failed: {last_err}")
         try:
             self._write('RAMP 1,0,0')
         except Exception as e:
@@ -893,7 +926,7 @@ class Lakeshore340_Backend:
 
     def shutdown(self):
         if self.lakeshore:
-            problems = self.stop_ramp()
+            problems = self.stop_ramp(verify=True)
             self.close()
             return problems
         return []
@@ -906,6 +939,7 @@ class Lakeshore340_Backend:
 
 class TempControlGUI:
     PROGRAM_VERSION = "2.1"
+    MAX_INVALID_READINGS = 10
     LEFT_PANEL_WIDTH = 640
     IDLE_POLL_MS = 2000
     CLR_BG_DARK = '#B8A392'
@@ -1594,7 +1628,7 @@ class TempControlGUI:
         self._set_state(self.rate_cap_cb, idle)
         self._set_state(self.rate_table_entry, idle and self.rate_cap_var.get())
         self._set_state(self.start_button, idle)
-        self._set_state(self.stop_button, running)
+        self._set_state(self.stop_button, running or getattr(self, '_heater_off_unconfirmed', False))
 
         w = self.pid_w
         custom = w['preset_var'].get() == PID_CUSTOM
@@ -2375,6 +2409,8 @@ class TempControlGUI:
             }
         except ValueError:
             raise ValueError("Every ramp field must be a number.")
+        if not all(math.isfinite(params[k]) for k in ('setpoint', 'rate', 'delay_s', 'tol', 'dwell', 'max_temp')):
+            raise ValueError("Every ramp field must be a finite number.")
         if not (0.1 <= params['rate'] <= 100):
             raise ValueError("Ramp rate must be 0.1-100 K/min on a Model 340.")
         if params['delay_s'] <= 0:
@@ -2474,6 +2510,8 @@ class TempControlGUI:
             self.last_htr_error = 0
             self.sat_since = None
             self.sat_warned = set()
+            self._consecutive_invalid = 0
+            self._heater_off_unconfirmed = False
             for key in self.data_storage:
                 self.data_storage[key].clear()
             for line in (self.line_temp, self.line_setp, self.line_heater):
@@ -2490,13 +2528,15 @@ class TempControlGUI:
             self.is_running = False
             self._cancel_poll()
             if self.loop_started:
-                problems = self.backend.stop_ramp()      # half-started run: heater off
+                problems = self.backend.stop_ramp(verify=True)      # half-started run: heater off
                 if problems:
+                    self._heater_off_unconfirmed = True
                     self.log("Start failed part-way and the heater could NOT be confirmed "
                              f"off: {problems}. CHECK THE INSTRUMENT.")
                     self._set_status("HEATER OFF NOT CONFIRMED: CHECK THE INSTRUMENT",
                                      self.CLR_ACCENT_RED)
                 else:
+                    self._heater_off_unconfirmed = False
                     self.log("Start failed part-way: RANGE 0 and RAMP 1,0,0 sent.")
             self.loop_started = False
             self._close_data_file()
@@ -2508,20 +2548,24 @@ class TempControlGUI:
 
     def stop_ramp(self, reason="Stopping ramp by user request.", heater_off=True,
                   banner=None, banner_color=None):
-        """End the run.  Returns False when turning the heater off could not be
-        confirmed; the banner then says so, whatever `banner` asked for."""
-        if not self.is_running:
+        """End the run (or retry unconfirmed heater-off). Returns False when
+        turning the heater off could not be confirmed; the banner then says so,
+        whatever `banner` asked for."""
+        unconfirmed = getattr(self, '_heater_off_unconfirmed', False)
+        if not self.is_running and not unconfirmed:
             return True
         self.log(reason)
         self.is_running = False
         self._cancel_poll()
         ok = True
         if heater_off:
-            problems = self.backend.stop_ramp()
+            problems = self.backend.stop_ramp(verify=True)
             if problems:
                 ok = False
+                self._heater_off_unconfirmed = True
                 self.log(f"HEATER OFF NOT CONFIRMED: {problems}. Check the instrument.")
             else:
+                self._heater_off_unconfirmed = False
                 self.log("RANGE 0 and RAMP 1,0,0 sent: heater is OFF.")
         else:
             self.log("Heater left ON, loop still controlling at the setpoint.")
@@ -2535,6 +2579,8 @@ class TempControlGUI:
                              self.CLR_ACCENT_RED)
         elif banner:
             self._set_status(banner, banner_color or self.CLR_FRAME_BG)
+        elif unconfirmed:
+            self._set_status("HEATER OFF CONFIRMED", self.CLR_OK_GREEN)
         if self.backend.is_connected:
             self._schedule_poll(self.IDLE_POLL_MS)
         return ok
@@ -2567,20 +2613,32 @@ class TempControlGUI:
                 else:
                     self.log("Heater error cleared (HTRST? 00).")
 
-            if not rd_status and temp >= self.params['max_temp']:
-                self._csv_row(elapsed, setp, temp, htr, rng, "safety maximum exceeded")
-                self._beep()
-                self.stop_ramp(reason=f"T {temp:.2f} K is above the safety maximum "
-                                      f"{self.params['max_temp']:g} K.", heater_off=True,
-                               banner="SAFETY STOP: ABOVE MAX TEMPERATURE, HEATER OFF",
-                               banner_color=self.CLR_ACCENT_RED)
-                return
-
-            if rd_status:
-                # An invalid/over-range reading must not drive the zone
-                # table or the arrival test.
-                self._csv_row(elapsed, setp, temp, htr, rng, f"reading: {rd_status}")
+            invalid_reading = bool(rd_status) or (not math.isfinite(temp))
+            if invalid_reading:
+                self._consecutive_invalid = getattr(self, '_consecutive_invalid', 0) + 1
+                reason_txt = rd_status or "non-finite reading"
+                self._csv_row(elapsed, setp, temp, htr, rng, f"reading: {reason_txt}")
+                max_inv = getattr(self, 'MAX_INVALID_READINGS', 10)
+                if self._consecutive_invalid >= max_inv:
+                    self._beep()
+                    self.stop_ramp(
+                        reason=(f"Aborted after {self._consecutive_invalid} consecutive "
+                                f"invalid sensor readings ({reason_txt})."),
+                        heater_off=True,
+                        banner="SAFETY STOP: SENSOR FAULT, HEATER OFF",
+                        banner_color=self.CLR_ACCENT_RED,
+                    )
+                    return
             else:
+                self._consecutive_invalid = 0
+                if not math.isfinite(self.params['max_temp']) or temp >= self.params['max_temp']:
+                    self._csv_row(elapsed, setp, temp, htr, rng, "safety maximum exceeded")
+                    self._beep()
+                    self.stop_ramp(reason=f"T {temp:.2f} K is above the safety maximum "
+                                          f"{self.params['max_temp']:g} K.", heater_off=True,
+                                   banner="SAFETY STOP: ABOVE MAX TEMPERATURE, HEATER OFF",
+                                   banner_color=self.CLR_ACCENT_RED)
+                    return
                 self._apply_zone_for_temperature(temp)
                 self._csv_row(elapsed, setp, temp, htr, rng)
                 self._check_saturation(temp, setp, htr, rng)
@@ -2671,11 +2729,34 @@ class TempControlGUI:
         if self.is_running:
             self._cancel_poll()
             if messagebox.askyesno("Exit", "A ramp is active. Stop (heater off) and exit?"):
-                self.stop_ramp()
+                ok = self.stop_ramp()
+                if not ok:
+                    self._heater_off_unconfirmed = True
+                    if not messagebox.askyesno(
+                        "HEATER OFF NOT CONFIRMED",
+                        "Could NOT confirm the Lake Shore 340 heater is OFF!\n\n"
+                        "Check the instrument front panel and turn the heater OFF manually.\n\n"
+                        "Close the window anyway?",
+                    ):
+                        return
                 self.backend.close()
                 self.root.destroy()
             else:
                 self._schedule_poll(300)
+        elif getattr(self, '_heater_off_unconfirmed', False):
+            self._cancel_poll()
+            ok = self.stop_ramp(reason="Retrying heater-off before exit.")
+            if not ok:
+                self._heater_off_unconfirmed = True
+                if not messagebox.askyesno(
+                    "HEATER OFF NOT CONFIRMED",
+                    "Heater-off is STILL not confirmed on the Lake Shore 340!\n\n"
+                    "Check the instrument front panel and turn the heater OFF manually.\n\n"
+                    "Close the window anyway?",
+                ):
+                    return
+            self.backend.close()
+            self.root.destroy()
         else:
             self._cancel_poll()
             self.backend.close()
