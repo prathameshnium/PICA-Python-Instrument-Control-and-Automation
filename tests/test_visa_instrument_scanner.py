@@ -1163,3 +1163,39 @@ def test_main_v1_launch_script_guards_visa_scanner_during_active_measurement():
     call_args = proc_cls.call_args.kwargs["args"]
     assert call_args[0] == os.path.abspath(v1.VISA_SCANNER_PATH)
     assert call_args[1] == ["--measurement-active"]
+
+
+def test_header_buttons_never_clip_rescan_or_scanning():
+    """Header buttons (especially Rescan / Scanning...) must keep full requested width
+    at default (1120px) and minimum (900px) window widths."""
+    if not scanner.TK_AVAILABLE:
+        pytest.skip("tkinter unavailable")
+    import tkinter as tk
+
+    for width in (1120, 900):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            pytest.skip("no Tk display available")
+        try:
+            app = scanner.VISAInstrumentScannerGUI(root, autostart=False)
+            root.geometry(f"{width}x580+-3000+-3000")
+            root.update()
+            for rtxt, stxt in (("Rescan", "Stop"), ("Scanning...", "Stopping...")):
+                app.rescan_btn.config(text=rtxt)
+                app.stop_btn.config(text=stxt)
+                root.update()
+                btn_bar = app.rescan_btn.master
+                for btn in btn_bar.winfo_children():
+                    assert btn.winfo_width() >= btn.winfo_reqwidth(), (
+                        f"width={width}: button {btn.cget('text')!r} clipped "
+                        f"({btn.winfo_width()} < {btn.winfo_reqwidth()})"
+                    )
+        finally:
+            try:
+                app._on_close()
+            except Exception:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass

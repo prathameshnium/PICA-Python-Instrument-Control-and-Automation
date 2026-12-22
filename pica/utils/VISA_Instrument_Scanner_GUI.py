@@ -1464,16 +1464,16 @@ class VISAInstrumentScannerGUI:
         except tk.TclError:
             pass
 
-        style.configure("Scanner.TButton", font=self.FONT_BASE, padding=(12, 6),
-                        foreground=self.CLR_TEXT, background=self.CLR_PANEL,
+        style.configure("Scanner.TButton", font=self.FONT_BASE, padding=(10, 6),
+                        width=0, foreground=self.CLR_TEXT, background=self.CLR_PANEL,
                         bordercolor=self.CLR_BORDER, relief="flat")
         style.map("Scanner.TButton",
                   background=[("active", self.CLR_ACCENT_SOFT),
                               ("pressed", self.CLR_BORDER)],
                   foreground=[("disabled", self.CLR_TEXT_FAINT)])
 
-        style.configure("Primary.TButton", font=self.FONT_BOLD, padding=(14, 6),
-                        foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
+        style.configure("Primary.TButton", font=self.FONT_BOLD, padding=(12, 6),
+                        width=0, foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
                         bordercolor=self.CLR_ACCENT, relief="flat")
         style.map("Primary.TButton",
                   background=[("active", self.CLR_HOVER),
@@ -1481,10 +1481,10 @@ class VISAInstrumentScannerGUI:
                   foreground=[("disabled", self.CLR_TEXT_DIM)])
 
         style.configure("Filter.TButton", font=self.FONT_CHIP, padding=(8, 3),
-                        foreground=self.CLR_TEXT_DIM, background=self.CLR_PANEL2,
+                        width=0, foreground=self.CLR_TEXT_DIM, background=self.CLR_PANEL2,
                         bordercolor=self.CLR_BORDER, relief="flat")
         style.configure("FilterOn.TButton", font=self.FONT_CHIP_BOLD, padding=(8, 3),
-                        foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
+                        width=0, foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
                         bordercolor=self.CLR_ACCENT, relief="flat")
 
         style.configure("Scanner.TCheckbutton", background=self.CLR_PANEL,
@@ -1512,48 +1512,62 @@ class VISAInstrumentScannerGUI:
         head = tk.Frame(outer, bg=self.CLR_APP)
         head.pack(fill="x", pady=(0, 8))
 
-        title_box = tk.Frame(head, bg=self.CLR_APP)
-        title_box.pack(side="left", fill="y")
-        tk.Label(
-            title_box, text="VISA Instrument Scanner",
-            bg=self.CLR_APP, fg=self.CLR_HOVER, font=self.FONT_TITLE,
-        ).pack(anchor="w")
-        tk.Label(
-            title_box,
-            text="One-shot read-only bus scan - protected and ASRL ports are skipped by default.",
-            bg=self.CLR_APP, fg=self.CLR_TEXT, font=self.FONT_SUB,
-        ).pack(anchor="w")
-
+        # Pack action buttons first so they always keep their full width even on
+        # narrower windows or high-DPI displays; pack Rescan first inside btn_bar.
         btn_bar = tk.Frame(head, bg=self.CLR_APP)
-        btn_bar.pack(side="right", pady=(4, 0))
-        self.export_btn = ttk.Button(
-            btn_bar, text="Export...", style="Scanner.TButton",
-            command=self._export_dialog, state="disabled",
-        )
-        self.export_btn.pack(side="right", padx=(6, 0))
-        self.copy_btn = ttk.Button(
-            btn_bar, text="Copy Table", style="Scanner.TButton",
-            command=self._copy_table, state="disabled",
-        )
-        self.copy_btn.pack(side="right", padx=(6, 0))
-        ttk.Button(
-            btn_bar, text="Protected", style="Scanner.TButton",
-            command=self._open_protected_manager,
-        ).pack(side="right", padx=(6, 0))
-        ttk.Button(
-            btn_bar, text="Address Book", style="Scanner.TButton",
-            command=self._open_address_book,
-        ).pack(side="right", padx=(6, 0))
-        self.stop_btn = ttk.Button(
-            btn_bar, text="Stop", style="Scanner.TButton",
-            command=self.stop_scan, state="disabled",
-        )
-        self.stop_btn.pack(side="right", padx=(6, 0))
+        btn_bar.pack(side="right", anchor="ne", pady=(4, 0))
         self.rescan_btn = ttk.Button(
             btn_bar, text="Rescan", style="Primary.TButton",
             command=self.start_scan,
         )
-        self.rescan_btn.pack(side="right", padx=(6, 0))
+        self.rescan_btn.pack(side="left")
+        self.stop_btn = ttk.Button(
+            btn_bar, text="Stop", style="Scanner.TButton",
+            command=self.stop_scan, state="disabled",
+        )
+        self.stop_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(
+            btn_bar, text="Address Book", style="Scanner.TButton",
+            command=self._open_address_book,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            btn_bar, text="Protected", style="Scanner.TButton",
+            command=self._open_protected_manager,
+        ).pack(side="left", padx=(6, 0))
+        self.copy_btn = ttk.Button(
+            btn_bar, text="Copy Table", style="Scanner.TButton",
+            command=self._copy_table, state="disabled",
+        )
+        self.copy_btn.pack(side="left", padx=(6, 0))
+        self.export_btn = ttk.Button(
+            btn_bar, text="Export...", style="Scanner.TButton",
+            command=self._export_dialog, state="disabled",
+        )
+        self.export_btn.pack(side="left", padx=(6, 0))
+
+        title_box = tk.Frame(head, bg=self.CLR_APP)
+        title_box.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        tk.Label(
+            title_box, text="VISA Instrument Scanner",
+            bg=self.CLR_APP, fg=self.CLR_HOVER, font=self.FONT_TITLE,
+        ).pack(anchor="w")
+        self._subtitle_lbl = tk.Label(
+            title_box,
+            text="One-shot read-only bus scan - protected and ASRL ports are skipped by default.",
+            bg=self.CLR_APP, fg=self.CLR_TEXT, font=self.FONT_SUB,
+            justify="left", anchor="w",
+        )
+        self._subtitle_lbl.pack(anchor="w", fill="x")
+
+        self._subtitle_wrap = 0
+
+        def _sync_subtitle_wrap(event):
+            new_wrap = max(180, event.width - 4)
+            if self._subtitle_wrap != new_wrap:
+                self._subtitle_wrap = new_wrap
+                self._subtitle_lbl.configure(wraplength=new_wrap)
+
+        title_box.bind("<Configure>", _sync_subtitle_wrap)
 
         # --- 2. Summary & options strip --------------------------------------
         summary = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
