@@ -87,7 +87,8 @@ version = {attr = "pica.__version__"}
 # Documentation shown by the launcher's Help menu. setup.py copies these
 # from the repository root into pica/ at build time; they are gitignored.
 [tool.setuptools.package-data]
-pica = ["README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "docs/*.md", "staging/README.md", "logs/README.txt"]
+pica = ["README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "docs/*.md", "staging/README.md", "logs/README.txt", "utils/parameter_api_catalog.json"]
+"pica.utils" = ["parameter_api_catalog.json"]
 
 [tool.setuptools.packages.find]
 where = ["."]

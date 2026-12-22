@@ -27,6 +27,14 @@ import types
 
 PICA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(PICA_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from pica.utils.api_maps import (  # noqa: E402,F401
+    ALL_MAPPED_MODULES as MAPPED_MODULES,
+    EXCLUDED_NON_CCR_MODULES,
+    IV_K2400_LOOP_CANONICAL,
+)
 
 API_TRUE = ("on", "true", "yes", "1")
 API_FALSE = ("off", "false", "no", "0")
@@ -40,7 +48,7 @@ START_ALLOWLIST = frozenset()
 _VISA_ADDR_RE = re.compile(
     r"^(?:GPIB\d*::\d+(?:::\d+)?::INSTR|ASRL\d+::INSTR|COM\d+|"
     r"USB\d*::[^:\s]+::[^:\s]+::[^:\s]+(?:::[^:\s]+)?::INSTR|"
-    r"TCPIP\d*::[^:\s]+::[^:\s]+(?:::[^:\s]+)?::(?:INSTR|SOCKET))$",
+    r"TCPIP\d*::[^:\s]+(?:::[^:\s]+)*::(?:INSTR|SOCKET))$",
     re.IGNORECASE,
 )
 
@@ -138,601 +146,6 @@ def api_parse_argv(argv):
 def _lookup_key(name):
     """Normalized lookup key that treats Greek mu (U+03BC) like micro sign (U+00B5)."""
     return api_key(str(name).replace("\u03bc", "\u00b5"))
-
-
-# ==============================================================================
-# REVIEWED PER-MODULE FIELD MAPS (Pilot 1-3)
-# ==============================================================================
-
-def _field(
-    name,
-    kind,
-    getter,
-    *,
-    aliases=(),
-    unit="",
-    numeric=None,
-    numeric_list=False,
-    min_val=None,
-    max_val=None,
-    strict_min=False,
-    nonzero=False,
-    min_abs=None,
-    max_abs=None,
-    is_dir=False,
-    is_visa=False,
-    is_mode=False,
-    active_when=None,
-    custom_validator=None,
-    choices=(),
-    choice_aliases=None,
-    allow_unlisted=False,
-    on_change=None,
-    attr=None,
-    label_attr=None,
-    label_fmt="{value}",
-    value_map=None,
-    disabled_widget_attrs=(),
-):
-    return {
-        "name": name,
-        "kind": kind,
-        "getter": getter,
-        "aliases": tuple(aliases),
-        "unit": unit,
-        "numeric": numeric,
-        "numeric_list": bool(numeric_list),
-        "min_val": min_val,
-        "max_val": max_val,
-        "strict_min": bool(strict_min),
-        "nonzero": bool(nonzero),
-        "min_abs": min_abs,
-        "max_abs": max_abs,
-        "is_dir": bool(is_dir),
-        "is_visa": bool(is_visa),
-        "is_mode": bool(is_mode),
-        "active_when": active_when,
-        "custom_validator": custom_validator,
-        "choices": choices,
-        "choice_aliases": dict(choice_aliases or {}),
-        "allow_unlisted": bool(allow_unlisted),
-        "on_change": on_change,
-        "attr": attr,
-        "label_attr": label_attr,
-        "label_fmt": label_fmt,
-        "value_map": dict(value_map or {}),
-        "disabled_widget_attrs": tuple(disabled_widget_attrs),
-    }
-
-
-def _validate_ramp_table_text(value):
-    """Validate Low-T caps syntax ('77:0.3, 100:0.5, else:5') identically to Step_Frequency."""
-    text = str(value).strip()
-    if not text:
-        raise ApiError("Low-T Caps (K:K/min) cannot be empty.")
-    has_entry = False
-    for raw_part in text.split(","):
-        part = raw_part.strip()
-        if not part:
-            continue
-        if ":" not in part:
-            raise ApiError(
-                f"Low-T Caps entry '{part}' must be 'TempK:Rate' or 'else:Rate'."
-            )
-        lhs, rhs = [p.strip() for p in part.split(":", 1)]
-        if "_" in lhs or "_" in rhs:
-            raise ApiError(f"Low-T Caps entry '{part}' contains an invalid underscore.")
-        try:
-            rate = float(rhs)
-        except ValueError:
-            raise ApiError(f"Low-T Caps rate '{rhs}' must be a positive number.")
-        if not math.isfinite(rate) or rate <= 0:
-            raise ApiError(f"Low-T Caps rate '{rhs}' must be a positive finite number.")
-        if lhs.lower() != "else":
-            try:
-                temp = float(lhs)
-            except ValueError:
-                raise ApiError(f"Low-T Caps threshold '{lhs}' must be a temperature in K or 'else'.")
-            if not math.isfinite(temp) or temp <= 0:
-                raise ApiError(f"Low-T Caps threshold '{lhs}' must be a positive temperature in K.")
-        has_entry = True
-    if not has_entry:
-        raise ApiError("Low-T Caps (K:K/min) needs at least one 'TempK:Rate' entry.")
-
-
-IV_K2400_LOOP_CANONICAL = "Loop (0 \u2192 Max \u2192 0 \u2192 -Max \u2192 0)"
-
-MAPPED_MODULES = {
-    "IV_K2400_GUI": {
-        "rel_path": "keithley/k2400/IV_K2400_GUI.py",
-        "title": "K2400 I-V sweep",
-        "gui_class": "MeasurementAppGUI",
-        "start_button": "start_button",
-        "required_flags": (),
-        "running_check": lambda app: bool(getattr(app, "is_running", False)),
-        "data_path_getter": lambda app: str(getattr(app, "data_filepath", None) or ""),
-        "fields": (
-            _field("Sample Name", "entry", lambda a: a.entries["Sample Name"]),
-            _field(
-                "Max Current (uA)",
-                "entry",
-                lambda a: a.entries["Max Current"],
-                aliases=("Max Current (\u00b5A)",),
-                unit="uA",
-                numeric="float",
-                nonzero=True,
-                max_abs=1.05e6,
-                active_when=("Sweep Type", "!=", "Custom List"),
-            ),
-            _field(
-                "Step Current (uA)",
-                "entry",
-                lambda a: a.entries["Step Current"],
-                aliases=("Step Current (\u00b5A)",),
-                unit="uA",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                max_val=1.05e6,
-                active_when=("Sweep Type", "!=", "Custom List"),
-            ),
-            _field(
-                "Num Loops",
-                "entry",
-                lambda a: a.entries["Num Loops"],
-                aliases=("Loops",),
-                numeric="int",
-                min_val=1,
-            ),
-            _field(
-                "Compliance (V)",
-                "entry",
-                lambda a: a.entries["Compliance"],
-                unit="V",
-                numeric="float",
-                min_val=200e-6,
-                max_val=210.0,
-            ),
-            _field(
-                "Delay (s)",
-                "entry",
-                lambda a: a.entries["Delay"],
-                unit="s",
-                numeric="float",
-                min_val=0.0,
-            ),
-            _field(
-                "Sweep Type",
-                "list",
-                lambda a: a.sweep_type_cb,
-                is_mode=True,
-                choices=(
-                    "-Max to Max",
-                    "0 to Max",
-                    IV_K2400_LOOP_CANONICAL,
-                    "Custom List",
-                ),
-                choice_aliases={
-                    "Loop (0 -> Max -> 0 -> -Max -> 0)": IV_K2400_LOOP_CANONICAL,
-                    "Loop": IV_K2400_LOOP_CANONICAL,
-                },
-                on_change="_on_sweep_type_change",
-            ),
-            _field(
-                "Custom Current List (uA)",
-                "text",
-                lambda a: a.custom_list_text,
-                aliases=("Custom Current List (\u00b5A)", "Custom List"),
-                unit="uA",
-                numeric_list=True,
-                max_abs=1.05e6,
-                active_when=("Sweep Type", "==", "Custom List"),
-            ),
-            _field(
-                "Keithley 2400 VISA",
-                "list",
-                lambda a: a.keithley_combobox,
-                aliases=("K2400 VISA",),
-                allow_unlisted=True,
-                is_visa=True,
-            ),
-            _field(
-                "Terminals",
-                "list",
-                lambda a: a.terminals_cb,
-                choices=("Rear", "Front"),
-            ),
-            _field(
-                "Sensing",
-                "list",
-                lambda a: a.sense_mode_cb,
-                choices=("4-Wire", "2-Wire"),
-            ),
-            _field(
-                "Save Location",
-                "attr_path",
-                lambda a: a,
-                aliases=("Save Path", "Save Dir"),
-                attr="file_location_path",
-                is_dir=True,
-            ),
-        ),
-    },
-    "RT_K2400_L350_T_Control_GUI": {
-        "rel_path": "keithley/k2400/RT_K2400_L350_T_Control_GUI.py",
-        "title": "K2400 + LS350 R-T active",
-        "gui_class": "RT_GUI_Active",
-        "start_button": "start_button",
-        "required_flags": (("PYMEASURE_AVAILABLE", "PyMeasure/PyVISA"),),
-        "running_check": lambda app: (
-            str(getattr(app, "experiment_state", "idle")).strip().lower() != "idle"
-        ),
-        "data_path_getter": lambda app: str(getattr(app, "data_filepath", None) or ""),
-        "fields": (
-            _field("Sample Name", "entry", lambda a: a.entries["Sample Name"]),
-            _field(
-                "Save Location",
-                "disabled_entry",
-                lambda a: a.entries["Save Location"],
-                aliases=("Save Path", "Save Dir"),
-                is_dir=True,
-            ),
-            _field(
-                "Start Temp (K)",
-                "entry",
-                lambda a: a.entries["Start Temp (K)"],
-                unit="K",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "End Temp (K)",
-                "entry",
-                lambda a: a.entries["End Temp (K)"],
-                unit="K",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Ramp Rate (K/min)",
-                "entry",
-                lambda a: a.entries["Ramp Rate (K/min)"],
-                unit="K/min",
-                numeric="float",
-                nonzero=True,
-                min_abs=0.001,
-                max_abs=100.0,
-            ),
-            _field(
-                "Safety Cutoff (K)",
-                "entry",
-                lambda a: a.entries["Safety Cutoff (K)"],
-                unit="K",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Source Current (mA)",
-                "entry",
-                lambda a: a.entries["Source Current (mA)"],
-                unit="mA",
-                numeric="float",
-                nonzero=True,
-                max_abs=1050.0,
-            ),
-            _field(
-                "Compliance (V)",
-                "entry",
-                lambda a: a.entries["Compliance (V)"],
-                unit="V",
-                numeric="float",
-                min_val=200e-6,
-                max_val=210.0,
-            ),
-            _field(
-                "Logging Delay (s)",
-                "entry",
-                lambda a: a.entries["Logging Delay (s)"],
-                unit="s",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Terminals",
-                "list",
-                lambda a: a.terminals_cb,
-                choices=("Rear", "Front"),
-            ),
-            _field(
-                "Sensing",
-                "list",
-                lambda a: a.sense_mode_cb,
-                choices=("4-Wire", "2-Wire"),
-            ),
-            _field(
-                "Lakeshore VISA",
-                "list",
-                lambda a: a.ls_cb,
-                aliases=("LS VISA",),
-                allow_unlisted=True,
-                is_visa=True,
-            ),
-            _field(
-                "Keithley 2400 VISA",
-                "list",
-                lambda a: a.k2400_cb,
-                aliases=("K2400 VISA",),
-                allow_unlisted=True,
-                is_visa=True,
-            ),
-        ),
-    },
-    "Step_Frequency_Scan_E4980A_GUI": {
-        "rel_path": "keysight/Step_Frequency_Scan_E4980A_GUI.py",
-        "title": "E4980A + LS350 step f-scan",
-        "gui_class": "CombinedGUI",
-        "start_button": "start_button",
-        "required_flags": (("PYVISA_AVAILABLE", "PyVISA"),),
-        "running_check": lambda app: bool(getattr(app, "is_running", False)),
-        "data_path_getter": lambda app: str(getattr(app, "data_filepath", None) or ""),
-        "fields": (
-            _field(
-                "Setpoints (K)",
-                "listbox_floats",
-                lambda a: a.listbox,
-                aliases=("Temperature Setpoints (K)", "Setpoints"),
-                unit="K",
-                min_val=0.0,
-                strict_min=True,
-                max_val=340.0,
-                on_change="_sort_listbox",
-            ),
-            _field(
-                "Order",
-                "var_choice",
-                lambda a: a.sort_var,
-                is_mode=True,
-                choices=("Ascending", "Descending"),
-                on_change="_sort_listbox",
-            ),
-            _field(
-                "Tolerance (K)",
-                "entry",
-                lambda a: a.entries["tol"]["entry"],
-                aliases=("Tolerance (\u00b1K)",),
-                unit="K",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Window (s)",
-                "entry",
-                lambda a: a.entries["soak"]["entry"],
-                aliases=("Soak (s)",),
-                unit="s",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Drift Lim (K/min)",
-                "entry",
-                lambda a: a.entries["drift"]["entry"],
-                unit="K/min",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Timeout (min)",
-                "entry",
-                lambda a: a.entries["stab_timeout"]["entry"],
-                aliases=("Timeout (min, 0=off)",),
-                unit="min",
-                numeric="float",
-                min_val=0.0,
-            ),
-            _field(
-                "Poll Delay (s)",
-                "entry",
-                lambda a: a.entries["delay"]["entry"],
-                unit="s",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Ramp Mode",
-                "radio_var",
-                lambda a: a.ramp_mode_var,
-                is_mode=True,
-                value_map={"Adaptive": "adaptive", "Fixed": "fixed"},
-                on_change="_on_ramp_mode_changed",
-                disabled_widget_attrs=("rb_adaptive", "rb_fixed"),
-            ),
-            _field(
-                "Step Factor",
-                "entry",
-                lambda a: a.entries["step_factor"]["entry"],
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                active_when=("Ramp Mode", "==", "Adaptive"),
-            ),
-            _field(
-                "First-Step x",
-                "entry",
-                lambda a: a.entries["first_factor"]["entry"],
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                max_val=1.0,
-                active_when=("Ramp Mode", "==", "Adaptive"),
-            ),
-            _field(
-                "Min Rate (K/min)",
-                "entry",
-                lambda a: a.entries["min_rate"]["entry"],
-                unit="K/min",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                active_when=("Ramp Mode", "==", "Adaptive"),
-            ),
-            _field(
-                "Max Rate (K/min)",
-                "entry",
-                lambda a: a.entries["max_rate"]["entry"],
-                unit="K/min",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                active_when=("Ramp Mode", "==", "Adaptive"),
-            ),
-            _field(
-                "Fixed Rate (K/min)",
-                "entry",
-                lambda a: a.entries["rate"]["entry"],
-                unit="K/min",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                active_when=("Ramp Mode", "==", "Fixed"),
-            ),
-            _field(
-                "Low-T Caps (K:K/min)",
-                "entry",
-                lambda a: a.ramp_table_entry,
-                aliases=("Low-T Caps", "Ramp Table"),
-                custom_validator=_validate_ramp_table_text,
-            ),
-            _field(
-                "Approach Band (K)",
-                "entry",
-                lambda a: a.entries["app_band"]["entry"],
-                unit="K",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Approach Rate (K/min)",
-                "entry",
-                lambda a: a.entries["app_rate"]["entry"],
-                unit="K/min",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-            ),
-            _field(
-                "Approach Mode",
-                "list",
-                lambda a: a.approach_cb,
-                choices=(
-                    "Two-stage (default)",
-                    "Always from below",
-                    "Always from above",
-                ),
-            ),
-            _field(
-                "Max Temp (K)",
-                "entry",
-                lambda a: a.entries["max_temp"]["entry"],
-                unit="K",
-                numeric="float",
-                min_val=0.0,
-                strict_min=True,
-                max_val=340.0,
-            ),
-            _field(
-                "Heater Range",
-                "list",
-                lambda a: a.heater_cb,
-                choices=("0 (Off)", "1", "2", "3", "4", "5 (Max)"),
-            ),
-            _field(
-                "Auto PID",
-                "bool_var",
-                lambda a: a.var_auto_pid,
-                aliases=("Auto PID per setpoint",),
-            ),
-            _field(
-                "Lakeshore VISA",
-                "list",
-                lambda a: a.ls_cb,
-                aliases=("LS VISA",),
-                allow_unlisted=True,
-                is_visa=True,
-            ),
-            _field(
-                "Sample Name",
-                "entry",
-                lambda a: a.lcr_entries["sample_name"],
-            ),
-            _field(
-                "AC Bias (V)",
-                "entry",
-                lambda a: a.lcr_entries["ac_bias"],
-                unit="V",
-                numeric="float",
-                min_val=0.0,
-            ),
-            _field(
-                "DC Bias (V)",
-                "entry",
-                lambda a: a.lcr_entries["dc_bias"],
-                unit="V",
-                numeric="float",
-            ),
-            _field(
-                "Freq Delay (s)",
-                "entry",
-                lambda a: a.lcr_entries["delay"],
-                unit="s",
-                numeric="float",
-                min_val=0.0,
-            ),
-            _field(
-                "Aperture",
-                "list",
-                lambda a: a.aper_cb,
-                choices=("SHOR", "MED", "LONG"),
-            ),
-            _field(
-                "Cable (m)",
-                "list",
-                lambda a: a.cable_cb,
-                choices=("0", "1", "2", "4"),
-                unit="m",
-            ),
-            _field(
-                "LCR VISA",
-                "list",
-                lambda a: a.lcr_cb,
-                aliases=("E4980A VISA",),
-                allow_unlisted=True,
-                is_visa=True,
-            ),
-            _field("ALC", "bool_var", lambda a: a.var_alc),
-            _field("Open/Short Corr", "bool_var", lambda a: a.var_corr),
-            _field(
-                "Save Location",
-                "attr_path",
-                lambda a: a,
-                aliases=("Save Dir", "Save Path"),
-                attr="save_dir",
-                label_attr="save_dir_lbl",
-                label_fmt="Save dir: {value}",
-                is_dir=True,
-            ),
-        ),
-    },
-}
 
 
 def resolve_module_stem(word):
@@ -874,7 +287,7 @@ def _resolve_target(app, spec):
 
 def field_is_disabled(app, spec):
     kind = spec["kind"]
-    if kind in ("disabled_entry", "attr_path", "bool_var", "var_choice"):
+    if kind in ("disabled_entry", "attr_path", "attr_float_list", "bool_var", "var_choice", "var_entry"):
         return False
     if kind == "radio_var":
         attrs = spec.get("disabled_widget_attrs") or ()
@@ -892,7 +305,7 @@ def field_is_disabled(app, spec):
 
 def field_choices(app, spec):
     kind = spec["kind"]
-    if kind == "bool_var":
+    if kind in ("bool_var", "check_widget"):
         return ["on", "off"]
     if kind == "radio_var":
         return list(spec["value_map"].keys())
@@ -917,12 +330,14 @@ def read_field_value(app, spec):
     kind = spec["kind"]
     try:
         target = _resolve_target(app, spec)
-        if kind in ("entry", "disabled_entry", "list"):
+        if kind in ("entry", "disabled_entry", "list", "var_entry", "scale"):
             return str(target.get())
         if kind == "text":
             return target.get("1.0", "end").strip()
         if kind == "bool_var":
             return "on" if bool(target.get()) else "off"
+        if kind == "check_widget":
+            return "on" if bool(target.instate(["selected"])) else "off"
         if kind == "var_choice":
             return str(target.get())
         if kind == "radio_var":
@@ -933,7 +348,10 @@ def read_field_value(app, spec):
             return cur
         if kind == "attr_path":
             return str(getattr(app, spec["attr"], "") or "")
-        if kind == "listbox_floats":
+        if kind == "attr_float_list":
+            items = list(getattr(app, spec["attr"], ()) or ())
+            return ", ".join(f"{float(x):g}" for x in items)
+        if kind in ("listbox_floats", "listbox_strings"):
             items = list(target.get(0, "end"))
             return ", ".join(str(x) for x in items)
     except Exception:
@@ -1085,7 +503,7 @@ def _validate_directory_value(spec, value):
 def check_field_value(app, spec, value):
     """Validate and normalize value for spec. Raises ApiError on mismatch."""
     kind = spec["kind"]
-    if kind == "bool_var":
+    if kind in ("bool_var", "check_widget"):
         low = str(value).strip().lower()
         if low in API_TRUE:
             return "on"
@@ -1104,8 +522,13 @@ def check_field_value(app, spec, value):
         raise ApiError(
             f"'{spec['name']}' cannot take '{value}'. Choices: {shown}."
         )
-    if kind == "listbox_floats":
+    if kind in ("listbox_floats", "attr_float_list"):
         return _parse_listbox_floats(spec, value)
+    if kind == "listbox_strings":
+        parts = [p.strip() for p in re.split(r"[,;\r\n]+", str(value)) if p.strip()]
+        if not parts:
+            raise ApiError(f"'{spec['name']}' needs at least one item.")
+        return parts
     if kind in ("list", "var_choice"):
         alias_map = {
             _lookup_key(k): v for k, v in spec.get("choice_aliases", {}).items()
@@ -1123,15 +546,23 @@ def check_field_value(app, spec, value):
                 f"'{spec['name']}' cannot take '{value}'. Choices: {shown}."
             )
         return str(normalized).strip()
+    if spec.get("is_visa"):
+        return _validate_visa_value(spec, value)
     if spec.get("is_dir"):
         return _validate_directory_value(spec, value)
-    if spec.get("numeric"):
-        return _parse_numeric_value(spec, value)
+    if spec.get("numeric") or kind == "scale":
+        num_spec = spec if spec.get("numeric") else dict(spec, numeric="float")
+        return _parse_numeric_value(num_spec, value)
     if spec.get("numeric_list"):
         _parse_listbox_floats(spec, value)
         return str(value).strip()
     if spec.get("custom_validator"):
-        spec["custom_validator"](value)
+        try:
+            spec["custom_validator"](value)
+        except ApiError:
+            raise
+        except ValueError as e:
+            raise ApiError(str(e))
     return str(value)
 
 
@@ -1203,12 +634,23 @@ def write_field_value(app, spec, normalized_value):
     elif kind == "var_choice":
         target.set(normalized_value)
         _call_on_change(app, spec)
+    elif kind == "var_entry":
+        target.set(normalized_value)
+        _call_on_change(app, spec)
     elif kind == "bool_var":
         target.set(normalized_value == "on")
         _call_on_change(app, spec)
+    elif kind == "check_widget":
+        if (normalized_value == "on") != bool(target.instate(["selected"])):
+            target.invoke()
+        else:
+            _call_on_change(app, spec)
     elif kind == "radio_var":
         raw_val = spec["value_map"][normalized_value]
         target.set(raw_val)
+        _call_on_change(app, spec)
+    elif kind == "scale":
+        target.set(float(normalized_value))
         _call_on_change(app, spec)
     elif kind == "attr_path":
         setattr(app, spec["attr"], normalized_value)
@@ -1220,10 +662,18 @@ def write_field_value(app, spec, normalized_value):
                     lbl.config(text=spec["label_fmt"].format(value=normalized_value))
                 except Exception:
                     pass
+    elif kind == "attr_float_list":
+        setattr(app, spec["attr"], list(normalized_value))
+        _call_on_change(app, spec)
     elif kind == "listbox_floats":
         target.delete(0, "end")
         for v in normalized_value:
             target.insert("end", f"{v:.2f}")
+        _call_on_change(app, spec)
+    elif kind == "listbox_strings":
+        target.delete(0, "end")
+        for item in normalized_value:
+            target.insert("end", str(item))
         _call_on_change(app, spec)
     else:
         raise ApiError(f"Unsupported mapped field kind '{kind}'.")
@@ -1450,11 +900,36 @@ def validate_request(app, module_spec, sets):
         if spec.get("is_mode"):
             final_modes[spec["name"]] = str(normalized)
 
-    # Check active_when against final modes so inactive/ignored values fail atomically
-    for spec, _normalized in resolved:
+    # Check active_when and mode_bounds against final modes so inactive/out-of-range values fail atomically
+    for spec, normalized in resolved:
         msg = _check_active_when(spec, final_modes)
         if msg:
             errors.append(msg)
+            continue
+        mb = spec.get("mode_bounds")
+        if mb:
+            dep_name, table = mb
+            cur_mode = final_modes.get(dep_name, "")
+            bounds = None
+            for m_label, bpair in table.items():
+                if _lookup_key(m_label) == _lookup_key(cur_mode):
+                    bounds = bpair
+                    break
+            if bounds is not None:
+                lo, hi = bounds
+                try:
+                    num = float(str(normalized).strip())
+                except ValueError:
+                    num = None
+                if num is not None:
+                    if lo is not None and num <= lo:
+                        errors.append(
+                            f"'{spec['name']}' must be > {lo:g} when '{dep_name}' is '{cur_mode}', got {num:g}."
+                        )
+                    elif hi is not None and num > hi:
+                        errors.append(
+                            f"'{spec['name']}' must be <= {hi:g} when '{dep_name}' is '{cur_mode}', got {num:g}."
+                        )
 
     # Check duplicate VISA addresses across instruments in final state
     visa_by_addr = {}
@@ -1491,8 +966,140 @@ def validate_request(app, module_spec, sets):
     return errors, warnings, resolved
 
 
+def _snapshot_field(app, spec):
+    """Capture raw state before writing so apply_request can roll back atomically."""
+    kind = spec["kind"]
+    try:
+        target = _resolve_target(app, spec)
+        if kind in ("entry", "disabled_entry", "list", "var_entry", "var_choice", "scale"):
+            return target.get()
+        if kind == "text":
+            return target.get("1.0", "end").rstrip("\n")
+        if kind == "bool_var":
+            return bool(target.get())
+        if kind == "check_widget":
+            return bool(target.instate(["selected"]))
+        if kind == "radio_var":
+            return target.get()
+        if kind == "attr_path":
+            lbl_text = None
+            lbl_attr = spec.get("label_attr")
+            if lbl_attr and hasattr(app, lbl_attr):
+                try:
+                    lbl_text = getattr(app, lbl_attr).cget("text")
+                except Exception:
+                    lbl_text = None
+            return (getattr(app, spec["attr"], ""), lbl_text)
+        if kind == "attr_float_list":
+            return list(getattr(app, spec["attr"], ()) or ())
+        if kind in ("listbox_floats", "listbox_strings"):
+            return list(target.get(0, "end"))
+    except Exception:
+        return None
+    return None
+
+
+def _restore_field(app, spec, saved, trigger_callbacks=True):
+    """Best-effort rollback of a field after a later write fails."""
+    kind = spec["kind"]
+    try:
+        target = _resolve_target(app, spec)
+        if kind == "entry":
+            was_dis = widget_is_disabled(target)
+            if was_dis:
+                target.config(state="normal")
+            if str(target.get()) != str(saved):
+                target.delete(0, "end")
+                target.insert(0, str(saved))
+            if was_dis:
+                target.config(state="disabled")
+        elif kind == "disabled_entry":
+            target.config(state="normal")
+            try:
+                if str(target.get()) != str(saved):
+                    target.delete(0, "end")
+                    target.insert(0, str(saved))
+            finally:
+                target.config(state="disabled")
+        elif kind == "text":
+            was_dis = widget_is_disabled(target)
+            if was_dis:
+                target.config(state="normal")
+            cur = target.get("1.0", "end").rstrip("\n")
+            if cur != str(saved):
+                target.delete("1.0", "end")
+                target.insert("1.0", str(saved))
+            if was_dis:
+                target.config(state="disabled")
+        elif kind == "list":
+            was_dis = widget_is_disabled(target)
+            if was_dis and not trigger_callbacks:
+                target.config(state="normal")
+            if trigger_callbacks or str(target.get()) != str(saved):
+                target.set(str(saved))
+            if trigger_callbacks:
+                try:
+                    choices = [str(v) for v in (target.cget("values") or ())]
+                except Exception:
+                    choices = []
+                if str(saved) in choices:
+                    try:
+                        target.event_generate("<<ComboboxSelected>>")
+                    except Exception:
+                        pass
+                else:
+                    _fire_binding(target, "<KeyRelease>")
+                _call_on_change(app, spec)
+            elif was_dis:
+                target.config(state="disabled")
+        elif kind in ("var_choice", "var_entry", "radio_var"):
+            if trigger_callbacks or target.get() != saved:
+                target.set(saved)
+            if trigger_callbacks:
+                _call_on_change(app, spec)
+        elif kind == "bool_var":
+            if trigger_callbacks or bool(target.get()) != bool(saved):
+                target.set(bool(saved))
+            if trigger_callbacks:
+                _call_on_change(app, spec)
+        elif kind == "check_widget":
+            cur_sel = bool(target.instate(["selected"]))
+            if bool(saved) != cur_sel:
+                if trigger_callbacks:
+                    target.invoke()
+                else:
+                    target.state(["selected" if saved else "!selected"])
+        elif kind == "scale":
+            if trigger_callbacks or float(target.get()) != float(saved):
+                target.set(float(saved))
+            if trigger_callbacks:
+                _call_on_change(app, spec)
+        elif kind == "attr_path":
+            val, lbl_text = saved
+            setattr(app, spec["attr"], val)
+            lbl_attr = spec.get("label_attr")
+            if lbl_attr and lbl_text is not None and hasattr(app, lbl_attr):
+                try:
+                    getattr(app, lbl_attr).config(text=lbl_text)
+                except Exception:
+                    pass
+        elif kind == "attr_float_list":
+            setattr(app, spec["attr"], list(saved))
+            if trigger_callbacks:
+                _call_on_change(app, spec)
+        elif kind in ("listbox_floats", "listbox_strings"):
+            if trigger_callbacks or list(target.get(0, "end")) != list(saved):
+                target.delete(0, "end")
+                for item in saved:
+                    target.insert("end", str(item))
+            if trigger_callbacks:
+                _call_on_change(app, spec)
+    except Exception:
+        pass
+
+
 def apply_request(app, stem, sets, start=False, echo=True, module_ns=None, root=None):
-    """Validate atomically, apply sets (mode fields first), then optionally start."""
+    """Validate atomically, apply sets (mode fields first with rollback), then optionally start."""
     module_spec = MAPPED_MODULES[stem]
     report = {
         "module": stem,
@@ -1520,6 +1127,13 @@ def apply_request(app, stem, sets, start=False, echo=True, module_ns=None, root=
             outcome="rejected",
         )
 
+    if start and not module_spec.get("start_button"):
+        return fail(
+            f"'{stem}' has no Start button (interactive/direct-control tool); --start is not supported.",
+            "Nothing was filled or started.",
+            outcome="rejected",
+        )
+
     errors, warnings, resolved = validate_request(app, module_spec, sets)
     report["warnings"].extend(warnings)
     if errors:
@@ -1527,20 +1141,66 @@ def apply_request(app, stem, sets, start=False, echo=True, module_ns=None, root=
             fail(err, "Nothing was filled or started.", outcome="rejected")
         return report
 
-    # Apply mode-switching fields first so dependent fields are enabled regardless of flag order
+    # Apply mode-switching fields first so dependent fields are enabled regardless of flag order.
+    # Snapshot every mapped field up front so rollback restores both callback-driven widget
+    # states (via <<ComboboxSelected>> / callbacks) and all raw field values atomically.
     ordered = [item for item in resolved if item[0].get("is_mode")] + [
         item for item in resolved if not item[0].get("is_mode")
     ]
+    all_snapshots = [(fspec, _snapshot_field(app, fspec)) for fspec in module_spec["fields"]]
     applied_by_name = {}
-    for spec, normalized in ordered:
-        try:
+    rollback_stack = []
+
+    def _rollback_all():
+        with intercept_messageboxes(module_ns=module_ns):
+            # Pass 1: undo written fields in reverse order WITH callbacks / <<ComboboxSelected>>
+            # so mode-dependent enabled/disabled states and labels return to the original mode.
+            for prev_spec, prev_saved in reversed(rollback_stack):
+                _restore_field(app, prev_spec, prev_saved, trigger_callbacks=True)
+            # Pass 2: restore all raw values without callbacks so side-effect edits (e.g. PID
+            # presets overwriting P/I/D entries or swapped polarity values) are completely undone.
+            for fspec, fsaved in all_snapshots:
+                if fsaved is not None:
+                    _restore_field(app, fspec, fsaved, trigger_callbacks=False)
+        report["sets"] = []
+
+    with intercept_messageboxes(module_ns=module_ns) as write_dialogs:
+        for spec, normalized in ordered:
+            saved = _snapshot_field(app, spec)
             old = read_field_value(app, spec)
-            write_field_value(app, spec, normalized)
-        except ApiError as e:
-            return fail(str(e), "Filling stopped here; not started.", outcome="rejected")
-        new = read_field_value(app, spec)
-        applied_by_name[spec["name"]] = {"name": spec["name"], "old": old, "new": new}
-        _say(app, f"PARAMETER API: {spec['name']}: '{old}' -> '{new}'", echo=echo)
+            before_dialogs = len(write_dialogs)
+            rollback_stack.append((spec, saved))
+            try:
+                write_field_value(app, spec, normalized)
+            except ApiError as e:
+                _rollback_all()
+                return fail(str(e), "Changes rolled back; not started.", outcome="rejected")
+            except Exception as e:
+                _rollback_all()
+                return fail(
+                    f"Failed writing '{spec['name']}': {type(e).__name__}: {e}",
+                    "Changes rolled back; not started.",
+                    outcome="rejected",
+                )
+            new_dialogs = write_dialogs[before_dialogs:]
+            blocked = [
+                d for d in new_dialogs
+                if d["kind"] in ("confirm_blocked", "showerror")
+            ]
+            if blocked:
+                _rollback_all()
+                d0 = blocked[0]
+                msg = (
+                    f"Setting '{spec['name']}' triggered a blocking dialog "
+                    f"({d0['title']}: {d0['message']})."
+                )
+                return fail(msg, "Changes rolled back; not started.", outcome="rejected")
+            for d in new_dialogs:
+                if d["kind"] == "showwarning":
+                    report["warnings"].append(f"{d['title']}: {d['message']}".strip(": "))
+            new = read_field_value(app, spec)
+            applied_by_name[spec["name"]] = {"name": spec["name"], "old": old, "new": new}
+            _say(app, f"PARAMETER API: {spec['name']}: '{old}' -> '{new}'", echo=echo)
 
     # Report sets in caller's original order
     for spec, _normalized in resolved:
@@ -1549,7 +1209,13 @@ def apply_request(app, stem, sets, start=False, echo=True, module_ns=None, root=
 
     if start:
         btn_attr = module_spec.get("start_button")
-        button = getattr(app, btn_attr, None) if btn_attr else None
+        if not btn_attr:
+            return fail(
+                f"'{stem}' has no Start button (interactive/direct-control tool); --start is not supported.",
+                "Not started.",
+                outcome="rejected",
+            )
+        button = getattr(app, btn_attr, None)
         if button is None or widget_is_disabled(button):
             return fail(
                 "The Start button is not available right now.",
@@ -1660,7 +1326,8 @@ def rebind_picklable_helpers(ns, gui_class_name):
     """
     if REPO_ROOT not in sys.path:
         sys.path.insert(0, REPO_ROOT)
-    from pica import spawn_target
+    import importlib
+    spawn_target = importlib.import_module("pica.spawn_target")
     gui_cls = ns[gui_class_name]
     live_globals = gui_cls.__init__.__globals__
     if "run_script_process" in live_globals:
@@ -1673,28 +1340,25 @@ def run_check_in_process(stem, sets):
     import tkinter as tk
 
     module_spec = MAPPED_MODULES[stem]
+    orig_atexit_register = atexit.register
     with stub_visa_for_check():
-        _script_path, ns = load_module_namespace(stem)
-        gui_cls = ns[module_spec["gui_class"]]
-        root = tk.Tk()
-        root.withdraw()
-        root.state = lambda *a, **k: "withdrawn"
-        app = None
+        atexit.register = lambda fn, *a, **k: fn
+        root = None
         try:
+            _script_path, ns = load_module_namespace(stem)
+            gui_cls = ns[module_spec["gui_class"]]
+            root = tk.Tk()
+            root.withdraw()
+            root.state = lambda *a, **k: "withdrawn"
             app = gui_cls(root)
             return check_app(app, stem, sets)
         finally:
-            if app is not None:
-                atexit_cb = getattr(app, "_atexit_shutdown", None)
-                if atexit_cb is not None:
-                    try:
-                        atexit.unregister(atexit_cb)
-                    except Exception:
-                        pass
-            try:
-                root.destroy()
-            except Exception:
-                pass
+            atexit.register = orig_atexit_register
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
 
 
 def print_check_report(report, as_json):

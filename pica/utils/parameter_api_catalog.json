@@ -1,0 +1,430 @@
+{
+  "AC_Resistivity_K6221_SR830_GUI": [
+    "lockin/sr830/AC_Resistivity_K6221_SR830_GUI.py",
+    "SR830 AC Resistivity"
+  ],
+  "CV_AlphaAN_GUI": [
+    "novocontrol/CV_AlphaAN_GUI.py",
+    "Alpha-AN C-V Measurement"
+  ],
+  "CV_KE4980A_GUI": [
+    "keysight/CV_KE4980A_GUI.py",
+    "LCR C-V Measurement"
+  ],
+  "Comms_SR830_GUI": [
+    "lockin/sr830/Comms_SR830_GUI.py",
+    "SR830 Lock-in Comms"
+  ],
+  "Correction_OpenShort_AlphaAN_GUI": [
+    "novocontrol/Correction_OpenShort_AlphaAN_GUI.py",
+    "Alpha-AN Calibration"
+  ],
+  "Correction_OpenShort_E4980A_GUI": [
+    "keysight/Correction_OpenShort_E4980A_GUI.py",
+    "LCR Open/Short Correction"
+  ],
+  "Delta_RT_K6221_K2182_CC34_Sensing_GUI": [
+    "keithley/delta_mode/Delta_RT_K6221_K2182_CC34_Sensing_GUI.py",
+    "Delta Mode R-T (T_Sensing, CC34)"
+  ],
+  "Delta_RT_K6221_K2182_L340_Sensing_GUI": [
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L340_Sensing_GUI.py",
+    "Delta Mode R-T (T_Sensing, L340)"
+  ],
+  "Delta_RT_K6221_K2182_L340_T_Control_GUI": [
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L340_T_Control_GUI.py",
+    "Delta Mode R-T (L340)"
+  ],
+  "Delta_RT_K6221_K2182_L350_Sensing_GUI": [
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L350_Sensing_GUI.py",
+    "Delta Mode R-T (T_Sensing)"
+  ],
+  "Delta_RT_K6221_K2182_L350_T_Control_GUI": [
+    "keithley/delta_mode/Delta_RT_K6221_K2182_L350_T_Control_GUI.py",
+    "Delta Mode R-T"
+  ],
+  "Delta_vs_Time_K6221_K2182_GUI": [
+    "keithley/delta_mode/Delta_vs_Time_K6221_K2182_GUI.py",
+    "Delta Mode vs Time"
+  ],
+  "Diagnostics_AlphaAN_GUI": [
+    "novocontrol/Diagnostics_AlphaAN_GUI.py",
+    "Alpha-AN Diagnostics"
+  ],
+  "Diagnostics_CC34_GUI": [
+    "cryocon/Diagnostics_CC34_GUI.py",
+    "Cryocon Diagnostics"
+  ],
+  "Diagnostics_K6221_Compliance_GUI": [
+    "keithley/delta_mode/Diagnostics_K6221_Compliance_GUI.py",
+    "K6221 Compliance Diagnostics"
+  ],
+  "Field_Step_Freq_Scan_E4980A_GUI": [
+    "keysight/Field_Step_Freq_Scan_E4980A_GUI.py",
+    "LCR Field Step Freq. Scan (PPMS, manual H)"
+  ],
+  "Frequency_Scan_AlphaAN_GUI": [
+    "novocontrol/Frequency_Scan_AlphaAN_GUI.py",
+    "Alpha-AN Freq. Scan"
+  ],
+  "Frequency_Scan_E4980A_GUI": [
+    "keysight/Frequency_Scan_E4980A_GUI.py",
+    "LCR Frequency Scan"
+  ],
+  "Frequency_Scan_K6221_K197A_GUI": [
+    "keithley/k6221_k197a/Frequency_Scan_K6221_K197A_GUI.py",
+    "K197A AC Freq. Scan"
+  ],
+  "Frequency_Scan_K6221_SR830_GUI": [
+    "lockin/sr830/Frequency_Scan_K6221_SR830_GUI.py",
+    "SR830 AC Freq. Scan"
+  ],
+  "Function_Gen_AFG3022B_GUI": [
+    "tektronix/Function_Gen_AFG3022B_GUI.py",
+    "AFG3022B Function Generator"
+  ],
+  "IV_AC_K6221_K197A_GUI": [
+    "keithley/k6221_k197a/IV_AC_K6221_K197A_GUI.py",
+    "K197A AC I-V"
+  ],
+  "IV_AC_K6221_SR830_GUI": [
+    "lockin/sr830/IV_AC_K6221_SR830_GUI.py",
+    "SR830 AC I-V"
+  ],
+  "IV_K2400_GUI": [
+    "keithley/k2400/IV_K2400_GUI.py",
+    "K2400 I-V sweep"
+  ],
+  "IV_K2400_K2182_GUI": [
+    "keithley/k2400_2182/IV_K2400_K2182_GUI.py",
+    "K2400_2182 I-V"
+  ],
+  "IV_K6221_DC_Sweep_GUI": [
+    "keithley/delta_mode/IV_K6221_DC_Sweep_GUI.py",
+    "K6221 + 2182A DC Sweep I-V"
+  ],
+  "IV_K6221_K2182_GUI": [
+    "keithley/k6221_2182/IV_K6221_K2182_GUI.py",
+    "K6221_2182 I-V"
+  ],
+  "IV_K6517B_GUI": [
+    "keithley/k6517b/High_Resistance/IV_K6517B_GUI.py",
+    "K6517B I-V"
+  ],
+  "K2400_DirectControl_GUI": [
+    "keithley/k2400/K2400_DirectControl_GUI.py",
+    "K2400 Direct Control"
+  ],
+  "Memristor_Endurance_K2400_GUI": [
+    "keithley/k2400/Memristor_Endurance_K2400_GUI.py",
+    "K2400 Memristor Endurance"
+  ],
+  "Memristor_Retention_K2400_GUI": [
+    "keithley/k2400/Memristor_Retention_K2400_GUI.py",
+    "K2400 Memristor Retention"
+  ],
+  "Memristor_Sweep_K2400_GUI": [
+    "keithley/k2400/Memristor_Sweep_K2400_GUI.py",
+    "K2400 Memristor Sweep"
+  ],
+  "Monitor_K197A_GUI": [
+    "keithley/k197a/Monitor_K197A_GUI.py",
+    "K197A Monitor"
+  ],
+  "PPMS_Dielectric_Master_Tscan_Fscan_CC34_E4980A_GUI": [
+    "keysight/PPMS_Dielectric_Master_Tscan_Fscan_CC34_E4980A_GUI.py",
+    "PPMS Dielectric Master (CC34)"
+  ],
+  "PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI": [
+    "keysight/PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py",
+    "PPMS Dielectric Master"
+  ],
+  "PPMS_Dielectric_Master_Tscan_Fscan_L340_E4980A_GUI": [
+    "keysight/PPMS_Dielectric_Master_Tscan_Fscan_L340_E4980A_GUI.py",
+    "PPMS Dielectric Master (L340)"
+  ],
+  "PPMS_Plotter_GUI": [
+    "PPMS/PPMS_Plotter_GUI.py",
+    "PPMS Plotter Utility"
+  ],
+  "PPMS_SeqVisualizer_GUI": [
+    "PPMS/PPMS_SeqVisualizer_GUI.py",
+    "Sequence Visualizer"
+  ],
+  "PPMS_Sync_Freq_Scan_CC34_E4980A_GUI": [
+    "keysight/PPMS_Sync_Freq_Scan_CC34_E4980A_GUI.py",
+    "PPMS Sync Freq. Scan (CC34)"
+  ],
+  "PPMS_Sync_Freq_Scan_E4980A_GUI": [
+    "keysight/PPMS_Sync_Freq_Scan_E4980A_GUI.py",
+    "PPMS Sync Freq. Scan"
+  ],
+  "PPMS_Sync_Freq_Scan_L340_E4980A_GUI": [
+    "keysight/PPMS_Sync_Freq_Scan_L340_E4980A_GUI.py",
+    "PPMS Sync Freq. Scan (L340)"
+  ],
+  "PPMS_TimeEstimator_GUI": [
+    "PPMS/PPMS_TimeEstimator_GUI.py",
+    "PPMS Time Estimator"
+  ],
+  "Polling_K6517B_GUI": [
+    "keithley/k6517b/Pyroelectricity/Polling_K6517B_GUI.py",
+    "K6517B Polling (Bias)"
+  ],
+  "Pressure_Log_TPG361_GUI": [
+    "pfeiffer/Pressure_Log_TPG361_GUI.py",
+    "TPG361 Pressure Log"
+  ],
+  "Pyroelectric_K6517B_L340_GUI": [
+    "keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L340_GUI.py",
+    "Pyroelectric Current (L340)"
+  ],
+  "Pyroelectric_K6517B_L350_GUI": [
+    "keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L350_GUI.py",
+    "Pyroelectric Current"
+  ],
+  "RT_AC_K6221_K197A_CC34_T_Sensing_GUI": [
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_CC34_T_Sensing_GUI.py",
+    "K197A AC R-T (T_Sensing, CC34)"
+  ],
+  "RT_AC_K6221_K197A_L340_T_Control_GUI": [
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_L340_T_Control_GUI.py",
+    "K197A AC R-T (L340)"
+  ],
+  "RT_AC_K6221_K197A_L340_T_Sensing_GUI": [
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_L340_T_Sensing_GUI.py",
+    "K197A AC R-T (T_Sensing, L340)"
+  ],
+  "RT_AC_K6221_K197A_L350_T_Control_GUI": [
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_L350_T_Control_GUI.py",
+    "K197A AC R-T"
+  ],
+  "RT_AC_K6221_K197A_L350_T_Sensing_GUI": [
+    "keithley/k6221_k197a/RT_AC_K6221_K197A_L350_T_Sensing_GUI.py",
+    "K197A AC R-T (T_Sensing)"
+  ],
+  "RT_AC_K6221_SR830_CC34_T_Sensing_GUI": [
+    "lockin/sr830/RT_AC_K6221_SR830_CC34_T_Sensing_GUI.py",
+    "SR830 AC R-T (T_Sensing, CC34)"
+  ],
+  "RT_AC_K6221_SR830_L340_T_Control_GUI": [
+    "lockin/sr830/RT_AC_K6221_SR830_L340_T_Control_GUI.py",
+    "SR830 AC R-T (L340)"
+  ],
+  "RT_AC_K6221_SR830_L340_T_Sensing_GUI": [
+    "lockin/sr830/RT_AC_K6221_SR830_L340_T_Sensing_GUI.py",
+    "SR830 AC R-T (T_Sensing, L340)"
+  ],
+  "RT_AC_K6221_SR830_L350_T_Control_GUI": [
+    "lockin/sr830/RT_AC_K6221_SR830_L350_T_Control_GUI.py",
+    "SR830 AC R-T"
+  ],
+  "RT_AC_K6221_SR830_L350_T_Sensing_GUI": [
+    "lockin/sr830/RT_AC_K6221_SR830_L350_T_Sensing_GUI.py",
+    "SR830 AC R-T (T_Sensing)"
+  ],
+  "RT_K2400_CC34_T_Sensing_GUI": [
+    "keithley/k2400/RT_K2400_CC34_T_Sensing_GUI.py",
+    "K2400 R-T (T_Sensing, CC34)"
+  ],
+  "RT_K2400_K2182_CC34_T_Sensing_GUI": [
+    "keithley/k2400_2182/RT_K2400_K2182_CC34_T_Sensing_GUI.py",
+    "K2400_2182 R-T (T_Sensing, CC34)"
+  ],
+  "RT_K2400_K2182_L340_T_Control_GUI": [
+    "keithley/k2400_2182/RT_K2400_K2182_L340_T_Control_GUI.py",
+    "K2400_2182 R-T (L340)"
+  ],
+  "RT_K2400_K2182_L340_T_Sensing_GUI": [
+    "keithley/k2400_2182/RT_K2400_K2182_L340_T_Sensing_GUI.py",
+    "K2400_2182 R-T (T_Sensing, L340)"
+  ],
+  "RT_K2400_K2182_L350_T_Sensing_GUI": [
+    "keithley/k2400_2182/RT_K2400_K2182_L350_T_Sensing_GUI.py",
+    "K2400_2182 R-T (T_Sensing)"
+  ],
+  "RT_K2400_K2182_T_Control_GUI": [
+    "keithley/k2400_2182/RT_K2400_K2182_T_Control_GUI.py",
+    "K2400_2182 R-T"
+  ],
+  "RT_K2400_L340_T_Control_GUI": [
+    "keithley/k2400/RT_K2400_L340_T_Control_GUI.py",
+    "K2400 R-T (L340)"
+  ],
+  "RT_K2400_L340_T_Sensing_GUI": [
+    "keithley/k2400/RT_K2400_L340_T_Sensing_GUI.py",
+    "K2400 R-T (T_Sensing, L340)"
+  ],
+  "RT_K2400_L350_T_Control_GUI": [
+    "keithley/k2400/RT_K2400_L350_T_Control_GUI.py",
+    "K2400 + LS350 R-T active"
+  ],
+  "RT_K2400_L350_T_Sensing_GUI": [
+    "keithley/k2400/RT_K2400_L350_T_Sensing_GUI.py",
+    "K2400 R-T (T_Sensing)"
+  ],
+  "RT_K6221_K2182_CC34_T_Sensing_GUI": [
+    "keithley/k6221_2182/RT_K6221_K2182_CC34_T_Sensing_GUI.py",
+    "K6221_2182 R-T (T_Sensing, CC34)"
+  ],
+  "RT_K6221_K2182_L340_T_Control_GUI": [
+    "keithley/k6221_2182/RT_K6221_K2182_L340_T_Control_GUI.py",
+    "K6221_2182 R-T (L340)"
+  ],
+  "RT_K6221_K2182_L340_T_Sensing_GUI": [
+    "keithley/k6221_2182/RT_K6221_K2182_L340_T_Sensing_GUI.py",
+    "K6221_2182 R-T (T_Sensing, L340)"
+  ],
+  "RT_K6221_K2182_L350_T_Control_GUI": [
+    "keithley/k6221_2182/RT_K6221_K2182_L350_T_Control_GUI.py",
+    "K6221_2182 R-T"
+  ],
+  "RT_K6221_K2182_L350_T_Sensing_GUI": [
+    "keithley/k6221_2182/RT_K6221_K2182_L350_T_Sensing_GUI.py",
+    "K6221_2182 R-T (T_Sensing)"
+  ],
+  "RT_K6517B_CC34_T_Sensing_GUI": [
+    "keithley/k6517b/High_Resistance/RT_K6517B_CC34_T_Sensing_GUI.py",
+    "K6517B R-T (T_Sensing, CC34)"
+  ],
+  "RT_K6517B_L340_T_Control_GUI": [
+    "keithley/k6517b/High_Resistance/RT_K6517B_L340_T_Control_GUI.py",
+    "K6517B R-T (L340)"
+  ],
+  "RT_K6517B_L340_T_Sensing_GUI": [
+    "keithley/k6517b/High_Resistance/RT_K6517B_L340_T_Sensing_GUI.py",
+    "K6517B R-T (T_Sensing, L340)"
+  ],
+  "RT_K6517B_L350_T_Control_GUI": [
+    "keithley/k6517b/High_Resistance/RT_K6517B_L350_T_Control_GUI.py",
+    "K6517B R-T"
+  ],
+  "RT_K6517B_L350_T_Sensing_GUI": [
+    "keithley/k6517b/High_Resistance/RT_K6517B_L350_T_Sensing_GUI.py",
+    "K6517B R-T (T_Sensing)"
+  ],
+  "R_vs_Time_K6221_K2182_GUI": [
+    "keithley/k6221_2182/R_vs_Time_K6221_K2182_GUI.py",
+    "K6221_2182 R vs Time"
+  ],
+  "Sensor_Curve_Loader_CC34_GUI": [
+    "cryocon/Sensor_Curve_Loader_CC34_GUI.py",
+    "Cryocon Sensor Curve Loader"
+  ],
+  "Sensor_Curve_Loader_L340_L350_GUI": [
+    "lakeshore/Sensor_Curve_Loader_L340_L350_GUI.py",
+    "Lakeshore Sensor Curve Loader"
+  ],
+  "Sensor_Curve_Viewer_CC34_GUI": [
+    "cryocon/Sensor_Curve_Viewer_CC34_GUI.py",
+    "Cryocon Sensor Curve Viewer"
+  ],
+  "Sensor_Curve_Viewer_L340_GUI": [
+    "lakeshore/Sensor_Curve_Viewer_L340_GUI.py",
+    "Lakeshore 340 Sensor Curve Viewer"
+  ],
+  "Sensor_Curve_Viewer_L350_GUI": [
+    "lakeshore/Sensor_Curve_Viewer_L350_GUI.py",
+    "Lakeshore Sensor Curve Viewer"
+  ],
+  "Step_Frequency_Scan_AlphaAN_GUI": [
+    "novocontrol/Step_Frequency_Scan_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Step Freq. Scan (T_Control)"
+  ],
+  "Step_Frequency_Scan_E4980A_GUI": [
+    "keysight/Step_Frequency_Scan_E4980A_GUI.py",
+    "E4980A + LS350 step f-scan"
+  ],
+  "Step_Frequency_Scan_L340_AlphaAN_GUI": [
+    "novocontrol/Step_Frequency_Scan_L340_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Step Freq. Scan (T_Control, L340)"
+  ],
+  "Step_Frequency_Scan_L340_E4980A_GUI": [
+    "keysight/Step_Frequency_Scan_L340_E4980A_GUI.py",
+    "LCR Temp. Step Freq. Scan (T_Control, L340)"
+  ],
+  "T_Control_CC34_DirectControl_GUI": [
+    "cryocon/T_Control_CC34_DirectControl_GUI.py",
+    "Cryocon Direct Control"
+  ],
+  "T_Control_L340_DirectControl_GUI": [
+    "lakeshore/T_Control_L340_DirectControl_GUI.py",
+    "Lakeshore 340 Direct Control"
+  ],
+  "T_Control_L340_RangeControl_GUI": [
+    "lakeshore/T_Control_L340_RangeControl_GUI.py",
+    "Lakeshore 340 Temp Control"
+  ],
+  "T_Control_L340_Step_GUI": [
+    "lakeshore/T_Control_L340_Step_GUI.py",
+    "Lakeshore 340 Step Control"
+  ],
+  "T_Control_L350_DirectControl_GUI": [
+    "lakeshore/T_Control_L350_DirectControl_GUI.py",
+    "Lakeshore Direct Control"
+  ],
+  "T_Control_L350_RangeControl_GUI": [
+    "lakeshore/T_Control_L350_RangeControl_GUI.py",
+    "Lakeshore Temp Control"
+  ],
+  "T_Control_L350_Step_GUI": [
+    "lakeshore/T_Control_L350_Step_GUI.py",
+    "Lakeshore Step Control"
+  ],
+  "T_Sensing_CC34_GUI": [
+    "cryocon/T_Sensing_CC34_GUI.py",
+    "Cryocon Temp Monitor"
+  ],
+  "T_Sensing_L340_GUI": [
+    "lakeshore/T_Sensing_L340_GUI.py",
+    "Lakeshore 340 Temp Monitor"
+  ],
+  "T_Sensing_L350_GUI": [
+    "lakeshore/T_Sensing_L350_GUI.py",
+    "Lakeshore Temp Monitor"
+  ],
+  "Temprature_Scan_AlphaAN_GUI": [
+    "novocontrol/Temprature_Scan_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Scan (T_Control)"
+  ],
+  "Temprature_Scan_E4980A_GUI": [
+    "keysight/Temprature_Scan_E4980A_GUI.py",
+    "LCR Temp. Scan (T_Control)"
+  ],
+  "Temprature_Scan_L340_AlphaAN_GUI": [
+    "novocontrol/Temprature_Scan_L340_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Scan (T_Control, L340)"
+  ],
+  "Temprature_Scan_L340_E4980A_GUI": [
+    "keysight/Temprature_Scan_L340_E4980A_GUI.py",
+    "LCR Temp. Scan (T_Control, L340)"
+  ],
+  "Temprature_Scan_Passive_AlphaAN_GUI": [
+    "novocontrol/Temprature_Scan_Passive_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Scan (T_Sensing)"
+  ],
+  "Temprature_Scan_Passive_CC34_AlphaAN_GUI": [
+    "novocontrol/Temprature_Scan_Passive_CC34_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Scan (T_Sensing, CC34)"
+  ],
+  "Temprature_Scan_Passive_CC34_E4980A_GUI": [
+    "keysight/Temprature_Scan_Passive_CC34_E4980A_GUI.py",
+    "LCR Temp. Scan (T_Sensing, CC34)"
+  ],
+  "Temprature_Scan_Passive_E4980A_GUI": [
+    "keysight/Temprature_Scan_Passive_E4980A_GUI.py",
+    "LCR Temp. Scan (T_Sensing)"
+  ],
+  "Temprature_Scan_Passive_L340_AlphaAN_GUI": [
+    "novocontrol/Temprature_Scan_Passive_L340_AlphaAN_GUI.py",
+    "Alpha-AN Temp. Scan (T_Sensing, L340)"
+  ],
+  "Temprature_Scan_Passive_L340_E4980A_GUI": [
+    "keysight/Temprature_Scan_Passive_L340_E4980A_GUI.py",
+    "LCR Temp. Scan (T_Sensing, L340)"
+  ],
+  "Time_Scan_Dielectric_E4980A_GUI": [
+    "keysight/Time_Scan_Dielectric_E4980A_GUI.py",
+    "LCR Time Scan (Continuous)"
+  ]
+}

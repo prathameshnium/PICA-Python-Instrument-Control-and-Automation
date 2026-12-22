@@ -98,7 +98,7 @@ def test_parse_errors_are_messages_not_exceptions():
     c = console()
     cases = {
         '--set "Sample Name=A"': "No module",
-        'IV_K2400_K2182_GUI --start': "not one of the CCR modules",
+        'NonExistent_Module_GUI --start': "not one of the CCR modules",
         'RT_K2400_CCR_T_Control_GUI': "Nothing to do",
         'RT_K2400_CCR_T_Control_GUI --set "Sample Name=A': "Could not split",
         'RT_K2400_CCR_T_Control_GUI --bogus': "Unknown argument",
@@ -308,11 +308,16 @@ def test_default_logs_folder_matches_console_log(monkeypatch, tmp_path):
 
 def test_mapped_modules_route_through_external_runner():
     c = console()
-    assert set(c.MAPPED_API_MODULES) == {
+    assert len(c.MAPPED_API_MODULES) >= 100
+    for expected in (
         "IV_K2400_GUI",
         "RT_K2400_L350_T_Control_GUI",
         "Step_Frequency_Scan_E4980A_GUI",
-    }
+        "IV_K2400_K2182_GUI",
+        "Function_Gen_AFG3022B_GUI",
+        "Pressure_Log_TPG361_GUI",
+    ):
+        assert expected in c.MAPPED_API_MODULES
     p = c.parse_console_command(
         'IV_K2400_GUI --set "Sample Name=S1" --set "Max Current (uA)=100"'
     )
@@ -329,6 +334,13 @@ def test_mapped_modules_route_through_external_runner():
     assert ln[1] == c.RUNNER_PATH
     assert ln[2:5] == ["IV_K2400_GUI", "--source", "console"]
     assert ln[5:] == p["args"]
+
+
+def test_window_ccr_start_fails_closed_when_check_cannot_run():
+    c, app, _root = _app()
+    _type(app, 'RT_K2400_CCR_T_Control_GUI --set "Sample Name=A" --start')
+    _run_preview(c, app, (None, "The check could not run: timeout"))
+    assert not app.can_launch()
 
 
 def test_window_blocks_start_when_runner_reports_start_allowed_false():

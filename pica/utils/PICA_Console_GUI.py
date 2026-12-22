@@ -118,20 +118,40 @@ CCR_MODULES = {
     "Step_Frequency_Scan_CCR_AlphaAN_GUI": (
         "novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py", "Alpha-AN step f-scan, CCR set temperatures"),
 }
-MAPPED_API_MODULES = {
-    "IV_K2400_GUI": (
-        "keithley/k2400/IV_K2400_GUI.py",
-        "K2400 I-V sweep",
-    ),
-    "RT_K2400_L350_T_Control_GUI": (
-        "keithley/k2400/RT_K2400_L350_T_Control_GUI.py",
-        "K2400 + LS350 R-T active",
-    ),
-    "Step_Frequency_Scan_E4980A_GUI": (
-        "keysight/Step_Frequency_Scan_E4980A_GUI.py",
-        "E4980A + LS350 step f-scan",
-    ),
-}
+RUNNER_PATH = os.path.join(PICA_DIR, "utils", "parameter_api_runner.py")
+CATALOG_PATH = os.path.join(PICA_DIR, "utils", "parameter_api_catalog.json")
+
+
+_CATALOG_FALLBACK_USED = False
+
+
+def _load_mapped_api_modules():
+    """Load reviewed non-CCR mapped modules from pure JSON (no pica.* import)."""
+    global _CATALOG_FALLBACK_USED
+    if os.path.isfile(CATALOG_PATH):
+        try:
+            with open(CATALOG_PATH, encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and raw:
+                _CATALOG_FALLBACK_USED = False
+                return {str(k): (str(v[0]), str(v[1])) for k, v in raw.items()}
+        except (OSError, ValueError, TypeError, IndexError):
+            pass
+    _CATALOG_FALLBACK_USED = True
+    return {
+        "IV_K2400_GUI": ("keithley/k2400/IV_K2400_GUI.py", "K2400 I-V sweep"),
+        "RT_K2400_L350_T_Control_GUI": (
+            "keithley/k2400/RT_K2400_L350_T_Control_GUI.py",
+            "K2400 + LS350 R-T active",
+        ),
+        "Step_Frequency_Scan_E4980A_GUI": (
+            "keysight/Step_Frequency_Scan_E4980A_GUI.py",
+            "E4980A + LS350 step f-scan",
+        ),
+    }
+
+
+MAPPED_API_MODULES = _load_mapped_api_modules()
 UTILITY_API_MODULES = {
     "Module_Workbench_GUI": (
         "utils/Module_Workbench_GUI.py",
@@ -139,7 +159,6 @@ UTILITY_API_MODULES = {
     ),
 }
 API_MODULES = {**CCR_MODULES, **MAPPED_API_MODULES, **UTILITY_API_MODULES}
-RUNNER_PATH = os.path.join(PICA_DIR, "utils", "parameter_api_runner.py")
 EXAMPLE = ('python RT_K2400_CCR_T_Control_GUI.py --set "Sample Name=Sample_A" '
            '--set "Ramp Rate (K/min)=2" --set "Target Temp (K)=300"')
 
@@ -447,6 +466,8 @@ class PICAConsoleApp:
         self.root.minsize(820, 520)
         self.results = queue.Queue()
         self._poll_id = None
+        self._check_job = 0
+        self._check_pending = False
         self._launch_check_ids = []
         self._parsed = None          # last preview: parse_console_command() result
         self._report = None          # its --check report (None until it is back)
@@ -455,6 +476,11 @@ class PICAConsoleApp:
         self._check_mode = "preview"  # "preview" or "fields"
         self.setup_styles()
         self.create_widgets()
+        if _CATALOG_FALLBACK_USED:
+            self.say(
+                "WARNING: parameter_api_catalog.json was not found; showing fallback pilot modules only.",
+                'err',
+            )
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
 
     # ---------------------------------------------------------------- styling
@@ -570,6 +596,9 @@ class PICAConsoleApp:
         """Parse, show the preview, and start the module's hidden check."""
         self._clear_status()
         self._check_mode = "preview"
+        self._check_job += 1
+        job_id = self._check_job
+        self._check_pending = False
         text = self.command_text()
         parsed = parse_console_command(text, self.default_stem())
         self._parsed, self._report, self._check_error = parsed, None, None
@@ -584,8 +613,12 @@ class PICAConsoleApp:
             return
         self.say("Checking the fields in the module (hidden window, no Start, nothing sent "
                  "to any instrument)...")
-        threading.Thread(target=self._check_worker, args=(parsed['stem'], parsed['args']),
-                         daemon=True).start()
+        self._check_pending = True
+        threading.Thread(
+            target=lambda s, a, j=job_id: self._check_worker(s, a, j),
+            args=(parsed['stem'], parsed['args']),
+            daemon=True,
+        ).start()
         self._schedule_poll()
         self._refresh_buttons()
 
@@ -593,6 +626,9 @@ class PICAConsoleApp:
         """Inspect all Parameter API fields for the selected CCR or non-CCR module."""
         self._clear_status()
         self._check_mode = "fields"
+        self._check_job += 1
+        job_id = self._check_job
+        self._check_pending = False
         stem = self.default_stem()
         if not stem:
             parsed = parse_console_command(self.command_text(), None)
@@ -611,12 +647,20 @@ class PICAConsoleApp:
         self.tree.delete(*self.tree.get_children())
         self.say(f"Listing Parameter API fields for {stem} (hidden window, no Start, nothing sent "
                  "to any instrument)...")
-        threading.Thread(target=self._check_worker, args=(stem, []), daemon=True).start()
+        self._check_pending = True
+        threading.Thread(
+            target=lambda s, a, j=job_id: self._check_worker(s, a, j),
+            args=(stem, []),
+            daemon=True,
+        ).start()
         self._schedule_poll()
         self._refresh_buttons()
 
-    def _check_worker(self, stem, args):
-        self.results.put(run_check(stem, args))
+    def _check_worker(self, stem, args, job_id=None):
+        if job_id is None:
+            job_id = self._check_job
+        report, error = run_check(stem, args)
+        self.results.put((job_id, report, error))
 
     def _schedule_poll(self):
         if self._poll_id is not None:
@@ -625,12 +669,25 @@ class PICAConsoleApp:
 
     def _poll_results(self):
         self._poll_id = None
-        try:
-            report, error = self.results.get_nowait()
-        except queue.Empty:
-            self._schedule_poll()
+        matched = None
+        while True:
+            try:
+                item = self.results.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(item, tuple) and len(item) == 3:
+                job_id, report, error = item
+                if job_id != self._check_job:
+                    continue
+                matched = (report, error)
+            else:
+                matched = item
+        if matched is None:
+            if self._check_pending:
+                self._schedule_poll()
             return
-        self.show_check(report, error)
+        self._check_pending = False
+        self.show_check(*matched)
 
     def show_check(self, report, error):
         """Put the module's check report into the preview or field-list view."""
@@ -713,13 +770,18 @@ class PICAConsoleApp:
                 return False
             return not self._report.get('errors')
         if self._report is None:
-            return self._check_error is not None      # check could not run: parser preview only
+            if p['req']['start']:
+                return False                         # fail-closed on --start if check failed
+            return self._check_error is not None     # fill-only: parser preview with warning
         return not self._report.get('errors')
 
     def _refresh_buttons(self):
         self.launch_btn.config(state='normal' if self.can_launch() else 'disabled')
 
     def _invalidate(self):
+        if self._preview_text != (self.command_text(), self.default_stem()):
+            self._check_job += 1
+            self._check_pending = False
         self._refresh_buttons()
 
     def launch(self):
@@ -786,6 +848,8 @@ class PICAConsoleApp:
         self._invalidate()
 
     def _clear(self):
+        self._check_job += 1
+        self._check_pending = False
         self.cmd_text.delete('1.0', 'end')
         self._parsed = self._report = self._check_error = self._preview_text = None
         self.tree.delete(*self.tree.get_children())
