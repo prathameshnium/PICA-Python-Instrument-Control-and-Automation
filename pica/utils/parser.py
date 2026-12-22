@@ -15,7 +15,7 @@ def parse_keithley_output(data_string: str) -> list[float]:
         A list of floats parsed from the string.
     """
     try:
-        parts = data_string.strip().split(',')
+        parts = [part.strip() for part in data_string.strip().split(',') if part.strip()]
         return [float(part) for part in parts]
     except (ValueError, IndexError) as e:
         raise ValueError(f"Failed to parse data string: '{data_string}'. Reason: {e}") from e

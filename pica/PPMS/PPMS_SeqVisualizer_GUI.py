@@ -318,9 +318,9 @@ class SeqVisualizerGUI:
     def _parse_sequence(self, start_dt):
         T = float(self.init_temp_var.get())
         H = float(self.init_field_var.get())
-        mh_est = float(self.mh_time_var.get())
-        settle = float(self.settle_var.get())
-        ac_per_freq = float(self.ac_freq_var.get())
+        mh_est = max(0.0, float(self.mh_time_var.get()))
+        settle = max(0.0, float(self.settle_var.get()))
+        ac_per_freq = max(0.0, float(self.ac_freq_var.get()))
         t = 0.0  # elapsed seconds
         self.segments = []   # dicts: t0,t1,T0,T1,H0,H1,cmd,desc,kind
 
@@ -329,6 +329,7 @@ class SeqVisualizerGUI:
         def add(dur, T1, H1, cmd, desc, kind='op', mv=None):
             # mv = the command as MultiVu's sequence editor would show it
             nonlocal t, T, H
+            dur = max(0.0, float(dur))
             self.segments.append(dict(t0=t, t1=t + dur, T0=T, T1=T1,
                                       H0=H, H1=H1, cmd=cmd, desc=desc,
                                       kind=kind, raw=cur_raw[0],
@@ -387,7 +388,7 @@ class SeqVisualizerGUI:
                     body_t += mh_est
                 elif bt == 'WAI' and len(btok) >= 3:
                     try:
-                        delay = float(btok[2])
+                        delay = max(0.0, float(btok[2]))
                     except ValueError:
                         delay = 0.0
                     has_flags = any(len(btok) > j and btok[j] == '1'
@@ -474,7 +475,14 @@ class SeqVisualizerGUI:
                     mv=s[4:].strip())
             elif cmd == 'TMP':
                 # TMP TEMP <target K> <rate K/min> <mode>
-                target, rate = float(tok[2]), float(tok[3])
+                if len(tok) < 4:
+                    self.log(f"WARNING: malformed TMP line skipped: {s}")
+                    continue
+                try:
+                    target, rate = float(tok[2]), float(tok[3])
+                except ValueError:
+                    self.log(f"WARNING: non-numeric TMP line skipped: {s}")
+                    continue
                 dur = abs(target - T) / rate * 60.0 if rate > 0 else 0.0
                 mode = {'0': 'Fast Settle', '1': "No O'Shoot"}.get(
                     tok[4] if len(tok) > 4 else '0', '?')
@@ -486,7 +494,14 @@ class SeqVisualizerGUI:
                        f"{mode}")
             elif cmd == 'FLD':
                 # FLD FIELD <target Oe> <rate Oe/s> <approach> <mode>
-                target, rate = float(tok[2]), float(tok[3])
+                if len(tok) < 4:
+                    self.log(f"WARNING: malformed FLD line skipped: {s}")
+                    continue
+                try:
+                    target, rate = float(tok[2]), float(tok[3])
+                except ValueError:
+                    self.log(f"WARNING: non-numeric FLD line skipped: {s}")
+                    continue
                 dur = abs(target - H) / rate if rate > 0 else 0.0
                 appr = {'0': 'Linear', '1': "No O'Shoot",
                         '2': 'Oscillate'}.get(
@@ -504,8 +519,15 @@ class SeqVisualizerGUI:
                 # WAI WAITFOR <delay s> <T> <H> <pos> <chamber> <err>
                 # (layout verified on lab files: delay comes first).
                 # delay starts only AFTER the flagged items are stable,
-                # so add a user-adjustable settle estimate per flag set.
-                delay = float(tok[2])
+                # so add one user-adjustable settle estimate when any flag is set.
+                if len(tok) < 3:
+                    self.log(f"WARNING: malformed WAI line skipped: {s}")
+                    continue
+                try:
+                    delay = max(0.0, float(tok[2]))
+                except ValueError:
+                    self.log(f"WARNING: non-numeric WAI delay skipped: {s}")
+                    continue
                 # flag order follows the MultiVu Wait dialog:
                 # Temperature, Field, Chamber, Position
                 names = {3: 'Temperature', 4: 'Field', 5: 'Chamber',
@@ -578,12 +600,17 @@ class SeqVisualizerGUI:
                 # loop start -> max -> min -> max; falls back to the
                 # user estimate if the tokens don't parse.
                 h_lo = h_hi = h_st = rate = None
+                reps = 1
                 if len(tok) > 20:
                     try:
                         a = float(tok[14])
                         st = float(tok[15])
                         b = float(tok[16])
                         r = float(tok[20])
+                        try:
+                            reps = max(1, int(float(tok[18])))
+                        except ValueError:
+                            reps = 1
                         if (abs(a) < 2e5 and abs(b) < 2e5 and a != b
                                 and 0 < r <= 1e4):
                             h_lo, h_hi = min(a, b), max(a, b)
@@ -593,11 +620,12 @@ class SeqVisualizerGUI:
                 ac = re.search(r'"A/C,(\d+)', s)
                 acs = 'ON' if ac and ac.group(1) == '1' else 'OFF'
                 if rate is not None:
-                    travel = abs(h_hi - h_st) + 2 * (h_hi - h_lo)
+                    travel = abs(h_hi - h_st) + reps * 2 * (h_hi - h_lo)
+                    rep_note = f", {reps}x" if reps > 1 else ""
                     add(travel / rate, T, h_hi, 'VSMMH',
                         f"VSM: Moment vs Field loop {h_lo:g} to "
                         f"{h_hi:g} Oe at {rate:g}Oe/s "
-                        f"({T:g}K, est. full loop)", kind='meas',
+                        f"({T:g}K{rep_note}, est. full loop)", kind='meas',
                         mv=f"VSM Moment vs Field  {h_lo:g}Oe to "
                            f"{h_hi:g}Oe  AutoCenter {acs}")
                 else:

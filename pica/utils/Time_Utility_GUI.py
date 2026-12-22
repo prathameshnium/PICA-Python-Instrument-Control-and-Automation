@@ -23,6 +23,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
 import tkinter.font as tkfont
+import threading
 import time
 from datetime import datetime
 import os
@@ -128,12 +129,14 @@ class PICATimeUtilityApp:
         self.sw_running = False
         self.sw_start_time = 0.0
         self.sw_elapsed = 0.0
+        self._sw_after = None
 
         # Timer state
         self.tm_running = False
         self.tm_end_time = 0.0
         self.tm_remaining = 0.0
         self.tm_set_seconds = 0         # the length the timer was started at
+        self._tm_after = None
 
         # Log state: every line, and how many were already saved to a file.
         self.log_lines = []
@@ -474,6 +477,15 @@ class PICATimeUtilityApp:
             pass
         self._update_log_status()
 
+    def _cancel_after(self, attr):
+        job = getattr(self, attr, None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            setattr(self, attr, None)
+
     def on_close(self):
         """Offer to save a log with unsaved entries before closing."""
         if self._unsaved_count():
@@ -484,6 +496,8 @@ class PICATimeUtilityApp:
                 return                      # Cancel: stay open
             if answer and self.save_log() is None:
                 return                      # save dialog cancelled or failed
+        self._cancel_after('_sw_after')
+        self._cancel_after('_tm_after')
         self.root.destroy()
 
     # ==========================================
@@ -507,8 +521,10 @@ class PICATimeUtilityApp:
             self._set_running_look(self.btn_sw_start, True, "Start")
             self.log("STOPWATCH", "Resumed at" if resuming else "Started at",
                      self.format_time(self.sw_elapsed, show_ms=True), note)
+            self._cancel_after('_sw_after')
             self.update_stopwatch()
         else:
+            self._cancel_after('_sw_after')
             self.sw_elapsed = time.monotonic() - self.sw_start_time
             self.sw_running = False
             self._set_running_look(self.btn_sw_start, False, "Resume")
@@ -517,6 +533,7 @@ class PICATimeUtilityApp:
 
     def sw_reset(self):
         was = self._sw_now()
+        self._cancel_after('_sw_after')
         self.sw_running = False
         self.sw_elapsed = 0.0
         self._set_running_look(self.btn_sw_start, False, "Start")
@@ -526,10 +543,11 @@ class PICATimeUtilityApp:
                      self._note(self.entry_sw_note))
 
     def update_stopwatch(self):
+        self._sw_after = None
         if self.sw_running:
             self.sw_elapsed = time.monotonic() - self.sw_start_time
             self.lbl_stopwatch.config(text=self.format_time(self.sw_elapsed, show_ms=True))
-            self.root.after(50, self.update_stopwatch)
+            self._sw_after = self.root.after(50, self.update_stopwatch)
 
     # ==========================================
     # TIMER LOGIC
@@ -577,8 +595,10 @@ class PICATimeUtilityApp:
                 self.log("TIMER", "Resumed with", f"{format_time_left(self.tm_remaining)} left", note)
             else:
                 self.log("TIMER", "Started for", self.format_time(self.tm_remaining), note)
+            self._cancel_after('_tm_after')
             self.update_timer()
         else:
+            self._cancel_after('_tm_after')
             self.tm_remaining = max(0.0, self.tm_end_time - time.monotonic())
             self.tm_running = False
             self.btn_tm_start.config(text="Resume", style='Start.TButton')
@@ -588,6 +608,7 @@ class PICATimeUtilityApp:
     def tm_reset(self):
         was_active = self.tm_running or self.tm_remaining > 0
         left = self._tm_left()
+        self._cancel_after('_tm_after')
         self.tm_running = False
         self.tm_remaining = 0.0
         self.btn_tm_start.config(text="Start", style='Start.TButton')
@@ -602,6 +623,7 @@ class PICATimeUtilityApp:
                      self._note(self.entry_tm_note))
 
     def update_timer(self):
+        self._tm_after = None
         if self.tm_running:
             self.tm_remaining = self.tm_end_time - time.monotonic()
             if self.tm_remaining <= 0:
@@ -616,19 +638,21 @@ class PICATimeUtilityApp:
             else:
                 # Rounded up, like the log: see format_time_left.
                 self.lbl_timer.config(text=format_time_left(self.tm_remaining))
-                self.root.after(100, self.update_timer)
+                self._tm_after = self.root.after(100, self.update_timer)
 
     def play_beep(self):
-        """Plays a system beep sound."""
+        """Plays a system beep sound off the Tk thread so the UI never blocks."""
         if WINSOUND_AVAILABLE:
-            try:
-                # MB_ICONASTERISK is a standard, distinct Windows notification sound
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                # Fallback multi-beep if standard notification fails to trigger attention
-                self.root.after(500, lambda: winsound.Beep(800, 300))
-                self.root.after(1000, lambda: winsound.Beep(800, 300))
-            except Exception:
-                pass
+            def _beep_worker():
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                    time.sleep(0.5)
+                    winsound.Beep(800, 300)
+                    time.sleep(0.2)
+                    winsound.Beep(800, 300)
+                except Exception:
+                    pass
+            threading.Thread(target=_beep_worker, daemon=True).start()
         else:
             # Fallback for Linux/Mac
             print('\a', end='', flush=True)

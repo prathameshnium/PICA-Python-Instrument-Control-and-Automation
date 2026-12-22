@@ -4,6 +4,7 @@
  PURPOSE:      A minimalistic unit converter and prefix reference for lab measurements.
 ===============================================================================
 '''
+import math
 import tkinter as tk
 from tkinter import ttk
 
@@ -198,6 +199,9 @@ class PICAUnitConverterApp:
         except ValueError:
             self.result_var.set("---")
             return
+        if not math.isfinite(val):
+            self.result_var.set("---")
+            return
 
         if not unit_from or not unit_to:
             return
@@ -210,12 +214,17 @@ class PICAUnitConverterApp:
                 celsius = (val - 32) * 5/9
             elif unit_from == "Kelvin (K)":
                 celsius = val - 273.15
-            
+
+            kelvin = celsius + 273.15
+            if kelvin < -1e-9:
+                self.result_var.set("Below 0 K")
+                return
+
             # Then convert from Celsius to target
             if unit_to == "Fahrenheit (°F)":
                 result = (celsius * 9/5) + 32
             elif unit_to == "Kelvin (K)":
-                result = celsius + 273.15
+                result = max(0.0, kelvin)
             else:
                 result = celsius
 
@@ -226,6 +235,10 @@ class PICAUnitConverterApp:
             
             # val * factor_from converts to base unit. / factor_to converts to target unit.
             result = val * (factor_from / factor_to)
+
+        if not math.isfinite(result):
+            self.result_var.set("---")
+            return
 
         # Format result for readability (use scientific notation for very large/small numbers)
         if abs(result) < 0.0001 and result != 0 or abs(result) > 999999:

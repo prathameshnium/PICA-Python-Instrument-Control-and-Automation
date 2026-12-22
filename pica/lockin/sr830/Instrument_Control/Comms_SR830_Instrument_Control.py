@@ -18,6 +18,7 @@
 """
 
 import argparse
+import math
 import os
 import time
 from datetime import datetime
@@ -382,7 +383,11 @@ class SR830Backend:
         four numbers taken at four different moments.
         """
         reply = self.instrument.query('SNAP? 1,2,3,4').strip()
-        parts = [float(value) for value in reply.split(',')]
+        parts = [float(value) for value in reply.split(',') if value.strip()]
+        if len(parts) < 4:
+            raise ValueError(
+                "Malformed SNAP? 1,2,3,4 reply (expected 4 values, got %d): %r"
+                % (len(parts), reply))
         return parts[0], parts[1], parts[2], parts[3]
 
     def read_aux_inputs(self):
@@ -476,6 +481,12 @@ def do_set(backend, items):
 
 
 def do_monitor(backend, interval, sample, path):
+    if not (isinstance(interval, (int, float))
+            and not isinstance(interval, bool)
+            and math.isfinite(interval) and interval > 0):
+        raise ValueError(
+            "Poll interval must be a finite number greater than zero, got %r."
+            % (interval,))
     settings = backend.read_settings()
     handle = None
     if sample:
@@ -572,6 +583,11 @@ def main():
             path = prompt_default("Output folder", path)
         else:
             identify = True
+
+    if monitor and not (math.isfinite(interval) and interval > 0):
+        print("[ERROR] Poll interval must be a finite number greater than "
+              "zero, got %r." % (interval,))
+        return
 
     if not PYVISA_AVAILABLE:
         print("[ERROR] PyVISA is not installed. Try 'pip install pyvisa'.")

@@ -56,7 +56,7 @@ def load_tscan_file(path):
     Returns {"T", "Cp", "G", "D"} as float arrays.
     """
     T, Cp, G, D = [], [], [], []
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         for line in fh:
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 6:

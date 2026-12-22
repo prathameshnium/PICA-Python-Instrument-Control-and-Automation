@@ -56,6 +56,7 @@ Purpose: Direct-control GUI module for a Tektronix AFG 3022B arbitrary /
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import math
 import os
 import traceback
 import threading
@@ -311,6 +312,8 @@ def validate_channel(params):
         freq = params.get('frequency')
         if freq is None:
             problems.append("Frequency is required.")
+        elif not math.isfinite(freq):
+            problems.append("Frequency must be a finite number.")
         elif freq < MIN_FREQUENCY_HZ:
             problems.append(
                 f"Frequency {freq:g} Hz is below the 1 uHz minimum.")
@@ -323,6 +326,8 @@ def validate_channel(params):
         amplitude = params.get('amplitude')
         if amplitude is None:
             problems.append("Amplitude is required.")
+        elif not math.isfinite(amplitude):
+            problems.append("Amplitude must be a finite number.")
         elif unit == "VPP":
             # Only Vp-p can be checked against the rails without knowing the
             # shape's crest factor; Vrms and dBm are left to the instrument,
@@ -332,13 +337,18 @@ def validate_channel(params):
                 problems.append(
                     f"Amplitude {amplitude:g} Vpp is outside the {lo:g}-{hi:g} "
                     f"Vpp range into {LOAD_LABELS[load]}.")
+        elif unit == "VRMS":
+            if amplitude < 0.0:
+                problems.append("Amplitude in Vrms cannot be negative.")
 
     offset = params.get('offset')
     if offset is None:
         problems.append("Offset is required.")
+    elif not math.isfinite(offset):
+        problems.append("Offset must be a finite number.")
     elif unit == "VPP":
         amplitude = params.get('amplitude') or 0.0
-        if shape in SHAPES_WITHOUT_AMPLITUDE:
+        if shape in SHAPES_WITHOUT_AMPLITUDE or not math.isfinite(amplitude):
             amplitude = 0.0
         peak = abs(offset) + amplitude / 2.0
         rail = MAX_PEAK_V[load]
@@ -347,18 +357,24 @@ def validate_channel(params):
                 f"Offset {offset:g} V plus half the amplitude reaches "
                 f"{peak:g} V, past the {rail:g} V peak the AFG 3022B delivers "
                 f"into {LOAD_LABELS[load]}.")
+    else:
+        rail = MAX_PEAK_V[load]
+        if abs(offset) > rail + 1e-9:
+            problems.append(
+                f"Offset {offset:g} V exceeds the +/-{rail:g} V rail into "
+                f"{LOAD_LABELS[load]}.")
 
     phase = params.get('phase')
-    if phase is not None and not (-360.0 <= phase <= 360.0):
+    if phase is not None and (not math.isfinite(phase) or not (-360.0 <= phase <= 360.0)):
         problems.append("Phase must be between -360 and +360 degrees.")
 
     if shape == "PULS":
         duty = params.get('duty')
-        if duty is None or not (0.1 <= duty <= 99.9):
+        if duty is None or not math.isfinite(duty) or not (0.1 <= duty <= 99.9):
             problems.append("Pulse duty cycle must be between 0.1 and 99.9 %.")
     if shape == "RAMP":
         symmetry = params.get('symmetry')
-        if symmetry is None or not (0.0 <= symmetry <= 100.0):
+        if symmetry is None or not math.isfinite(symmetry) or not (0.0 <= symmetry <= 100.0):
             problems.append("Ramp symmetry must be between 0 and 100 %.")
 
     return problems
@@ -526,13 +542,9 @@ class AFG3022B_Backend:
                 print(f"Warning: issue during AFG 3022B shutdown: {e}")
             finally:
                 self.instrument = None
-        if self._rm is not None:
-            try:
-                self._rm.close()
-            except Exception:
-                pass
-            finally:
-                self._rm = None
+        # Do NOT close self._rm: PyVISA's ResourceManager is a shared
+        # process-wide singleton; closing it invalidates other live handles.
+        self._rm = None
 
     def reconnect(self):
         """Close and re-open the session, then re-identify."""
@@ -731,11 +743,13 @@ class AFG3022BControlGUI:
         self.root.minsize(1200, 850)
 
         self.backend = None
+        self.backend_lock = threading.Lock()
         self.connected = False
         self.stop_event = threading.Event()
         self.cmd_queue = queue.Queue()
         self.result_queue = queue.Queue()
         self.worker_thread = None
+        self._result_poll_id = None
         self.logo_image = None
         self.file_location_path = ""
         # The Information panel is built before the console exists and can
@@ -1447,7 +1461,8 @@ class AFG3022BControlGUI:
             self.worker_thread = threading.Thread(
                 target=self._worker, daemon=True)
             self.worker_thread.start()
-            self.root.after(100, self._process_result_queue)
+            self._cancel_result_poll()
+            self._result_poll_id = self.root.after(100, self._process_result_queue)
 
             self._set_controls_enabled(True)
             for channel in CHANNELS:
@@ -1464,6 +1479,54 @@ class AFG3022BControlGUI:
             self.backend = None
             self.connected = False
 
+    def _cancel_result_poll(self):
+        poll_id = getattr(self, '_result_poll_id', None)
+        if poll_id is not None:
+            try:
+                self.root.after_cancel(poll_id)
+            except Exception:
+                pass
+            self._result_poll_id = None
+
+    def _drain_queues(self):
+        pending_all_off = False
+        while True:
+            try:
+                item = self.cmd_queue.get_nowait()
+                if isinstance(item, tuple) and item and item[0] == 'all_off':
+                    pending_all_off = True
+            except queue.Empty:
+                break
+        while True:
+            try:
+                self.result_queue.get_nowait()
+            except queue.Empty:
+                break
+        return pending_all_off
+
+    def _stop_worker_and_close_backend(self, turn_off_outputs=False):
+        """Stop the worker thread, join it, and safely close the backend."""
+        self.stop_event.set()
+        self.connected = False
+        self._cancel_result_poll()
+        worker = getattr(self, 'worker_thread', None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5.0)
+        self.worker_thread = None
+        if self._drain_queues():
+            turn_off_outputs = True
+        with self.backend_lock:
+            backend = self.backend
+            if backend is not None:
+                if turn_off_outputs:
+                    try:
+                        backend.all_outputs_off()
+                        self.log("Outputs switched off before closing.")
+                    except Exception as e:
+                        self.log(f"ERROR: could not switch the outputs off: {e}")
+                backend.close()
+                self.backend = None
+
     def disconnect_instrument(self):
         """Drop the VISA session, leaving the generator exactly as it is.
 
@@ -1473,11 +1536,7 @@ class AFG3022BControlGUI:
         """
         if not self.connected:
             return
-        self.stop_event.set()
-        self.connected = False
-        if self.backend:
-            self.backend.close()
-            self.backend = None
+        self._stop_worker_and_close_backend(turn_off_outputs=False)
         self._set_controls_enabled(False)
         self.identity_var.set("No instrument connected")
         for channel in CHANNELS:
@@ -1571,7 +1630,10 @@ class AFG3022BControlGUI:
                     f.write(f"Amplitude   = {state.get('amplitude')} "
                             f"{state.get('unit')}\n")
                     f.write(f"Offset      = {state.get('offset')} V\n")
-                    f.write(f"Phase       = {state.get('phase'):.4g} deg\n")
+                    phase_val = state.get('phase')
+                    phase_txt = (
+                        "---" if phase_val is None else f"{phase_val:.4g} deg")
+                    f.write(f"Phase       = {phase_txt}\n")
                     if state.get('duty') is not None:
                         f.write(f"Duty cycle  = {state['duty']} %\n")
                     if state.get('symmetry') is not None:
@@ -1599,58 +1661,74 @@ class AFG3022BControlGUI:
             except queue.Empty:
                 continue
             try:
-                if task == 'apply':
-                    state = self.backend.apply_channel(channel, payload)
-                    self.result_queue.put(('STATE', channel, state))
-                    self.result_queue.put(
-                        ('LOG', None, f"CH{channel} applied and read back."))
-                elif task == 'read':
-                    state = self.backend.read_channel(channel)
-                    self.result_queue.put(('STATE', channel, state))
-                elif task == 'output':
-                    self.backend.set_output(channel, payload)
-                    self.result_queue.put(
-                        ('LOG', None,
-                         f"CH{channel} output switched {'ON' if payload else 'OFF'}."))
-                    self.result_queue.put(
-                        ('STATE', channel, self.backend.read_channel(channel)))
-                elif task == 'align':
-                    self.backend.align_phase()
-                    self.result_queue.put(
-                        ('LOG', None, "CH1 and CH2 phase re-aligned."))
-                elif task == 'all_off':
-                    self.backend.all_outputs_off()
-                    self.result_queue.put(
-                        ('LOG', None, "ALL OUTPUTS OFF -- both channels are dark."))
-                    for ch in CHANNELS:
+                with self.backend_lock:
+                    backend = self.backend
+                    if backend is None or (self.stop_event.is_set() and task != 'all_off'):
+                        break
+                    if task == 'apply':
+                        state = backend.apply_channel(channel, payload)
+                        self.result_queue.put(('STATE', channel, state))
                         self.result_queue.put(
-                            ('STATE', ch, self.backend.read_channel(ch)))
+                            ('LOG', None, f"CH{channel} applied and read back."))
+                    elif task == 'read':
+                        state = backend.read_channel(channel)
+                        self.result_queue.put(('STATE', channel, state))
+                    elif task == 'output':
+                        backend.set_output(channel, payload)
+                        self.result_queue.put(
+                            ('LOG', None,
+                             f"CH{channel} output switched {'ON' if payload else 'OFF'}."))
+                        self.result_queue.put(
+                            ('STATE', channel, backend.read_channel(channel)))
+                    elif task == 'align':
+                        backend.align_phase()
+                        self.result_queue.put(
+                            ('LOG', None, "CH1 and CH2 phase re-aligned."))
+                    elif task == 'all_off':
+                        backend.all_outputs_off()
+                        self.result_queue.put(
+                            ('LOG', None, "ALL OUTPUTS OFF -- both channels are dark."))
+                        for ch in CHANNELS:
+                            self.result_queue.put(
+                                ('STATE', ch, backend.read_channel(ch)))
             except Exception as e:
                 self.result_queue.put(('ERROR', channel, str(e)))
 
     def _process_result_queue(self):
         """Drain the worker's queue on the main thread and update the GUI."""
+        self._result_poll_id = None
         try:
             while not self.result_queue.empty():
                 kind, channel, payload = self.result_queue.get_nowait()
-                if kind == 'STATE':
-                    self._fill_form(channel, payload)
-                elif kind == 'LOG':
-                    self.log(payload)
-                elif kind == 'ERROR':
-                    where = f"CH{channel}: " if channel else ""
-                    self.log(f"ERROR: {where}{payload}")
-                    self._show_banner(f"COMMAND FAILED - {where}{payload}")
+                try:
+                    if kind == 'STATE':
+                        self._fill_form(channel, payload)
+                    elif kind == 'LOG':
+                        self.log(payload)
+                    elif kind == 'ERROR':
+                        where = f"CH{channel}: " if channel else ""
+                        self.log(f"ERROR: {where}{payload}")
+                        self._show_banner(f"COMMAND FAILED - {where}{payload}")
+                except Exception as exc:
+                    try:
+                        self.log(f"GUI ERROR (non-fatal): {exc}")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass  # This is normal
-
-        if self.connected:
-            self.root.after(200, self._process_result_queue)
+        finally:
+            if self.connected:
+                try:
+                    self._result_poll_id = self.root.after(
+                        200, self._process_result_queue)
+                except tk.TclError:
+                    pass
 
     # ---------------------------------------------------------------- closing
     def _on_closing(self):
         live = [ch for ch in CHANNELS
                 if (self.channel_state.get(ch) or {}).get('output')]
+        turn_off = False
         if live and self.connected:
             channels = ", ".join(f"CH{ch}" for ch in live)
             answer = messagebox.askyesnocancel(
@@ -1661,17 +1739,12 @@ class AFG3022BControlGUI:
                 "Cancel - stay here")
             if answer is None:
                 return
-            if answer:
-                try:
-                    self.backend.all_outputs_off()
-                    self.log("Outputs switched off before closing.")
-                except Exception as e:
-                    self.log(f"ERROR: could not switch the outputs off: {e}")
-        self.stop_event.set()
-        self.connected = False
-        if self.backend:
-            self.backend.close()
-        self.root.destroy()
+            turn_off = bool(answer)
+        self._stop_worker_and_close_backend(turn_off_outputs=turn_off)
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():

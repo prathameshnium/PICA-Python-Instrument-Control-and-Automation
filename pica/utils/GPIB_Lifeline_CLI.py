@@ -253,12 +253,12 @@ class RawGpib:
     def __init__(self, dll_path):
         self.path = dll_path
         lib = self.lib = ctypes.WinDLL(dll_path)
-        c_int, c_size_t = ctypes.c_int, ctypes.c_size_t
+        c_int, c_long = ctypes.c_int, ctypes.c_long
 
         self.ibdev = _bind(lib, "ibdev", [c_int] * 6)
         self.ibonl = _bind(lib, "ibonl", [c_int, c_int])
-        self.ibwrt = _bind(lib, "ibwrt", [c_int, ctypes.c_char_p, c_size_t])
-        self.ibrd = _bind(lib, "ibrd", [c_int, ctypes.c_char_p, c_size_t])
+        self.ibwrt = _bind(lib, "ibwrt", [c_int, ctypes.c_char_p, c_long])
+        self.ibrd = _bind(lib, "ibrd", [c_int, ctypes.c_char_p, c_long])
         self.ibtmo = _bind(lib, "ibtmo", [c_int, c_int])
 
         missing = [name for name in ("ibdev", "ibonl", "ibwrt", "ibrd")
@@ -314,7 +314,10 @@ class RawGpib:
             pass
 
     def write(self, handle, text):
-        payload = text.encode("ascii")
+        try:
+            payload = text.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Command must be ASCII-only: {exc}") from exc
         return self.ibwrt(handle, payload, len(payload))
 
     def read(self, handle, max_len=65536):
@@ -356,7 +359,9 @@ def repl(gpib, handle, resource_label):
             break
         # The typed text itself bypasses the Tee; record it in the report
         # (the prompt is already teed by input()).
-        sys.stdout.file.write(command + "\n")
+        tee_file = getattr(sys.stdout, "file", None)
+        if tee_file is not None:
+            tee_file.write(command + "\n")
         if not command:
             continue
         if command.lower() in (":quit", ":q", "quit", "exit"):
@@ -385,7 +390,8 @@ def repl(gpib, handle, resource_label):
                 except (EOFError, KeyboardInterrupt):
                     print()
                     break
-                sys.stdout.file.write(answer + "\n")
+                if tee_file is not None:
+                    tee_file.write(answer + "\n")
                 if answer.strip().lower() not in ("y", "yes"):
                     print("  not sent")
                     continue
@@ -394,7 +400,11 @@ def repl(gpib, handle, resource_label):
         if command.lower() == ":read":
             data, sta = gpib.read(handle)
         else:
-            sta = gpib.write(handle, command)
+            try:
+                sta = gpib.write(handle, command)
+            except (ValueError, UnicodeEncodeError) as exc:
+                print(f"  not sent: {exc}")
+                continue
             if sta & ERR:
                 print(f"  write failed: {sta_text(sta)}; "
                       f"{iberr_text(gpib.error_code())}")
@@ -437,6 +447,11 @@ def main():
                         help="send the single *IDN? only; no interactive "
                              "session")
     args = parser.parse_args()
+
+    if not (0 <= args.board <= 3):
+        parser.error(f"--board must be between 0 and 3 (got {args.board}).")
+    if not (1 <= args.address <= 30):
+        parser.error(f"--address must be between 1 and 30 (got {args.address}).")
 
     if os.name != "nt":
         print("This lifeline drives the Windows NI-488.2 DLL; on Linux use "

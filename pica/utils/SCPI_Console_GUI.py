@@ -194,6 +194,9 @@ class PICASCPIConsoleApp:
         # --- Backend state ---
         self.rm = None
         self.instrument = None
+        self._inst_lock = threading.Lock()
+        self._worker_thread = None
+        self._pending_disconnect = False
         self.busy = False               # a VISA transaction is in flight
         self._closing = False
         self._poll_job = None
@@ -567,10 +570,16 @@ class PICASCPIConsoleApp:
             return
         self.busy = True
         self._set_busy(True)
-        threading.Thread(target=target, args=args, daemon=True).start()
+        self._worker_thread = threading.Thread(
+            target=target, args=args, daemon=True)
+        self._worker_thread.start()
 
     def _on_transaction_done(self, _payload):
         self.busy = False
+        if self._pending_disconnect:
+            self._pending_disconnect = False
+            self.disconnect()
+            return
         self._set_busy(False)
 
     # ------------------------------------------------------------ enable/disable
@@ -599,6 +608,8 @@ class PICASCPIConsoleApp:
         for widget in (self.command_entry, self.send_button, self.write_button,
                        self.read_button, self.query_button):
             widget.config(state=state)
+        self.disconnect_button.config(
+            state='disabled' if busy else ('normal' if self.instrument else 'disabled'))
         if not self.instrument:
             self.refresh_button.config(state='disabled' if busy else 'normal')
             self.connect_button.config(state='disabled' if busy else 'normal')
@@ -749,7 +760,15 @@ class PICASCPIConsoleApp:
             # Strip CR/NUL/DLE padding too (the Novocontrol Alpha pads its
             # EOI-terminated responses with these bytes).
             idn = device.query('*IDN?').strip(" \t\r\n\x00\x10")
-            self.instrument = device
+            if self._closing:
+                try:
+                    device.close()
+                except Exception:
+                    pass
+                self.msg_queue.put(('done', None))
+                return
+            with self._get_inst_lock():
+                self.instrument = device
             self.msg_queue.put(('info', f"Connected to {address}"))
             self.msg_queue.put(('rx', f"<< {idn}"))
             self.msg_queue.put(('connected', idn))
@@ -759,9 +778,17 @@ class PICASCPIConsoleApp:
                     device.close()
                 except Exception:
                     pass
-            self.instrument = None
+            with self._get_inst_lock():
+                self.instrument = None
             self.msg_queue.put(('error', f"ERROR: Could not connect. {exc}"))
         self.msg_queue.put(('done', None))
+
+    def _get_inst_lock(self):
+        lock = getattr(self, '_inst_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._inst_lock = lock
+        return lock
 
     def _on_connected(self, idn):
         self._set_controls_enabled(connected=True)
@@ -771,14 +798,19 @@ class PICASCPIConsoleApp:
         self.command_entry.focus_set()
 
     def disconnect(self):
-        if self.instrument is not None:
+        if self.busy:
+            self._pending_disconnect = True
+            self.log("info", "Waiting for the current VISA transaction to finish before disconnecting...")
+            return
+        with self._get_inst_lock():
+            device = self.instrument
+            self.instrument = None
+        if device is not None:
             try:
-                self.instrument.close()
+                device.close()
                 self.log("info", "Disconnected.")
             except Exception as exc:
                 self.log("error", f"ERROR while closing: {exc}")
-            finally:
-                self.instrument = None
         self._set_controls_enabled(connected=False, visa_ok=PYVISA_AVAILABLE)
         self.status_label.config(text="Disconnected", fg=self.CLR_FG_LIGHT)
 
@@ -849,7 +881,8 @@ class PICASCPIConsoleApp:
     def _transaction_thread(self, mode, command):
         """Runs one VISA transaction -- a single attempt, no retries.
         Never drops the connection on failure."""
-        device = self.instrument
+        with self._get_inst_lock():
+            device = self.instrument
         if device is None:
             self.msg_queue.put(('error', "ERROR: Not connected."))
             self.msg_queue.put(('done', None))
@@ -862,18 +895,23 @@ class PICASCPIConsoleApp:
 
         start = time.perf_counter()
         try:
-            if mode == 'write':
-                device.write(command)
-                elapsed = (time.perf_counter() - start) * 1000
-                self.msg_queue.put(('rx', f"<< (write ok)  [{elapsed:.1f} ms]"))
-            else:
-                response = (device.query(command) if mode == 'query'
-                            else device.read())
-                elapsed = (time.perf_counter() - start) * 1000
-                # Strip CR/NUL/DLE padding too (Novocontrol Alpha EOS bytes).
-                text = response.strip(" \t\r\n\x00\x10")
-                self.msg_queue.put(
-                    ('rx', f"<< {text}  [{elapsed:.1f} ms]"))
+            with self._get_inst_lock():
+                if self.instrument is None:
+                    self.msg_queue.put(('error', "ERROR: Disconnected."))
+                    self.msg_queue.put(('done', None))
+                    return
+                if mode == 'write':
+                    device.write(command)
+                    elapsed = (time.perf_counter() - start) * 1000
+                    self.msg_queue.put(('rx', f"<< (write ok)  [{elapsed:.1f} ms]"))
+                else:
+                    response = (device.query(command) if mode == 'query'
+                                else device.read())
+                    elapsed = (time.perf_counter() - start) * 1000
+                    # Strip CR/NUL/DLE padding too (Novocontrol Alpha EOS bytes).
+                    text = response.strip(" \t\r\n\x00\x10")
+                    self.msg_queue.put(
+                        ('rx', f"<< {text}  [{elapsed:.1f} ms]"))
         except Exception as exc:
             elapsed = (time.perf_counter() - start) * 1000
             if pyvisa is not None and isinstance(exc, pyvisa.VisaIOError) \
@@ -896,12 +934,33 @@ class PICASCPIConsoleApp:
                 except Exception:
                     pass
                 setattr(self, attr, None)
-        if self.instrument is not None:
+        worker = getattr(self, '_worker_thread', None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        lock = self._get_inst_lock()
+        if lock.acquire(timeout=1.0):
             try:
-                self.instrument.close()
-            except Exception:
-                pass
-            self.instrument = None
+                device = self.instrument
+                self.instrument = None
+                if device is not None:
+                    try:
+                        device.close()
+                    except Exception:
+                        pass
+            finally:
+                lock.release()
+        else:
+            # Worker still blocked on VISA I/O; close asynchronously once it releases.
+            def _deferred_close():
+                with lock:
+                    device = self.instrument
+                    self.instrument = None
+                    if device is not None:
+                        try:
+                            device.close()
+                        except Exception:
+                            pass
+            threading.Thread(target=_deferred_close, daemon=True).start()
         self.root.destroy()
 
 

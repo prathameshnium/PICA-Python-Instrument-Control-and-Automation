@@ -125,11 +125,14 @@
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import ctypes
 import math
 import os
 import time
 import threading
 import queue
+import traceback
+from collections import deque
 from datetime import datetime
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -994,6 +997,7 @@ MAX_CURRENT_CODES = {1: "0.25 A", 2: "0.5 A", 3: "1.0 A", 4: "2.0 A",
 
 # RAMP 1,<on/off>,<K per minute>. The 340 accepts 0.1 to 100 K/min.
 RAMP_RATE_MIN, RAMP_RATE_MAX = 0.1, 100.0
+MAX_INVALID_READINGS = 10
 
 
 class Lakeshore340Controller:
@@ -1186,13 +1190,17 @@ class Lakeshore340Controller:
         armed, with the setpoint already sitting at the sample temperature,
         so the 340 never sees a live heater with the old setpoint in it.
         """
-        rate = abs(rate_k_per_min)
-        if not RAMP_RATE_MIN <= rate <= RAMP_RATE_MAX:
+        rate = abs(float(rate_k_per_min))
+        if not (math.isfinite(rate) and RAMP_RATE_MIN <= rate <= RAMP_RATE_MAX):
             raise ValueError(
-                "Ramp rate must be %g-%g K/min on a Model 340, got %g."
-                % (RAMP_RATE_MIN, RAMP_RATE_MAX, rate))
+                "Ramp rate must be %g-%g K/min on a Model 340, got %r."
+                % (RAMP_RATE_MIN, RAMP_RATE_MAX, rate_k_per_min))
+        t_now = float(current_temperature)
+        if not (math.isfinite(t_now) and 0.0 < t_now < 1500.0):
+            raise RuntimeError(
+                "Cannot start ramp from a reading of %r K." % (t_now,))
         self._write('RAMP %d,0,0' % self.LOOP)
-        self.set_setpoint(current_temperature)
+        self.set_setpoint(t_now)
         time.sleep(0.2)
         self.set_heater_range(heater_range)
         self._write('RAMP %d,1,%.4f' % (self.LOOP, rate))
@@ -1201,16 +1209,51 @@ class Lakeshore340Controller:
     def stop_ramp(self):
         self._write('RAMP %d,0,0' % self.LOOP)
 
-    def shutdown(self):
-        """Heater off (RANGE 0) and ramping disarmed. Safe to call twice."""
+    def shutdown(self, log_fn=None):
+        """Heater off (RANGE 0) FIRST with 3x retry + RANGE? readback, then
+        disarm ramping (RAMP 1,0,0). Returns True iff RANGE? == 0 confirmed."""
         if self.instrument is None:
-            return
-        for command in ('RAMP %d,0,0' % self.LOOP, 'RANGE 0'):
+            return True
+        confirmed = False
+        last_err = None
+        last_back = None
+        for attempt in range(3):
             try:
-                self.instrument.write(command)
+                self.instrument.write('RANGE 0')
             except Exception as exc:
-                print("Warning: '%s' failed on the Lakeshore 340: %s"
-                      % (command, exc))
+                last_err = exc
+            time.sleep(0.1)
+            try:
+                last_back = self.read_heater_range()
+                if last_back == 0:
+                    confirmed = True
+                    break
+            except Exception as exc:
+                last_err = exc
+        if not confirmed:
+            msg = (
+                "CRITICAL: Lakeshore 340 heater OFF (RANGE 0) could not be "
+                "confirmed after 3 attempts (last RANGE? = %r, last error = %r). "
+                "CHECK FRONT PANEL HEATER IMMEDIATELY!"
+                % (last_back, last_err))
+            print(msg)
+            if log_fn is not None:
+                try:
+                    log_fn(msg)
+                except Exception:
+                    pass
+        try:
+            self.instrument.write('RAMP %d,0,0' % self.LOOP)
+        except Exception as exc:
+            msg = "Warning: 'RAMP %d,0,0' failed on the Lakeshore 340: %s" % (
+                self.LOOP, exc)
+            print(msg)
+            if log_fn is not None:
+                try:
+                    log_fn(msg)
+                except Exception:
+                    pass
+        return confirmed
 
     def close(self):
         if self.instrument is not None:
@@ -1415,6 +1458,11 @@ class ACResistanceTControlGUI:
         self.data_queue = queue.Queue()
         self.is_running = False
         self.stop_requested = False
+        self._worker_thread = None
+        self._closing = False
+        self._close_deadline = None
+        self._pending_rows = deque(maxlen=20000)
+        self._write_error_logged = False
         self.start_time = None
         self.data_storage = {'x': [], 'y': [], 'sub_x': [], 'sub_y': []}
         self.file_location_path = ""
@@ -1789,7 +1837,7 @@ class ACResistanceTControlGUI:
             values=HEATER_RANGE_LABELS)
         self.heater_cb.grid(row=row, column=1, columnspan=2, padx=(0, 10),
                             pady=3, sticky='ew')
-        self.heater_cb.current(3)
+        self.heater_cb.current(1)
         row += 1
 
         row = self._add_entry(frame, row, 'start_temp', "Start temp (K)",
@@ -2091,7 +2139,7 @@ class ACResistanceTControlGUI:
     def disconnect(self):
         if self.is_running:
             self.stop_run()
-        for name in ('source', 'detector', 'thermometer'):
+        for name in ('thermometer', 'source', 'detector'):
             instrument = getattr(self, name)
             if instrument is None:
                 continue
@@ -2111,9 +2159,12 @@ class ACResistanceTControlGUI:
         def number(key, label):
             text = self.entries[key].get().strip()
             try:
-                return float(text)
+                value = float(text)
             except ValueError:
                 raise ValueError("%s: '%s' is not a number." % (label, text))
+            if not math.isfinite(value):
+                raise ValueError("%s must be a finite number." % label)
+            return value
 
         compliance = number('compliance', "Compliance")
         pmark_line = PMARK_LINE_DEFAULT
@@ -2179,6 +2230,10 @@ class ACResistanceTControlGUI:
         cutoff = number('cutoff', "Safety cutoff")
         stabilise_window = number('stabilise_window', "Stabilise window")
         interval = number('interval', "Logging interval")
+        if start_temp <= 0 or end_temp <= 0 or cutoff <= 0:
+            raise ValueError(
+                "Start temp, end temp, and safety cutoff must be greater than "
+                "0 K.")
         if not RAMP_RATE_MIN <= rate <= RAMP_RATE_MAX:
             raise ValueError(
                 "The ramp rate must be between %g and %g K/min."
@@ -2254,7 +2309,8 @@ class ACResistanceTControlGUI:
 
     # -------------------------------------------------------------- the run
     def start_run(self):
-        if self.source is None or self.detector is None:
+        if (self.source is None or self.detector is None
+                or self.thermometer is None):
             self.log("Not connected. Press Connect first.")
             return
         try:
@@ -2304,7 +2360,9 @@ class ACResistanceTControlGUI:
         self.log("Run started. %s" % params['drive_description'])
         self.log("Settling %.3f s at each setpoint." % params['settle'])
 
-        threading.Thread(target=self._run_worker, daemon=True).start()
+        self._worker_thread = threading.Thread(
+            target=self._run_worker, daemon=True)
+        self._worker_thread.start()
         self.root.after(100, self._process_data_queue)
 
     def stop_run(self):
@@ -2325,6 +2383,8 @@ class ACResistanceTControlGUI:
                 self.params['sample'], self.params['operator'],
                 self.source, self.detector, self.thermometer,
                 detector_settings, self.params))
+            handle.flush()
+            os.fsync(handle.fileno())
         return filename
 
     def _detector_settings(self):
@@ -2469,6 +2529,7 @@ class ACResistanceTControlGUI:
         reason = "Stopped."
         terminal_event = None
         try:
+            self._set_keep_awake(True)
             self.data_queue.put(
                 ('log', "Output file: %s" % self._prepare_instruments()))
 
@@ -2479,23 +2540,36 @@ class ACResistanceTControlGUI:
             # too hot only makes the wait longer.
             self.data_queue.put((
                 'status', "Stabilising at %.3f K." % control['start_temp']))
+            invalid_count = 0
             while not self.stop_requested:
                 with self.io_lock:
                     temperature, status = \
                         self.thermometer.read_temperature_status()
                     self._check_heater_status()
-                if status:
-                    # A flagged reading (RDGST? != 0) is logged and never
-                    # used to decide that the sample has stabilised.
+                temp_invalid = (
+                    status != 0
+                    or not (math.isfinite(temperature) and temperature > 0.0))
+                if temp_invalid:
+                    invalid_count += 1
                     self.data_queue.put((
                         'log', "Lakeshore 340 RDGST? %s = %d (%s) at "
-                        "%.3f K; sample ignored for the stabilisation test."
+                        "%.3f K (%d/%d); sample ignored for stabilisation."
                         % (self.thermometer.channel, status,
-                           describe_reading_status(status), temperature)))
+                           describe_reading_status(status) or "invalid T",
+                           temperature, invalid_count, MAX_INVALID_READINGS)))
+                    if invalid_count >= MAX_INVALID_READINGS:
+                        reason = (
+                            "Aborted: %d consecutive invalid temperature "
+                            "readings (RDGST? %s = %d)."
+                            % (invalid_count, self.thermometer.channel,
+                               status))
+                        terminal_event = ('done', reason)
+                        return
                     if not self._sleep_interruptibly(
                             max(2.0, control['interval'])):
                         break
                     continue
+                invalid_count = 0
                 error = temperature - control['start_temp']
                 if abs(error) <= control['stabilise_window']:
                     self.data_queue.put((
@@ -2506,6 +2580,7 @@ class ACResistanceTControlGUI:
                     if error > control['stabilise_window']:
                         self.thermometer.set_heater_range("Off")
                     else:
+                        self.thermometer.stop_ramp()
                         self.thermometer.set_setpoint(control['start_temp'])
                         self.thermometer.set_heater_range(
                             control['heater_range'])
@@ -2539,19 +2614,48 @@ class ACResistanceTControlGUI:
             first_point = False
 
             # --- 3. Ramp, logging as it goes --------------------------------
+            pin_temp = None
+            pin_invalid = 0
+            while not self.stop_requested:
+                with self.io_lock:
+                    t_read, st_read = \
+                        self.thermometer.read_temperature_status()
+                if (st_read == 0 and math.isfinite(t_read)
+                        and 0.0 < t_read < 1500.0):
+                    pin_temp = t_read
+                    break
+                pin_invalid += 1
+                self.data_queue.put((
+                    'log', "Lakeshore 340 RDGST? %s = %d (%s) before ramp "
+                    "start (%d/%d); waiting for valid reading."
+                    % (self.thermometer.channel, st_read,
+                       describe_reading_status(st_read) or "invalid T",
+                       pin_invalid, MAX_INVALID_READINGS)))
+                if pin_invalid >= MAX_INVALID_READINGS:
+                    reason = (
+                        "Aborted before ramp: %d consecutive invalid "
+                        "temperature readings (RDGST? %s = %d)."
+                        % (pin_invalid, self.thermometer.channel, st_read))
+                    terminal_event = ('done', reason)
+                    return
+                if not self._sleep_interruptibly(1.0):
+                    break
+            if self.stop_requested or pin_temp is None:
+                terminal_event = ('done', reason)
+                return
             with self.io_lock:
-                temperature = self.thermometer.read_temperature()
                 self.thermometer.start_ramp(
                     control['end_temp'], control['rate'],
-                    control['heater_range'], temperature)
+                    control['heater_range'], pin_temp)
             self.data_queue.put((
                 'log', "Ramp armed from %.3f K (setpoint pinned there "
                 "first): %.3f K at %.4f K/min, heater %s (RANGE %d)."
-                % (temperature, control['end_temp'], control['rate'],
+                % (pin_temp, control['end_temp'], control['rate'],
                    control['heater_range'],
                    heater_range_code(control['heater_range']))))
             self.start_time = time.time()
 
+            invalid_count = 0
             while not self.stop_requested:
                 with self.io_lock:
                     temperature, status = \
@@ -2559,11 +2663,18 @@ class ACResistanceTControlGUI:
                     heater_percent = self.thermometer.read_heater_output()
                     self._check_heater_status()
                 point = self._measure_point(frequency, current_rms)
+                temp_invalid = (
+                    status != 0
+                    or not (math.isfinite(temperature) and temperature > 0.0))
                 if status:
                     point['problems'].append(
                         "Lakeshore 340 RDGST? %s = %d (%s)"
                         % (self.thermometer.channel, status,
                            describe_reading_status(status)))
+                elif temp_invalid:
+                    point['problems'].append(
+                        "Lakeshore 340 invalid temperature reading %r K"
+                        % (temperature,))
                 self._emit_point(point, frequency, current_peak, current_rms,
                                  temperature)
                 self.data_queue.put((
@@ -2572,12 +2683,19 @@ class ACResistanceTControlGUI:
                     "heater %.1f %%."
                     % (control['end_temp'], temperature,
                        point['resistance'], heater_percent)))
-                if status:
-                    # A flagged reading never ends the run or trips the
-                    # cutoff; the next good sample decides.
+                if temp_invalid:
+                    invalid_count += 1
+                    if invalid_count >= MAX_INVALID_READINGS:
+                        reason = (
+                            "Aborted: %d consecutive invalid temperature "
+                            "readings (RDGST? %s = %d)."
+                            % (invalid_count, self.thermometer.channel,
+                               status))
+                        break
                     if not self._sleep_interruptibly(control['interval']):
                         break
                     continue
+                invalid_count = 0
 
                 # The cutoff is checked before the end temperature, because a
                 # run that has passed its cutoff is a run whose heater is to
@@ -2600,6 +2718,7 @@ class ACResistanceTControlGUI:
             terminal_event = ('failed', exc)
         finally:
             self._safe_shutdown()
+            self._set_keep_awake(False)
             self.data_queue.put(terminal_event or ('done', reason))
 
     def _check_heater_status(self):
@@ -2624,12 +2743,35 @@ class ACResistanceTControlGUI:
             self.data_queue.put((
                 'log', "Lakeshore 340 heater error cleared (HTRST? = 0)."))
 
+    def _set_keep_awake(self, enable):
+        """Prevent Windows sleep during overnight runs; no-op elsewhere."""
+        try:
+            flags = 0x80000000 | (0x00000001 if enable else 0)
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
+
     def _safe_shutdown(self):
-        """The current comes off here, in the thread that put it on.
+        """Heater OFF first (thermal safety), then Keithley 6221 output off.
 
         Every exit path from the worker arrives here: finished, stopped, or
-        thrown. The heater, where there is one, goes off with it.
+        thrown. The heater is always turned off BEFORE waiting on the 6221 so
+        a slow/hung current source cannot delay heater shutdown.
         """
+        try:
+            with self.io_lock:
+                if self.thermometer is not None:
+                    log_cb = lambda msg: self.data_queue.put(('log', msg))
+                    try:
+                        ok = self.thermometer.shutdown(log_fn=log_cb)
+                    except TypeError:
+                        ok = self.thermometer.shutdown()
+                    if ok is False:
+                        self.data_queue.put(('bell', None))
+        except Exception as exc:
+            self.data_queue.put(
+                ('log', "Warning during thermometry shutdown: %s" % exc))
+            self.data_queue.put(('bell', None))
         try:
             with self.io_lock:
                 if self.source is not None:
@@ -2638,13 +2780,6 @@ class ACResistanceTControlGUI:
             self.data_queue.put(
                 ('log', "Warning: could not switch the 6221 output off: %s"
                  % exc))
-        try:
-            with self.io_lock:
-                if self.thermometer is not None:
-                    self.thermometer.shutdown()
-        except Exception as exc:
-            self.data_queue.put(
-                ('log', "Warning during thermometry shutdown: %s" % exc))
 
     def _sleep_interruptibly(self, seconds):
         """Sleep in slices so Stop does not have to wait out a 10 s settle."""
@@ -2655,38 +2790,86 @@ class ACResistanceTControlGUI:
             time.sleep(min(0.1, max(0.0, deadline - time.time())))
         return not self.stop_requested
 
+    def _durable_write(self, path, text):
+        with open(path, 'a') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _write_or_buffer(self, path, text):
+        if self._pending_rows:
+            self._pending_rows.append((path, text))
+            return
+        try:
+            self._durable_write(path, text)
+        except OSError as exc:
+            self._pending_rows.append((path, text))
+            if not self._write_error_logged:
+                self._write_error_logged = True
+                self.log("WRITE ERROR: %s -- holding rows and retrying "
+                         "before every write." % exc)
+
+    def _flush_pending_rows(self):
+        while self._pending_rows:
+            path, text = self._pending_rows[0]
+            try:
+                self._durable_write(path, text)
+            except OSError:
+                return
+            self._pending_rows.popleft()
+        if self._write_error_logged:
+            self._write_error_logged = False
+            self.log("Write path recovered; held rows written.")
+
     def _process_data_queue(self):
+        terminal = None
         try:
             while True:
                 kind, payload = self.data_queue.get_nowait()
-                if kind == 'log':
-                    self.log(payload)
-                elif kind == 'status':
-                    self.status_var.set(payload)
-                elif kind == 'bell':
+                if kind in ('failed', 'done'):
+                    terminal = (kind, payload)
+                    break
+                try:
+                    if kind == 'log':
+                        self.log(payload)
+                    elif kind == 'status':
+                        self.status_var.set(payload)
+                    elif kind == 'bell':
+                        try:
+                            self.root.bell()
+                        except tk.TclError:
+                            pass
+                    elif kind == 'point':
+                        self._record_point(payload)
+                    elif kind == 'lockin_state':
+                        self._update_lockin_ui(payload)
+                except Exception:
                     try:
-                        self.root.bell()
-                    except tk.TclError:
+                        self.log("GUI ERROR (non-fatal): %s"
+                                 % traceback.format_exc())
+                    except Exception:
                         pass
-                elif kind == 'point':
-                    self._record_point(payload)
-                elif kind == 'lockin_state':
-                    self._update_lockin_ui(payload)
-                elif kind == 'failed':
-                    self.log("RUNTIME ERROR: %s" % payload)
-                    self.status_var.set("Stopped on an error. Current is off.")
-                    self._finish_run()
-                    return
-                elif kind == 'done':
-                    message = payload or "Finished."
-                    self.status_var.set("%s The 6221 output is off." % message)
-                    self.log("%s The 6221 output is off." % message)
-                    self._finish_run()
-                    return
         except queue.Empty:
             pass
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            try:
+                if terminal is not None:
+                    kind, payload = terminal
+                    if kind == 'failed':
+                        self.log("RUNTIME ERROR: %s" % payload)
+                        self.status_var.set(
+                            "Stopped on an error. Current is off.")
+                    else:
+                        message = payload or "Finished."
+                        self.status_var.set(
+                            "%s The 6221 output is off." % message)
+                        self.log("%s The 6221 output is off." % message)
+                    self._flush_pending_rows()
+                    self._finish_run()
+                elif self.is_running:
+                    self.root.after(200, self._process_data_queue)
+            except tk.TclError:
+                pass
 
     def _update_lockin_ui(self, state):
         """Reflect read-back auto-function values in the GUI controls."""
@@ -2731,8 +2914,8 @@ class ACResistanceTControlGUI:
                 "" if point['sheet'] is None else "%.6E" % point['sheet'],
                 flags.replace(',', ';'),
             ])
-            with open(self.data_filepath, 'a') as handle:
-                handle.write(",".join(fields) + "\n")
+            self._flush_pending_rows()
+            self._write_or_buffer(self.data_filepath, ",".join(fields) + "\n")
 
         self.data_storage['x'].append(point['temperature'])
         self.data_storage['y'].append(point['resistance'])
@@ -2763,22 +2946,42 @@ class ACResistanceTControlGUI:
             self.log("Save location set to: %s" % path)
 
     def _on_closing(self):
-        if self.is_running:
+        if getattr(self, '_closing', False):
+            return
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if self.is_running or worker_alive:
             if not messagebox.askyesno(
                     "Exit",
                     "A measurement is running. Stop it, switch the current "
                     "off and exit?"):
                 return
+            self._closing = True
             self.stop_run()
-            # Give the worker a moment to reach its finally block and drop the
-            # current before the VISA session is closed underneath it.
-            for _ in range(50):
-                if not self.is_running:
-                    break
-                self.root.update()
-                time.sleep(0.1)
+            self._close_deadline = time.time() + 30.0
+            self.root.after(100, self._poll_close_ready)
+            return
+        self._finish_close()
+
+    def _poll_close_ready(self):
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if ((self.is_running or worker_alive)
+                and time.time() < (self._close_deadline or 0.0)):
+            try:
+                self.root.after(100, self._poll_close_ready)
+            except tk.TclError:
+                pass
+            return
+        self._finish_close()
+
+    def _finish_close(self):
+        self._closing = False
         self.disconnect()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():

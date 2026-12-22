@@ -68,6 +68,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, font, scrolledtext, Toplevel
 import json
+import math
 import os
 import re
 import sys
@@ -310,6 +311,24 @@ def _visa():
         import pyvisa as _pyvisa
         pyvisa = _pyvisa
     return pyvisa
+
+
+def _close_non_singleton_rm(rm):
+    """Close only non-PyVISA (test-double) ResourceManagers.
+
+    PyVISA's real ResourceManager() is a process-wide shared singleton; calling
+    rm.close() from one worker thread invalidates live VISA handles held by
+    other threads in the launcher process.
+    """
+    if rm is None:
+        return
+    mod = getattr(type(rm), "__module__", "") or ""
+    if mod == "pyvisa" or mod.startswith("pyvisa."):
+        return
+    try:
+        rm.close()
+    except Exception:
+        pass
 
 # Pillow is only a fallback for the logo, used when a pre-scaled PNG is
 # missing: looked up here, imported by _logo_photo only if needed.
@@ -863,8 +882,10 @@ def read_temperature_snapshot(rm, detected):
         try:
             inst = rm.open_resource(res)
             inst.timeout = TEMP_TIMEOUT_MS
-            return (float(inst.query("KRDG? A").strip()), 'K',
-                    f"{name} · Input A", None)
+            temp = float(inst.query("KRDG? A").strip())
+            if not (math.isfinite(temp) and 0.0 < temp < 1e9):
+                raise ValueError(f"invalid Kelvin reading {temp!r}")
+            return (temp, 'K', f"{name} · Input A", None)
         except Exception as e:
             return None, None, None, f"{name}: {str(e) or e.__class__.__name__}"
         finally:
@@ -880,6 +901,8 @@ def read_temperature_snapshot(rm, detected):
             inst = rm.open_resource(res)
             inst.timeout = TEMP_TIMEOUT_MS
             temp = float(inst.query("INPUT? A").strip())
+            if not math.isfinite(temp):
+                raise ValueError(f"non-finite temperature reading {temp!r}")
             units = inst.query("INPUT A:UNITS?").strip().upper()[:1] or 'K'
             return temp, units, "Cryocon 34 · Input A", None
         except Exception as e:
@@ -923,12 +946,9 @@ def read_logging_snapshot(detected, gauge, read_temperature=True,
     except Exception as e:
         snap['temp_note'] = snap['temp_note'] or f"VISA backend error: {e}"
         snap['pressure_error'] = snap['pressure_error'] or f"VISA backend error: {e}"
-    finally:
-        if rm is not None:
-            try:
-                rm.close()
-            except Exception:
-                pass
+    # Do NOT close rm: PyVISA's ResourceManager() is a shared process-wide
+    # singleton; closing it from the logging worker invalidates live sessions
+    # opened concurrently by scan_instruments() or the gauge dialog.
     return snap
 
 
@@ -1175,7 +1195,7 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
                 inst.timeout = TEMP_TIMEOUT_MS
                 temp = inst.query("KRDG? A").strip("\x00 \r\n\t")
                 t_val = float(temp)
-                if not (t_val == t_val and t_val > 0.0 and t_val < 1e9):
+                if not (math.isfinite(t_val) and t_val > 0.0 and t_val < 1e9):
                     raise ValueError(f"invalid Kelvin reading {t_val!r}")
                 try:
                     rdgst = str(inst.query("RDGST? A")).strip("\x00 \r\n\t")
@@ -1197,19 +1217,28 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
                         pass
 
         if result['temperature'] is None and cryocon_resource:
+            inst = None
             try:
                 inst = rm.open_resource(cryocon_resource)
                 inst.timeout = TEMP_TIMEOUT_MS
                 # INPUT? reports in the channel's own display units, so the
                 # units are read too rather than assumed to be Kelvin.
                 temp = inst.query("INPUT? A").strip()
+                t_val = float(temp)
+                if not math.isfinite(t_val):
+                    raise ValueError(f"non-finite Cryocon reading {t_val!r}")
                 units = inst.query("INPUT A:UNITS?").strip().upper()
-                result['temperature'] = float(temp)
+                result['temperature'] = t_val
                 result['temp_units'] = units[:1] or 'K'
                 result['temp_source'] = "Cryocon 34 · Input A"
-                inst.close()
             except Exception:
                 result['temperature'] = None
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
 
         # Pressure snapshot, only if a gauge has been configured. Its port is
         # in result['skipped'] like every other serial resource -- the scan
@@ -1221,10 +1250,7 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
             result['pressure_source'] = reading['source']
             result['pressure_error'] = reading['error']
     finally:
-        try:
-            rm.close()
-        except Exception:
-            pass
+        _close_non_singleton_rm(rm)
 
     result['elapsed_s'] = time.perf_counter() - started
     return result
@@ -8690,7 +8716,7 @@ class PICALauncherV2:
             temp_skip_reason="skipped: a measurement is running")
         try:
             self.root.after(0, lambda: self._tplog_apply(lg, snap))
-        except RuntimeError:
+        except (tk.TclError, RuntimeError):
             pass            # launcher closed while the reading was in flight
 
     def _tplog_apply(self, lg, snap):
@@ -8787,7 +8813,10 @@ class PICALauncherV2:
 
     def _scan_worker(self, skip_secondary=False):
         def progress(line, chip, done, total):
-            self.root.after(0, lambda: self._stream_scan_row(line, chip, done, total))
+            try:
+                self.root.after(0, lambda: self._stream_scan_row(line, chip, done, total))
+            except (tk.TclError, RuntimeError):
+                pass
         results = scan_instruments(skip_addresses=self._session_protected,
                                    progress=progress,
                                    skip_secondary=skip_secondary)
@@ -8795,7 +8824,7 @@ class PICALauncherV2:
         # while the scan ran, in which case there is nothing left to tell.
         try:
             self.root.after(0, lambda: self._apply_scan(results))
-        except RuntimeError:
+        except (tk.TclError, RuntimeError):
             pass
 
     def _stream_scan_row(self, line, chip, done, total):
@@ -9438,7 +9467,7 @@ class PICALauncherV2:
                         pass        # dialog closed while the test ran
                 try:
                     self.root.after(0, done)
-                except RuntimeError:
+                except (tk.TclError, RuntimeError):
                     pass
             threading.Thread(target=work, daemon=True).start()
 
@@ -9542,6 +9571,7 @@ class PICALauncherV2:
         if system == "Darwin":
             script = (f'cd {shlex.quote(root_dir)} && '
                       + " ".join(shlex.quote(a) for a in cli))
+            escaped = script.replace("\\", "\\\\").replace('"', '\\"')
             return ["osascript", "-e",
                     f'tell application "Terminal" to do script "{script}"'], root_dir
         for term, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"),
@@ -9578,6 +9608,24 @@ class PICALauncherV2:
             messagebox.showerror("Dependency Missing",
                                  "The 'pyvisa' library is required.\n\npip install pyvisa pyvisa-py")
             return
+        if not self._confirm_second_copy("GPIB Scanner"):
+            return
+        self.launched_processes = [
+            p for p in self.launched_processes if _is_proc_alive(p)]
+        active_measurements = [
+            p for p in self.launched_processes
+            if not getattr(p, 'pica_is_utility', False)]
+        if active_measurements:
+            proceed = messagebox.askyesno(
+                "Measurement in progress",
+                "A measurement launched from this window is still running.\n\n"
+                "Opening the GPIB / VISA Scanner can probe the GPIB bus and "
+                "disturb a running measurement.\n\n"
+                "Launch GPIB / VISA Scanner anyway?",
+                icon='warning', default='no')
+            if not proceed:
+                self.log("GPIB / VISA Scanner launch cancelled — measurement running.")
+                return
         proc = launch_gpib_scanner()
         self._track_process(proc, "GPIB / VISA Scanner", is_utility=True,
                             script_key="GPIB Scanner")

@@ -80,7 +80,7 @@ def parse_pica_csv(path):
     rows is a list of dicts, numbers as float, empty cells as ''. The file
     is opened for reading only."""
     header, columns, rows = [], None, []
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
         for parts in csv.reader(fh):
             if not parts:
                 continue

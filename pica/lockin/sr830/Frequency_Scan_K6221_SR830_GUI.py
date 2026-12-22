@@ -1606,9 +1606,12 @@ class ACFrequencyScanGUI:
         def number(key, label):
             text = self.entries[key].get().strip()
             try:
-                return float(text)
+                value = float(text)
             except ValueError:
                 raise ValueError("%s: '%s' is not a number." % (label, text))
+            if not math.isfinite(value):
+                raise ValueError("%s must be a finite number." % label)
+            return value
 
         compliance = number('compliance', "Compliance")
         pmark_line = PMARK_LINE_DEFAULT
@@ -1755,7 +1758,9 @@ class ACFrequencyScanGUI:
         self.log("Settling up to %.3f s per setpoint (min 3 cycles)."
                  % params['settle'])
 
-        threading.Thread(target=self._run_worker, daemon=True).start()
+        self._worker_thread = threading.Thread(
+            target=self._run_worker, daemon=True)
+        self._worker_thread.start()
         self.root.after(100, self._process_data_queue)
 
     def stop_run(self):
@@ -1927,6 +1932,8 @@ class ACFrequencyScanGUI:
                     # An auto function moves the output, so settle again.
                     if not self._sleep_interruptibly(point_settle):
                         break
+                if self.stop_requested:
+                    break
                 first_point = False
 
                 point = self._measure_point(frequency, current_rms)
@@ -1973,32 +1980,47 @@ class ACFrequencyScanGUI:
         return not self.stop_requested
 
     def _process_data_queue(self):
+        terminal = None
         try:
             while True:
                 kind, payload = self.data_queue.get_nowait()
-                if kind == 'log':
-                    self.log(payload)
-                elif kind == 'status':
-                    self.status_var.set(payload)
-                elif kind == 'point':
-                    self._record_point(payload)
-                elif kind == 'lockin_state':
-                    self._update_lockin_ui(payload)
-                elif kind == 'failed':
-                    self.log("RUNTIME ERROR: %s" % payload)
-                    self.status_var.set("Stopped on an error. Current is off.")
-                    self._finish_run()
-                    return
-                elif kind == 'done':
-                    message = payload or "Finished."
-                    self.status_var.set("%s The 6221 output is off." % message)
-                    self.log("%s The 6221 output is off." % message)
-                    self._finish_run()
-                    return
+                if kind in ('failed', 'done'):
+                    terminal = (kind, payload)
+                    break
+                try:
+                    if kind == 'log':
+                        self.log(payload)
+                    elif kind == 'status':
+                        self.status_var.set(payload)
+                    elif kind == 'point':
+                        self._record_point(payload)
+                    elif kind == 'lockin_state':
+                        self._update_lockin_ui(payload)
+                except Exception as exc:
+                    try:
+                        self.log("GUI ERROR (non-fatal): %s" % exc)
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            try:
+                if terminal is not None:
+                    kind, payload = terminal
+                    if kind == 'failed':
+                        self.log("RUNTIME ERROR: %s" % payload)
+                        self.status_var.set(
+                            "Stopped on an error. Current is off.")
+                    else:
+                        message = payload or "Finished."
+                        self.status_var.set(
+                            "%s The 6221 output is off." % message)
+                        self.log("%s The 6221 output is off." % message)
+                    self._finish_run()
+                elif self.is_running:
+                    self.root.after(200, self._process_data_queue)
+            except tk.TclError:
+                pass
 
     def _update_lockin_ui(self, state):
         """Reflect read-back auto-function values in the GUI controls."""
@@ -2072,22 +2094,42 @@ class ACFrequencyScanGUI:
             self.log("Save location set to: %s" % path)
 
     def _on_closing(self):
-        if self.is_running:
+        if getattr(self, '_closing', False):
+            return
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if self.is_running or worker_alive:
             if not messagebox.askyesno(
                     "Exit",
                     "A measurement is running. Stop it, switch the current "
                     "off and exit?"):
                 return
+            self._closing = True
             self.stop_run()
-            # Give the worker a moment to reach its finally block and drop the
-            # current before the VISA session is closed underneath it.
-            for _ in range(50):
-                if not self.is_running:
-                    break
-                self.root.update()
-                time.sleep(0.1)
+            self._close_deadline = time.time() + 30.0
+            self.root.after(100, self._poll_close_ready)
+            return
+        self._finish_close()
+
+    def _poll_close_ready(self):
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if ((self.is_running or worker_alive)
+                and time.time() < (self._close_deadline or 0.0)):
+            try:
+                self.root.after(100, self._poll_close_ready)
+            except tk.TclError:
+                pass
+            return
+        self._finish_close()
+
+    def _finish_close(self):
+        self._closing = False
         self.disconnect()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():

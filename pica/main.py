@@ -101,7 +101,10 @@ def run_script_process(script_path, argv=None):
     except Exception:
         log_session = None
     try:
-        os.chdir(os.path.dirname(script_path))
+        script_path = os.path.abspath(script_path)
+        script_dir = os.path.dirname(script_path)
+        if script_dir:
+            os.chdir(script_dir)
         sys.argv = [script_path] + list(argv or [])
         runpy.run_path(script_path, run_name="__main__")
     except KeyboardInterrupt:
@@ -154,9 +157,10 @@ def launch_gpib_scanner():
             return
             
         # Run it
-        _start_in_front(Process(target=run_script_process, args=(scanner_path,)))
+        return _start_in_front(Process(target=run_script_process, args=(scanner_path,)))
     except Exception as e:
         messagebox.showerror("Launch Error", f"Failed to launch GPIB Scanner: {e}")
+        return None
 
 
 def launch_plotter_utility():
@@ -1599,7 +1603,35 @@ class PICALauncherApp:
                 "Dependency Missing",
                 "The 'pyvisa' library is required.\n\nInstall via pip:\npip install pyvisa pyvisa-py")
             return
-        launch_gpib_scanner()
+        abs_scanner = os.path.abspath(GPIB_SCANNER_PATH)
+        if not self._confirm_second_copy(abs_scanner):
+            return
+        alive_meas = []
+        for p in getattr(self, 'launched_processes', []):
+            try:
+                if not p.is_alive():
+                    continue
+            except Exception:
+                continue
+            p_path = str(getattr(p, 'pica_script_path', '')).replace('\\', '/')
+            if '/utils/' not in p_path and '/PPMS/' not in p_path:
+                alive_meas.append(p)
+        if alive_meas:
+            proceed = messagebox.askyesno(
+                "Measurement in progress",
+                "A measurement launched from this window is still running.\n\n"
+                "Opening the GPIB / VISA Scanner can probe the GPIB bus and "
+                "disturb a running measurement.\n\n"
+                "Launch GPIB / VISA Scanner anyway?",
+                icon='warning', default='no')
+            if not proceed:
+                self.log("GPIB / VISA Scanner launch cancelled — measurement running.")
+                return
+        proc = launch_gpib_scanner()
+        if proc is not None:
+            proc.pica_script_path = abs_scanner
+            self.launched_processes = getattr(self, 'launched_processes', [])
+            self.launched_processes.append(proc)
 
     def _auto_launch_gpib(self):
         """Automatically opens the VISA/GPIB Utils module shortly after startup."""

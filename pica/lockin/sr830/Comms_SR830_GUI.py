@@ -23,6 +23,7 @@
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import math
 import os
 import time
 import threading
@@ -1097,23 +1098,33 @@ class SR830CommsGUI:
             while True:
                 kind, description, payload, callback = \
                     self.action_queue.get_nowait()
-                if kind == 'connect_failed':
-                    # A clean diagnosis, never a traceback.
-                    for line in diagnose_connection_failure(
-                            description, payload):
-                        self.log(line)
-                    self.idn_var.set("Not connected.")
-                    self.connect_button.config(state='normal')
-                elif kind == 'error':
-                    self.log(f"ERROR ({description}): {payload}")
-                else:
-                    if description:
-                        self.log(description)
-                    if callback is not None:
-                        callback(payload)
+                try:
+                    if kind == 'connect_failed':
+                        # A clean diagnosis, never a traceback.
+                        for line in diagnose_connection_failure(
+                                description, payload):
+                            self.log(line)
+                        self.idn_var.set("Not connected.")
+                        self.connect_button.config(state='normal')
+                    elif kind == 'error':
+                        self.log(f"ERROR ({description}): {payload}")
+                    else:
+                        if description:
+                            self.log(description)
+                        if callback is not None:
+                            callback(payload)
+                except Exception as exc:
+                    try:
+                        self.log(f"GUI ERROR (non-fatal): {exc}")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
-        self.root.after(150, self._process_action_queue)
+        finally:
+            try:
+                self.root.after(150, self._process_action_queue)
+            except tk.TclError:
+                pass
 
     def _set_controls_enabled(self, connected):
         state = 'normal' if connected else 'disabled'
@@ -1289,8 +1300,8 @@ class SR830CommsGUI:
             return
         try:
             interval = float(self.interval_entry.get())
-            if interval <= 0:
-                raise ValueError("Poll interval must be greater than zero.")
+            if not (math.isfinite(interval) and interval > 0):
+                raise ValueError("Poll interval must be a finite number greater than zero.")
         except ValueError as exc:
             messagebox.showwarning("Invalid poll interval", str(exc))
             return
@@ -1362,35 +1373,47 @@ class SR830CommsGUI:
                 break
 
     def _process_data_queue(self):
+        stopped = False
         try:
             while True:
                 item = self.data_queue.get_nowait()
                 if isinstance(item, Exception):
                     self.log(f"RUNTIME ERROR in the polling thread: {item}")
                     self.stop_monitor()
-                    return
-                elapsed, x, y, r, theta = item
-                self.readout_vars['x'].set(f"{x:.4E}")
-                self.readout_vars['y'].set(f"{y:.4E}")
-                self.readout_vars['r'].set(f"{r:.4E}")
-                self.readout_vars['theta'].set(f"{theta:.3f}")
+                    stopped = True
+                    break
+                try:
+                    elapsed, x, y, r, theta = item
+                    self.readout_vars['x'].set(f"{x:.4E}")
+                    self.readout_vars['y'].set(f"{y:.4E}")
+                    self.readout_vars['r'].set(f"{r:.4E}")
+                    self.readout_vars['theta'].set(f"{theta:.3f}")
 
-                if self.data_filepath:
-                    with open(self.data_filepath, 'a') as handle:
-                        handle.write("%s,%.3f,%.6E,%.6E,%.6E,%.4f\n" % (
-                            datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                            elapsed, x, y, r, theta))
+                    if self.data_filepath:
+                        with open(self.data_filepath, 'a') as handle:
+                            handle.write("%s,%.3f,%.6E,%.6E,%.6E,%.4f\n" % (
+                                datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                elapsed, x, y, r, theta))
+                            handle.flush()
 
-                self.data_storage['time'].append(elapsed)
-                self.data_storage['x'].append(x)
-                self.data_storage['y'].append(y)
-                self.data_storage['r'].append(r)
-                self._refresh_traces()
+                    self.data_storage['time'].append(elapsed)
+                    self.data_storage['x'].append(x)
+                    self.data_storage['y'].append(y)
+                    self.data_storage['r'].append(r)
+                    self._refresh_traces()
+                except Exception as exc:
+                    try:
+                        self.log(f"GUI ERROR (non-fatal): {exc}")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
-
-        if self.is_monitoring:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            if not stopped and self.is_monitoring:
+                try:
+                    self.root.after(200, self._process_data_queue)
+                except tk.TclError:
+                    pass
 
     # ------------------------------------------------------------------ misc
     def _browse_file_location(self):

@@ -4,6 +4,7 @@ Purpose: Multi-PID Setpoint Simulator for Cryogenic Setups (Part of PICA suite).
 Models: CCR / LN2 immersion probe with variable cooling power & vacuum level.
 """
 
+import math
 import tkinter as tk
 from tkinter import ttk, scrolledtext
 from datetime import datetime
@@ -290,6 +291,8 @@ class PIDSimulatorGUI:
             kp = float(self.custom_vars['P'].get())
             ki = float(self.custom_vars['I'].get())
             kd = float(self.custom_vars['D'].get())
+            if not all(math.isfinite(v) for v in (kp, ki, kd)):
+                raise ValueError("PID gains must be finite numbers.")
         except ValueError:
             self.log("Invalid custom PID values.")
             return
@@ -327,8 +330,12 @@ class PIDSimulatorGUI:
             t_end = float(self.env_vars['t_end'].get())
             vac = float(self.vacuum_var.get())
             cool_pct = self.cool_power.get() / 100.0
-            if t_end <= 0 or u_max <= 0 or vac <= 0:
-                raise ValueError("Time, heater power and vacuum must be positive.")
+            if not all(math.isfinite(v) for v in (sp, t_start, u_max, t_end, vac, cool_pct)):
+                raise ValueError("All simulation inputs must be finite numbers.")
+            if u_max <= 0 or vac <= 0:
+                raise ValueError("Heater power and vacuum must be positive.")
+            if not (0.05 <= t_end <= 1e5):
+                raise ValueError("Simulation time must be between 0.05 s and 100000 s.")
         except ValueError as e:
             self.log(f"Input error: {e}")
             self.canvas.draw_idle()
@@ -350,8 +357,9 @@ class PIDSimulatorGUI:
         vac_factor = 1.0 + 0.15 * np.log10(np.clip(vac, 1e-6, 1e3) / 1e-6)
         k_cool = k_base * cool_pct * vac_factor
 
-        dt = 0.05
-        n = int(t_end / dt)
+        max_steps = 200_000
+        n = max(2, min(int(t_end / 0.05), max_steps))
+        dt = t_end / (n - 1) if n >= max_steps else 0.05
         t = np.linspace(0, t_end, n)
 
         self.log(f"--- Run: SP={sp} K | Bath={T_bath} K | k_cool={k_cool:.3f} W/K "

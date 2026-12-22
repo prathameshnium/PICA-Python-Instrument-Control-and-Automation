@@ -208,12 +208,12 @@ class RawGpib:
     def __init__(self, dll_path):
         self.path = dll_path
         lib = self.lib = ctypes.WinDLL(dll_path)
-        c_int, c_size_t = ctypes.c_int, ctypes.c_size_t
+        c_int, c_long = ctypes.c_int, ctypes.c_long
 
         self.ibdev = _bind(lib, "ibdev", [c_int] * 6)
         self.ibonl = _bind(lib, "ibonl", [c_int, c_int])
-        self.ibwrt = _bind(lib, "ibwrt", [c_int, ctypes.c_char_p, c_size_t])
-        self.ibrd = _bind(lib, "ibrd", [c_int, ctypes.c_char_p, c_size_t])
+        self.ibwrt = _bind(lib, "ibwrt", [c_int, ctypes.c_char_p, c_long])
+        self.ibrd = _bind(lib, "ibrd", [c_int, ctypes.c_char_p, c_long])
         self.ibln = _bind(
             lib, "ibln",
             [c_int, c_int, c_int, ctypes.POINTER(ctypes.c_short)])
@@ -407,6 +407,12 @@ def main():
         return 1
 
     boards = args.board if args.board else [0, 1]
+    for b in boards:
+        if not (0 <= b <= 3):
+            parser.error(f"--board must be between 0 and 3 (got {b}).")
+    for addr in (args.idn or []):
+        if not (1 <= addr <= 30):
+            parser.error(f"--idn address must be between 1 and 30 (got {addr}).")
 
     report_path = os.path.abspath(
         f"gpib_scan_report_{datetime.now():%Y%m%d_%H%M%S}.txt")

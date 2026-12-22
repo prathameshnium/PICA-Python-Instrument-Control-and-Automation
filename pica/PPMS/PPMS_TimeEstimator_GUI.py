@@ -22,6 +22,7 @@ margin_min = 10 min, INITIAL_COOL_RATE_DEFAULT = 3 K/min, and
 optional slope-matched Fscan step tiers (0.8 / 0.5 / 0.3 K/min).
 """
 
+import math
 import tkinter as tk
 from tkinter import ttk, scrolledtext
 import traceback
@@ -71,6 +72,12 @@ def parse_dwell_table(text):
         t_str, w_str = tok.split(":", 1)
         t_val = float(t_str.strip())
         w_val = float(w_str.strip())
+        if not (math.isfinite(t_val) and math.isfinite(w_val)):
+            raise ValueError(
+                f"Dwell entry must be finite numbers (got {tok!r}).")
+        if t_val <= 0:
+            raise ValueError(
+                f"Dwell temperature must be > 0 K (got {t_val:g} K).")
         if w_val <= 0:
             raise ValueError(
                 f"Dwell wait must be > 0 min (got {w_val:g} at {t_val:g} K).")
@@ -167,7 +174,20 @@ class TimeEstimatorGUI:
         self.setup_styles()
         self.create_widgets()
         self._attach_traces()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
         self.root.after(100, self._recalc_now)
+
+    def _on_closing(self):
+        if self._recalc_job is not None:
+            try:
+                self.root.after_cancel(self._recalc_job)
+            except Exception:
+                pass
+            self._recalc_job = None
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ UI
     def setup_styles(self):
@@ -673,8 +693,12 @@ class TimeEstimatorGUI:
         below = float(self.slow_below_var.get())
         f_rate = float(self.field_rate_var.get())
         settle = float(self.settle_var.get())
+        if not all(math.isfinite(v) for v in (T, fast, slow, below, f_rate, settle)):
+            raise ValueError("Cryostat parameters must be finite numbers.")
         if min(fast, slow, f_rate) <= 0:
             raise ValueError("Cryostat ramp rates must be positive.")
+        if settle < 0:
+            raise ValueError("Settle time cannot be negative.")
 
         t = 0.0
         self.segments = []
@@ -779,8 +803,12 @@ class TimeEstimatorGUI:
             lrate = float(self.mh_frate_var.get())
             npts = int(float(self.mh_pts_var.get() or 0))
             spp = float(self.mh_spp_var.get() or 0)
+            if not (math.isfinite(hmax) and math.isfinite(lrate) and math.isfinite(spp)):
+                raise ValueError("M(H): parameters must be finite numbers.")
             if hmax <= 0 or lrate <= 0:
                 raise ValueError("M(H): field and rate must be positive.")
+            if spp < 0:
+                raise ValueError("M(H): seconds per point cannot be negative.")
             # full loop 0 -> +H -> -H -> +H -> 0 travels 6*Hmax
             # (PPMS_SeqVisualizer VSMMH models 0 -> +H -> -H -> +H = 5*Hmax
             #  without the return-to-0 leg)

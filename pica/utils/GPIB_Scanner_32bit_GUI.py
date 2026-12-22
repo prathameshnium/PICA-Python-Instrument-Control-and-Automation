@@ -149,12 +149,12 @@ class RawGpib:
     def __init__(self, dll_path):
         self.path = dll_path
         lib = self.lib = ctypes.WinDLL(dll_path)
-        c_int, c_size_t = ctypes.c_int, ctypes.c_size_t
+        c_int, c_long = ctypes.c_int, ctypes.c_long
 
         self.ibdev = _bind(lib, "ibdev", [c_int] * 6)
         self.ibonl = _bind(lib, "ibonl", [c_int, c_int])
-        self.ibwrt = _bind(lib, "ibwrt", [c_int, ctypes.c_char_p, c_size_t])
-        self.ibrd = _bind(lib, "ibrd", [c_int, ctypes.c_char_p, c_size_t])
+        self.ibwrt = _bind(lib, "ibwrt", [c_int, ctypes.c_char_p, c_long])
+        self.ibrd = _bind(lib, "ibrd", [c_int, ctypes.c_char_p, c_long])
         self.ibln = _bind(
             lib, "ibln",
             [c_int, c_int, c_int, ctypes.POINTER(ctypes.c_short)])
@@ -563,7 +563,12 @@ class GPIB_Scanner_32bit_GUI:
         """Starts this same window under a 32-bit interpreter, then closes."""
         self.relaunch_button.config(state='disabled')
         self.log("Looking for a 32-bit Python (py -3.10-32, py -3-32)...")
-        argv = find_python32()
+        threading.Thread(
+            target=lambda: self.result_queue.put(("python32_found", find_python32())),
+            daemon=True,
+        ).start()
+
+    def _finish_relaunch_32bit(self, argv):
         if argv is None:
             self.relaunch_button.config(state='normal')
             self.log("No 32-bit Python found through the py launcher.")
@@ -691,9 +696,15 @@ class GPIB_Scanner_32bit_GUI:
                     self.busy = False
                     if self.driver is not None:
                         self.scan_button.config(state='normal')
+                elif kind == "python32_found":
+                    self._finish_relaunch_32bit(payload)
         except queue.Empty:
             pass
-        self.root.after(100, self.process_queue)
+        finally:
+            try:
+                self.root.after(100, self.process_queue)
+            except tk.TclError:
+                pass
 
     def _finish_scan(self):
         self.busy = False

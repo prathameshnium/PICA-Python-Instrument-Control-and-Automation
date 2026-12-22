@@ -1028,7 +1028,10 @@ def run_script_process(script_path, argv=None, source=None):
     except Exception:
         log_session = None
     try:
-        os.chdir(os.path.dirname(script_path))
+        script_path = os.path.abspath(script_path)
+        script_dir = os.path.dirname(script_path)
+        if script_dir:
+            os.chdir(script_dir)
         sys.argv = [script_path] + list(argv or [])
         runpy.run_path(script_path, run_name="__main__")
     except KeyboardInterrupt:

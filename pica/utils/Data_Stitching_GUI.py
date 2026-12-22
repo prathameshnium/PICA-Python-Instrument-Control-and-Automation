@@ -143,7 +143,7 @@ def find_header_row(lines, comment_lines=None):
     """
     lines = lines[:501]  # header must appear near the top
     if comment_lines is not None:
-        if comment_lines >= len(lines) or not lines[comment_lines]:
+        if comment_lines < 0 or comment_lines >= len(lines) or not lines[comment_lines]:
             raise ValueError(f"line {comment_lines + 1} is empty or past the end of the file")
         header = lines[comment_lines]
         if _is_comment(header):
@@ -317,14 +317,14 @@ class _KeyIndex:
             else:
                 self.exact[d] = r
             entries.append((float(d), r, d))
-        entries.sort(key=lambda e: (e[0], e[1]))
+        entries.sort(key=lambda e: (e[2], e[1]))
         self.floats = [e[0] for e in entries]
         self.rows = [e[1] for e in entries]
         self.decs = [e[2] for e in entries]
 
     def first_of(self, pos):
-        """First entry with the same float key as entry `pos` (earliest row)."""
-        return bisect.bisect_left(self.floats, self.floats[pos])
+        """First entry with the same Decimal key as entry `pos` (earliest row)."""
+        return bisect.bisect_left(self.decs, self.decs[pos])
 
 
 def stitch(base, base_key, base_cols, others, mode=MODE_EXACT,
@@ -441,12 +441,11 @@ def _match_one(s, ktxt, kdec, mode, tol, gap):
         return _interpolate(s, kdec, gap)
 
     # Tolerance: nearest measured key, exact distance from the text.
-    n = len(idx.floats)
+    n = len(idx.decs)
     if n == 0:
         st["unmatched"] += 1
         return None, empty, ""
-    x = float(kdec)
-    pos = bisect.bisect_left(idx.floats, x)
+    pos = bisect.bisect_left(idx.decs, kdec)
     cands = []
     if pos > 0:
         cands.append(idx.first_of(pos - 1))
@@ -469,9 +468,8 @@ def _match_one(s, ktxt, kdec, mode, tol, gap):
 def _interpolate(s, kdec, gap):
     t, idx, st = s["table"], s["index"], s["stats"]
     empty = [""] * len(s["cols"])
-    n = len(idx.floats)
-    x = float(kdec)
-    pos = bisect.bisect_left(idx.floats, x)
+    n = len(idx.decs)
+    pos = bisect.bisect_left(idx.decs, kdec)
     if n == 0 or pos == 0 or pos >= n or not (idx.decs[pos - 1] < kdec < idx.decs[pos]):
         st["unmatched"] += 1
         st["out_of_range"] += 1
@@ -481,8 +479,7 @@ def _interpolate(s, kdec, gap):
         st["unmatched"] += 1
         st["gap_too_wide"] += 1
         return None, empty, ""
-    x_lo, x_hi = float(idx.decs[lo]), float(idx.decs[hi])
-    frac = (x - x_lo) / (x_hi - x_lo)
+    frac = float((kdec - idx.decs[lo]) / (idx.decs[hi] - idx.decs[lo]))
     r_lo, r_hi = idx.rows[lo], idx.rows[hi]
     values = []
     for c in s["cols"]:

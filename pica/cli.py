@@ -3,6 +3,7 @@ Module: PICA CLI
 Purpose: CLI interface for instrument control modules (CLI's) in PICA (OLD SCRIPTS).
 """
 import os
+import shlex
 import sys
 import subprocess
 import time
@@ -229,7 +230,16 @@ def run_script(script_path):
     args = input("Arguments > ").strip()
     cmd = [sys.executable, script_path]
     if args:
-        cmd.extend(args.split())
+        try:
+            lex = shlex.shlex(args, posix=True)
+            lex.whitespace_split = True
+            lex.commenters = ''
+            lex.escape = ''
+            cmd.extend(list(lex))
+        except ValueError as e:
+            print(f"\n[ERROR] Invalid argument quoting: {e}")
+            input("\nPress ENTER to return to menu...")
+            return
 
     try:
         print("-" * 60)

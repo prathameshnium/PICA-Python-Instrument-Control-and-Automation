@@ -2054,9 +2054,12 @@ class ACResistanceCC34SensingGUI:
         def number(key, label):
             text = self.entries[key].get().strip()
             try:
-                return float(text)
+                value = float(text)
             except ValueError:
                 raise ValueError("%s: '%s' is not a number." % (label, text))
+            if not math.isfinite(value):
+                raise ValueError("%s must be a finite number." % label)
+            return value
 
         compliance = number('compliance', "Compliance")
         pmark_line = PMARK_LINE_DEFAULT
@@ -2121,6 +2124,9 @@ class ACResistanceCC34SensingGUI:
             raise ValueError("The logging interval cannot be negative.")
         stop_low = number('stop_low', "Stop below")
         stop_high = number('stop_high', "Stop above")
+        if stop_low <= 0 or stop_high <= 0:
+            raise ValueError(
+                "Stop window temperatures must be greater than 0 K.")
         if stop_low >= stop_high:
             raise ValueError(
                 "The stop window is empty: 'stop below' must be less than "
@@ -2174,7 +2180,8 @@ class ACResistanceCC34SensingGUI:
 
     # -------------------------------------------------------------- the run
     def start_run(self):
-        if self.source is None or self.detector is None:
+        if (self.source is None or self.detector is None
+                or self.thermometer is None):
             self.log("Not connected. Press Connect first.")
             return
         try:
@@ -2214,7 +2221,9 @@ class ACResistanceCC34SensingGUI:
         self.log("Run started. %s" % params['drive_description'])
         self.log("Settling %.3f s at each setpoint." % params['settle'])
 
-        threading.Thread(target=self._run_worker, daemon=True).start()
+        self._worker_thread = threading.Thread(
+            target=self._run_worker, daemon=True)
+        self._worker_thread.start()
         self.root.after(100, self._process_data_queue)
 
     def stop_run(self):
@@ -2468,6 +2477,8 @@ class ACResistanceCC34SensingGUI:
                                     params['settle']):
                                 break
                             self._keep_auto_phase()
+                        if self.stop_requested:
+                            break
                     with self.io_lock:
                         temperature = self.thermometer.read_temperature()
                     point = self._measure_point(frequency, current_rms)
@@ -2764,22 +2775,42 @@ class ACResistanceCC34SensingGUI:
             self.log("Save location set to: %s" % path)
 
     def _on_closing(self):
-        if self.is_running:
+        if getattr(self, '_closing', False):
+            return
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if self.is_running or worker_alive:
             if not messagebox.askyesno(
                     "Exit",
                     "A measurement is running. Stop it, switch the current "
                     "off and exit?"):
                 return
+            self._closing = True
             self.stop_run()
-            # Give the worker a moment to reach its finally block and drop the
-            # current before the VISA session is closed underneath it.
-            for _ in range(50):
-                if not self.is_running:
-                    break
-                self.root.update()
-                time.sleep(0.1)
+            self._close_deadline = time.time() + 30.0
+            self.root.after(100, self._poll_close_ready)
+            return
+        self._finish_close()
+
+    def _poll_close_ready(self):
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if ((self.is_running or worker_alive)
+                and time.time() < (self._close_deadline or 0.0)):
+            try:
+                self.root.after(100, self._poll_close_ready)
+            except tk.TclError:
+                pass
+            return
+        self._finish_close()
+
+    def _finish_close(self):
+        self._closing = False
         self.disconnect()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():

@@ -102,11 +102,14 @@ DFLD, "RANGE 1,n", "HTR? 1".  MODE is not sent (340 codes are 1/2/3).
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
+import ctypes
 import math
 import os
 import time
 import threading
 import queue
+import traceback
+from collections import deque
 from datetime import datetime
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -1209,6 +1212,11 @@ class ACResistanceTSensingGUI:
         self.data_queue = queue.Queue()
         self.is_running = False
         self.stop_requested = False
+        self._worker_thread = None
+        self._closing = False
+        self._close_deadline = None
+        self._pending_rows = deque(maxlen=20000)
+        self._write_error_logged = False
         self.start_time = None
         self.data_storage = {'x': [], 'y': [], 'sub_x': [], 'sub_y': []}
         self.file_location_path = ""
@@ -1898,9 +1906,12 @@ class ACResistanceTSensingGUI:
         def number(key, label):
             text = self.entries[key].get().strip()
             try:
-                return float(text)
+                value = float(text)
             except ValueError:
                 raise ValueError("%s: '%s' is not a number." % (label, text))
+            if not math.isfinite(value):
+                raise ValueError("%s must be a finite number." % label)
+            return value
 
         compliance = number('compliance', "Compliance")
         pmark_line = PMARK_LINE_DEFAULT
@@ -1965,6 +1976,9 @@ class ACResistanceTSensingGUI:
             raise ValueError("The logging interval cannot be negative.")
         stop_low = number('stop_low', "Stop below")
         stop_high = number('stop_high', "Stop above")
+        if stop_low <= 0 or stop_high <= 0:
+            raise ValueError(
+                "Stop window temperatures must be greater than 0 K.")
         if stop_low >= stop_high:
             raise ValueError(
                 "The stop window is empty: 'stop below' must be less than "
@@ -2019,7 +2033,8 @@ class ACResistanceTSensingGUI:
 
     # -------------------------------------------------------------- the run
     def start_run(self):
-        if self.source is None or self.detector is None:
+        if (self.source is None or self.detector is None
+                or self.thermometer is None):
             self.log("Not connected. Press Connect first.")
             return
         try:
@@ -2059,7 +2074,9 @@ class ACResistanceTSensingGUI:
         self.log("Run started. %s" % params['drive_description'])
         self.log("Settling %.3f s at each setpoint." % params['settle'])
 
-        threading.Thread(target=self._run_worker, daemon=True).start()
+        self._worker_thread = threading.Thread(
+            target=self._run_worker, daemon=True)
+        self._worker_thread.start()
         self.root.after(100, self._process_data_queue)
 
     def stop_run(self):
@@ -2080,6 +2097,8 @@ class ACResistanceTSensingGUI:
                 self.params['sample'], self.params['operator'],
                 self.source, self.detector, self.thermometer,
                 detector_settings, self.params))
+            handle.flush()
+            os.fsync(handle.fileno())
         return filename
 
     def _detector_settings(self):
@@ -2226,6 +2245,7 @@ class ACResistanceTSensingGUI:
         reason = "Stopped."
         terminal_event = None
         try:
+            self._set_keep_awake(True)
             self.data_queue.put(
                 ('log', "Output file: %s" % self._prepare_instruments()))
 
@@ -2295,7 +2315,16 @@ class ACResistanceTSensingGUI:
             terminal_event = ('failed', exc)
         finally:
             self._safe_shutdown()
+            self._set_keep_awake(False)
             self.data_queue.put(terminal_event or ('done', reason))
+
+    def _set_keep_awake(self, enable):
+        """Prevent Windows sleep during overnight runs; no-op elsewhere."""
+        try:
+            flags = 0x80000000 | (0x00000001 if enable else 0)
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
 
     def _safe_shutdown(self):
         """The current comes off here, in the thread that put it on.
@@ -2329,33 +2358,81 @@ class ACResistanceTSensingGUI:
             time.sleep(min(0.1, max(0.0, deadline - time.time())))
         return not self.stop_requested
 
+    def _durable_write(self, path, text):
+        with open(path, 'a') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _write_or_buffer(self, path, text):
+        if self._pending_rows:
+            self._pending_rows.append((path, text))
+            return
+        try:
+            self._durable_write(path, text)
+        except OSError as exc:
+            self._pending_rows.append((path, text))
+            if not self._write_error_logged:
+                self._write_error_logged = True
+                self.log("WRITE ERROR: %s -- holding rows and retrying "
+                         "before every write." % exc)
+
+    def _flush_pending_rows(self):
+        while self._pending_rows:
+            path, text = self._pending_rows[0]
+            try:
+                self._durable_write(path, text)
+            except OSError:
+                return
+            self._pending_rows.popleft()
+        if self._write_error_logged:
+            self._write_error_logged = False
+            self.log("Write path recovered; held rows written.")
+
     def _process_data_queue(self):
+        terminal = None
         try:
             while True:
                 kind, payload = self.data_queue.get_nowait()
-                if kind == 'log':
-                    self.log(payload)
-                elif kind == 'status':
-                    self.status_var.set(payload)
-                elif kind == 'point':
-                    self._record_point(payload)
-                elif kind == 'lockin_state':
-                    self._update_lockin_ui(payload)
-                elif kind == 'failed':
-                    self.log("RUNTIME ERROR: %s" % payload)
-                    self.status_var.set("Stopped on an error. Current is off.")
-                    self._finish_run()
-                    return
-                elif kind == 'done':
-                    message = payload or "Finished."
-                    self.status_var.set("%s The 6221 output is off." % message)
-                    self.log("%s The 6221 output is off." % message)
-                    self._finish_run()
-                    return
+                if kind in ('failed', 'done'):
+                    terminal = (kind, payload)
+                    break
+                try:
+                    if kind == 'log':
+                        self.log(payload)
+                    elif kind == 'status':
+                        self.status_var.set(payload)
+                    elif kind == 'point':
+                        self._record_point(payload)
+                    elif kind == 'lockin_state':
+                        self._update_lockin_ui(payload)
+                except Exception:
+                    try:
+                        self.log("GUI ERROR (non-fatal): %s"
+                                 % traceback.format_exc())
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            try:
+                if terminal is not None:
+                    kind, payload = terminal
+                    if kind == 'failed':
+                        self.log("RUNTIME ERROR: %s" % payload)
+                        self.status_var.set(
+                            "Stopped on an error. Current is off.")
+                    else:
+                        message = payload or "Finished."
+                        self.status_var.set(
+                            "%s The 6221 output is off." % message)
+                        self.log("%s The 6221 output is off." % message)
+                    self._flush_pending_rows()
+                    self._finish_run()
+                elif self.is_running:
+                    self.root.after(200, self._process_data_queue)
+            except tk.TclError:
+                pass
 
     def _update_lockin_ui(self, state):
         """Reflect read-back auto-function values in the GUI controls."""
@@ -2400,8 +2477,8 @@ class ACResistanceTSensingGUI:
                 "" if point['sheet'] is None else "%.6E" % point['sheet'],
                 flags.replace(',', ';'),
             ])
-            with open(self.data_filepath, 'a') as handle:
-                handle.write(",".join(fields) + "\n")
+            self._flush_pending_rows()
+            self._write_or_buffer(self.data_filepath, ",".join(fields) + "\n")
 
         self.data_storage['x'].append(point['temperature'])
         self.data_storage['y'].append(point['resistance'])
@@ -2432,22 +2509,42 @@ class ACResistanceTSensingGUI:
             self.log("Save location set to: %s" % path)
 
     def _on_closing(self):
-        if self.is_running:
+        if getattr(self, '_closing', False):
+            return
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if self.is_running or worker_alive:
             if not messagebox.askyesno(
                     "Exit",
                     "A measurement is running. Stop it, switch the current "
                     "off and exit?"):
                 return
+            self._closing = True
             self.stop_run()
-            # Give the worker a moment to reach its finally block and drop the
-            # current before the VISA session is closed underneath it.
-            for _ in range(50):
-                if not self.is_running:
-                    break
-                self.root.update()
-                time.sleep(0.1)
+            self._close_deadline = time.time() + 30.0
+            self.root.after(100, self._poll_close_ready)
+            return
+        self._finish_close()
+
+    def _poll_close_ready(self):
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if ((self.is_running or worker_alive)
+                and time.time() < (self._close_deadline or 0.0)):
+            try:
+                self.root.after(100, self._poll_close_ready)
+            except tk.TclError:
+                pass
+            return
+        self._finish_close()
+
+    def _finish_close(self):
+        self._closing = False
         self.disconnect()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():

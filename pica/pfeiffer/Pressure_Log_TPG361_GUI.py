@@ -1179,6 +1179,13 @@ class PressureMonitorGUI:
             except Exception:
                 pass
             self._poll_id = None
+        flush_id = getattr(self, '_plot_flush_id', None)
+        if flush_id is not None:
+            try:
+                self.root.after_cancel(flush_id)
+            except Exception:
+                pass
+            self._plot_flush_id = None
 
     def _measurement_worker(self, delay_s, backend, stop_event, out_queue):
         """Worker thread: read, queue, sleep. Never gives up on a comm error.
@@ -1429,8 +1436,16 @@ class PressureMonitorGUI:
                          daemon=True).start()
 
     def _ui(self, fn, *args):
-        """Run fn(*args) on the Tk thread."""
-        self.root.after(0, lambda: fn(*args))
+        """Run fn(*args) on the Tk thread; ignore if window already closed."""
+        def _safe_call():
+            try:
+                fn(*args)
+            except (tk.TclError, RuntimeError):
+                pass
+        try:
+            self.root.after(0, _safe_call)
+        except (tk.TclError, RuntimeError):
+            pass
 
     @staticmethod
     def _local_subnets():
@@ -1555,14 +1570,22 @@ class PressureMonitorGUI:
 
     def _on_closing(self):
         if self.is_running:
-            if messagebox.askyesno("Exit", "Logging is running. Stop and exit?"):
-                self.stop_measurement()
-                self.root.destroy()
+            if not messagebox.askyesno("Exit", "Logging is running. Stop and exit?"):
+                return
+            self.stop_measurement()
         else:
-            if self.backend:
-                self.backend.close()
-            self._set_keep_awake(False)
+            self._cancel_poll()
+        worker = getattr(self, 'measurement_thread', None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5.0)
+        if self.backend:
+            self.backend.close()
+            self.backend = None
+        self._set_keep_awake(False)
+        try:
             self.root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():
