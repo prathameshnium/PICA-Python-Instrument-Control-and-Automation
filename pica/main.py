@@ -892,16 +892,6 @@ class PICALauncherApp:
         gpib_button.pack(side='right', padx=(0, 2))
         self._add_tooltip(gpib_button, "VISA/GPIB Scanner")
 
-        full_diag_button = ttk.Button(
-            toolbar,
-            text="☑",
-            width=3,
-            style='Icon.TButton',
-            command=lambda: self.launch_script(
-                self.SCRIPT_PATHS["Full System Diagnostics"]))
-        full_diag_button.pack(side='right', padx=(0, 2))
-        self._add_tooltip(full_diag_button, "Full System Diagnostics")
-
         # --- Create a scrollable area ---
         canvas = Canvas(
             main_container,

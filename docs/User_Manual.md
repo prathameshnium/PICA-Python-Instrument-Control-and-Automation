@@ -745,7 +745,7 @@ does not show up. None of them sends a set command to an instrument.
   through Python Environment, System and Drivers, Communication Interfaces,
   Connected Devices and Drivers, and the read-only VISA Instrument Scanner,
   merging every finding into one copyable and saveable `.txt` or `.json`
-  complete context report. Also available directly on the top-right toolbar.
+  complete context report.
   Press **Stop** at any time to pause without erasing finished steps (unstarted
   steps remain resumable via **Run All Remaining**), or **Skip Step** on an
   unrun step. When launched while a measurement is active

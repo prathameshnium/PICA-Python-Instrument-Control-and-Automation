@@ -4247,7 +4247,6 @@ class PICALauncherV2:
         'plotter': ('', '∿'),   # area chart
         'scanner': ('', '⌁'),   # devices
         'visa_scanner': ('\uE950', '⚡'),   # Diagnostic pulse (live scanner)
-        'full_diag': ('\uE9D5', '☑'),      # Checklist (Full System Diagnostics)
         'relaunch': ('\uE72C', '↻'),       # Refresh / Relaunch
         'search': ('', '⌕'),    # magnifier
         'folder': ('', '▤'),    # open folder
@@ -5600,12 +5599,6 @@ class PICALauncherV2:
                                  command=self.open_instrument_status)
         visa_button.pack(side='right', padx=(0, 2))
         self._add_tooltip(visa_button, "Instrument Status (VISA / GPIB Live Status)")
-
-        diag_button = ttk.Button(toolbar, text=self._icon('full_diag'), width=3,
-                                 style='Icon.TButton',
-                                 command=self._launch_full_diagnostics)
-        diag_button.pack(side='right', padx=(0, 2))
-        self._add_tooltip(diag_button, "Full System Diagnostics (Guided All-in-One)")
 
         cite_button = ttk.Button(toolbar, text=self._icon('cite'), width=3,
                                  style='Icon.TButton',
@@ -9284,11 +9277,6 @@ class PICALauncherV2:
                               command=self.open_instrument_status)
         adv_visa.pack(side='right', padx=(0, 2))
         self._add_tooltip(adv_visa, "Instrument Status (VISA / GPIB Live Status)")
-        adv_diag = ttk.Button(adv_tools, text=self._icon('full_diag'), width=3,
-                              style='Icon.TButton',
-                              command=self._launch_full_diagnostics)
-        adv_diag.pack(side='right', padx=(0, 2))
-        self._add_tooltip(adv_diag, "Full System Diagnostics (Guided All-in-One)")
         adv_home = ttk.Button(adv_tools, text=self._icon('home'), width=3,
                               style='Icon.TButton', command=self._focus_main)
         adv_home.pack(side='right', padx=(0, 6))

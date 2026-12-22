@@ -867,13 +867,12 @@ def test_live_tk_wizard_navigation_next_back_skip_and_summary():
 # 6. Wiring everywhere (v1 & v2 launchers, toolbar, search, CLI, templates)
 # ===========================================================================
 
-def test_v1_toolbar_resolves_real_file_and_forwards_measurement_active():
+def test_v1_forwards_measurement_active_without_standby_prompt():
     from pica import main as v1
 
-    # C1: v1 toolbar button passes SCRIPT_PATHS["Full System Diagnostics"] (a real file).
+    # Full System Diagnostics stays in Additional Tools & SCRIPT_PATHS (not main toolbar).
     src = inspect.getsource(v1.PICALauncherApp.create_launcher_panel)
-    assert 'self.SCRIPT_PATHS["Full System Diagnostics"]' in src
-    assert 'self.launch_script("Full System Diagnostics")' not in src
+    assert "full_diag_button" not in src
 
     # C3: v1 launch_script forwards --measurement-active when a measurement is alive,
     # without popping a standby confirmation dialog.
@@ -945,9 +944,10 @@ def test_wired_into_launchers_cli_search_toolbar_templates_and_docs():
     diag_suite = next(c for c in v2.CATALOG if c["category"] == "Diagnostic Tools")
     assert "Full System Diagnostics" in {k for _l, k, _f in diag_suite["modules"]}
 
-    assert "full_diag" in v2.PICALauncherV2.ICONS
-    assert "self._icon('full_diag')" in inspect.getsource(v2.PICALauncherV2._build_toolbar)
-    assert "self._icon('full_diag')" in inspect.getsource(v2.PICALauncherV2.open_advanced)
+    # Kept out of the main/advanced icon toolbars to keep the top bar clean.
+    assert "full_diag" not in v2.PICALauncherV2.ICONS
+    assert "_launch_full_diagnostics" not in inspect.getsource(v2.PICALauncherV2._build_toolbar)
+    assert "_launch_full_diagnostics" not in inspect.getsource(v2.PICALauncherV2.open_advanced)
 
     assert "pica.utils.Diagnostics_Full_System_GUI" in cli.ALL_GUI_MODULES
     assert "Full System Diagnostics" in mi.MODULE_INFO
