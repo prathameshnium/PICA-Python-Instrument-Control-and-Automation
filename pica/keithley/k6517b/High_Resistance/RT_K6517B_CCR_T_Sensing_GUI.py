@@ -2637,7 +2637,7 @@ def validate_6517b_source(source_v):
             "(6517B 100 V source range).")
 
 
-def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, stop_event=None):
+def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, stop_event=None, on_before_output=None):
     """Reset, zero-correct and start sourcing; the IDN is verified by the caller.
     Returns True if OUTP ON was sent, False if cancelled via stop_event first."""
     def _wait(seconds):
@@ -2669,6 +2669,8 @@ def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, s
         return False
     if stop_event is not None and stop_event.is_set():
         return False
+    if on_before_output is not None:
+        on_before_output()
     keithley.write(f":SOUR:VOLT:LEV {source_v:g}")
     keithley.write("OUTP ON")
     try:
@@ -2736,6 +2738,12 @@ def shutdown_6517b(keithley, source_v=0.0, steps=30, pause_s=0.02, sleep_fn=time
                 if dead is not None and not cleared[0]:
                     dead.append(True)
                 break
+    try:
+        outp = str(keithley.query(":OUTP?")).strip()
+        if outp and not reads_off(outp):
+            problems.append(f"6517B :OUTP? readback still ON ({outp!r})")
+    except Exception as e:
+        problems.append(f"6517B :OUTP? readback failed: {e}")
     try:
         keithley.write(":SYST:ZCH ON")
     except Exception as e:
@@ -3854,12 +3862,18 @@ class K6517BCCRSensingGUI:
         try:
             sample = self.entries["Sample Name"].get().strip() or "CCR_Sample_Cool"
             source_v = float(self.entries["Source Voltage (V)"].get())
-            delay = max(0.2, float(self.entries["Read Delay (s)"].get()))
-            win_s = max(5.0, float(self.entries["dT/dt Window (s)"].get()))
+            raw_delay = float(self.entries["Read Delay (s)"].get())
+            raw_win_s = float(self.entries["dT/dt Window (s)"].get())
+            if not all(math.isfinite(x) for x in (source_v, raw_delay, raw_win_s)):
+                raise ValueError("Source Voltage, Read Delay, and dT/dt Window must be finite numbers.")
+            if raw_delay < 0 or raw_win_s <= 0:
+                raise ValueError("Read Delay must be >= 0 and dT/dt Window must be > 0.")
+            delay = max(0.2, raw_delay)
+            win_s = max(5.0, raw_win_s)
             stop_txt = self.entries["Stop at T (K, opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            if stop_temp is not None and stop_temp <= 0:
-                raise ValueError("Stop temperature must be > 0 K.")
+            if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
+                raise ValueError("Stop temperature must be a finite number > 0 K.")
 
             validate_6517b_source(source_v)
 
@@ -3894,6 +3908,7 @@ class K6517BCCRSensingGUI:
             self._clear_plot_for_new_run()
             self.stop_event.clear()
             self._heater_problems = []
+            self._keithley_problems = []
             self.worker_done.clear()
             while not self.data_queue.empty():
                 self.data_queue.get_nowait()
@@ -4070,10 +4085,16 @@ class K6517BCCRSensingGUI:
             if self._stopped_early():
                 return
             self.data_queue.put(("log", "K6517B: reset + zero correction (about 7 s)..."))
+
+            def _mark_k_sourcing():
+                nonlocal k_sourcing
+                k_sourcing = True
+
             sourced = setup_keithley_6517b(
                 keithley, cfg['source_v'],
                 log_fn=lambda m: self.data_queue.put(("log", m)),
                 stop_event=self.stop_event,
+                on_before_output=_mark_k_sourcing,
             )
             if sourced is False or self._stopped_early():
                 return
@@ -4257,6 +4278,7 @@ class K6517BCCRSensingGUI:
                 k_probs, probs, log_fn=lambda m: self.data_queue.put(("log", m)))
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
+            self._keithley_problems = list(k_probs)
             probs = k_probs + probs
             if probs:
                 self.data_queue.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
@@ -4307,6 +4329,18 @@ class K6517BCCRSensingGUI:
         if done:
             self.is_running = False
             self._redraw_plots()
+            k_probs = getattr(self, '_keithley_problems', None) or []
+            h_probs = getattr(self, '_heater_problems', None) or []
+            if k_probs or h_probs:
+                if k_probs and h_probs:
+                    unknown_msg = "HEATER & HV OFF NOT CONFIRMED - CHECK LS350 & K6517B"
+                elif k_probs:
+                    unknown_msg = "HV OFF NOT CONFIRMED - CHECK K6517B"
+                else:
+                    unknown_msg = "HEATER STATE UNKNOWN - CHECK LS350"
+                self.log(f"CRITICAL: {unknown_msg} ({'; '.join(h_probs + k_probs)})")
+                self._beep()
+                self._terminal_status = (unknown_msg, self.CLR_ACCENT_RED)
             if self._terminal_status is not None:
                 self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
             else:
@@ -4532,6 +4566,8 @@ class K6517BCCRSensingGUI:
             self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
+        elif getattr(self, '_heater_problems', None) or getattr(self, '_keithley_problems', None):
+            self._finish_close()
         else:
             self.root.destroy()
 
@@ -4557,16 +4593,33 @@ class K6517BCCRSensingGUI:
         self.root.after(100, self._poll_close_ready)
 
     def _finish_close(self, warned=False):
-        """Close the window; say so first if the heaters may still be on."""
+        """Close the window; say so first if the heaters or K6517B HV may still be on."""
         if getattr(self, '_close_done', False):
             return
         self._close_done = True
-        problems = getattr(self, '_heater_problems', None)
-        if problems and not warned:
-            messagebox.showwarning(
-                "HEATER STATE UNKNOWN - CHECK LS350",
-                "Heater OFF was not confirmed:\n" + "\n".join(problems)
-                + "\n\nCheck the LS350 front panel.")
+        problems = list(getattr(self, '_heater_problems', None) or [])
+        k_problems = list(getattr(self, '_keithley_problems', None) or [])
+        if (problems or k_problems) and not warned:
+            if problems and k_problems:
+                title = "HEATER & K6517B HV STATE UNKNOWN"
+                body = (
+                    "Heater OFF and Keithley 6517B HV OFF were not confirmed:\n"
+                    + "\n".join(problems + k_problems)
+                    + "\n\nCheck the LS350 and Keithley 6517B front panels."
+                )
+            elif problems:
+                title = "HEATER STATE UNKNOWN - CHECK LS350"
+                body = (
+                    "Heater OFF was not confirmed:\n" + "\n".join(problems)
+                    + "\n\nCheck the LS350 front panel."
+                )
+            else:
+                title = "HV STATE UNKNOWN - CHECK K6517B"
+                body = (
+                    "Keithley 6517B HV OFF was not confirmed:\n" + "\n".join(k_problems)
+                    + "\n\nCheck the Keithley 6517B front panel."
+                )
+            messagebox.showwarning(title, body)
         try:
             self.root.destroy()
         except tk.TclError:

@@ -2621,7 +2621,7 @@ def validate_6517b_source(source_v):
             "(6517B 100 V source range).")
 
 
-def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, stop_event=None):
+def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, stop_event=None, on_before_output=None):
     """Reset, zero-correct and start sourcing; the IDN is verified by the caller.
     Returns True if OUTP ON was sent, False if cancelled via stop_event first."""
     def _wait(seconds):
@@ -2653,6 +2653,8 @@ def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, s
         return False
     if stop_event is not None and stop_event.is_set():
         return False
+    if on_before_output is not None:
+        on_before_output()
     keithley.write(f":SOUR:VOLT:LEV {source_v:g}")
     keithley.write("OUTP ON")
     try:
@@ -2720,6 +2722,12 @@ def shutdown_6517b(keithley, source_v=0.0, steps=30, pause_s=0.02, sleep_fn=time
                 if dead is not None and not cleared[0]:
                     dead.append(True)
                 break
+    try:
+        outp = str(keithley.query(":OUTP?")).strip()
+        if outp and not reads_off(outp):
+            problems.append(f"6517B :OUTP? readback still ON ({outp!r})")
+    except Exception as e:
+        problems.append(f"6517B :OUTP? readback failed: {e}")
     try:
         keithley.write(":SYST:ZCH ON")
     except Exception as e:
@@ -4025,7 +4033,13 @@ class K6517BCCRTControlGUI:
             tol = float(self.entries["Tolerance (K)"].get())
             dwell = float(self.entries["Dwell at Target (s)"].get())
             cutoff = float(self.entries["Safety Cutoff (K)"].get())
-            delay = max(0.2, float(self.entries["Read Delay (s)"].get()))
+            raw_delay = float(self.entries["Read Delay (s)"].get())
+            if not all(math.isfinite(x) for x in (
+                    source_v, target_t, rate, tol, dwell, cutoff, raw_delay)):
+                raise ValueError("All numeric run parameters must be finite numbers.")
+            if raw_delay < 0:
+                raise ValueError("Read Delay must be >= 0.")
+            delay = max(0.2, raw_delay)
             rate_table = self.rate_table_entry.get().strip() or RATE_TABLE_CCR_SLOW
             if self.rate_cap_var.get():
                 parse_rate_table(rate_table)
@@ -4077,6 +4091,7 @@ class K6517BCCRTControlGUI:
             self._clear_plot_for_new_run()
             self.stop_event.clear()
             self._heater_problems = []
+            self._keithley_problems = []
             self.worker_done.clear()
             while not self.cmd_queue.empty():
                 self.cmd_queue.get_nowait()
@@ -4188,10 +4203,16 @@ class K6517BCCRTControlGUI:
             if self._stopped_early():
                 return
             self.data_queue.put(("log", "K6517B: reset + zero correction (about 7 s)..."))
+
+            def _mark_k_sourcing():
+                nonlocal k_sourcing
+                k_sourcing = True
+
             sourced = setup_keithley_6517b(
                 keithley, cfg['source_v'],
                 log_fn=lambda m: self.data_queue.put(("log", m)),
                 stop_event=self.stop_event,
+                on_before_output=_mark_k_sourcing,
             )
             if sourced is False or self._stopped_early():
                 return
@@ -4221,6 +4242,8 @@ class K6517BCCRTControlGUI:
                     raise RuntimeError(f"LS350 Out {n} heater fault HTRST? {code}: {msg}")
 
             t0 = ls350.get_temperature(inp)
+            if not math.isfinite(t0):
+                raise RuntimeError(f"Current temperature reading is non-finite ({t0!r}).")
             if t0 >= cfg['cutoff']:
                 raise RuntimeError(f"Current temperature {t0:.2f} K is already >= safety cutoff {cfg['cutoff']:g} K.")
             rate = cfg['rate']
@@ -4302,7 +4325,7 @@ class K6517BCCRTControlGUI:
             ls350_misses = 0
             ls350_invalid = 0
             ls340_last_err = 0
-            last_htr_err = {1: 0, 2: 0}
+            htr_fault = {1: 0, 2: 0}      # first HTRST? fault of the run, kept
             stable_since = None
             reached = False
 
@@ -4383,23 +4406,49 @@ class K6517BCCRTControlGUI:
                     event_parts.append("post_switch")
                     hstate.post_switch_remaining -= 1
 
-                # Poll HTRST? on active outputs
+                # HTRST? clears itself when read (350 manual, sec. 6.6), so a 0 on
+                # the next poll does not mean that the heater is back: a fault
+                # stays latched for the run and is tagged on every row.
                 for n in run_outputs:
                     try:
                         code, msg = ls350.get_heater_status(n)
-                        if code != last_htr_err[n]:
-                            last_htr_err[n] = code
-                            if code != 0:
-                                self.data_queue.put(("log", f"ERROR LS350 Out {n} HTRST? {code}: {msg}"))
-                                event_parts.append(f"out{n}_htrst_{code}")
-                            else:
-                                self.data_queue.put(("log", f"LS350 Out {n} heater fault cleared."))
                     except Exception:
-                        pass
+                        continue
+                    if code != 0 and htr_fault[n] != code:
+                        htr_fault[n] = code
+                        self.data_queue.put(("log", f"ERROR LS350 Out {n} HTRST? {code}: {msg}"))
+                for n in (1, 2):
+                    if htr_fault[n]:
+                        event_parts.append(f"out{n}_htrst_{htr_fault[n]}")
+
+                # A tripped heater (open/short) or TLIMIT sets the range to 0 by
+                # itself. rng was read before this row's own range changes, so
+                # it is compared with what the previous rows commanded.
+                heater_trip = ""
+                for n in (1, 2):
+                    want = int(hstate.active_range.get(n, 0) or 0)
+                    if want > 0 and rng[n] == 0:
+                        try:
+                            time.sleep(0.05)
+                            rng[n] = ls350.get_heater_range(n)      # confirm once
+                        except Exception:
+                            pass
+                        if rng[n] == 0:
+                            why = (f"HTRST? {htr_fault[n]}" if htr_fault[n]
+                                   else "TLIMIT or front panel?")
+                            heater_trip = f"LS350 Out {n} is at RANGE 0, expected R{want} ({why})"
+                            event_parts.append(f"out{n}_range0_expected_R{want}")
 
                 t_valid = (not rdgst350) and math.isfinite(t_after)
                 if t_valid:
                     ls350_invalid = 0
+                else:
+                    ls350_invalid += 1
+                    event_parts.append(f"ls350_invalid_{ls350_invalid}")
+                # Safety cutoff acts on ANY finite reading >= cutoff (even if RDGST? is non-zero)
+                # and is checked BEFORE pin_idle / handover_decision / ls350.handover().
+                cutoff_hit = math.isfinite(t_after) and t_after >= cfg['cutoff']
+                if t_valid and not cutoff_hit and not heater_trip:
                     # Pin idle output
                     if hstate.active_output in (1, 2):
                         idle_out = 2 if hstate.active_output == 1 else 1
@@ -4579,17 +4628,20 @@ class K6517BCCRTControlGUI:
                     'out1_full_w': out1_full_w, 'out2_full_w': out2_full_w,
                 }))
 
-                if t_valid and t_after >= cfg['cutoff']:
+                if cutoff_hit:
                     self.data_queue.put(("log", f"SAFETY CUTOFF REACHED at {t_after:.3f} K!"))
                     self.data_queue.put(("status", (f"SAFETY CUTOFF AT {t_after:.2f} K", self.CLR_ACCENT_RED)))
                     break
-                if not t_valid:
-                    ls350_invalid += 1
-                    if ls350_invalid >= 10:
-                        bad_reason = rdgst350 or f"non-finite T={t_after}"
-                        self.data_queue.put(("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!"))
-                        self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
-                        break
+                if not t_valid and ls350_invalid >= 10:
+                    bad_reason = rdgst350 or f"non-finite T={t_after}"
+                    self.data_queue.put(("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!"))
+                    self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
+                    break
+                if heater_trip:
+                    run_error = f"heater tripped: {heater_trip}"
+                    self.data_queue.put(("log", f"CRITICAL: {heater_trip}. Run stopped."))
+                    self.data_queue.put(("status", ("HEATER TRIPPED - RUN STOPPED", self.CLR_ACCENT_RED)))
+                    break
 
                 # Direction-safe tolerance + dwell arrival check
                 if t_valid:
@@ -4663,6 +4715,7 @@ class K6517BCCRTControlGUI:
                 k_probs, probs, log_fn=lambda m: self.data_queue.put(("log", m)))
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
+            self._keithley_problems = list(k_probs)
             probs = probs + k_probs
             if probs:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
@@ -4703,7 +4756,7 @@ class K6517BCCRTControlGUI:
                     self.lbl_zone_status.config(text=payload)
                 elif kind == "status":
                     self.lbl_status.config(text=payload[0], bg=payload[1])
-                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF")):
+                    if payload[0].startswith(("COMPLETE", "SAFETY CUTOFF", "HEATER TRIPPED")):
                         self._terminal_status = payload
                 elif kind == "point":
                     self._handle_point(payload)
@@ -4715,12 +4768,21 @@ class K6517BCCRTControlGUI:
         if done:
             self.is_running = False
             self._redraw_plots()
+            k_probs = getattr(self, '_keithley_problems', None) or []
             if self._heater_problems:
                 unknown = "HEATER STATE UNKNOWN: CHECK LS350"
                 self.log(f"CRITICAL: {unknown} ({'; '.join(self._heater_problems)})")
+                if k_probs:
+                    self.log(f"CRITICAL: K6517B HV OFF NOT CONFIRMED ({'; '.join(k_probs)})")
                 self._beep()
                 self.lbl_heater_pill.config(text=unknown, bg=self.CLR_ACCENT_RED)
                 self._terminal_status = (unknown, self.CLR_ACCENT_RED)
+            elif k_probs:
+                unknown_k = "HV OFF NOT CONFIRMED - CHECK K6517B"
+                self.log(f"CRITICAL: {unknown_k} ({'; '.join(k_probs)})")
+                self._beep()
+                self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
+                self._terminal_status = (unknown_k, self.CLR_ACCENT_RED)
             else:
                 self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
             if self._terminal_status is not None:
@@ -4972,6 +5034,8 @@ class K6517BCCRTControlGUI:
             self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
+        elif getattr(self, '_heater_problems', None) or getattr(self, '_keithley_problems', None):
+            self._finish_close()
         else:
             self.root.destroy()
 
@@ -4997,16 +5061,33 @@ class K6517BCCRTControlGUI:
         self.root.after(100, self._poll_close_ready)
 
     def _finish_close(self, warned=False):
-        """Close the window; say so first if the heaters may still be on."""
+        """Close the window; say so first if the heaters or K6517B HV may still be on."""
         if getattr(self, '_close_done', False):
             return
         self._close_done = True
-        problems = getattr(self, '_heater_problems', None)
-        if problems and not warned:
-            messagebox.showwarning(
-                "HEATER STATE UNKNOWN - CHECK LS350",
-                "Heater OFF was not confirmed:\n" + "\n".join(problems)
-                + "\n\nCheck the LS350 front panel.")
+        problems = list(getattr(self, '_heater_problems', None) or [])
+        k_problems = list(getattr(self, '_keithley_problems', None) or [])
+        if (problems or k_problems) and not warned:
+            if problems and k_problems:
+                title = "HEATER & K6517B HV STATE UNKNOWN"
+                body = (
+                    "Heater OFF and Keithley 6517B HV OFF were not confirmed:\n"
+                    + "\n".join(problems + k_problems)
+                    + "\n\nCheck the LS350 and Keithley 6517B front panels."
+                )
+            elif problems:
+                title = "HEATER STATE UNKNOWN - CHECK LS350"
+                body = (
+                    "Heater OFF was not confirmed:\n" + "\n".join(problems)
+                    + "\n\nCheck the LS350 front panel."
+                )
+            else:
+                title = "HV STATE UNKNOWN - CHECK K6517B"
+                body = (
+                    "Keithley 6517B HV OFF was not confirmed:\n" + "\n".join(k_problems)
+                    + "\n\nCheck the Keithley 6517B front panel."
+                )
+            messagebox.showwarning(title, body)
         try:
             self.root.destroy()
         except tk.TclError:

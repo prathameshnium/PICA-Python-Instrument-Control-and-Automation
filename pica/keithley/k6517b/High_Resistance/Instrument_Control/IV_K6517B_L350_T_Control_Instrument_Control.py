@@ -14,6 +14,7 @@
 ===============================================================================
 '''
 import math
+import os
 import pyvisa
 import time
 import csv
@@ -108,6 +109,25 @@ MAX_HEATER_CURRENT_CODE = 2  # 1=0.707A, 2=1A, 3=1.414A, 4=1.732A
 # --- Instrument Control Classes & Functions ---
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 class Lakeshore350:
     """A class to control the Lakeshore Model 350 Temperature Controller."""
 
@@ -119,6 +139,13 @@ class Lakeshore350:
             self.instrument = rm.open_resource(visa_address)
             self.instrument.timeout = 10000  # 10 second timeout
             idn = self.instrument.query('*IDN?').strip()
+            if "MODEL350" not in idn.upper().replace(" ", ""):
+                try:
+                    self.instrument.close()
+                finally:
+                    self.instrument = None
+                raise ConnectionError(
+                    f"Instrument at {visa_address} answered {idn!r}, not a Lake Shore Model 350.")
             print(f"Successfully connected to: {idn}")
         except pyvisa.errors.VisaIOError as e:
             print(
@@ -127,11 +154,13 @@ class Lakeshore350:
             raise ConnectionError("Failed to connect to Lakeshore 350.") from e
 
     def reset_and_clear(self):
-        print("Resetting Lakeshore to a known state...")
-        self.instrument.write('*RST')
-        time.sleep(0.5)
+        # No *RST on a live Model 350: clear status and explicitly disarm Output 1.
+        print("Clearing Lakeshore 350 status and disarming Output 1 (no *RST)...")
         self.instrument.write('*CLS')
-        time.sleep(1)
+        self.instrument.write(f'RANGE {HEATER_OUTPUT},0')
+        self.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
+        self.instrument.write(f'MOUT {HEATER_OUTPUT},0')
+        time.sleep(0.5)
 
     def setup_heater(self, output, resistance_code, max_current_code):
         command = f'HTRSET {output},{resistance_code},{max_current_code},0,1'
@@ -231,6 +260,17 @@ class Lakeshore350:
                     self.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
                 except Exception as e:
                     print(f"Warning: Lakeshore RAMP {HEATER_OUTPUT},0,0 failed: {e}")
+                try:
+                    rng_back = int(float(self.instrument.query(f'RANGE? {HEATER_OUTPUT}').strip()))
+                    if rng_back != 0:
+                        self.set_heater_range(HEATER_OUTPUT, 'off')
+                        rng_back = int(float(self.instrument.query(f'RANGE? {HEATER_OUTPUT}').strip()))
+                        if rng_back != 0:
+                            print(f"CRITICAL: Lakeshore heater off not confirmed: "
+                                  f"RANGE? {HEATER_OUTPUT} still {rng_back}!")
+                except Exception as e:
+                    print(f"CRITICAL: Lakeshore heater off not confirmed "
+                          f"(RANGE? {HEATER_OUTPUT} readback failed: {e})")
                 time.sleep(0.5)
                 self.instrument.close()
                 print("Lakeshore VISA connection closed.")
@@ -305,9 +345,18 @@ def stabilize_temperature(lakeshore, target_temp, safety_cutoff=None):
     """Actively controls the heater to reach and stabilize at the target temperature."""
     print(f"\nMoving to start temperature of {target_temp} K using active control...")
     consecutive_invalid = 0
+    latched_htr_err = 0
     while True:
         current_temp = lakeshore.get_temperature(SENSOR_INPUT)
         rd_status = lakeshore.get_reading_status(SENSOR_INPUT)
+        if hasattr(lakeshore, 'get_heater_status'):
+            try:
+                htr_code = lakeshore.get_heater_status(HEATER_OUTPUT)
+                if isinstance(htr_code, int) and htr_code != 0 and htr_code != latched_htr_err:
+                    latched_htr_err = htr_code
+                    print(f"\nWARNING: Lakeshore HTRST? {HEATER_OUTPUT} = {htr_code}")
+            except Exception:
+                pass
         temp_finite = (current_temp is not None and math.isfinite(current_temp))
 
         if (safety_cutoff is not None and temp_finite
@@ -350,8 +399,9 @@ def stabilize_temperature(lakeshore, target_temp, safety_cutoff=None):
             lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
         else:  # System is too cold or within tolerance
             print(f"Heating... Current: {current_temp:.4f} K <= Target: {target_temp} K", end='\r')
-            lakeshore.set_heater_range(HEATER_OUTPUT, 'medium')
+            # Always update SETP BEFORE energizing RANGE
             lakeshore.set_setpoint(HEATER_OUTPUT, target_temp)
+            lakeshore.set_heater_range(HEATER_OUTPUT, 'medium')
 
         if abs(current_temp - target_temp) < 0.1:  # Stabilization tolerance
             print(f"\nStabilized at {current_temp:.4f} K. Waiting 5 seconds before starting ramp.")
@@ -384,14 +434,26 @@ def run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff,
     with open(filename, 'w', newline='') as file:
         writer = csv.writer(file)
         writer.writerow(["Timestamp", "Elapsed Time (s)", "Temperature (K)", "Heater Output (%)",
-                         "Applied Voltage (V)", "Measured Current (A)", "Resistance (Ohm)"])
+                         "Applied Voltage (V)", "Measured Current (A)", "Resistance (Ohm)",
+                         "LS350 Reading Status"])
+        file.flush()
+        os.fsync(file.fileno())
 
     consecutive_invalid = 0
+    latched_htr_err = 0
     while True:
         elapsed_time = time.time() - start_time
         current_temp = lakeshore.get_temperature(SENSOR_INPUT)
         rd_status = lakeshore.get_reading_status(SENSOR_INPUT)
         heater_output = lakeshore.get_heater_output(HEATER_OUTPUT)
+        if hasattr(lakeshore, 'get_heater_status'):
+            try:
+                htr_code = lakeshore.get_heater_status(HEATER_OUTPUT)
+                if isinstance(htr_code, int) and htr_code != 0 and htr_code != latched_htr_err:
+                    latched_htr_err = htr_code
+                    print(f"\nWARNING: Lakeshore HTRST? {HEATER_OUTPUT} = {htr_code}")
+            except Exception:
+                pass
 
         time.sleep(delay)
         resistance, current = compute_current_from_resistance(
@@ -409,8 +471,11 @@ def run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff,
             writer.writerow([
                 datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 f"{elapsed_time:.2f}", f"{current_temp:.4f}", f"{heater_output:.2f}",
-                f"{source_voltage:.4e}", f"{current:.4e}", f"{resistance:.4e}"
+                f"{source_voltage:.4e}", f"{current:.4e}", f"{resistance:.4e}",
+                rd_status
             ])
+            file.flush()
+            os.fsync(file.fileno())
 
         time_data.append(elapsed_time)
         temp_data.append(current_temp)
@@ -467,11 +532,14 @@ def main():
     """Main function to run the R-T experiment."""
     root = tk.Tk()
     root.withdraw()
-    filename = filedialog.asksaveasfilename(
-        defaultextension=".csv",
-        filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
-        title="Select file to save Resistance-Temperature data"
-    )
+    try:
+        filename = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            title="Select file to save Resistance-Temperature data"
+        )
+    finally:
+        root.destroy()
     if not filename:
         print("No file selected. Exiting.")
         return
@@ -481,6 +549,7 @@ def main():
 
     lakeshore = None
     keithley = None
+    k_verified = False
     applied_voltage = [0.0]
     try:
         # --- Initialize Instruments ---
@@ -493,7 +562,12 @@ def main():
 
         print(f"\nAttempting to connect to Keithley at: {KEITHLEY_VISA}")
         keithley = Keithley6517B(KEITHLEY_VISA)
-        print(f"Successfully connected to: {keithley.id}")
+        k_idn = str(keithley.id or "").strip()
+        if "6517" not in k_idn.upper():
+            raise ConnectionError(
+                f"Instrument at {KEITHLEY_VISA} answered {k_idn!r}, not a Keithley 6517B.")
+        k_verified = True
+        print(f"Successfully connected to: {k_idn}")
         perform_keithley_zero_check(keithley)
         source_voltage = validate_source_voltage(source_voltage)
         rng = source_range_for(source_voltage)
@@ -509,7 +583,13 @@ def main():
 
         # --- Setup Live Plot ---
         plt.ion()
-        stabilize_temperature(lakeshore, start_temp)
+        try:
+            stabilize_temperature(lakeshore, start_temp, safety_cutoff=safety_cutoff)
+        except TypeError as exc:
+            if "safety_cutoff" in str(exc):
+                stabilize_temperature(lakeshore, start_temp)
+            else:
+                raise
 
         # --- Start Ramp and Data Logging ---
         lakeshore.start_ramp(HEATER_OUTPUT, end_temp, rate, heater_range='medium')
@@ -523,35 +603,47 @@ def main():
     except Exception as e:
         print(f"\n\nAn unexpected error occurred: {e}")
     finally:
-        # --- Guaranteed Safe Shutdown ---
+        # --- Guaranteed Safe Shutdown (nested finally + BaseException-proof) ---
         print("\n--- Initiating Safe Shutdown of All Instruments ---")
-        if keithley:
-            try:
-                if applied_voltage[0] != 0.0:
-                    ramp_keithley_voltage(
-                        keithley, applied_voltage[0], 0.0, tracker=applied_voltage)
-                keithley.shutdown()
-                print("Keithley voltage source is OFF and connection is closed.")
-            except Exception as e:
-                print(f"Warning: Keithley shutdown failed: {e}")
+        try:
+            if lakeshore:
                 try:
-                    keithley.write(":SOUR:VOLT:LEV 0")
-                except Exception:
-                    pass
+                    lakeshore.close()
+                except BaseException as e:
+                    print(f"Warning: Lakeshore shutdown failed/interrupted: {e}")
+        finally:
+            if keithley:
+                graceful_ok = False
                 try:
-                    keithley.write(":OUTP OFF")
-                except Exception:
-                    pass
-            finally:
-                try:
-                    keithley.adapter.close()
-                except Exception:
-                    pass
-        if lakeshore:
-            try:
-                lakeshore.close()
-            except Exception as e:
-                print(f"Warning: Lakeshore shutdown failed: {e}")
+                    if k_verified:
+                        if applied_voltage[0] != 0.0:
+                            ramp_keithley_voltage(
+                                keithley, applied_voltage[0], 0.0, tracker=applied_voltage)
+                        keithley.shutdown()
+                        keithley.write(":SYST:ZCH ON")
+                        graceful_ok = True
+                except BaseException as e:
+                    print(f"Warning: Keithley shutdown failed/interrupted: {e}")
+                finally:
+                    try:
+                        if k_verified:
+                            if not graceful_ok:
+                                for cmd in (":SOUR:VOLT:LEV 0", ":OUTP OFF", ":SYST:ZCH ON"):
+                                    try:
+                                        keithley.write(cmd)
+                                    except BaseException:
+                                        pass
+                            if _readback_output_off(keithley):
+                                print("Keithley voltage source is OFF and connection is closed.")
+                            else:
+                                print("CRITICAL: Keithley 6517B :OUTP? did not confirm OFF!")
+                    finally:
+                        adapter = getattr(keithley, "adapter", None)
+                        if adapter is not None:
+                            try:
+                                adapter.close()
+                            except BaseException:
+                                pass
 
         plt.ioff()
         print(f"\nExperiment finished. Data saved to '{filename}'.")

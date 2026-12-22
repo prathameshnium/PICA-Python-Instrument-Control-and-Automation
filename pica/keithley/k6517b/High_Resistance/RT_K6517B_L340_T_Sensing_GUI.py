@@ -245,6 +245,33 @@ def describe_reading_status(status):
 LAKESHORE340_ADDRESS_HINT = "::19::"
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_sample_filename(name):
+    """Strip path-traversal characters from sample name for safe file paths."""
+    cleaned = str(name).strip().replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned or "sample"
+
+
 class Lakeshore340_Backend:
     """Passive monitor for the Lake Shore Model 340.
 
@@ -324,6 +351,7 @@ class Combined_Backend:
         self.params = {}
         self._current_source_voltage = 0.0
         self._lock = threading.RLock()
+        self._last_shutdown_errors = []
 
     def _ramp_keithley_voltage(self, target_v, step_v=HV_RAMP_STEP_V,
                                dwell_s=HV_RAMP_DWELL_S, stop_event=None):
@@ -346,6 +374,7 @@ class Combined_Backend:
     def initialize_instruments(self, parameters, stop_event=None):
         source_v = validate_source_voltage(parameters['source_voltage'])
         with self._lock:
+            self._last_shutdown_errors = []
             self.params = parameters
             print("\n--- [Backend] Initializing Instruments ---")
             try:
@@ -367,7 +396,12 @@ class Combined_Backend:
                           f"({'off' if rng_ls == 0 else 'ON'}).")
 
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
-                print(f"Keithley Connected: {self.keithley.id}")
+                k_idn = str(self.keithley.id or "").strip()
+                if "6517" not in k_idn.upper():
+                    raise ConnectionError(
+                        f"Instrument at {self.params['keithley_visa']} answered "
+                        f"{k_idn!r}, not a Keithley 6517B.")
+                print(f"Keithley Connected: {k_idn}")
                 self._perform_keithley_zero_check()
 
                 rng = source_range_for(source_v)
@@ -429,6 +463,7 @@ class Combined_Backend:
 
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
+        errors = []
         with self._lock:
             if self.keithley:
                 k = self.keithley
@@ -436,17 +471,22 @@ class Combined_Backend:
                     if self._current_source_voltage != 0.0:
                         self._ramp_keithley_voltage(0.0)
                     k.shutdown()
+                    try:
+                        k.write(":SYST:ZCH ON")
+                    except Exception:
+                        pass
+                    if not _readback_output_off(k):
+                        errors.append("Keithley 6517B :OUTP? did not confirm OFF")
                     print("  Keithley connection closed and source OFF.")
                 except Exception as e:
-                    print(f"  Warning: Keithley shutdown failed: {e}")
-                    try:
-                        k.write(":SOUR:VOLT:LEV 0")
-                    except Exception:
-                        pass
-                    try:
-                        k.write(":OUTP OFF")
-                    except Exception:
-                        pass
+                    msg = f"Keithley shutdown failed: {e}"
+                    print(f"  Warning: {msg}")
+                    errors.append(msg)
+                    for cmd in (":SOUR:VOLT:LEV 0", ":OUTP OFF", ":SYST:ZCH ON"):
+                        try:
+                            k.write(cmd)
+                        except Exception:
+                            pass
                 finally:
                     try:
                         k.adapter.close()
@@ -459,9 +499,15 @@ class Combined_Backend:
                     self.lakeshore.close()  # Heater state is not touched at close.
                     print("  Lakeshore connection closed; heater state not touched.")
                 except Exception as e:
-                    print(f"  Warning: Lakeshore close failed: {e}")
+                    msg = f"Lakeshore close failed: {e}"
+                    print(f"  Warning: {msg}")
+                    errors.append(msg)
                 finally:
                     self.lakeshore = None
+            if not hasattr(self, '_last_shutdown_errors'):
+                self._last_shutdown_errors = []
+            self._last_shutdown_errors.extend(errors)
+            return list(self._last_shutdown_errors)
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -1084,6 +1130,20 @@ class Integrated_RT_GUI:
         self.console_widget.see('end')
         self.console_widget.config(state='disabled')
 
+    def _beep(self):
+        """Audible alert from a daemon thread (unattended-safe, no modal dialog)."""
+        def _do():
+            try:
+                import winsound
+                winsound.Beep(1000, 400)
+            except Exception:
+                try:
+                    if getattr(self, 'root', None) is not None:
+                        self.root.bell()
+                except Exception:
+                    pass
+        threading.Thread(target=_do, daemon=True).start()
+
     def start_measurement(self):
         try:
             params = {
@@ -1121,7 +1181,8 @@ class Integrated_RT_GUI:
                 f"(Lakeshore input {params['sensor']})")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_RT_passive.dat"
+            safe_sample = _sanitize_sample_filename(params['sample_name'])
+            file_name = f"{safe_sample}_{ts}_RT_passive.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
@@ -1141,6 +1202,11 @@ class Integrated_RT_GUI:
                                  "Measured Current (A)",
                                  "Resistance (Ohm)",
                                  "LS340 Reading Status"])
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
 
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
@@ -1224,11 +1290,27 @@ class Integrated_RT_GUI:
                     self.log("WARNING: worker thread did not exit in 12 s; "
                              "closing instruments under lock.")
             self._drain_data_queue()
-            self.backend.close_instruments()
+            close_errs = []
+            try:
+                errs = self.backend.close_instruments()
+                if errs:
+                    close_errs.extend(errs)
+            except Exception as exc:
+                close_errs.append(f"close_instruments() exception: {exc}")
+            self._last_shutdown_confirmed = not bool(close_errs)
             self.log("Lakeshore heater state was not touched at stop.")
-            if from_user:
-                messagebox.showinfo(
-                    "Info", "Measurement stopped and instruments disconnected.")
+            if close_errs:
+                self.log("CRITICAL: HV SHUTDOWN WARNINGS: " + "; ".join(close_errs))
+                ax = getattr(self, 'ax_main', None)
+                if ax is not None:
+                    ax.set_title("CRITICAL: KEITHLEY HV OFF NOT CONFIRMED!", fontweight='bold')
+                canvas = getattr(self, 'canvas', None)
+                if canvas is not None:
+                    canvas.draw_idle()
+                self._beep()
+            elif from_user:
+                self.log("Measurement stopped and instruments disconnected.")
+                self._beep()
 
     def _measurement_worker(self, run_queue=None):
         """Worker thread to perform measurements and put data into a queue."""
@@ -1257,8 +1339,16 @@ class Integrated_RT_GUI:
                         traceback.format_exception(
                             type(data), data, data.__traceback__)))
                     self.stop_measurement(False)
-                    messagebox.showerror(
-                        "Runtime Error", f"A critical error occurred: {data}")
+                    ax = getattr(self, 'ax_main', None)
+                    if ax is not None:
+                        if getattr(self, '_last_shutdown_confirmed', True):
+                            ax.set_title("ERROR: logging stopped (see console)", fontweight='bold')
+                        else:
+                            ax.set_title("CRITICAL: KEITHLEY HV OFF NOT CONFIRMED!", fontweight='bold')
+                    canvas = getattr(self, 'canvas', None)
+                    if canvas is not None:
+                        canvas.draw_idle()
+                    self._beep()
                     return
 
                 temp, htr, cur, res, status, elapsed = data
@@ -1280,6 +1370,11 @@ class Integrated_RT_GUI:
                             f"{cur:.4e}",
                             f"{res:.4e}",
                             status])
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
 
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
@@ -1388,12 +1483,16 @@ class Integrated_RT_GUI:
 
     def _on_closing(self):
         if self.is_running:
-            if messagebox.askyesno("Exit",
-                                   "Measurement running. Stop and exit?"):
-                self.stop_measurement(from_user=False)
-                self.root.destroy()
-        else:
-            self.root.destroy()
+            if not messagebox.askyesno("Exit",
+                                       "Measurement running. Stop and exit?"):
+                return
+            self.stop_measurement(from_user=False)
+        if not getattr(self, '_last_shutdown_confirmed', True):
+            messagebox.showerror(
+                "CRITICAL: Shutdown Not Confirmed",
+                "CRITICAL: KEITHLEY 6517B HV OFF WAS NOT CONFIRMED!\n\n"
+                "Turn off the Keithley 6517B manually at the front panel.")
+        self.root.destroy()
 
 
 def main():

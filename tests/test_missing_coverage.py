@@ -25,7 +25,10 @@ def test_lakeshore_driver_logic():
         lakeshore = module.Lakeshore350("GPIB::12")
         
         lakeshore.reset_and_clear()
-        mock_instr.write.assert_any_call('*RST')
+        written = [c.args[0] for c in mock_instr.write.call_args_list if c.args]
+        assert '*RST' not in written
+        mock_instr.write.assert_any_call('*CLS')
+        mock_instr.write.assert_any_call('RANGE 1,0')
         
         lakeshore.set_setpoint(1, 300)
         mock_instr.write.assert_any_call('SETP 1,300')

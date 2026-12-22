@@ -15,6 +15,7 @@
 '''
 
 import math
+import os
 import time
 import csv
 import numpy as np
@@ -140,27 +141,50 @@ def plot_results(data):
     plt.show()
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 def main():
     """Main function to run the I-V experiment."""
     keithley = None
+    k_verified = False
     results = []
     applied_voltage = [0.0]
 
     try:
-        print("DEBUG: Calling get_sweep_parameters()")
-        # Get sweep parameters from the user
-        start_v, stop_v, steps, delay, filename = get_sweep_parameters()
-        print(f"DEBUG: Parameters: start_v={start_v}, stop_v={stop_v}, steps={steps}, delay={delay}, filename={filename}")
+        try:
+            start_v, stop_v, steps, delay, filename = get_sweep_parameters()
+        except ValueError as input_err:
+            print(f"\n[Input Error] {input_err}")
+            return
 
-        print("DEBUG: Calling np.linspace()")
         voltage_sweep = np.linspace(start_v, stop_v, steps)
-        print("DEBUG: np.linspace successful.")
 
-        # --- 2. CONNECT TO INSTRUMENT (V5 Logic) ---
+        # --- 2. CONNECT TO INSTRUMENT (V5 Logic + *IDN? verification) ---
         print(f"\nAttempting to connect to instrument at: {VISA_ADDRESS}")
         keithley = Keithley6517B(VISA_ADDRESS)
-        print(f"DEBUG: Connected to instrument: {keithley.id}")
-        print(f"Successfully connected to: {keithley.id}")
+        k_idn = str(keithley.id or "").strip()
+        if "6517" not in k_idn.upper():
+            raise ConnectionError(
+                f"Instrument at {VISA_ADDRESS} answered {k_idn!r}, not a Keithley 6517B.")
+        k_verified = True
+        print(f"Successfully connected to: {k_idn}")
 
         # --- 3. CONFIGURE MEASUREMENT (V5 Logic) ---
         print("\nConfiguring instrument for measurement...")
@@ -229,45 +253,56 @@ def main():
                 results.append(data_point)
                 writer.writerow(data_point)
                 f.flush()
+                os.fsync(f.fileno())
 
         print("\n--- I-V Sweep Complete ---")
         print(f"Data saved successfully to '{filename}'")
 
+    except KeyboardInterrupt:
+        print("\nI-V sweep stopped by user (Ctrl+C).")
     except VisaIOError:
         print("\n[VISA Connection Error]")
         print(f"Could not connect to the instrument at '{VISA_ADDRESS}'.")
         print("Please check the address, cable connections, and if the instrument is on.")
-    except ValueError:
-        print("\n[Input Error] Please enter valid numbers for the sweep parameters.")
     except Exception as e:
         print(f"\n[An Unexpected Error Occurred] Details: {e}")
 
     finally:
-        # --- 7. SAFELY SHUT DOWN (V5 Logic + Stepped HV Ramp-Down) ---
+        # --- 7. SAFELY SHUT DOWN (BaseException-proof raw HV-OFF fallback) ---
         if keithley:
             print("\nShutting down instrument...")
+            graceful_ok = False
             try:
-                if applied_voltage[0] != 0.0:
-                    ramp_keithley_voltage(
-                        keithley, applied_voltage[0], 0.0,
-                        tracker=applied_voltage)
-                keithley.shutdown()
-                print("Voltage source OFF and instrument is safe.")
-            except Exception as e:
-                print(f"Warning: Keithley shutdown failed: {e}")
-                try:
-                    keithley.write(":SOUR:VOLT:LEV 0")
-                except Exception:
-                    pass
-                try:
-                    keithley.write(":OUTP OFF")
-                except Exception:
-                    pass
+                if k_verified:
+                    if applied_voltage[0] != 0.0:
+                        ramp_keithley_voltage(
+                            keithley, applied_voltage[0], 0.0,
+                            tracker=applied_voltage)
+                    keithley.shutdown()
+                    keithley.write(":SYST:ZCH ON")
+                    graceful_ok = True
+            except BaseException as e:
+                print(f"Warning: Keithley shutdown failed/interrupted: {e}")
             finally:
                 try:
-                    keithley.adapter.close()
-                except Exception:
-                    pass
+                    if k_verified:
+                        if not graceful_ok:
+                            for cmd in (":SOUR:VOLT:LEV 0", ":OUTP OFF", ":SYST:ZCH ON"):
+                                try:
+                                    keithley.write(cmd)
+                                except BaseException:
+                                    pass
+                        if _readback_output_off(keithley):
+                            print("Voltage source OFF and instrument is safe.")
+                        else:
+                            print("CRITICAL: Keithley 6517B :OUTP? did not confirm OFF!")
+                finally:
+                    adapter = getattr(keithley, "adapter", None)
+                    if adapter is not None:
+                        try:
+                            adapter.close()
+                        except BaseException:
+                            pass
 
     # --- 8. PLOT RESULTS ---
     plot_results(results)

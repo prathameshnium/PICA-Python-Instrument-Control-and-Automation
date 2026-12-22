@@ -164,6 +164,33 @@ def describe_reading_status(status):
     return ", ".join(names)
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_sample_filename(name):
+    """Strip path-traversal characters from sample name for safe file paths."""
+    cleaned = str(name).strip().replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned or "sample"
+
+
 class PyroelectricBackend:
     """
     Handles all backend instrument communication.
@@ -205,9 +232,13 @@ class PyroelectricBackend:
                 self.lakeshore = self.rm.open_resource(
                     self.params['lakeshore_visa'])
                 self.lakeshore.timeout = 15000
-                print(
-                    f"    Connected to: "
-                    f"{self.lakeshore.query('*IDN?').strip()}")
+                ls_idn = self.lakeshore.query('*IDN?').strip()
+                print(f"    Connected to: {ls_idn}")
+                if "MODEL350" not in ls_idn.upper().replace(" ", ""):
+                    raise ConnectionError(
+                        f"Instrument at {self.params['lakeshore_visa']} answered "
+                        f"{ls_idn!r}, not a Lake Shore Model 350. "
+                        "Refusing to send LS350 commands.")
 
                 # No *RST: it would reset all four outputs of a live controller. Heater
                 # and ramp off by name, then this module's own settings.
@@ -231,7 +262,12 @@ class PyroelectricBackend:
                     f"{self.params['keithley_visa']}...")
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
                 time.sleep(1)
-                print(f"    Connected to: {self.keithley.id}")
+                k_idn = str(self.keithley.id or "").strip()
+                print(f"    Connected to: {k_idn}")
+                if "6517" not in k_idn.upper():
+                    raise ConnectionError(
+                        f"Instrument at {self.params['keithley_visa']} answered "
+                        f"{k_idn!r}, not a Keithley 6517B.")
 
                 # High-voltage safety guard: zero and disable the 6517B HV
                 # source BEFORE releasing Zero Check (e.g. after HV poling).
@@ -241,14 +277,6 @@ class PyroelectricBackend:
 
                 # Configure for current measurement
                 self.keithley.measure_current()
-
-                # --- Disable Zero Check (CRITICAL) ---
-                # After *RST / power-up the 6517B input is internally
-                # disconnected (Zero Check ON), which returns the ~9.9e37
-                # overflow value.
-                # SYST:ZCH OFF reconnects the input so real current is read.
-                self.keithley.write("SYST:ZCH OFF")
-                time.sleep(0.5)
 
                 # Enable autorange so a too-low fixed range does not also
                 # trigger overflow.
@@ -360,8 +388,9 @@ class PyroelectricBackend:
                     code = int(float(self.lakeshore.query('HTRST? 1').strip()))
                     self.last_heater_status = (
                         code, LS350_HEATER_ERRORS.get(code, f"unknown code {code}"))
-                except Exception:
-                    self.last_heater_status = (0, "No error")
+                except Exception as htr_exc:
+                    self.last_heater_status = (
+                        -1, f"no HTRST? 1 reply ({htr_exc})")
                 raw_current = self.keithley.current
                 if raw_current is None:
                     current = float('nan')
@@ -374,6 +403,11 @@ class PyroelectricBackend:
                 self.last_reading_status = 1
                 self.last_heater_status = (-1, "no HTRST? reply (VISA error)")
                 return float('nan'), float('nan')
+
+    def get_last_status(self):
+        """Return (last_reading_status, last_heater_status) safely under _lock."""
+        with self._lock:
+            return self.last_reading_status, self.last_heater_status
 
     def close_instruments(self):
         """Safely shuts down and disconnects from all instruments.
@@ -390,6 +424,9 @@ class PyroelectricBackend:
                     self.keithley.write(":OUTP OFF")
                     self.keithley.write("SYST:ZCH ON")
                     self.keithley.shutdown()
+                    if not _readback_output_off(self.keithley):
+                        errors.append(
+                            "Keithley 6517B :OUTP? readback did not confirm OFF")
                     print("  Keithley 6517B connection closed.")
                 except Exception as e:
                     msg = f"Keithley 6517B shutdown warning: {e}"
@@ -398,6 +435,7 @@ class PyroelectricBackend:
                     try:
                         self.keithley.write(":SOUR:VOLT:LEV 0")
                         self.keithley.write(":OUTP OFF")
+                        self.keithley.write("SYST:ZCH ON")
                     except Exception:
                         pass
                 finally:
@@ -421,6 +459,19 @@ class PyroelectricBackend:
                     msg = f"Lakeshore 350 RAMP 1,0,0 warning: {e}"
                     print(f"  WARNING: {msg}")
                     errors.append(msg)
+                if heater_off_ok and callable(getattr(self.lakeshore, "query", None)):
+                    try:
+                        rng_back = int(float(self.lakeshore.query("RANGE? 1").strip()))
+                        if rng_back != 0:
+                            self.lakeshore.write("RANGE 1,0")
+                            rng_back = int(float(self.lakeshore.query("RANGE? 1").strip()))
+                            if rng_back != 0:
+                                heater_off_ok = False
+                                errors.append(
+                                    f"Lakeshore 350 RANGE? 1 still {rng_back} after RANGE 1,0")
+                    except Exception as e:
+                        heater_off_ok = False
+                        errors.append(f"Lakeshore 350 RANGE? 1 verify warning: {e}")
                 try:
                     self.lakeshore.close()
                     if heater_off_ok:
@@ -1139,6 +1190,11 @@ class PyroelectricAppGUI:
         self.log(log_msg)
         with open(self.data_filepath, 'a', newline='') as f:
             f.write(f"{elapsed_time:.2f},{current_temp:.4f},{current_val}\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
 
     def _update_data_storage_and_plots(
             self, elapsed_time, current_temp, current_val):
@@ -1209,7 +1265,8 @@ class PyroelectricAppGUI:
                 f"{params['sample_name']}")
 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{timestamp}_Pyro.csv"
+            safe_sample = _sanitize_sample_filename(params['sample_name'])
+            file_name = f"{safe_sample}_{timestamp}_Pyro.csv"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
             with open(self.data_filepath, 'w', newline='') as f:
@@ -1221,6 +1278,11 @@ class PyroelectricAppGUI:
                 )
                 f.write(header)
                 f.write("Time (s),Temperature (K),Current (A)\n")
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
             self.log(
                 f"Output file created: "
                 f"{os.path.basename(self.data_filepath)}")
@@ -1349,9 +1411,19 @@ class PyroelectricAppGUI:
             try:
                 current_temp, current_val = \
                     self.backend.get_measurement()
-                rd_status = getattr(self.backend, 'last_reading_status', 0)
-                htr_code, htr_text = getattr(
-                    self.backend, 'last_heater_status', (0, "No error"))
+                if callable(getattr(self.backend, 'get_last_status', None)):
+                    rd_status, (htr_code, htr_text) = self.backend.get_last_status()
+                else:
+                    lock = getattr(self.backend, '_lock', None)
+                    if lock is not None:
+                        with lock:
+                            rd_status = getattr(self.backend, 'last_reading_status', 0)
+                            htr_code, htr_text = getattr(
+                                self.backend, 'last_heater_status', (0, "No error"))
+                    else:
+                        rd_status = getattr(self.backend, 'last_reading_status', 0)
+                        htr_code, htr_text = getattr(
+                            self.backend, 'last_heater_status', (0, "No error"))
                 out_q.put(
                     (current_temp, current_val, self.experiment_state,
                      rd_status, htr_code, htr_text))
@@ -1516,11 +1588,22 @@ class PyroelectricAppGUI:
                     "Exit",
                     "Measurement is running. Stop and exit?"):
                 self.stop_measurement()
+                if not getattr(self, '_last_heater_off_confirmed', True):
+                    messagebox.showerror(
+                        "CRITICAL: Heater Off Not Confirmed",
+                        "CRITICAL: LAKE SHORE HEATER OFF WAS NOT CONFIRMED!\n\n"
+                        "Turn off the Lake Shore 350 heater manually at the front panel.")
                 self.root.destroy()
         else:
+            close_errs = []
             if getattr(self, 'backend', None) is not None and (
                     self.backend.keithley or self.backend.lakeshore):
-                self.backend.close_instruments()
+                close_errs = self.backend.close_instruments() or []
+            if close_errs:
+                messagebox.showerror(
+                    "CRITICAL: Shutdown Warning",
+                    "CRITICAL: HEATER / HV OFF NOT CONFIRMED!\n\n"
+                    + "; ".join(close_errs))
             self.root.destroy()
 
     def _check_visa_prerequisites(self):

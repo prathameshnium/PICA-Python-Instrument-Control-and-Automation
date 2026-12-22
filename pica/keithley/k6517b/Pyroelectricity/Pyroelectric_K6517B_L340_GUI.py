@@ -204,6 +204,33 @@ K6517B_OVERFLOW = 9.9e37
 MAX_CONSECUTIVE_INVALID_READINGS = 10
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_sample_filename(name):
+    """Strip path-traversal characters from sample name for safe file paths."""
+    cleaned = str(name).strip().replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned or "sample"
+
+
 class PyroelectricBackend:
     """
     Handles all backend instrument communication.
@@ -298,7 +325,12 @@ class PyroelectricBackend:
                     f"{self.params['keithley_visa']}...")
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
                 time.sleep(1)
-                print(f"    Connected to: {self.keithley.id}")
+                k_idn = str(self.keithley.id or "").strip()
+                print(f"    Connected to: {k_idn}")
+                if "6517" not in k_idn.upper():
+                    raise ConnectionError(
+                        f"Instrument at {self.params['keithley_visa']} answered "
+                        f"{k_idn!r}, not a Keithley 6517B.")
 
                 # High-voltage safety guard: zero and disable the 6517B HV
                 # source BEFORE releasing Zero Check (e.g. after HV poling).
@@ -308,14 +340,6 @@ class PyroelectricBackend:
 
                 # Configure for current measurement
                 self.keithley.measure_current()
-
-                # --- Disable Zero Check (CRITICAL) ---
-                # After *RST / power-up the 6517B input is internally
-                # disconnected (Zero Check ON), which returns the ~9.9e37
-                # overflow value.
-                # SYST:ZCH OFF reconnects the input so real current is read.
-                self.keithley.write("SYST:ZCH OFF")
-                time.sleep(0.5)
 
                 # Enable autorange so a too-low fixed range does not also
                 # trigger overflow.
@@ -535,6 +559,9 @@ class PyroelectricBackend:
                     self.keithley.write(":OUTP OFF")
                     self.keithley.write("SYST:ZCH ON")
                     self.keithley.shutdown()
+                    if not _readback_output_off(self.keithley):
+                        errors.append(
+                            "Keithley 6517B :OUTP? readback did not confirm OFF")
                     print("  Keithley 6517B connection closed.")
                 except Exception as e:
                     msg = f"Keithley 6517B shutdown warning: {e}"
@@ -543,6 +570,7 @@ class PyroelectricBackend:
                     try:
                         self.keithley.write(":SOUR:VOLT:LEV 0")
                         self.keithley.write(":OUTP OFF")
+                        self.keithley.write("SYST:ZCH ON")
                     except Exception:
                         pass
                 finally:
@@ -1285,6 +1313,11 @@ class PyroelectricAppGUI:
         self.log(log_msg)
         with open(self.data_filepath, 'a', newline='') as f:
             f.write(f"{elapsed_time:.2f},{current_temp:.4f},{current_val}\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
 
     def _update_data_storage_and_plots(
             self, elapsed_time, current_temp, current_val):
@@ -1386,7 +1419,8 @@ class PyroelectricAppGUI:
                 f"{params['sample_name']}")
 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{timestamp}_Pyro.csv"
+            safe_sample = _sanitize_sample_filename(params['sample_name'])
+            file_name = f"{safe_sample}_{timestamp}_Pyro.csv"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
             with open(self.data_filepath, 'w', newline='') as f:
@@ -1398,6 +1432,11 @@ class PyroelectricAppGUI:
                 )
                 f.write(header)
                 f.write("Time (s),Temperature (K),Current (A)\n")
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
             self.log(
                 f"Output file created: "
                 f"{os.path.basename(self.data_filepath)}")
@@ -1686,11 +1725,22 @@ class PyroelectricAppGUI:
                     "Exit",
                     "Measurement is running. Stop and exit?"):
                 self.stop_measurement()
+                if not getattr(self, '_last_heater_off_confirmed', True):
+                    messagebox.showerror(
+                        "CRITICAL: Heater Off Not Confirmed",
+                        "CRITICAL: LAKE SHORE HEATER OFF WAS NOT CONFIRMED!\n\n"
+                        "Turn off the Lake Shore 340 heater manually at the front panel.")
                 self.root.destroy()
         else:
+            close_errs = []
             if getattr(self, 'backend', None) is not None and (
                     self.backend.keithley or self.backend.lakeshore):
-                self.backend.close_instruments()
+                close_errs = self.backend.close_instruments() or []
+            if close_errs:
+                messagebox.showerror(
+                    "CRITICAL: Shutdown Warning",
+                    "CRITICAL: HEATER / HV OFF NOT CONFIRMED!\n\n"
+                    + "; ".join(close_errs))
             self.root.destroy()
 
     def _check_visa_prerequisites(self):

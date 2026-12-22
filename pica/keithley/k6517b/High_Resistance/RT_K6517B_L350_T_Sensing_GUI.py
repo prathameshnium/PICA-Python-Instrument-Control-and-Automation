@@ -179,19 +179,68 @@ def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
     return steps
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_sample_filename(name):
+    """Strip path-traversal characters from sample name for safe file paths."""
+    cleaned = str(name).strip().replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned or "sample"
+
+
 class Lakeshore350_Backend:
-    """A class to control the Lakeshore Model 350 Temperature Controller."""
+    """A class to monitor the Lakeshore Model 350 Temperature Controller passively."""
 
     def __init__(self, visa_address):
         self.instrument = None
+        self.idn = ""
         rm = pyvisa.ResourceManager()
         self.instrument = rm.open_resource(visa_address, timeout=10000)
-        print(f"Lakeshore Connected: {self.instrument.query('*IDN?').strip()}")
+        self.idn = self.instrument.query('*IDN?').strip()
+        if "MODEL350" not in self.idn.upper().replace(" ", ""):
+            try:
+                self.instrument.close()
+            finally:
+                self.instrument = None
+            raise RuntimeError(
+                f"'{visa_address}' answered '{self.idn}', which is not a "
+                "Lake Shore Model 350. Refusing to send LS350 commands.")
+        print(f"Lakeshore Connected: {self.idn}")
 
     def reset_and_clear(self):
         # Sensing-only mode must not reset (*RST) the Lakeshore 350.
         self.instrument.write('*CLS')
         time.sleep(1)
+
+    def configure_for_monitoring(self, heater_off=False):
+        """Clear status; only turn Output 1 heater OFF if explicitly requested."""
+        self.reset_and_clear()
+        if heater_off:
+            self.instrument.write('RANGE 1,0')
+            time.sleep(0.3)
+        rng = int(float(self.instrument.query('RANGE? 1').strip()))
+        if heater_off and rng != 0:
+            raise RuntimeError(
+                f"Sent RANGE 1,0 but RANGE? 1 reads back {rng}. Heater is NOT off.")
+        return rng
 
     def set_heater_range_off(self, output):
         range_map = {'off': 0}
@@ -233,6 +282,7 @@ class Combined_Backend:
         self.params = {}
         self._current_source_voltage = 0.0
         self._lock = threading.RLock()
+        self._last_shutdown_errors = []
 
     def _ramp_keithley_voltage(self, target_v, step_v=HV_RAMP_STEP_V,
                                dwell_s=HV_RAMP_DWELL_S, stop_event=None):
@@ -255,18 +305,31 @@ class Combined_Backend:
     def initialize_instruments(self, parameters, stop_event=None):
         source_v = validate_source_voltage(parameters['source_voltage'])
         with self._lock:
+            self._last_shutdown_errors = []
             self.params = parameters
             print("\n--- [Backend] Initializing Instruments ---")
             try:
                 self.lakeshore = Lakeshore350_Backend(self.params['lakeshore_visa'])
-                self.lakeshore.reset_and_clear()
-                # --- ENSURE HEATER IS OFF ---
-                # Explicitly set heater off for safety
-                self.lakeshore.instrument.write('RANGE 1,0')
-                print("Lakeshore heater set to OFF.")
+                # Passive monitoring leaves the heater state untouched unless the
+                # operator explicitly opted in via the checkbox (heater_off=True).
+                heater_off = bool(self.params.get('heater_off', False))
+                if hasattr(self.lakeshore, 'configure_for_monitoring'):
+                    rng_ls = self.lakeshore.configure_for_monitoring(heater_off=heater_off)
+                else:
+                    self.lakeshore.reset_and_clear()
+                    rng_ls = 0
+                if heater_off:
+                    print("Lakeshore 350 heater turned OFF (RANGE 1,0 sent, RANGE? 1 = 0).")
+                else:
+                    print(f"Lakeshore 350 heater left untouched (RANGE? 1 = {rng_ls}).")
 
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
-                print(f"Keithley Connected: {self.keithley.id}")
+                k_idn = str(self.keithley.id or "").strip()
+                if "6517" not in k_idn.upper():
+                    raise ConnectionError(
+                        f"Instrument at {self.params['keithley_visa']} answered "
+                        f"{k_idn!r}, not a Keithley 6517B.")
+                print(f"Keithley Connected: {k_idn}")
                 self._perform_keithley_zero_check()
 
                 rng = source_range_for(source_v)
@@ -324,6 +387,7 @@ class Combined_Backend:
 
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
+        errors = []
         with self._lock:
             if self.keithley:
                 k = self.keithley
@@ -331,17 +395,22 @@ class Combined_Backend:
                     if self._current_source_voltage != 0.0:
                         self._ramp_keithley_voltage(0.0)
                     k.shutdown()
+                    try:
+                        k.write(":SYST:ZCH ON")
+                    except Exception:
+                        pass
+                    if not _readback_output_off(k):
+                        errors.append("Keithley 6517B :OUTP? did not confirm OFF")
                     print("  Keithley connection closed and source OFF.")
                 except Exception as e:
-                    print(f"  Warning: Keithley shutdown failed: {e}")
-                    try:
-                        k.write(":SOUR:VOLT:LEV 0")
-                    except Exception:
-                        pass
-                    try:
-                        k.write(":OUTP OFF")
-                    except Exception:
-                        pass
+                    msg = f"Keithley shutdown failed: {e}"
+                    print(f"  Warning: {msg}")
+                    errors.append(msg)
+                    for cmd in (":SOUR:VOLT:LEV 0", ":OUTP OFF", ":SYST:ZCH ON"):
+                        try:
+                            k.write(cmd)
+                        except Exception:
+                            pass
                 finally:
                     try:
                         k.adapter.close()
@@ -354,9 +423,15 @@ class Combined_Backend:
                     self.lakeshore.close()  # Heater state is not touched at close.
                     print("  Lakeshore connection closed; heater state not touched.")
                 except Exception as e:
-                    print(f"  Warning: Lakeshore close failed: {e}")
+                    msg = f"Lakeshore close failed: {e}"
+                    print(f"  Warning: {msg}")
+                    errors.append(msg)
                 finally:
                     self.lakeshore = None
+            if not hasattr(self, '_last_shutdown_errors'):
+                self._last_shutdown_errors = []
+            self._last_shutdown_errors.extend(errors)
+            return list(self._last_shutdown_errors)
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -417,6 +492,7 @@ class Integrated_RT_GUI:
             'current': [],
             'resistance': []}
         self.log_scale_var = tk.BooleanVar(value=True)
+        self.heater_off_var = tk.BooleanVar(value=False)
         self.logo_image = None  # Attribute to hold the logo image reference
         self.data_queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -810,12 +886,24 @@ class Integrated_RT_GUI:
                 5, 10), pady=(
                 0, 10), sticky='ew')
 
+        self.heater_off_cb = ttk.Checkbutton(
+            frame,
+            text="Turn Lake Shore heater OFF at start (RANGE 1,0)",
+            variable=self.heater_off_var)
+        self.heater_off_cb.grid(
+            row=6,
+            column=0,
+            columnspan=2,
+            padx=10,
+            pady=(0, 6),
+            sticky='w')
+
         self.scan_button = ttk.Button(
             frame,
             text="Scan for Instruments",
             command=self._scan_for_visa_instruments)
         self.scan_button.grid(
-            row=6,
+            row=7,
             column=0,
             columnspan=2,
             padx=10,
@@ -826,7 +914,7 @@ class Integrated_RT_GUI:
             text="Browse Save Location...",
             command=self._browse_file_location)
         self.file_button.grid(
-            row=7,
+            row=8,
             column=0,
             columnspan=2,
             padx=10,
@@ -838,7 +926,7 @@ class Integrated_RT_GUI:
             command=self.start_measurement,
             style='Start.TButton')
         self.start_button.grid(
-            row=8, column=0, padx=(
+            row=9, column=0, padx=(
                 10, 5), pady=(
                 10, 10), sticky='ew')
         self.stop_button = ttk.Button(
@@ -848,7 +936,7 @@ class Integrated_RT_GUI:
             style='Stop.TButton',
             state='disabled')
         self.stop_button.grid(
-            row=8, column=1, padx=(
+            row=9, column=1, padx=(
                 5, 10), pady=(
                 10, 10), sticky='ew')
 
@@ -938,6 +1026,20 @@ class Integrated_RT_GUI:
         self.console_widget.see('end')
         self.console_widget.config(state='disabled')
 
+    def _beep(self):
+        """Audible alert from a daemon thread (unattended-safe, no modal dialog)."""
+        def _do():
+            try:
+                import winsound
+                winsound.Beep(1000, 400)
+            except Exception:
+                try:
+                    if getattr(self, 'root', None) is not None:
+                        self.root.bell()
+                except Exception:
+                    pass
+        threading.Thread(target=_do, daemon=True).start()
+
     def start_measurement(self):
         try:
             params = {
@@ -960,13 +1062,22 @@ class Integrated_RT_GUI:
             if params['delay'] < 0:
                 raise ValueError("Delay must be non-negative.")
             validate_source_voltage(params['source_voltage'])
+            params['heater_off'] = bool(
+                self.heater_off_var.get()
+                if hasattr(self, 'heater_off_var') and self.heater_off_var is not None
+                else False)
 
             self.backend.initialize_instruments(params)
+            if params['heater_off']:
+                self.log("Lakeshore 350 heater turned OFF (RANGE 1,0 sent, opt-in checkbox ticked).")
+            else:
+                self.log("Lakeshore 350 heater state left untouched (passive monitoring).")
             self.log(
                 f"Backend initialized for sample: {params['sample_name']}")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_RT_passive.dat"
+            safe_sample = _sanitize_sample_filename(params['sample_name'])
+            file_name = f"{safe_sample}_{ts}_RT_passive.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
@@ -980,7 +1091,13 @@ class Integrated_RT_GUI:
                                  "Heater Output (%)",
                                  "Applied Voltage (V)",
                                  "Measured Current (A)",
-                                 "Resistance (Ohm)"])
+                                 "Resistance (Ohm)",
+                                 "LS350 Reading Status"])
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
 
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
@@ -1058,10 +1175,26 @@ class Integrated_RT_GUI:
                     self.log("WARNING: worker thread did not exit in 12 s; "
                              "closing instruments under lock.")
             self._drain_data_queue()
-            self.backend.close_instruments()
-            if from_user:
-                messagebox.showinfo(
-                    "Info", "Measurement stopped and instruments disconnected.")
+            close_errs = []
+            try:
+                errs = self.backend.close_instruments()
+                if errs:
+                    close_errs.extend(errs)
+            except Exception as exc:
+                close_errs.append(f"close_instruments() exception: {exc}")
+            self._last_shutdown_confirmed = not bool(close_errs)
+            if close_errs:
+                self.log("CRITICAL: HV SHUTDOWN WARNINGS: " + "; ".join(close_errs))
+                ax = getattr(self, 'ax_main', None)
+                if ax is not None:
+                    ax.set_title("CRITICAL: KEITHLEY HV OFF NOT CONFIRMED!", fontweight='bold')
+                canvas = getattr(self, 'canvas', None)
+                if canvas is not None:
+                    canvas.draw_idle()
+                self._beep()
+            elif from_user:
+                self.log("Measurement stopped and instruments disconnected.")
+                self._beep()
 
     def _measurement_worker(self, run_queue=None):
         """Worker thread to perform measurements and put data into a queue."""
@@ -1080,7 +1213,7 @@ class Integrated_RT_GUI:
                 if rd_status != 0:
                     out_q.put(f"LOG:WARNING: Lakeshore 350 RDGST? A = {rd_status} at {temp:.4f} K")
                 elapsed = time.time() - self.start_time
-                out_q.put((temp, htr, cur, res, elapsed))
+                out_q.put((temp, htr, cur, res, elapsed, rd_status))
             except Exception as e:
                 out_q.put(e)
                 break
@@ -1100,12 +1233,26 @@ class Integrated_RT_GUI:
                         traceback.format_exception(
                             type(data), data, data.__traceback__)))
                     self.stop_measurement(False)
-                    messagebox.showerror(
-                        "Runtime Error", f"A critical error occurred: {data}")
+                    ax = getattr(self, 'ax_main', None)
+                    if ax is not None:
+                        if getattr(self, '_last_shutdown_confirmed', True):
+                            ax.set_title("ERROR: logging stopped (see console)", fontweight='bold')
+                        else:
+                            ax.set_title("CRITICAL: KEITHLEY HV OFF NOT CONFIRMED!", fontweight='bold')
+                    canvas = getattr(self, 'canvas', None)
+                    if canvas is not None:
+                        canvas.draw_idle()
+                    self._beep()
                     return
 
-                temp, htr, cur, res, elapsed = data
-                self.log(f"T:{temp:.3f}K | R:{res:.3e}Ω | I:{cur:.3e}A")
+                if len(data) == 6:
+                    temp, htr, cur, res, elapsed, rd_status = data
+                else:
+                    temp, htr, cur, res, elapsed = data
+                    rd_status = 0
+                self.log(
+                    f"T:{temp:.3f}K | R:{res:.3e}Ω | I:{cur:.3e}A"
+                    + (f" | RDGST A: {rd_status}" if rd_status else ""))
                 with open(self.data_filepath, 'a', newline='') as f:
                     writer = csv.writer(f)
                     writer.writerow(
@@ -1116,7 +1263,13 @@ class Integrated_RT_GUI:
                             f"{htr:.2f}",
                             f"{self.backend.params['source_voltage']:.4e}",
                             f"{cur:.4e}",
-                            f"{res:.4e}"])
+                            f"{res:.4e}",
+                            rd_status])
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
 
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
@@ -1222,12 +1375,16 @@ class Integrated_RT_GUI:
 
     def _on_closing(self):
         if self.is_running:
-            if messagebox.askyesno("Exit",
-                                   "Measurement running. Stop and exit?"):
-                self.stop_measurement(from_user=False)
-                self.root.destroy()
-        else:
-            self.root.destroy()
+            if not messagebox.askyesno("Exit",
+                                       "Measurement running. Stop and exit?"):
+                return
+            self.stop_measurement(from_user=False)
+        if not getattr(self, '_last_shutdown_confirmed', True):
+            messagebox.showerror(
+                "CRITICAL: Shutdown Not Confirmed",
+                "CRITICAL: KEITHLEY 6517B HV OFF WAS NOT CONFIRMED!\n\n"
+                "Turn off the Keithley 6517B manually at the front panel.")
+        self.root.destroy()
 
 
 def main():

@@ -699,6 +699,33 @@ def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
     return steps
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_sample_filename(name):
+    """Strip path-traversal characters from sample name for safe file paths."""
+    cleaned = str(name).strip().replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned or "sample"
+
+
 class Combined_Backend:
     """Manages both the Cryocon 34 and Keithley 6517B."""
 
@@ -711,6 +738,8 @@ class Combined_Backend:
         self.keithley = None
         self.params = {}
         self._current_source_voltage = 0.0
+        self._lock = threading.RLock()
+        self._last_shutdown_errors = []
 
     def _ramp_keithley_voltage(self, target_v, step_v=HV_RAMP_STEP_V,
                                dwell_s=HV_RAMP_DWELL_S, stop_event=None):
@@ -732,19 +761,21 @@ class Combined_Backend:
 
     def initialize_instruments(self, parameters, stop_event=None):
         validate_source_voltage(parameters['source_voltage'])
-        self.params = parameters
-        print("\n--- [Backend] Initializing Instruments ---")
-        try:
-            self.cryocon = Cryocon34_Backend(self.params['cryocon_visa'])
-            self.cryocon.verify_units(self.CC_CHANNEL)
-            # Settle the heater read-back here, while Start is still attended.
-            self.cryocon.probe_heater_command(1)
-            print("Cryocon 34 connection is passive. No settings will be changed.")
+        with self._lock:
+            self._last_shutdown_errors = []
+            self.params = parameters
+            print("\n--- [Backend] Initializing Instruments ---")
+            try:
+                self.cryocon = Cryocon34_Backend(self.params['cryocon_visa'])
+                self.cryocon.verify_units(self.CC_CHANNEL)
+                # Settle the heater read-back here, while Start is still attended.
+                self.cryocon.probe_heater_command(1)
+                print("Cryocon 34 connection is passive. No settings will be changed.")
 
-            self._open_keithley(stop_event=stop_event)
-        except Exception:
-            self.close_instruments()
-            raise
+                self._open_keithley(stop_event=stop_event)
+            except Exception:
+                self.close_instruments()
+                raise
 
     def _perform_keithley_zero_check(self):
         print("  --- Starting Keithley Zero Correction ---")
@@ -765,7 +796,7 @@ class Combined_Backend:
         print("  Zero Correction Complete.")
 
     def _open_keithley(self, stop_event=None):
-        """Open the 6517B and configure it as Start always has.
+        """Open the 6517B, verify *IDN?, and configure it as Start always has.
 
         One path for Start and for reconnect(), so a power-cycled
         electrometer comes back reset, zero-corrected and sourcing safely
@@ -773,7 +804,12 @@ class Combined_Backend:
         """
         source_v = validate_source_voltage(self.params['source_voltage'])
         self.keithley = Keithley6517B(self.params['keithley_visa'])
-        print(f"Keithley Connected: {self.keithley.id}")
+        k_idn = str(self.keithley.id or "").strip()
+        if "6517" not in k_idn.upper():
+            raise ConnectionError(
+                f"Instrument at {self.params['keithley_visa']} answered "
+                f"{k_idn!r}, not a Keithley 6517B.")
+        print(f"Keithley Connected: {k_idn}")
         self._perform_keithley_zero_check()
 
         rng = source_range_for(source_v)
@@ -797,74 +833,97 @@ class Combined_Backend:
         guessing is Start-only by design, because an unanswered candidate
         costs a timeout that mid-run looks exactly like a dead bus.
         """
-        heater_query = getattr(self.cryocon, 'heater_query', None)
-        try:
-            self.close_instruments()
-        except Exception as e:
-            print(f"  Pre-reconnect cleanup warning: {e}")
-        cryocon = Cryocon34_Backend(self.params['cryocon_visa'])
-        # Set before anything else can fail, so a later retry still finds
-        # the read-back that was settled at Start.
-        cryocon.heater_query = heater_query
-        cryocon.heater_probed = True
-        self.cryocon = cryocon
-        self.cryocon.verify_units(self.CC_CHANNEL)
-        self._open_keithley(stop_event=stop_event)
+        with self._lock:
+            heater_query = getattr(self.cryocon, 'heater_query', None)
+            try:
+                self.close_instruments()
+            except Exception as e:
+                print(f"  Pre-reconnect cleanup warning: {e}")
+            cryocon = Cryocon34_Backend(self.params['cryocon_visa'])
+            # Set before anything else can fail, so a later retry still finds
+            # the read-back that was settled at Start.
+            cryocon.heater_query = heater_query
+            cryocon.heater_probed = True
+            self.cryocon = cryocon
+            self.cryocon.verify_units(self.CC_CHANNEL)
+            self._open_keithley(stop_event=stop_event)
+            # A successful reconnect clears any errors recorded by the pre-reconnect close.
+            self._last_shutdown_errors = []
 
-    def get_measurement(self):
-        time.sleep(self.params['delay'])
-        current_temp = self.cryocon.get_temperature(self.CC_CHANNEL)
-        # Loop 1 output power, read only -- reports whatever the Cryocon is
-        # doing on its own, which may be non-zero during a passive scan.
-        heater_output = self.cryocon.get_heater_output(1)
-        resistance = self.keithley.resistance
-        resistance = float(resistance) if resistance is not None else float('nan')
-        if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
-            resistance = float('nan')
-        if math.isfinite(resistance) and resistance != 0:
-            current = self.params['source_voltage'] / resistance
-        else:
-            current = float('nan')
-        return current_temp, heater_output, current, resistance
+    def get_measurement(self, stop_event=None):
+        delay = self.params['delay']
+        if delay > 0:
+            if stop_event is not None:
+                stop_event.wait(delay)
+            else:
+                time.sleep(delay)
+        with self._lock:
+            current_temp = self.cryocon.get_temperature(self.CC_CHANNEL)
+            # Loop 1 output power, read only -- reports whatever the Cryocon is
+            # doing on its own, which may be non-zero during a passive scan.
+            heater_output = self.cryocon.get_heater_output(1)
+            resistance = self.keithley.resistance
+            resistance = float(resistance) if resistance is not None else float('nan')
+            if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
+                resistance = float('nan')
+            if math.isfinite(resistance) and resistance != 0:
+                current = self.params['source_voltage'] / resistance
+            else:
+                current = float('nan')
+            return current_temp, heater_output, current, resistance
 
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
-        # Each instrument on its own: a session that died with its
+        errors = []
+        # Each instrument on its own under _lock: a session that died with its
         # instrument (the reconnect case) raises, and that must not leave
-        # the other one open.
-        if self.keithley:
-            k = self.keithley
-            try:
-                if abs(self._current_source_voltage) > HV_RAMP_STEP_V:
-                    self._ramp_keithley_voltage(0.0)
-                k.shutdown()
-                print("  Keithley connection closed and source OFF.")
-            except Exception as e:
-                print(f"  Warning: Keithley shutdown did not complete: {e}")
+        # the other one open or race with a worker mid-I/O.
+        with self._lock:
+            if self.keithley:
+                k = self.keithley
                 try:
-                    k.write(":SOUR:VOLT:LEV 0")
+                    if abs(self._current_source_voltage) > HV_RAMP_STEP_V:
+                        self._ramp_keithley_voltage(0.0)
+                    k.shutdown()
+                    if callable(getattr(k, "ask", None) or getattr(k, "query", None)):
+                        try:
+                            k.write(":SYST:ZCH ON")
+                        except Exception:
+                            pass
+                        if not _readback_output_off(k):
+                            errors.append("Keithley 6517B :OUTP? did not confirm OFF")
+                    print("  Keithley connection closed and source OFF.")
+                except Exception as e:
+                    msg = f"Keithley shutdown did not complete: {e}"
+                    print(f"  Warning: {msg}")
+                    errors.append(msg)
+                    for cmd in (":SOUR:VOLT:LEV 0", ":OUTP OFF", ":SYST:ZCH ON"):
+                        try:
+                            k.write(cmd)
+                        except Exception:
+                            pass
+                try:
+                    # shutdown() turns the source off but leaves the VISA
+                    # session open, and a reconnect opens a fresh one.
+                    k.adapter.close()
                 except Exception:
                     pass
+                self._current_source_voltage = 0.0
+                self.keithley = None
+            if self.cryocon:
                 try:
-                    k.write(":OUTP OFF")
-                except Exception:
-                    pass
-            try:
-                # shutdown() turns the source off but leaves the VISA
-                # session open, and a reconnect opens a fresh one.
-                k.adapter.close()
-            except Exception:
-                pass
-            self._current_source_voltage = 0.0
-            self.keithley = None
-        if self.cryocon:
-            try:
-                self.cryocon.close()
-                print("  Cryocon connection closed (heater state unchanged).")
-            except Exception as e:
-                print(f"  Warning: Cryocon close did not complete: {e}")
-            finally:
-                self.cryocon = None
+                    self.cryocon.close()
+                    print("  Cryocon connection closed (heater state unchanged).")
+                except Exception as e:
+                    msg = f"Cryocon close did not complete: {e}"
+                    print(f"  Warning: {msg}")
+                    errors.append(msg)
+                finally:
+                    self.cryocon = None
+            if not hasattr(self, '_last_shutdown_errors'):
+                self._last_shutdown_errors = []
+            self._last_shutdown_errors.extend(errors)
+            return list(self._last_shutdown_errors)
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -1580,7 +1639,8 @@ class Integrated_RT_GUI:
                 f"Backend initialized for sample: {params['sample_name']}")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_RT_passive.dat"
+            safe_sample = _sanitize_sample_filename(params['sample_name'])
+            file_name = f"{safe_sample}_{ts}_RT_passive.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
@@ -1606,6 +1666,8 @@ class Integrated_RT_GUI:
             # had stopped, no Stop signal and no banner left over.
             self._pending_rows.clear()
             self._write_error_logged = False
+            self._last_shutdown_confirmed = True
+            self._last_shutdown_errors = []
             while True:
                 try:
                     self.data_queue.get_nowait()
@@ -1700,14 +1762,29 @@ class Integrated_RT_GUI:
         self._refresh_plot()   # is_running is False: no reschedule
         self.canvas.draw_idle()
         self.start_button.config(state='normal')
+        close_errs = []
         try:
-            self.backend.close_instruments()
+            errs = self.backend.close_instruments()
+            if errs:
+                close_errs.extend(errs)
         except Exception as e:
+            close_errs.append(str(e))
             self.log(f"WARNING: error closing instruments: {e}")
+        self._last_shutdown_confirmed = not bool(close_errs)
+        self._last_shutdown_errors = list(close_errs)
+        if close_errs:
+            self.log("CRITICAL: KEITHLEY HV OFF NOT CONFIRMED: " + "; ".join(close_errs))
         self._stopping = False
 
         if self._close_after_stop:
-            self.root.destroy()
+            self._complete_window_close()
+            return
+        if close_errs:
+            self._alert(
+                "CRITICAL: KEITHLEY 6517B HV OFF NOT CONFIRMED — CHECK FRONT PANEL! "
+                + "; ".join(close_errs),
+                beeps=3,
+            )
             return
         if from_user:
             # No dialog: log + banner + beep, like every other run event.
@@ -1728,7 +1805,11 @@ class Integrated_RT_GUI:
             comm_failures = 0
             while self.is_running and not self.stop_event.is_set():
                 try:
-                    temp, htr, cur, res = self.backend.get_measurement()
+                    try:
+                        temp, htr, cur, res = self.backend.get_measurement(
+                            stop_event=self.stop_event)
+                    except TypeError:
+                        temp, htr, cur, res = self.backend.get_measurement()
                     comm_failures = 0
                 except Exception as e:
                     # Never give up: log, back off, reconnect, resume.
@@ -1770,7 +1851,10 @@ class Integrated_RT_GUI:
                 if self.stop_event.wait(1.0):
                     return False
             try:
-                self.backend.reconnect()
+                try:
+                    self.backend.reconnect(stop_event=self.stop_event)
+                except TypeError:
+                    self.backend.reconnect()
             except Exception as e:
                 attempt += 1
                 self.data_queue.put(f"LOG:Reconnect failed: {e}")
@@ -1846,9 +1930,10 @@ class Integrated_RT_GUI:
         # is formatted in the worker thread, where the exception is live).
         self.log(f"RUNTIME ERROR: {type(exception).__name__}: {exception}")
         self.stop_measurement(False)
-        self._alert(f"Measurement stopped by an unexpected error: "
-                    f"{exception}. All data written so far is on disk.",
-                    beeps=3)
+        if getattr(self, '_last_shutdown_confirmed', True):
+            self._alert(f"Measurement stopped by an unexpected error: "
+                        f"{exception}. All data written so far is on disk.",
+                        beeps=3)
 
     # --- Durable writes: open / append / flush / fsync / close per row,
     # --- so a power cut cannot lose OS-buffered rows.
@@ -2039,6 +2124,16 @@ class Integrated_RT_GUI:
             self.file_location_path = path
             self.log(f"Save location: {path}")
 
+    def _complete_window_close(self):
+        """Warn if HV-off was not confirmed, then destroy the window."""
+        if not getattr(self, '_last_shutdown_confirmed', True):
+            detail = "; ".join(getattr(self, '_last_shutdown_errors', None) or [])
+            messagebox.showwarning(
+                "CRITICAL: High Voltage Off Not Confirmed",
+                "HIGH VOLTAGE OUTPUT OFF IS NOT CONFIRMED — CHECK THE "
+                f"KEITHLEY 6517B FRONT PANEL MANUALLY!\n\n{detail}")
+        self.root.destroy()
+
     def _on_closing(self):
         if self.is_running:
             if messagebox.askyesno("Exit",
@@ -2051,7 +2146,7 @@ class Integrated_RT_GUI:
             # Stop already in progress -- just close once it finishes.
             self._close_after_stop = True
         else:
-            self.root.destroy()
+            self._complete_window_close()
 
 
 def main():

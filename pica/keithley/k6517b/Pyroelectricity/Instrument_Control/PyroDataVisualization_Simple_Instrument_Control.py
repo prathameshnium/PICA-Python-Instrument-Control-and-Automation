@@ -11,22 +11,17 @@ from tkinter import filedialog
 
 
 def select_file():
-    # Initialize tkinter window
+    # Initialize hidden tkinter window without flashing a blank root window
     root = tkinter.Tk()
     root.withdraw()
-    root.update()
-    root.deiconify()
-    root.focus_set()
-
-    # Search for file path
-    currdir = os.getcwd()
-    tempdir = filedialog.askopenfilename(
-        parent=root, initialdir=currdir, title='Please select a CSV file',
-        filetypes=[("CSV files", "*.csv")]
-    )
-
-    # Close the tkinter window
-    root.destroy()
+    try:
+        currdir = os.getcwd()
+        tempdir = filedialog.askopenfilename(
+            parent=root, initialdir=currdir, title='Please select a CSV file',
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")]
+        )
+    finally:
+        root.destroy()
 
     # Print the selected file path
     if tempdir:
@@ -36,7 +31,10 @@ def select_file():
 
 def main():
     # Call the function to select the file
-    selected_file = str(select_file())
+    selected_file = select_file()
+    if not selected_file:
+        print("No file selected. Exiting.")
+        return
 
     # Print the selected file path
     print(f"Selected file: {selected_file}")
@@ -49,8 +47,8 @@ def main():
 
 
     def animate(i):
-        # Reload data from CSV (in case it has changed)
-        data = pd.read_csv(selected_file)
+        # Reload data from CSV (in case it has changed); ignore '#' metadata headers
+        data = pd.read_csv(selected_file, comment='#')
         x = data['Time (s)']
         y1 = data['Temperature (K)']
         y2 = data['Current (A)']

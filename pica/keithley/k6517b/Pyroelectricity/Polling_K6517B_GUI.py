@@ -367,6 +367,10 @@ class Keithley6517B_Backend:
                         ramp_ok, ramp_msg = self.ramp_down_to_zero(on_step=on_step)
                     print("  Shutting down voltage source...")
                     k.shutdown()
+                    try:
+                        k.write(":SYST:ZCH ON")
+                    except Exception:
+                        pass
                     readback_ok = self._readback_output_off(k)
                     if ramp_ok and readback_ok:
                         confirmed = True
@@ -397,6 +401,10 @@ class Keithley6517B_Backend:
                         off_ok = True
                     except Exception as fe:
                         fallback_errs.append(f":OUTP OFF failed: {fe}")
+                    try:
+                        k.write(":SYST:ZCH ON")
+                    except Exception:
+                        pass
                     if lev_ok and off_ok and self._readback_output_off(k):
                         confirmed = True
                         message = (
@@ -1258,9 +1266,11 @@ class VoltagePolling_GUI:
             if resources:
                 self.log(f"Found: {resources}")
                 self.keithley_combobox['values'] = resources
-                # Attempt to find a likely candidate for the Keithley
+                # Attempt to find a likely candidate for the Keithley (exact GPIB primary address)
                 for res in resources:
-                    if "GPIB" in res.upper() and ("27" in res or "26" in res or "25" in res):
+                    parts = res.split("::")
+                    if (len(parts) == 3 and parts[0].upper().startswith("GPIB")
+                            and parts[1] in ("27", "26", "25")):
                         self.keithley_combobox.set(res)
                         break
                 else:

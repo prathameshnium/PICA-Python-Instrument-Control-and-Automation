@@ -265,6 +265,33 @@ def describe_reading_status(status):
 LAKESHORE340_ADDRESS_HINT = "::19::"
 
 
+def _readback_output_off(keithley):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_sample_filename(name):
+    """Strip path-traversal characters from sample name for safe file paths."""
+    cleaned = str(name).strip().replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned or "sample"
+
+
 class Lakeshore340_Backend:
     """A class to control the Lakeshore Model 340 Temperature Controller."""
 
@@ -385,8 +412,12 @@ class Lakeshore340_Backend:
             raise ValueError(
                 f"Ramp rate must be 0.1-100 K/min on a Model 340, "
                 f"got {rate_k_per_min}")
+        t_now = float(current_temperature)
+        if not math.isfinite(t_now) or not (0 < t_now < 1000):
+            raise RuntimeError(
+                f"Cannot start ramp from invalid temperature {t_now!r} K.")
         self._write('RAMP 1,0,0')
-        self._write(f'SETP 1,{current_temperature:.3f}')
+        self._write(f'SETP 1,{t_now:.3f}')
         time.sleep(0.2)
         self._write(f'RAMP 1,1,{rate_k_per_min}')
         self._write(f'SETP 1,{target_k}')
@@ -456,21 +487,37 @@ class Lakeshore340_Backend:
         code = int(float(self._query('HTRST?')))
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
-    def close(self):
-        """Turn heater off (RANGE 0 first, then RAMP 1,0,0) and close VISA.
-
-        Returns a list of any shutdown error messages (empty on clean exit).
-        """
+    def turn_heater_off(self):
+        """Immediately command Loop 1 heater OFF (RANGE 0 first, then RAMP 1,0,0)."""
         errors = []
+        heater_off_ok = False
         if self.instrument:
             try:
                 self.stop_ramp()
-                time.sleep(0.5)
+                heater_off_ok = True
             except Exception as e:
                 msg = f"Lakeshore 340 heater-off warning: {e}"
                 print(f"Warning: {msg}")
                 errors.append(msg)
+        return heater_off_ok, errors
+
+    def verify_and_close(self, heater_off_ok=True):
+        """Verify RANGE? == 0 (when supported) and close the VISA session."""
+        errors = []
+        if self.instrument:
+            if heater_off_ok and callable(getattr(self.instrument, "query", None)):
+                try:
+                    rng_back = int(float(self._query('RANGE?')))
+                    if rng_back != 0:
+                        self._write('RANGE 0')
+                        rng_back = int(float(self._query('RANGE?')))
+                        if rng_back != 0:
+                            errors.append(
+                                f"Lakeshore 340 RANGE? still {rng_back} after RANGE 0")
+                except Exception as e:
+                    errors.append(f"Lakeshore 340 RANGE? verify failed: {e}")
             try:
+                time.sleep(0.5)
                 self.instrument.close()
             except Exception as e:
                 msg = f"Lakeshore 340 close warning: {e}"
@@ -478,6 +525,15 @@ class Lakeshore340_Backend:
                 errors.append(msg)
             finally:
                 self.instrument = None
+        return errors
+
+    def close(self):
+        """Turn heater off (RANGE 0 first, then RAMP 1,0,0) and close VISA.
+
+        Returns a list of any shutdown error messages (empty on clean exit).
+        """
+        heater_off_ok, errors = self.turn_heater_off()
+        errors.extend(self.verify_and_close(heater_off_ok=heater_off_ok))
         return errors
 
 
@@ -531,7 +587,12 @@ class Combined_Backend:
                       f"max range {self.limits['max_range']}.")
 
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
-                print(f"Keithley Connected: {self.keithley.id}")
+                k_idn = str(self.keithley.id or "").strip()
+                if "6517" not in k_idn.upper():
+                    raise ConnectionError(
+                        f"Instrument at {self.params['keithley_visa']} answered "
+                        f"{k_idn!r}, not a Keithley 6517B.")
+                print(f"Keithley Connected: {k_idn}")
                 self._perform_keithley_zero_check()
 
                 rng = source_range_for(source_v)
@@ -593,12 +654,32 @@ class Combined_Backend:
         print("\n--- [Backend] Closing all instrument connections. ---")
         errors = []
         with self._lock:
+            # 1. Heater OFF FIRST before the multi-second Keithley HV ramp-down!
+            ls_heater_ok = False
+            ls_heater_commanded = False
+            if self.lakeshore and hasattr(self.lakeshore, 'turn_heater_off'):
+                try:
+                    ls_heater_ok, ls_off_errs = self.lakeshore.turn_heater_off()
+                    ls_heater_commanded = True
+                    if ls_off_errs:
+                        errors.extend(ls_off_errs)
+                except Exception as e:
+                    errors.append(f"Lakeshore heater-off failed: {e}")
+                    ls_heater_commanded = True
+
+            # 2. Ramp Keithley 6517B HV down to 0 V, shut down, enable ZCH, verify :OUTP?.
             if self.keithley:
                 k = self.keithley
                 try:
                     if self._current_source_voltage != 0.0:
                         self._ramp_keithley_voltage(0.0)
                     k.shutdown()
+                    try:
+                        k.write(":SYST:ZCH ON")
+                    except Exception:
+                        pass
+                    if not _readback_output_off(k):
+                        errors.append("Keithley 6517B :OUTP? did not confirm OFF")
                     print("  Keithley connection closed and source OFF.")
                 except Exception as e:
                     msg = f"Keithley 6517B shutdown warning: {e}"
@@ -612,6 +693,10 @@ class Combined_Backend:
                         k.write(":OUTP OFF")
                     except Exception as e2:
                         errors.append(f"Keithley 6517B emergency OUTP OFF failed: {e2}")
+                    try:
+                        k.write(":SYST:ZCH ON")
+                    except Exception:
+                        pass
                 finally:
                     try:
                         k.adapter.close()
@@ -619,9 +704,14 @@ class Combined_Backend:
                         pass
                     self._current_source_voltage = 0.0
                     self.keithley = None
+
+            # 3. Verify RANGE? == 0 and close Lake Shore session.
             if self.lakeshore:
                 try:
-                    ls_errs = self.lakeshore.close()
+                    if ls_heater_commanded and hasattr(self.lakeshore, 'verify_and_close'):
+                        ls_errs = self.lakeshore.verify_and_close(heater_off_ok=ls_heater_ok)
+                    else:
+                        ls_errs = self.lakeshore.close()
                     if ls_errs:
                         errors.extend(ls_errs)
                         print("  Lakeshore connection closed, but HEATER OFF NOT CONFIRMED!")
@@ -1364,6 +1454,11 @@ class Integrated_RT_GUI:
                     f"{self.backend.params['source_voltage']:.4e}",
                     f"{cur:.4e}",
                     f"{res:.4e}"])
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
 
     def _update_data_storage(self, temp, htr, cur, res, elapsed):
         self.data_storage['time'].append(elapsed)
@@ -1492,7 +1587,8 @@ class Integrated_RT_GUI:
                 f"Backend initialized for sample: {params['sample_name']}")
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{ts}_RT.dat"
+            safe_sample = _sanitize_sample_filename(params['sample_name'])
+            file_name = f"{safe_sample}_{ts}_RT.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
@@ -1507,6 +1603,11 @@ class Integrated_RT_GUI:
                                  "Applied Voltage (V)",
                                  "Measured Current (A)",
                                  "Resistance (Ohm)"])
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
 
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
@@ -1685,8 +1786,9 @@ class Integrated_RT_GUI:
                     if current_temp > params['start_temp'] + 5.0:
                         ls.set_heater_range('off')
                     else:
-                        ls.set_heater_range('high')
+                        # Always update SETP BEFORE energizing RANGE
                         ls.set_setpoint(params['start_temp'])
+                        ls.set_heater_range('high')
 
                 if abs(current_temp - params['start_temp']) < 5.0:
                     out_q.put(
@@ -1701,12 +1803,14 @@ class Integrated_RT_GUI:
 
             # --- Ramp Phase ---
             if self.is_running and not (stop_ev is not None and stop_ev.is_set()):
-                # RANGE before RAMP, then pin the setpoint to the present
-                # temperature so the 340 ramps from where the sample is.
+                # Validate temp_now BEFORE energizing RANGE and starting ramp.
                 self.current_heater_range = 'high'
                 with self.backend._lock:
-                    ls.set_heater_range(self.backend.RAMP_RANGE)
                     temp_now = ls.get_temperature()
+                    if not math.isfinite(temp_now) or not (0 < temp_now < 1000):
+                        raise RuntimeError(
+                            f"Cannot start ramp from invalid temperature {temp_now!r} K.")
+                    ls.set_heater_range(self.backend.RAMP_RANGE)
                     ls.start_ramp(params['end_temp'], params['rate'], temp_now)
                 out_q.put(
                     f"LOG:RANGE {self.backend.RAMP_RANGE} set; setpoint pinned to "
@@ -1807,7 +1911,7 @@ class Integrated_RT_GUI:
                     # IDN check at Start decides.
                     if _is_gpib_address(res, LAKESHORE340_ADDRESS_HINT):
                         self.lakeshore_cb.set(res)
-                    if "27" in res or "26" in res:
+                    if _is_gpib_address(res, "::27::"):
                         self.keithley_cb.set(res)
             else:
                 self.log("No VISA instruments found.")
@@ -1822,12 +1926,16 @@ class Integrated_RT_GUI:
 
     def _on_closing(self):
         if self.is_running or self.is_stabilizing:
-            if messagebox.askyesno("Exit",
-                                   "Measurement running. Stop and exit?"):
-                self.stop_measurement(from_user=False)
-                self.root.destroy()
-        else:
-            self.root.destroy()
+            if not messagebox.askyesno("Exit",
+                                       "Measurement running. Stop and exit?"):
+                return
+            self.stop_measurement(from_user=False)
+        if not getattr(self, '_last_shutdown_confirmed', True):
+            messagebox.showerror(
+                "CRITICAL: Shutdown Not Confirmed",
+                "CRITICAL: HEATER / HV OFF WAS NOT CONFIRMED!\n\n"
+                "Check the Lake Shore 340 and Keithley 6517B front panels manually.")
+        self.root.destroy()
 
 
 def main():

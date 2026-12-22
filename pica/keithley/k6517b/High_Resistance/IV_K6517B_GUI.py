@@ -32,6 +32,8 @@ import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
 import threading
 import queue
+import math
+import re
 import numpy as np
 import csv
 import os
@@ -171,9 +173,68 @@ SWEEP_TYPES = (SWEEP_LINEAR, SWEEP_ZERO_TO_MAX, SWEEP_LOOP, SWEEP_CUSTOM)
 # on the 100 V range (reference manual p. 11-112, :SOURce:VOLTage:RANGe).
 K6517B_MAX_VOLTAGE_V = 1000.0
 K6517B_LOW_RANGE_V = 100.0
+HV_RAMP_STEP_V = 10.0
+HV_RAMP_DWELL_S = 0.05
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
 # "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
 K6517B_OVERFLOW = 9.9e37
+
+
+def _is_gpib_address(resource, hint):
+    """True if resource is on the GPIB primary address named in hint, such
+    as "::19::" or "::23::INSTR", on any board. Secondary-address copies
+    (board::primary::secondary::INSTR), which a Lakeshore answers on, are
+    not a match."""
+    want = [part for part in hint.split("::") if part.isdigit()][:1]
+    parts = resource.split("::")
+    return (len(parts) == 3 and parts[0].upper().startswith("GPIB")
+            and parts[1:2] == want)
+
+
+def _sanitize_sample_name(name):
+    """Sanitize sample name for safe filename construction."""
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(name).strip()).strip('._')
+    return cleaned or "sample"
+
+
+def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
+    """Build a safe stepped voltage trajectory from start_v to target_v (<= step_v/step)."""
+    start_v = float(start_v)
+    target_v = float(target_v)
+    step_v = float(step_v)
+    if not (math.isfinite(start_v) and math.isfinite(target_v)):
+        raise ValueError(f"Ramp voltages must be finite: {start_v!r} -> {target_v!r}.")
+    if abs(start_v) > K6517B_MAX_VOLTAGE_V or abs(target_v) > K6517B_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Voltage exceeds Keithley 6517B limit (±{K6517B_MAX_VOLTAGE_V:g} V).")
+    if not math.isfinite(step_v) or step_v <= 0:
+        raise ValueError(f"Ramp step must be positive and finite, got {step_v!r}.")
+    delta = target_v - start_v
+    if delta == 0.0:
+        return [target_v]
+    n_steps = max(1, int(math.ceil(abs(delta) / step_v)))
+    steps = [start_v + delta * (k / n_steps) for k in range(1, n_steps)]
+    steps.append(target_v)
+    return steps
+
+
+def _readback_output_off(inst):
+    """Query :OUTP? if supported to confirm HV output is OFF."""
+    query_fn = getattr(inst, "ask", None) or getattr(inst, "query", None)
+    if not callable(query_fn):
+        return True
+    try:
+        resp = str(query_fn(":OUTP?")).strip().upper()
+    except Exception:
+        return False
+    if resp in ("0", "OFF", "0.0", "FALSE"):
+        return True
+    if resp in ("1", "ON", "1.0", "TRUE"):
+        return False
+    try:
+        return float(resp) == 0.0
+    except (TypeError, ValueError):
+        return False
 
 # Shown inside the custom-list box the first time "Custom List" is chosen,
 # so the expected format is visible without reading a manual. It is a valid
@@ -224,6 +285,8 @@ def _zero_to_max_segment(max_val, step_val):
     """
     step = abs(float(step_val))
     target = float(max_val)
+    if not (math.isfinite(step) and math.isfinite(target)):
+        raise ValueError("Max and Step must be finite numbers.")
     if step <= 0:
         raise ValueError("Step must be greater than zero.")
     if target == 0:
@@ -269,7 +332,11 @@ def build_sweep_points(sweep_type, max_val=0.0, step_val=0.0, num_loops=1,
             raise ValueError("No. of Points must be a whole number.")
         if n < 2:
             raise ValueError("No. of Points must be 2 or more.")
-        base = list(np.linspace(float(start_val), float(stop_val), n))
+        s_val = float(start_val)
+        e_val = float(stop_val)
+        if not (math.isfinite(s_val) and math.isfinite(e_val)):
+            raise ValueError("Start and Stop values must be finite numbers.")
+        base = list(np.linspace(s_val, e_val, n))
     elif sweep_type == SWEEP_ZERO_TO_MAX:
         base = _zero_to_max_segment(max_val, step_val)
     elif sweep_type == SWEEP_LOOP:
@@ -298,11 +365,14 @@ def ascii_label(text):
 
 
 def check_sweep_limits(points, limit, unit_name):
-    """Raise ValueError if any |point| exceeds the hardware limit."""
+    """Raise ValueError if any point is non-finite or |point| exceeds the hardware limit."""
     if len(points) == 0:
         raise ValueError("The sweep contains no points.")
-    worst = float(np.max(np.abs(points)))
-    if worst > limit:
+    arr = np.asarray(points, dtype=float)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Sweep contains non-finite {unit_name} values.")
+    worst = float(np.max(np.abs(arr)))
+    if not math.isfinite(worst) or worst > limit:
         raise ValueError(
             f"Sweep reaches {worst:g} {unit_name}, above the instrument "
             f"limit of {limit:g} {unit_name}.")
@@ -330,23 +400,33 @@ class Keithley6517B_Backend:
     def __init__(self):
         self.keithley = None
         self.is_connected = False
+        self._current_voltage = 0.0
+        self.last_shutdown_confirmed = True
+        self.last_shutdown_message = ""
         if not PYMEASURE_AVAILABLE:
             raise ImportError(
                 "PyMeasure or PyVISA is not installed. Please run 'pip install pymeasure'.")
 
     def initialize_instruments(self, parameters, log=print):
         """
-        Connects to the instrument, performs the zero-check sequence
-        (V5 Core methodology), selects the source range for the sweep and
-        enables the output at 0 V.
+        Connects to the instrument, verifies *IDN?, performs the zero-check
+        sequence (V5 Core methodology), selects the source range for the sweep
+        and enables the output at 0 V.
         parameters['keithley_visa']     VISA address
         parameters['max_abs_voltage']   largest |V| of the sweep
         """
         log(f"--- [Backend] Initializing Instrument at {parameters['keithley_visa']} ---")
+        self.last_shutdown_confirmed = True
+        self.last_shutdown_message = ""
         try:
             self.keithley = Keithley6517B(
                 parameters['keithley_visa'], timeout=20000)
-            log(f"  Successfully connected to: {self.keithley.id}")
+            idn = str(self.keithley.id or "").strip()
+            log(f"  Successfully connected to: {idn}")
+            if "6517" not in idn.upper():
+                raise ConnectionError(
+                    f"Instrument at {parameters['keithley_visa']} answered {idn!r}, "
+                    "not a Keithley 6517B. Aborting before *RST / HV.")
 
             # --- Configure Measurement and Perform Zero Correction (V5 Core Logic) ---
             log("  Configuring instrument and performing zero correction...")
@@ -392,6 +472,7 @@ class Keithley6517B_Backend:
 
             # Output ON at 0 V, never at the first set-point.
             self.keithley.source_voltage = 0
+            self._current_voltage = 0.0
             self.keithley.enable_source()
 
             self.is_connected = True
@@ -407,11 +488,28 @@ class Keithley6517B_Backend:
             self.close_instruments(log)
             raise
 
-    def set_voltage(self, voltage):
-        """Sets the voltage source level (output is already enabled)."""
+    def set_voltage(self, voltage, step_v=HV_RAMP_STEP_V, dwell_s=HV_RAMP_DWELL_S,
+                    stop_event=None):
+        """Steps the voltage source safely (<= 10 V/step) from _current_voltage to voltage.
+
+        Returns True when target voltage is reached, False if interrupted by stop_event.
+        """
         if not self.is_connected:
             raise ConnectionError("Instrument not connected.")
-        self.keithley.source_voltage = float(voltage)
+        target_v = float(voltage)
+        steps = compute_voltage_ramp(self._current_voltage, target_v, step_v=step_v)
+        for v in steps:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            self.keithley.source_voltage = v
+            self._current_voltage = v
+            if dwell_s > 0 and v != target_v:
+                if stop_event is not None:
+                    if stop_event.wait(dwell_s):
+                        return False
+                else:
+                    time.sleep(dwell_s)
+        return True
 
     def get_measurement(self):
         """
@@ -435,37 +533,98 @@ class Keithley6517B_Backend:
             current = float('nan')
         return resistance, current, voltage
 
-    def measure_at_voltage(self, voltage, delay_s, wait=time.sleep):
-        """Set the voltage, settle for delay_s, then read.
+    def measure_at_voltage(self, voltage, delay_s, wait=time.sleep, stop_event=None):
+        """Ramp to voltage in <= 10 V steps, settle for delay_s, then read.
 
         wait(seconds) defaults to time.sleep; the GUI passes
-        threading.Event.wait so Stop interrupts the settling delay. If the
-        wait returns True (stop requested) nothing is read and None is
-        returned.
+        threading.Event.wait so Stop interrupts both multi-step HV ramping
+        and the settling delay. If Stop is requested nothing is read and
+        None is returned.
         """
-        self.set_voltage(voltage)
+        if not self.set_voltage(voltage, stop_event=stop_event):
+            return None
         if delay_s > 0 and wait(delay_s):
             return None
         return self.get_measurement()
 
     def close_instruments(self, log=print):
-        """Safely shuts down the voltage source and disconnects. Never raises."""
+        """Safely ramps HV down to 0 V (<= 10 V/step), shuts down, enables Zero Check,
+        verifies :OUTP?, and closes the VISA adapter. Never raises."""
         inst, self.keithley = self.keithley, None
+        was_connected = self.is_connected
+        start_v = self._current_voltage
         self.is_connected = False
+        self._current_voltage = 0.0
         if inst is None:
+            self.last_shutdown_confirmed = True
+            self.last_shutdown_message = ""
             return
         log("--- [Backend] Closing instrument connection. ---")
+        confirmed = False
+        msg = ""
         try:
+            if was_connected and start_v != 0.0:
+                log(f"  Ramping voltage source from {start_v:g} V down to 0 V...")
+                for v in compute_voltage_ramp(start_v, 0.0, step_v=HV_RAMP_STEP_V):
+                    inst.source_voltage = v
+                    if HV_RAMP_DWELL_S > 0 and v != 0.0:
+                        time.sleep(HV_RAMP_DWELL_S)
             log("  Shutting down voltage source...")
             inst.shutdown()
-            log("  Voltage source OFF. Instrument is safe.")
-        except Exception as e:
-            log(f"  Warning: Could not gracefully shut down instrument. Error: {e}")
             try:
-                inst.write("OUTPUT OFF")
-                log("  Output forced OFF.")
+                inst.write(":SYST:ZCH ON")
             except Exception:
                 pass
+            if _readback_output_off(inst):
+                confirmed = True
+                msg = "Voltage source OFF and Zero Check ON. Instrument is safe."
+                log("  " + msg)
+            else:
+                confirmed = False
+                msg = ("CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED (:OUTP?) — "
+                       "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!")
+                log("  " + msg)
+        except Exception as e:
+            log(f"  Warning: Could not gracefully shut down instrument. Error: {e}")
+            lev_ok = False
+            off_ok = False
+            try:
+                inst.write(":SOUR:VOLT:LEV 0")
+                lev_ok = True
+            except Exception:
+                pass
+            try:
+                inst.write("OUTPUT OFF")
+                off_ok = True
+            except Exception:
+                pass
+            try:
+                inst.write(":OUTP OFF")
+                off_ok = True
+            except Exception:
+                pass
+            try:
+                inst.write(":SYST:ZCH ON")
+            except Exception:
+                pass
+            if lev_ok and off_ok and _readback_output_off(inst):
+                confirmed = True
+                msg = "Output forced OFF via raw SCPI fallback."
+                log("  " + msg)
+            else:
+                confirmed = False
+                msg = ("CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                       f"TURN OFF KEITHLEY 6517B MANUALLY! ({e})")
+                log("  " + msg)
+        finally:
+            adapter = getattr(inst, "adapter", None)
+            if adapter is not None:
+                try:
+                    adapter.close()
+                except Exception:
+                    pass
+            self.last_shutdown_confirmed = confirmed
+            self.last_shutdown_message = msg
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -1110,14 +1269,16 @@ class HighResistanceIV_GUI:
             except Exception:
                 pass
 
-    def _set_banner(self, text=""):
+    def _set_banner(self, text="", critical=False):
         """Run state in the window title and the top plot title. Never raises."""
         try:
             self.root.title(f"{self.BASE_TITLE} -- {text}" if text else self.BASE_TITLE)
             sample = self.params.get('sample_name', '')
-            self.ax_iv.set_title(
-                f"I-V Curve: {sample}  |  {text}" if text else f"I-V Curve: {sample}",
-                fontweight='bold')
+            title = f"I-V Curve: {sample}  |  {text}" if text else f"I-V Curve: {sample}"
+            if critical:
+                self.ax_iv.set_title(title, fontweight='bold', color=self.CLR_ACCENT_RED)
+            else:
+                self.ax_iv.set_title(title, fontweight='bold', color=self.CLR_FG_LIGHT)
             self.canvas.draw_idle()
         except Exception:
             pass
@@ -1154,8 +1315,8 @@ class HighResistanceIV_GUI:
             params['delay_s'] = float(self.entries["Delay (s)"].get().strip())
         except ValueError:
             raise ValueError("Delay (s) must be a number.")
-        if params['delay_s'] < 0:
-            raise ValueError("Delay (s) cannot be negative.")
+        if not math.isfinite(params['delay_s']) or params['delay_s'] < 0:
+            raise ValueError("Delay (s) must be a finite non-negative number.")
 
         custom_values = None
         if sweep_type == SWEEP_LINEAR:
@@ -1164,6 +1325,8 @@ class HighResistanceIV_GUI:
                 params['stop_v'] = float(self.entries["Stop V"].get().strip())
             except ValueError:
                 raise ValueError("Start V and Stop V must be numbers.")
+            if not (math.isfinite(params['start_v']) and math.isfinite(params['stop_v'])):
+                raise ValueError("Start V and Stop V must be finite numbers.")
             try:
                 params['steps'] = int(self.entries["Steps"].get().strip())
             except ValueError:
@@ -1174,6 +1337,8 @@ class HighResistanceIV_GUI:
                 params['step_v'] = float(self.entries["Step V"].get().strip())
             except ValueError:
                 raise ValueError("Max V and Step V must be numbers.")
+            if not (math.isfinite(params['max_v']) and math.isfinite(params['step_v'])):
+                raise ValueError("Max V and Step V must be finite numbers.")
             if params['max_v'] == 0:
                 raise ValueError("Max V must not be zero.")
             if params['step_v'] <= 0:
@@ -1257,7 +1422,8 @@ class HighResistanceIV_GUI:
                      f"({source_range_for(params['max_abs_voltage']):g} V source range).")
 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"{params['sample_name']}_{timestamp}_IV.dat"
+            safe_sample = _sanitize_sample_name(params['sample_name'])
+            file_name = f"{safe_sample}_{timestamp}_IV.dat"
             self.data_filepath = os.path.join(params['save_path'], file_name)
             self._write_file_header(params, len(points))
             self.log(f"Output file created: {os.path.basename(self.data_filepath)}")
@@ -1326,9 +1492,14 @@ class HighResistanceIV_GUI:
                         break
                     log(f"Step {i + 1}/{n}: Set V = {voltage:.3f} V. Waiting {delay:g} s...")
                     # Event.wait returns True as soon as Stop is pressed, so
-                    # a long settling delay never holds the output on.
-                    result = self.backend.measure_at_voltage(
-                        float(voltage), delay, wait=self.stop_event.wait)
+                    # a long settling delay or multi-step HV ramp never holds the output on.
+                    try:
+                        result = self.backend.measure_at_voltage(
+                            float(voltage), delay, wait=self.stop_event.wait,
+                            stop_event=self.stop_event)
+                    except TypeError:
+                        result = self.backend.measure_at_voltage(
+                            float(voltage), delay, wait=self.stop_event.wait)
                     if result is None:
                         outcome = "stopped"
                         break
@@ -1413,6 +1584,20 @@ class HighResistanceIV_GUI:
         self.start_button.config(state='normal')
         self.stop_button.config(state='disabled')
         n_pts = len(self.data_storage['voltage_applied'])
+        confirmed = getattr(self.backend, "last_shutdown_confirmed", True)
+        if not confirmed:
+            detail = getattr(self.backend, "last_shutdown_message", "")
+            msg = (
+                f"CRITICAL: HV OFF NOT CONFIRMED - CHECK K6517B FRONT PANEL! "
+                f"({n_pts} points saved; {detail})"
+            )
+            self.log(msg)
+            if self.data_filepath:
+                self.log(f"Data file: {self.data_filepath}")
+            self._set_banner("HV OFF NOT CONFIRMED - CHECK K6517B", critical=True)
+            self._beep(3)
+            return
+
         if outcome == "finished":
             msg = f"SWEEP COMPLETE - {n_pts} points saved."
         elif outcome == "stopped":
@@ -1439,7 +1624,7 @@ class HighResistanceIV_GUI:
                 self.keithley_combobox['values'] = resources
                 # Attempt to find a likely candidate for the Keithley
                 for res in resources:
-                    if "GPIB" in res.upper() and ("27" in res or "26" in res or "25" in res):
+                    if _is_gpib_address(res, "::27::"):
                         self.keithley_combobox.set(res)
                         break
                 else:
@@ -1458,6 +1643,7 @@ class HighResistanceIV_GUI:
             self.log(f"Save location set to: {path}")
 
     def _on_closing(self):
+        worker_timed_out = False
         if self.is_running:
             if not messagebox.askyesno(
                     "Exit", "Measurement sweep is running. Stop and exit?"):
@@ -1467,11 +1653,20 @@ class HighResistanceIV_GUI:
             t = self.measurement_thread
             if t is not None and t.is_alive():
                 t.join(timeout=30)
+                worker_timed_out = t.is_alive()
             try:
                 if self._pump_after_id is not None:
                     self.root.after_cancel(self._pump_after_id)
             except Exception:
                 pass
+        if worker_timed_out or not getattr(self.backend, "last_shutdown_confirmed", True):
+            detail = ("Worker did not finish shutting down within 30 s."
+                      if worker_timed_out
+                      else getattr(self.backend, "last_shutdown_message", ""))
+            messagebox.showwarning(
+                "CRITICAL: High Voltage Off Not Confirmed",
+                "HIGH VOLTAGE OUTPUT OFF IS NOT CONFIRMED — CHECK THE "
+                f"KEITHLEY 6517B FRONT PANEL MANUALLY!\n\n{detail}")
         self.root.destroy()
 
 
