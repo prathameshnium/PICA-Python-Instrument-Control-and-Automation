@@ -696,6 +696,11 @@ def test_window_override_badge_target_and_drift(bench):
     bench.tree.selection_set(rel)
     _pump(bench)
     assert bench.current == rel and bench.drift_label.cget("text") == "Stock unchanged"
+    assert str(bench.stock_folder_btn.cget("state")) == "normal"
+    opened = []
+    bench._open_path = opened.append
+    bench.open_stock_folder()
+    assert opened == [os.path.dirname(STOCK["K2400 I-V"])]
     bench.toggle_override()
     assert bench.tree.item(rel, "values")[0].startswith("[OVERRIDE]")
     assert bench.override_btn.cget("text") == "Override: ON"
@@ -706,6 +711,7 @@ def test_window_override_badge_target_and_drift(bench):
     bench.target_box._on_pick("(standalone: no stock module)")
     assert bench.drift_label.cget("text") == "Standalone"
     assert str(bench.override_btn.cget("state")) == "disabled"
+    assert str(bench.stock_folder_btn.cget("state")) == "disabled"
 
 
 def test_window_diff_against_stock_and_any_file(bench, tmp_path):
@@ -785,6 +791,11 @@ def test_window_run_output_error_and_guards(bench):
     assert sm.read_source(sm.staged_path(rel))[0] == before
     _pump(bench, 20, lambda: bench._run is None)
     assert bench.exit_label.cget("text") == "Exit code 1"
+    console_txt = bench.output.get("1.0", "end")
+    assert "RUN START" in console_txt and "RUN END" in console_txt and "Duration:" in console_txt
+    assert bench._last_run["log_path"] and os.path.isfile(bench._last_run["log_path"])
+    assert len(sm.list_run_logs(rel)) == 1
+    assert [m["rel_path"] for m in sm.discover_modules()] == [rel]   # _logs/ stays hidden
     bench.copy_error()
     report = bench.root.clipboard_get()
     assert "ValueError: bad" in report and "Traceback" in report and "Exit code: 1" in report
@@ -1089,5 +1100,31 @@ def test_window_syntax_pill_apply_diff_scratchpad_notes_history_and_zip(bench, t
     monkeypatch.setattr(wb.simpledialog, "askstring", lambda *a, **k: "noted_scratch.py")
     assert bench.save() is True
     assert sm.get_module("noted_scratch.py")["notes"] == "v1 after patch"
+
+    # Reload button spawns a fresh Module Workbench targeting the current module.
+    spawned = []
+    monkeypatch.setattr(
+        wb.subprocess, "Popen",
+        lambda cmd, **kw: (spawned.append((cmd, kw)), types.SimpleNamespace(pid=999))[1],
+    )
+    assert bench.relaunch_workbench() is True
+    assert len(spawned) == 1
+    assert "--set" in spawned[0][0] and "Module=noted_scratch.py" in spawned[0][0]
+
+
+def test_forensic_logs_saved_ignored_and_bundled_in_zip(stock, tmp_path, staging):
+    import zipfile
+    rel = _clone(stock, tmp_path)
+    p = sm.write_run_log(rel, "RUN START\n[06:40:01.000] hello\nRUN END\n", exit_code=0)
+    assert os.path.isfile(p)
+    sm.append_audit_log("TEST_EVENT", f"module={rel}")
+    # _logs/ must never show up in staged module discovery.
+    assert [m["rel_path"] for m in sm.discover_modules()] == [rel]
+    out_z = tmp_path / "with_logs.zip"
+    sm.export_context_zip(str(out_z), rel_path=rel, current_code="x = 1\n")
+    with zipfile.ZipFile(out_z) as zf:
+        names = set(zf.namelist())
+        assert f"logs/{os.path.basename(p)}" in names
+        assert "logs/workbench_audit.log" in names
 
 

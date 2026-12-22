@@ -664,7 +664,8 @@ class ModuleWorkbenchApp:
         self._disk_hash = None
         self._run = None
         self._last_run = None
-        self._output = []
+        self._output = []               # full forensic transcript (header + lines + footer)
+        self._raw_output = []           # raw child stdout/stderr lines (for --check JSON)
         self._diff_text = ""
         self._diff_hunks = []
         self._diff_hunk_pos = -1
@@ -796,6 +797,9 @@ class ModuleWorkbenchApp:
         self.header_zip_btn = ttk.Button(
             hdr_right, text="Export .zip...", command=self.export_zip_dialog, style='App.TButton')
         self.header_zip_btn.pack(side='left', padx=(0, 4))
+        self.header_reload_btn = ttk.Button(
+            hdr_right, text="↻ Reload", command=self.relaunch_workbench, style='App.TButton')
+        self.header_reload_btn.pack(side='left', padx=(0, 4))
         self.header_run_btn = ttk.Button(
             hdr_right, text="▶ Run", command=self.run_staged, style='Run.TButton')
         self.header_run_btn.pack(side='left', padx=(0, 4))
@@ -893,7 +897,8 @@ class ModuleWorkbenchApp:
         self._ctx_menu.add_command(label="Export Context .zip...", command=self.export_zip_dialog)
         self._ctx_menu.add_separator()
         self._ctx_menu.add_command(label="Open in External Editor", command=self.open_external)
-        self._ctx_menu.add_command(label="Open Folder", command=self.open_folder)
+        self._ctx_menu.add_command(label="Open Staged Folder", command=self.open_folder)
+        self._ctx_menu.add_command(label="Open Stock Folder", command=self.open_stock_folder)
         self._ctx_menu.add_separator()
         self._ctx_menu.add_command(label="Delete", command=self.delete_current)
 
@@ -921,7 +926,11 @@ class ModuleWorkbenchApp:
         self.override_btn = ttk.Button(bar, command=self.toggle_override, width=13)
         self.override_btn.grid(row=1, column=2, sticky='w')
         self.drift_label = ttk.Label(bar, font=self.FONT_BOLD)
-        self.drift_label.grid(row=1, column=3, sticky='w', padx=(10, 0))
+        self.drift_label.grid(row=1, column=3, sticky='w', padx=(10, 6))
+        self.stock_folder_btn = ttk.Button(
+            bar, text="Open Stock Folder", style='App.TButton',
+            command=self.open_stock_folder)
+        self.stock_folder_btn.grid(row=1, column=4, sticky='e')
 
     def _build_code_tab(self, parent):
         bar = ttk.Frame(parent, style='Panel.TFrame', padding=(8, 5, 8, 3))
@@ -1108,6 +1117,8 @@ class ModuleWorkbenchApp:
         self._button(bar, "Clear", self.clear_output)
         self._button(bar, "Copy Error", self.copy_error)
         self._button(bar, "Snapshot w/ Log", self.snapshot_dialog)
+        self._button(bar, "Save Log...", self.save_log_dialog)
+        self._button(bar, "Logs Folder", self.open_logs_folder)
         self.exit_label = tk.Label(bar, text="Not run yet", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
                                    font=self.FONT_BOLD, padx=10, pady=3)
         self.exit_label.pack(side='right')
@@ -1117,12 +1128,16 @@ class ModuleWorkbenchApp:
 
         footer = ttk.Frame(parent, style='Panel.TFrame', padding=(8, 2, 8, 4))
         footer.pack(side='bottom', fill='x')
+        self.timestamps_var = tk.BooleanVar(master=self.root, value=True)
+        ttk.Checkbutton(footer, text="Line timestamps [HH:MM:SS.mmm]",
+                        variable=self.timestamps_var).pack(side='left', padx=(0, 10))
         ttk.Label(footer, style='Dim.TLabel',
-                  text="Click any highlighted traceback line to jump straight to that line in Code."
+                  text="Every run is logged to pica/staging/_logs/  ·  Click highlighted tracebacks to jump to Code."
                   ).pack(side='left')
 
         self.output = self._text_area(parent, state='disabled')
         self.output.tag_configure('note', foreground=self.CLR_DIFF_HUNK, font=self.FONT_MONO + ('bold',))
+        self.output.tag_configure('meta', foreground=self.CLR_TEXT_DIM)
         self.output.tag_configure('err', foreground=self.CLR_ERROR)
         self.output.tag_configure('tb_link', foreground=self.CLR_DIFF_HUNK, underline=True)
         self.output.tag_bind('tb_link', '<Button-1>', self._output_link_click)
@@ -1462,7 +1477,7 @@ class ModuleWorkbenchApp:
         self.save_btn.config(state='normal' if (has_file or has_text) else 'disabled')
         self.snap_btn.config(state='normal' if (has_file or has_text) else 'disabled')
         self.compare_btn.config(state='normal' if (has_file or has_text) else 'disabled')
-        for widget in (self.own_stock_btn, self.reset_btn):
+        for widget in (self.own_stock_btn, self.reset_btn, self.stock_folder_btn):
             widget.config(state='normal' if self._stock_path() else 'disabled')
         self._update_run_buttons()
 
@@ -1674,6 +1689,13 @@ class ModuleWorkbenchApp:
     def open_folder(self):
         path = sm.staged_path(self.current) if self.current else None
         self._open_path(os.path.dirname(path) if path else sm.STAGING_DIR)
+
+    def open_stock_folder(self):
+        stock = self._stock_path()
+        if not stock:
+            self.say("No stock module linked — choose one in 'Stands in for' first.", error=True)
+            return
+        self._open_path(os.path.dirname(stock))
 
     def _open_path(self, path):
         try:
@@ -2603,12 +2625,14 @@ class ModuleWorkbenchApp:
             return
         path = sm.staged_path(self.current)
         check = action != "Run"
+        cmd = sm.check_command(path) if check else sm.run_command(path)
+        cwd = os.path.dirname(path)
+        env = sm.run_environment(badge=not check)
         self.clear_output()
         self.tabs.select(self.run_tab)
         try:
             proc = subprocess.Popen(
-                sm.check_command(path) if check else sm.run_command(path),
-                cwd=os.path.dirname(path), env=sm.run_environment(badge=not check),
+                cmd, cwd=cwd, env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as e:
@@ -2623,17 +2647,52 @@ class ModuleWorkbenchApp:
         self._run = self._last_run = {
             'rel_path': self.current, 'meta': dict(meta), 'action': action, 'proc': proc,
             'lines': lines, 'reader': reader, 'started': time.monotonic(),
-            'ended': None, 'exit_code': None, 'stopped': False}
-        self.run_label.config(text=f"{action}: pica/staging/{self.current}")
+            'started_wall': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'ended': None, 'exit_code': None, 'stopped': False,
+            'out_lines': 0, 'err_lines': 0, 'log_path': None}
+        self._append(self._forensic_start_header(self._run, path, cwd, cmd, env), 'meta')
+        sm.append_audit_log("RUN_START", f"{action} {self.current} pid={proc.pid}")
+        self.run_label.config(text=f"{action}: pica/staging/{self.current}  (PID {proc.pid})")
         self._badge("Running", self.CLR_DIFF_HUNK)
         self._update_run_buttons()
         self.root.after(POLL_MS, self._poll_run)
+
+    def _forensic_start_header(self, run, path, cwd, cmd, env):
+        try:
+            from pica import __version__ as pica_ver
+        except ImportError:
+            pica_ver = "unknown"
+        try:
+            sha = sm.file_sha256(path)[:16]
+            n_lines = len(sm.read_source(path)[0].splitlines())
+        except sm.StagingError:
+            sha, n_lines = "unavailable", 0
+        meta = run['meta']
+        stock = self._stock_path(meta)
+        drift = sm.drift_status(meta, stock)
+        env_flags = [f"{k}={env[k]}" for k in ("PICA_STAGED_BADGE", "PYTHONIOENCODING") if k in env]
+        hdr = [
+            "==================== RUN START ====================",
+            f"Timestamp:   {run['started_wall']}",
+            f"Action:      {run['action']}  (PID {run['proc'].pid})",
+            f"Module:      pica/staging/{run['rel_path']}  ({n_lines} lines, sha256={sha})",
+            f"Based on:    {meta.get('based_on_key') or '(standalone)'}  [stock: {drift}, override: {'ON' if meta.get('override_active') else 'OFF'}]",
+            f"CWD:         {cwd}",
+            f"Command:     {' '.join(cmd[:4])}{' ...' if len(cmd) > 4 else ''}",
+            f"Env flags:   {', '.join(env_flags) or '(default)'}",
+            f"Runtime:     PICA {pica_ver}  |  Python {platform.python_version()}  |  {platform.platform()}",
+        ]
+        if meta.get('notes'):
+            hdr.append(f"Notes:       {meta['notes']}")
+        hdr.append("===================================================\n")
+        return "\n".join(hdr)
 
     @staticmethod
     def _read_output(pipe, lines):
         try:
             for raw in iter(pipe.readline, b''):
-                lines.put(raw.decode('utf-8', 'replace').replace('\r\n', '\n'))
+                lines.put((time.strftime('%H:%M:%S') + f".{int((time.time() % 1) * 1000):03d}",
+                           raw.decode('utf-8', 'replace').replace('\r\n', '\n')))
         except (OSError, ValueError):
             pass
 
@@ -2642,17 +2701,17 @@ class ModuleWorkbenchApp:
         if run is None:
             return
         code, reading = run['proc'].poll(), run['reader'].is_alive()
-        pieces = []
+        items = []
         try:
-            while len(pieces) < 2000:
-                pieces.append(run['lines'].get_nowait())
+            while len(items) < 2000:
+                items.append(run['lines'].get_nowait())
         except queue.Empty:
             pass
-        if pieces:
-            self._append("".join(pieces))
+        if items:
+            self._append_stream(items, run)
         if code is not None and run['ended'] is None:
             run['ended'] = time.monotonic()
-        if (code is None or len(pieces) == 2000
+        if (code is None or len(items) == 2000
                 or (reading and time.monotonic() - run['ended'] < DRAIN_S)):
             elapsed = time.monotonic() - run['started']
             self._badge(f"Running · {elapsed:.1f}s", self.CLR_DIFF_HUNK)
@@ -2663,10 +2722,37 @@ class ModuleWorkbenchApp:
     def _finished(self, run, code):
         run['exit_code'] = code
         self._run = None
+        elapsed = time.monotonic() - run['started']
         if run['action'] != "Run":
-            summary = check_summary("".join(self._output))
+            summary = check_summary("".join(self._raw_output))
             if summary:
                 self._append("\n" + summary + "\n", 'note')
+        footer_lines = [
+            "\n==================== RUN END ======================",
+            f"Timestamp:   {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Duration:    {elapsed:.3f} s",
+            f"Exit code:   {code}  (stopped: {bool(run['stopped'])})",
+            f"Captured:    {run['out_lines']} line(s), {run['err_lines']} error/traceback line(s)",
+        ]
+        # Auto-persist complete forensic log under pica/staging/_logs/<slug>/.
+        try:
+            preview_log = "".join(self._output) + "\n".join(footer_lines) + "\n===================================================\n"
+            saved_path = sm.write_run_log(
+                run['rel_path'], preview_log, exit_code=code, action=run['action'])
+            run['log_path'] = saved_path
+            try:
+                rel_log = os.path.relpath(saved_path, sm.REPO_ROOT).replace(os.sep, '/')
+            except ValueError:
+                rel_log = saved_path
+            footer_lines.append(f"Log saved:   {rel_log}")
+        except sm.StagingError:
+            pass
+        footer_lines.append("===================================================\n")
+        self._append("\n".join(footer_lines), 'meta')
+        sm.append_audit_log(
+            "RUN_END",
+            f"{run['action']} {run['rel_path']} exit={code} dur={elapsed:.2f}s errs={run['err_lines']}",
+        )
         if run['stopped']:
             self._badge(f"Stopped (exit code {code})", self.CLR_TEXT_DIM)
         else:
@@ -2676,25 +2762,41 @@ class ModuleWorkbenchApp:
     def _badge(self, text, colour):
         self.exit_label.config(text=text, bg=colour, fg=self.CLR_TEXT_LIGHT)
 
+    def _append_stream(self, items, run):
+        show_ts = bool(self.timestamps_var.get())
+        follow = self.output.yview()[1] >= 0.999
+        pieces = []
+        for ts, line in items:
+            self._raw_output.append(line)
+            run['out_lines'] += 1
+            shown = f"[{ts}] {line}" if show_ts else line
+            self._output.append(shown)
+            loc = parse_traceback_location(line)
+            if loc and self._matches_staged_file(loc[0]):
+                run['err_lines'] += 1
+                pieces += [shown, 'tb_link']
+            elif (line.startswith('Traceback ')
+                  or re.match(r'^[A-Za-z_]*(Error|Exception|Warning):', line)):
+                run['err_lines'] += 1
+                pieces += [shown, 'err']
+            else:
+                pieces += [shown, '']
+        self.output.config(state='normal')
+        if pieces:
+            self.output.insert('end', *pieces)
+        extra = int(self.output.index('end-1c').split('.')[0]) - MAX_OUTPUT_LINES
+        if extra > 0:
+            self.output.delete('1.0', f'{extra + 1}.0')
+            self._output = [self.output.get('1.0', 'end-1c')]
+        if follow:
+            self.output.see('end')
+        self.output.config(state='disabled')
+
     def _append(self, text, tag=''):
         self._output.append(text)
         follow = self.output.yview()[1] >= 0.999
         self.output.config(state='normal')
-        if tag:
-            self.output.insert('end', text, tag)
-        else:
-            pieces = []
-            for line in text.splitlines(keepends=True):
-                loc = parse_traceback_location(line)
-                if loc and self._matches_staged_file(loc[0]):
-                    pieces += [line, 'tb_link']
-                elif (line.startswith('Traceback ')
-                      or re.match(r'^[A-Za-z_]*(Error|Exception|Warning):', line)):
-                    pieces += [line, 'err']
-                else:
-                    pieces += [line, '']
-            if pieces:
-                self.output.insert('end', *pieces)
+        self.output.insert('end', text, tag)
         extra = int(self.output.index('end-1c').split('.')[0]) - MAX_OUTPUT_LINES
         if extra > 0:
             self.output.delete('1.0', f'{extra + 1}.0')
@@ -2753,9 +2855,34 @@ class ModuleWorkbenchApp:
 
     def clear_output(self):
         self._output = []
+        self._raw_output = []
         self.output.config(state='normal')
         self.output.delete('1.0', 'end')
         self.output.config(state='disabled')
+
+    def open_logs_folder(self):
+        folder = sm.logs_dir_for(self.current) if self.current else sm.logs_root()
+        self._open_path(folder)
+
+    def save_log_dialog(self):
+        text = "".join(self._output)
+        if not text.strip():
+            self.say("No console output to save yet.", error=True)
+            return
+        stem = os.path.basename(self.current)[:-3] if self.current else "workbench"
+        target = filedialog.asksaveasfilename(
+            parent=self.root, title="Save Forensic Run Log", defaultextension=".log",
+            initialfile=f"{stem}_forensic.log",
+            filetypes=[("Log files", "*.log *.txt"), ("All files", "*.*")])
+        if not target:
+            return
+        try:
+            with open(target, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(text)
+        except OSError as e:
+            self._fail("Could not save log", e)
+            return
+        self.say(f"Saved forensic log to {target}")
 
     def copy_error(self):
         run = self._last_run
@@ -2808,6 +2935,46 @@ class ModuleWorkbenchApp:
         return report
 
     # ---------------------------------------------------------------- closing
+    def relaunch_workbench(self):
+        """Start a fresh Module Workbench process (reopening the current module)
+        and close this window. Blocked while a staged module is running."""
+        if self._is_running():
+            messagebox.showwarning(
+                "Module is running",
+                f"{self._run['rel_path']} is still running, and its output comes here.\n\n"
+                "Close its window first, or press Stop on the Run Output tab before reloading.",
+                parent=self.root,
+            )
+            return False
+        if not self._leave_current():
+            return False
+        script = os.path.abspath(__file__)
+        argv = []
+        if self.current:
+            argv = ["--set", f"Module={self.current}"]
+        cmd = sm.run_command(script, argv)
+        popen_kw = {'cwd': os.path.dirname(script), 'close_fds': True}
+        if sys.platform == 'win32':
+            flags = (getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                     | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+            if flags:
+                popen_kw['creationflags'] = flags
+        else:
+            popen_kw['start_new_session'] = True
+        try:
+            proc = subprocess.Popen(cmd, **popen_kw)
+        except OSError as e:
+            self._fail("Could not reload Module Workbench", e)
+            return False
+        try:
+            from pica.spawn_target import allow_foreground
+            allow_foreground(proc.pid)
+        except Exception:
+            pass
+        sm.append_audit_log("WORKBENCH_RELOAD", f"reopened={self.current or '(scratchpad)'}")
+        self.root.destroy()
+        return True
+
     def _on_closing(self):
         if self._is_running():
             messagebox.showwarning(

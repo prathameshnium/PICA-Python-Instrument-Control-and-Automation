@@ -30,6 +30,7 @@ PICA_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(PICA_DIR)
 STAGING_DIR = os.path.join(PICA_DIR, "staging")
 HISTORY_DIR_NAME = "_history"
+LOGS_DIR_NAME = "_logs"
 MANIFEST_NAME = "manifest.json"
 MANIFEST_VERSION = 1
 
@@ -252,7 +253,7 @@ def discover_modules(staging_dir=None):
     found = []
     for folder, dirs, files in os.walk(base):
         dirs[:] = [d for d in dirs
-                   if d not in ("__pycache__", HISTORY_DIR_NAME)
+                   if d not in ("__pycache__", HISTORY_DIR_NAME, LOGS_DIR_NAME)
                    and not d.startswith(".")]
         for name in files:
             if not name.lower().endswith(".py") or name.startswith("."):
@@ -924,6 +925,60 @@ def history_dir_for(rel_path, staging_dir=None):
     return os.path.join(history_root(staging_dir), _history_slug(rel_path))
 
 
+def logs_root(staging_dir=None):
+    return os.path.join(_staging_dir(staging_dir), LOGS_DIR_NAME)
+
+
+def logs_dir_for(rel_path, staging_dir=None):
+    return os.path.join(logs_root(staging_dir), _history_slug(rel_path))
+
+
+def write_run_log(rel_path, log_text, exit_code=None, action="Run", staging_dir=None):
+    """Persist a timestamped forensic run log under pica/staging/_logs/<slug>/.
+    Returns the absolute log file path."""
+    from datetime import datetime
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = "check" if action != "Run" else "run"
+    ex = "running" if exit_code is None else f"exit{exit_code}"
+    folder = logs_dir_for(rel_path, staging_dir)
+    os.makedirs(folder, exist_ok=True)
+    name = f"{stamp}_{tag}_{ex}.log"
+    path = os.path.join(folder, name)
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{stamp}_{tag}_{ex}_{n}.log")
+        n += 1
+    _write_bytes(path, _unify_newlines(log_text or "").encode("utf-8"))
+    return path
+
+
+def list_run_logs(rel_path, staging_dir=None):
+    """Sorted list of absolute forensic .log file paths for rel_path."""
+    folder = logs_dir_for(rel_path, staging_dir)
+    if not os.path.isdir(folder):
+        return []
+    return [
+        os.path.join(folder, name)
+        for name in sorted(os.listdir(folder))
+        if name.lower().endswith(".log") and os.path.isfile(os.path.join(folder, name))
+    ]
+
+
+def append_audit_log(event, details="", staging_dir=None):
+    """Append one forensic audit line to pica/staging/_logs/workbench_audit.log.
+    Never raises so logging never blocks Workbench actions."""
+    try:
+        folder = logs_root(staging_dir)
+        os.makedirs(folder, exist_ok=True)
+        line = f"[{_now()[:23]}] {event}"
+        if details:
+            line += f"  |  {details}"
+        with open(os.path.join(folder, "workbench_audit.log"), "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
 def list_snapshots(rel_path, staging_dir=None):
     """Ordered list of saved snapshot metadata dicts [v1, v2, ...] for rel_path
     (or None for the scratchpad)."""
@@ -1171,6 +1226,14 @@ def export_context_zip(zip_path, rel_path=None, current_code=None,
                         (json.dumps(clean_s, indent=2, sort_keys=True) + "\n").encode("utf-8"))
             snap_summaries.append(clean_s)
 
+        # Persistent forensic run logs for this module.
+        saved_logs = list_run_logs(mod_rel, staging_dir)
+        for lp in saved_logs:
+            try:
+                zf.write(lp, f"{prefix}logs/{os.path.basename(lp)}")
+            except OSError:
+                pass
+
         entry = {
             "rel_path": mod_rel or "(scratchpad)",
             "display_name": (meta or {}).get("display_name") or (mod_rel or "Scratchpad"),
@@ -1240,6 +1303,12 @@ def export_context_zip(zip_path, rel_path=None, current_code=None,
                     zf, rel_path, current_code, current_note,
                     compare_path, run_output, exit_code, "",
                 )
+            audit_path = os.path.join(logs_root(staging_dir), "workbench_audit.log")
+            if os.path.isfile(audit_path):
+                try:
+                    zf.write(audit_path, "logs/workbench_audit.log")
+                except OSError:
+                    pass
             zf.writestr("bundle_summary.json",
                         (json.dumps(summary_data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
             zf.writestr("SUMMARY.md", ("\n".join(md_lines) + "\n").encode("utf-8"))
