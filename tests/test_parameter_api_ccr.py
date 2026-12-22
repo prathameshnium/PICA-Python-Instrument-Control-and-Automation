@@ -249,10 +249,62 @@ def test_start_runs_the_modules_own_validation():
     mod.messagebox.reset_mock()
     with mock.patch.object(mod.threading, "Thread", side_effect=AssertionError("run started")):
         report = mod.api_apply(app, root, [("Ramp Rate (K/min)", "abc")], start=True, echo=False)
-    assert report['started'] is True                            # the button was pressed ...
-    assert mod.messagebox.showerror.called                       # ... and the module said no
+    assert report['started'] is False                           # rejected -> never falsely started
+    assert any("did not begin" in e for e in report['errors']), report
+    assert mod.messagebox.showerror.called                      # the module said no
     assert mod.messagebox.showerror.call_args[0][0] == "Start Error"
     assert app.is_running is False
+
+
+def test_every_module_reports_rejected_start_as_not_started_with_error():
+    """Across all 18 CCR modules, a Start handler that refuses to begin reports started=False + error."""
+    for rel, cls_name in sup.CCR_MODULES:
+        mod = sup.load_with_fake_tk(rel)
+        cls = getattr(mod, cls_name)
+        handler = sup.start_handler_name(cls)
+        spy = []
+
+        def _reject_start(self):
+            spy.append('REJECTED')
+            self.is_running = False
+
+        root = mod.tk.Tk()
+        with mock.patch.object(cls, handler, _reject_start):
+            app = cls(root)
+        report = mod.api_apply(app, root, [], start=True, echo=False)
+        assert spy == ['REJECTED'], rel
+        assert report['started'] is False, (rel, report)
+        assert any("did not begin" in e for e in report['errors']), (rel, report)
+
+
+def test_start_callback_exception_reports_error_even_if_is_running_set():
+    """A Tk callback exception during Start is captured, forwarded to prev_rce, and reported as an error."""
+    mod, app, root = sup.build_gui(REF_REL, REF_CLS)
+
+    forwarded = []
+
+    def orig_rce(exc, val, tb):
+        forwarded.append((exc, str(val)))
+
+    root.report_callback_exception = orig_rce
+
+    def _rce_crash():
+        app.is_running = True
+        root.report_callback_exception(RuntimeError, RuntimeError("boom"), None)
+
+    app.start_button.config(command=_rce_crash)
+    report = mod.api_apply(app, root, [], start=True, echo=False)
+    assert root.report_callback_exception is orig_rce
+    assert forwarded == [(RuntimeError, "boom")]
+    assert report['started'] is True
+    assert any("Start raised RuntimeError: boom" in e for e in report['errors']), report
+
+    # Direct exception before is_running is set -> started=False + error
+    app.is_running = False
+    app.start_button.config(command=lambda: (_ for _ in ()).throw(ValueError("bad cfg")))
+    report2 = mod.api_apply(app, root, [], start=True, echo=False)
+    assert report2['started'] is False
+    assert any("Start raised ValueError: bad cfg" in e for e in report2['errors']), report2
 
 
 def test_api_main_check_json_prints_one_report_and_never_starts():
@@ -285,19 +337,104 @@ def test_api_main_start_fills_then_presses_start_after_the_window_is_up():
     spy, roots = [], []
     real_tk = mod.tk.Tk
 
+    def _accept_start(self):
+        spy.append('START')
+        self.is_running = True
+
     def make_root(*a, **k):
         roots.append(real_tk())
         return roots[-1]
 
-    with mock.patch.object(cls, sup.start_handler_name(cls), lambda self: spy.append('START')), \
+    err = io.StringIO()
+    with mock.patch.object(cls, sup.start_handler_name(cls), _accept_start), \
             mock.patch.object(mod.tk, "Tk", side_effect=make_root), \
-            contextlib.redirect_stdout(io.StringIO()):
-        assert mod.api_main(cls, ["--set", "Sample Name=Sample_A", "--start"]) == 0
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+        # Fake Tk mainloop returns before the 400 ms callback runs -> early-close exit 1
+        assert mod.api_main(cls, ["--set", "Sample Name=Sample_A", "--start"]) == 1
+        assert "window closed before the request ran" in err.getvalue()
         assert spy == []                                  # nothing before the window is up
         apply_calls = [c for c in roots[0].after_calls if c[0] == mod.API_APPLY_DELAY_MS]
         assert len(apply_calls) == 1
         apply_calls[0][1]()
     assert spy == ['START']
+
+
+def test_api_main_returns_1_and_prints_outcome_on_error_or_rejected_start():
+    mod = _ref()
+    cls = getattr(mod, REF_CLS)
+    real_tk = mod.tk.Tk
+
+    def make_running_root(*a, **k):
+        r = real_tk()
+
+        def _run_scheduled():
+            for c in list(r.after_calls):
+                if c[0] == mod.API_APPLY_DELAY_MS:
+                    c[1]()
+
+        r.mainloop = _run_scheduled
+        return r
+
+    # 1. Unknown field -> exit 1 + FAILED outcome line
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(mod.tk, "Tk", side_effect=make_running_root), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.api_main(cls, ["--set", "Nope=1"])
+    assert code == 1
+    assert "PARAMETER API OUTCOME: RT_K2400_CCR_T_Control_GUI -> FAILED" in err.getvalue()
+
+    # 2. Real Start validation rejection -> exit 1 + started=False
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(mod.tk, "Tk", side_effect=make_running_root), \
+            mock.patch.object(mod.threading, "Thread", side_effect=AssertionError("run started")), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.api_main(cls, ["--set", "Ramp Rate (K/min)=abc", "--start"])
+    assert code == 1
+    assert "PARAMETER API OUTCOME: RT_K2400_CCR_T_Control_GUI -> FAILED" in err.getvalue()
+    assert "started=False" in err.getvalue()
+
+    # 3. Accepted Start -> exit 0 + START ACCEPTED outcome line
+    def _accept_start(self):
+        self.is_running = True
+
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(mod.tk, "Tk", side_effect=make_running_root), \
+            mock.patch.object(cls, sup.start_handler_name(cls), _accept_start), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.api_main(cls, ["--set", "Sample Name=Sample_A", "--start"])
+    assert code == 0
+    assert "PARAMETER API OUTCOME: RT_K2400_CCR_T_Control_GUI -> START ACCEPTED" in out.getvalue()
+    assert "started=True" in out.getvalue()
+
+    # 4. Clean fill-only -> exit 0 + FILLED outcome line
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(mod.tk, "Tk", side_effect=make_running_root), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.api_main(cls, ["--set", "Sample Name=Sample_B"])
+    assert code == 0
+    assert "PARAMETER API OUTCOME: RT_K2400_CCR_T_Control_GUI -> FILLED" in out.getvalue()
+    assert "started=False" in out.getvalue()
+
+    # 5. Non-ApiError exception while filling (e.g. TclError) -> exit 1 + traceback + FAILED outcome
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(mod.tk, "Tk", side_effect=make_running_root), \
+            mock.patch.object(mod, "api_set_field", side_effect=RuntimeError("widget destroyed")), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.api_main(cls, ["--set", "Sample Name=Sample_C"])
+    assert code == 1
+    assert "RuntimeError: widget destroyed" in err.getvalue()
+    assert "Traceback (most recent call last):" in err.getvalue()
+    assert "PARAMETER API OUTCOME: RT_K2400_CCR_T_Control_GUI -> FAILED" in err.getvalue()
+
+    # 6. Window closed before the 400 ms callback runs -> exit 1 + early-close FAILED outcome
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.api_main(cls, ["--set", "Sample Name=Sample_D"])
+    assert code == 1
+    assert (
+        "PARAMETER API OUTCOME: RT_K2400_CCR_T_Control_GUI -> FAILED "
+        "(window closed before the request ran)"
+    ) in err.getvalue()
 
 
 if __name__ == "__main__":

@@ -7357,8 +7357,33 @@ def api_apply(app, root, sets, start, echo=True):
         if button is None or api_is_disabled(button):
             return fail("The Start button is not available right now.", "Not started.")
         api_say(app, "PARAMETER API: pressing Start.", echo=echo)
-        button.invoke()
-        report['started'] = True
+        cb_errors = []
+        had_rce = hasattr(root, 'report_callback_exception')
+        prev_rce = getattr(root, 'report_callback_exception', None)
+
+        def _capture_rce(exc, val, tb):
+            cb_errors.append(f"{getattr(exc, '__name__', 'Exception')}: {val}")
+            if prev_rce is not None:
+                prev_rce(exc, val, tb)
+
+        if had_rce:
+            root.report_callback_exception = _capture_rce
+        try:
+            button.invoke()
+        except Exception as e:
+            cb_errors.append(f"{type(e).__name__}: {e}")
+        finally:
+            if had_rce:
+                root.report_callback_exception = prev_rce
+        running_now = bool(getattr(app, 'is_running', False))
+        if cb_errors:
+            report['started'] = running_now
+            tail = "Run appears active despite error; inspect the window." if running_now else "Not started."
+            return fail(f"Start raised {cb_errors[0]}", tail)
+        report['started'] = running_now
+        if not running_now:
+            return fail("Start was pressed but the run did not begin.", "Check the window for details.")
+        api_say(app, "PARAMETER API: Start accepted (run active).", echo=echo)
     return report
 
 
@@ -7427,8 +7452,45 @@ def api_main(gui_class, argv=None):
         api_print_check(report, req['json'], module_name)
         return 1 if report['errors'] else 0
     app = gui_class(root)
-    root.after(API_APPLY_DELAY_MS, lambda: api_apply(app, root, req['sets'], req['start']))
+    outcome = {}
+
+    def _run_api_apply():
+        try:
+            rep = api_apply(app, root, req['sets'], req['start'])
+        except Exception as e:
+            import traceback as _api_tb
+            rep = {
+                'sets': [],
+                'errors': [f"{type(e).__name__}: {e}"],
+                'started': bool(getattr(app, 'is_running', False)),
+            }
+            api_say(app, f"PARAMETER API ERROR: {rep['errors'][0]}", error=True)
+            try:
+                print(_api_tb.format_exc(), file=_api_sys.stderr, flush=True)
+            except Exception:
+                pass
+        outcome['report'] = rep
+        status = "FAILED" if rep['errors'] else ("START ACCEPTED" if req['start'] else "FILLED")
+        api_say(
+            app,
+            f"PARAMETER API OUTCOME: {module_name} -> {status} "
+            f"(sets={len(rep['sets'])}, started={rep['started']}, errors={len(rep['errors'])})",
+            error=bool(rep['errors']),
+            echo=True,
+        )
+
+    root.after(API_APPLY_DELAY_MS, _run_api_apply)
     root.mainloop()
+    rep = outcome.get('report')
+    if rep is None:
+        print(
+            f"PARAMETER API OUTCOME: {module_name} -> FAILED (window closed before the request ran)",
+            file=_api_sys.stderr,
+            flush=True,
+        )
+        return 1
+    if rep['errors']:
+        return 1
     return 0
 
 

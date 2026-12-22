@@ -588,7 +588,12 @@ def build_gui(rel, cls_name, start_spy=None):
     if start_spy is None:
         return mod, cls(root), root
     handler = start_handler_name(cls)
-    with mock.patch.object(cls, handler, lambda self: start_spy.append('START')):
+
+    def _spy_start(self):
+        start_spy.append('START')
+        self.is_running = True
+
+    with mock.patch.object(cls, handler, _spy_start):
         app = cls(root)
     return mod, app, root
 
