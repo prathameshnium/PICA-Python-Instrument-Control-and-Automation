@@ -95,6 +95,8 @@ jobs:
     name: Test (Windows, Python ${{ matrix.python-version }})
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      UV_LINK_MODE: copy
     strategy:
       fail-fast: false
       matrix:
@@ -196,6 +198,7 @@ jobs:
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         enable-cache: true
+        save-cache: false
 
     - name: Build sdist and wheel
       run: |

@@ -1567,9 +1567,18 @@ class MeasurementAppGUI:
         ok_r = np.isfinite(i_data) & np.isfinite(r_data) & (r_data > 0)
         self.line_resistance.set_data(i_data[ok_r], r_data[ok_r])
 
-        for ax in (self.ax_vi, self.ax_ri):
-            ax.relim()
-            ax.autoscale_view()
+        self.ax_vi.relim()
+        self.ax_vi.autoscale_view()
+
+        r_pos = r_data[ok_r]
+        self.ax_ri.relim()
+        if r_pos.size > 0 and float(np.min(r_pos)) == float(np.max(r_pos)):
+            r0 = float(r_pos[0])
+            self.ax_ri.autoscale_view(scalex=True, scaley=False)
+            self.ax_ri.set_ylim(r0 / 10.0, r0 * 10.0)
+        else:
+            self.ax_ri.set_autoscaley_on(True)
+            self.ax_ri.autoscale_view()
         self.canvas.draw_idle()
 
     def _finish_run(self, outcome):

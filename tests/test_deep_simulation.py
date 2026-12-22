@@ -124,7 +124,8 @@ class TestDeepSimulation(unittest.TestCase):
                 "LSCI,MODEL350,0,0"] + ["10.0", "300.0"] * 20
 
             with patch('builtins.input', side_effect=['10', '300', '10', '350']), \
-                 patch('builtins.open', mock_open()):
+                 patch('builtins.open', mock_open()), \
+                 patch('matplotlib.pyplot.show'):
                 self.run_module_safely("pica.lakeshore.Instrument_Control.T_Control_L350_Simple_Instrument_Control", {})
 
     @pytest.mark.usefixtures("mock_tkinter")

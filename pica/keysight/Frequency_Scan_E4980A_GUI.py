@@ -1477,8 +1477,8 @@ class LCR_Freq_GUI:
             lo, hi = min(lo, cur[0]), max(hi, cur[1])  # expand only
         if cur != (lo, hi):
             self._decade_ylims[key] = (lo, hi)
-            ax.set_yscale('log')
             ax.set_ylim(lo, hi)
+            ax.set_yscale('log')
         return True
 
     def log(self, message):

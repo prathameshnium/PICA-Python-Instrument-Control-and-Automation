@@ -60,7 +60,8 @@ class TestDeepSimulation(unittest.TestCase):
             test_args = ['-m', '--filename', 'test_output', '--range', '100', '--step', '10']
 
             with patch('sys.argv', test_args), \
-                    patch('pandas.DataFrame.to_csv'):
+                    patch('pandas.DataFrame.to_csv'), \
+                    patch('matplotlib.pyplot.show'):
                 self.run_module_safely(
                     "pica.keithley.k2400.Instrument_Control.IV_K2400_Loop_Instrument_Control")
 
@@ -91,8 +92,9 @@ class TestDeepSimulation(unittest.TestCase):
             # FIX 3: Handle "ax1, ax2 = fig.subplots()" (expected 2)
             mock_fig.subplots.return_value = (mock_ax, mock_ax)
 
-            # Patch matplotlib.pyplot.subplots
-            with patch('matplotlib.pyplot.subplots', return_value=(mock_fig, mock_ax)):
+            # Patch matplotlib.pyplot.subplots and show
+            with patch('matplotlib.pyplot.subplots', return_value=(mock_fig, mock_ax)), \
+                    patch('matplotlib.pyplot.show'):
                 # 1. Mock Responses (IDN, then temperature readings)
                 spy_instr.query.side_effect = [
                     "LSCI,MODEL350,123456,1.0",  # Response to *IDN?
