@@ -172,13 +172,15 @@ def ramp_k6221_current(k6221, start_a: float, target_a: float,
 
 
 def setup_k6221(k6221, compliance_v: float, current_range_a=None,
-                initial_current_a: float = 0.0) -> float:
+                initial_current_a: float = 0.0, log_fn=None) -> float:
     """Configure verified Keithley 6221 as a standalone DC current source.
 
     Uses SOUR:CURR:COMP (NOT SOUR:DELT:PROT), SOUR:CURR:RANG or AUTO,
-    SOUR:CURR 0, OUTP ON, then ramps smoothly to initial_current_a.
+    SOUR:CURR 0, OUTP ON (verified via OUTP? and SYST:ERR?), then ramps
+    smoothly to initial_current_a.
     Does NOT send SOUR:FUNC CURR (not supported on K6221).
     """
+    _log = log_fn if callable(log_fn) else None
     validate_k6221_compliance(compliance_v)
     validate_k6221_current(initial_current_a, allow_zero=True)
     k6221.timeout = 10000
@@ -201,21 +203,50 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     k6221.write(f"SOUR:CURR:COMP {float(compliance_v):g}")
     k6221.write("SOUR:CURR 0")
     k6221.write("OUTP ON")
+    # Confirm output actually turned ON (catches open interlock / error +402)
+    try:
+        outp_raw = str(k6221.query("OUTP?")).strip()
+    except Exception as exc:
+        raise RuntimeError(f"K6221 OUTP? readback failed after OUTP ON: {exc}") from exc
+    outp_on = _parse_filter_bool(outp_raw)
+    k6221_errs = []
+    for _ in range(10):
+        try:
+            err = str(k6221.query("SYST:ERR?")).strip()
+        except Exception:
+            break
+        if not err or err.startswith("0") or "no error" in err.lower():
+            break
+        k6221_errs.append(err)
+        if _log is not None:
+            _log(f"WARN: K6221 setup error queue: {err}")
+    if outp_on is not True:
+        err_detail = f" (SYST:ERR?: {'; '.join(k6221_errs)})" if k6221_errs else ""
+        raise RuntimeError(
+            f"Keithley 6221 output failed to turn ON (OUTP?={outp_raw!r}){err_detail}. "
+            "Check the rear-panel interlock and front panel."
+        )
     if float(initial_current_a) != 0.0:
         return ramp_k6221_current(k6221, 0.0, float(initial_current_a),
                                   steps=10, pause=0.05)
     return 0.0
 
 
-def k6221_compliance_tripped(k6221) -> bool:
-    """Return True if K6221 STAT:MEAS:COND? bit B3 (value 8, Compliance) is set."""
+def k6221_compliance_tripped(k6221):
+    """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
+    STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
     if k6221 is None:
         return False
     try:
-        raw = str(k6221.query("STAT:MEAS:COND?")).strip()
-        return bool(int(float(raw)) & K6221_COMPLIANCE_BIT)
+        cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
-        return False
+        return None
+    even = 0
+    try:
+        even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
+    except Exception:
+        even = 0
+    return bool((cond | even) & K6221_COMPLIANCE_BIT)
 
 
 def shutdown_k6221(k6221, last_current_a: float = 0.0, close: bool = True):
@@ -364,10 +395,14 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
+    # Use repeating digital filter so readings do not average stale conversions
+    # across current steps (Keithley 2182A manual §3-9, Table 14-7).
+    k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
     results = configure_k2182_filters(
         k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn
     )
-    # Best-effort drain of K2182/2182A error queue after setup
+    # Best-effort drain and log of K2182/2182A error queue after setup
+    _log = log_fn if callable(log_fn) else None
     for _ in range(10):
         try:
             err = str(k2182.query(":SYST:ERR?")).strip()
@@ -375,6 +410,8 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
             break
         if not err or err.startswith("0") or "no error" in err.lower():
             break
+        if _log is not None:
+            _log(f"WARN: K2182 setup error queue: {err}")
     return results
 
 
@@ -1091,6 +1128,7 @@ class RVsTimeK6221K2182GUI:
                 k6221, cfg['compliance'],
                 current_range_a=abs(cfg['current']),
                 initial_current_a=cfg['current'],
+                log_fn=lambda m: q.put(("log", m)),
             )
             q.put(("log", f"K6221 DC source ON at {cfg['current']:.4e} A (Vcomp={cfg['compliance']:g} V)."))
 
@@ -1119,6 +1157,7 @@ class RVsTimeK6221K2182GUI:
             t_start = time.time()
             k_misses = 0
             t_misses = 0
+            compliance_active = False
             while not stop_event.is_set():
                 note = ""
                 tripped = False
@@ -1126,9 +1165,18 @@ class RVsTimeK6221K2182GUI:
                     voltage = read_k2182_voltage(k2182)
                     res = voltage / cfg['current']
                     tripped = k6221_compliance_tripped(k6221)
-                    if tripped:
+                    if tripped is None:
+                        note = "compliance_unknown"
+                        q.put(("log", "WARN: K6221 compliance status query failed (unknown)."))
+                    elif tripped:
                         note = "compliance"
-                        q.put(("log", "WARNING: K6221 voltage compliance reached (STAT:MEAS:COND? bit 3)."))
+                        if not compliance_active:
+                            q.put(("log", "WARNING: K6221 voltage compliance reached (STAT:MEAS:COND? bit 3)."))
+                        compliance_active = True
+                    else:
+                        if compliance_active:
+                            q.put(("log", "K6221 voltage compliance cleared."))
+                        compliance_active = False
                     k_misses = 0
                 except Exception as ke:
                     k_misses += 1
@@ -1159,7 +1207,7 @@ class RVsTimeK6221K2182GUI:
                     f"{res:.6e}" if math.isfinite(res) else "NaN",
                     f"{cfg['current']:.4e}",
                     f"{temp:.4f}" if math.isfinite(temp) else "NaN",
-                    "1" if tripped else "0",
+                    "?" if tripped is None else ("1" if tripped else "0"),
                     _ascii_safe(note),
                 ])
                 try:
@@ -1190,6 +1238,7 @@ class RVsTimeK6221K2182GUI:
             if k2182 is not None:
                 try:
                     k2182.write("*RST")
+                    k2182.write(":INIT:CONT ON")
                 except Exception:
                     pass
                 finally:
@@ -1410,17 +1459,28 @@ class RVsTimeK6221K2182GUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + 30.0
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
             self.root.destroy()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("WARNING: Shutdown did not finish within 30 s; check K6221 front panel.")
+            if messagebox.askyesno(
+                "Shutdown Timeout",
+                "The measurement thread has not finished shutting down after 30 s.\n"
+                "Check the Keithley 6221 front panel to confirm OUTPUT is OFF.\n\n"
+                "Yes: close anyway. No: keep waiting.",
+                icon='warning', default='no'):
+                self.root.destroy()
+                return
+            self._close_deadline = time.monotonic() + 30.0
+        self.root.after(100, self._poll_close_ready)
 
 
 def main():

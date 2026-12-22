@@ -74,10 +74,17 @@ def _extract_block(path: Path, start: str, end: str) -> str:
 
 
 class FakeK6221:
-    def __init__(self, idn="KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234567,D03", cond=0, fail_opc=False):
+    def __init__(self, idn="KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234567,D03",
+                 cond=2, even=0, fail_opc=False, block_output=False,
+                 err_queue=None, fail_cond=False):
         self.idn = idn
         self.cond = cond
+        self.even = even
         self.fail_opc = fail_opc
+        self.block_output = block_output
+        self.err_queue = list(err_queue) if err_queue is not None else []
+        self.fail_cond = fail_cond
+        self.output_on = False
         self.timeout = 0
         self.writes = []
         self.queries = []
@@ -89,18 +96,34 @@ class FakeK6221:
 
     def write(self, cmd):
         self.writes.append(cmd)
+        up = cmd.strip().upper()
+        if up == "OUTP ON":
+            self.output_on = not self.block_output
+        elif up in ("OUTP OFF", "SOUR:CLE:IMM", "*RST"):
+            self.output_on = False
 
     def query(self, cmd):
         self.queries.append(cmd)
-        if cmd == "*IDN?":
+        up = cmd.strip().upper()
+        if up == "*IDN?":
             return self.idn
-        if cmd == "*OPC?":
+        if up == "*OPC?":
             if self.fail_opc:
                 raise RuntimeError("VI_ERROR_TMO")
             return "1"
-        if cmd == "STAT:MEAS:COND?":
+        if up == "OUTP?":
+            return "1" if self.output_on else "0"
+        if up == "STAT:MEAS:COND?":
+            if self.fail_cond:
+                raise RuntimeError("VI_ERROR_TMO")
             return str(self.cond)
-        if cmd == ":SYST:ERR?":
+        if up == "STAT:MEAS:EVEN?":
+            val = self.even
+            self.even = 0
+            return str(val)
+        if up in ("SYST:ERR?", ":SYST:ERR?"):
+            if self.err_queue:
+                return self.err_queue.pop(0)
             return '0,"No error"'
         return "0"
 
@@ -846,3 +869,153 @@ def test_no_stale_2400_rear_or_prot_trip_text(filename):
             continue
         for bad in ("2400", "Rear", "PROT:TRIP"):
             assert bad not in ln, f"{filename}:{i}: leftover {bad!r}: {ln.strip()}"
+
+
+# -----------------------------------------------------------------------------
+# 5. SCPI & safety hardening tests (Opus 5.5 + Opus 5.6 + Neon review)
+# -----------------------------------------------------------------------------
+def test_setup_k6221_outp_readback_interlock_and_compliance_states():
+    mod = _load("IV_K6221_K2182_GUI.py")
+
+    # Blocked output (open interlock +402) must raise and log error queue
+    logs = []
+    k_blocked = FakeK6221(
+        block_output=True,
+        err_queue=['+402,"Output blocked by interlock"', '0,"No error"'],
+    )
+    with mock.patch.object(mod.time, "sleep", return_value=None):
+        with pytest.raises(RuntimeError, match="402"):
+            mod.setup_k6221(k_blocked, 10.0, log_fn=logs.append)
+    assert "OUTP?" in k_blocked.queries
+    assert any("402" in m for m in logs)
+
+    # Latched STAT:MEAS:EVEN? bit B3=8 is caught even if COND? is clear
+    k_even = FakeK6221(cond=2, even=8)
+    assert mod.k6221_compliance_tripped(k_even) is True
+    assert mod.k6221_compliance_tripped(k_even) is False  # cleared on read
+
+    # Query failure returns None (unknown), never silently False
+    k_fail = FakeK6221(fail_cond=True)
+    assert mod.k6221_compliance_tripped(k_fail) is None
+
+
+def test_setup_k2182_repeating_filter_and_error_queue_logging():
+    mod = _load("IV_K6221_K2182_GUI.py")
+    logs = []
+    k2182 = FakeK2182(err_queue=['-113,"Undefined header"', '0,"No error"'])
+    with mock.patch.object(mod.time, "sleep", return_value=None):
+        mod.setup_k2182(k2182, enable_lpas=False, enable_dfil=True, log_fn=logs.append)
+    assert ":SENS:VOLT:CHAN1:DFIL:TCON REP" in k2182.writes
+    assert any("-113" in m for m in logs)
+
+
+def test_l350_control_idn_no_rst_ramp_order_and_shutdown_order():
+    mod = _load("RT_K6221_K2182_L350_T_Control_GUI.py")
+
+    # Wrong LS350 IDN rejected before any write
+    k6221 = FakeK6221()
+    k2182 = FakeK2182()
+    wrong_ls = FakeTempCtrl(idn="LSCI,MODEL340,1,1")
+    be = mod.VT_Backend()
+    be.rm = FakeRM({
+        "GPIB0::13::INSTR": k6221,
+        "GPIB0::7::INSTR": k2182,
+        "GPIB0::12::INSTR": wrong_ls,
+    })
+    with pytest.raises(RuntimeError, match="Model 350"):
+        be.connect("GPIB0::13::INSTR", "GPIB0::7::INSTR", "GPIB0::12::INSTR")
+    assert wrong_ls.writes == []
+    assert k6221.closed and k2182.closed and wrong_ls.closed
+
+    # Valid LS350: no *RST, OUTMODE 1,1,1,0 sent, ramp order pins setpoint first
+    k6221 = FakeK6221()
+    k2182 = FakeK2182()
+    ls350 = FakeTempCtrl(idn="LSCI,MODEL350,1,1", temp="250.0")
+    be2 = mod.VT_Backend()
+    be2.rm = FakeRM({
+        "GPIB0::13::INSTR": k6221,
+        "GPIB0::7::INSTR": k2182,
+        "GPIB0::12::INSTR": ls350,
+    })
+    with mock.patch.object(mod.time, "sleep", return_value=None):
+        be2.connect("GPIB0::13::INSTR", "GPIB0::7::INSTR", "GPIB0::12::INSTR")
+        be2.configure_instruments(1.0, 10.0)
+        be2.start_ramp(300.0, -2.5)  # negative rate -> abs(2.5)
+        be2.shutdown()
+
+    assert "*RST" not in ls350.writes
+    assert "OUTMODE 1,1,1,0" in ls350.writes
+    # Explicit pre-config safe clears before HTRSET / OUTMODE
+    i_range0 = ls350.writes.index("RANGE 1,0")
+    i_ramp0 = ls350.writes.index("RAMP 1,0,0")
+    i_mout0 = ls350.writes.index("MOUT 1,0")
+    i_htrset = ls350.writes.index("HTRSET 1,1,2,0,1")
+    i_outmode = ls350.writes.index("OUTMODE 1,1,1,0")
+    assert max(i_range0, i_ramp0, i_mout0) < i_htrset < i_outmode
+    # Ramp sequence pins setpoint before RAMP on and target
+    i_pin = ls350.writes.index("SETP 1,250.000")
+    i_ramp_on = ls350.writes.index("RAMP 1,1,2.5")
+    i_target = ls350.writes.index("SETP 1,300.0")
+    i_range5 = ls350.writes.index("RANGE 1,5")
+    assert i_pin < i_ramp_on < i_target < i_range5
+    assert ":INIT:CONT ON" in k2182.writes
+    assert ls350.writes.count("RANGE 1,0") >= 2  # setup + shutdown
+
+
+def test_l350_and_l340_control_shutdown_heater_off_survives_ramp_write_failure():
+    class FailRampCtrl(FakeTempCtrl):
+        def write(self, cmd):
+            self.writes.append(cmd)
+            if cmd.strip().upper().startswith("RAMP"):
+                raise RuntimeError("RAMP write failed")
+
+    # LS350 Control
+    mod350 = _load("RT_K6221_K2182_L350_T_Control_GUI.py")
+    ctrl350 = FailRampCtrl(idn="LSCI,MODEL350,1,1")
+    be350 = mod350.VT_Backend()
+    be350.lakeshore = ctrl350
+    be350.k6221 = FakeK6221()
+    be350.k2182 = FakeK2182()
+    ok350 = be350.shutdown(log_fn=lambda _m: None)
+    assert ok350 is True
+    assert ctrl350.writes[0] == "RANGE 1,0"
+
+    # LS340 Control
+    mod340 = _load("RT_K6221_K2182_L340_T_Control_GUI.py")
+    ctrl340 = FailRampCtrl(idn="LSCI,MODEL340,1,1")
+    be340 = mod340.VT_Backend()
+    be340.lakeshore = ctrl340
+    be340.k6221 = FakeK6221()
+    be340.k2182 = FakeK2182()
+    ok340 = be340.shutdown(log_fn=lambda _m: None)
+    assert ok340 is True
+    assert ctrl340.writes[0] == "RANGE 0"
+
+
+@pytest.mark.parametrize("filename", MODULE_NAMES)
+def test_all_9_modules_restore_2182_init_cont_on_and_pass_log_fn_to_setup_k6221(filename):
+    txt = (PKG_DIR / filename).read_text(encoding="utf-8")
+    assert ':INIT:CONT ON' in txt, f"{filename}: missing :INIT:CONT ON in K2182 shutdown"
+    # Every call site of setup_k6221 (outside its def) must pass log_fn=
+    lines = txt.splitlines()
+    for idx, ln in enumerate(lines):
+        if "setup_k6221(" in ln and not ln.lstrip().startswith("def "):
+            snippet = "\n".join(lines[idx:idx + 8])
+            assert "log_fn=" in snippet, f"{filename}:{idx + 1}: setup_k6221 called without log_fn="
+
+
+def test_l350_sensing_idn_check_blocks_wrong_instrument():
+    mod = _load("RT_K6221_K2182_L350_T_Sensing_GUI.py")
+    k6221 = FakeK6221()
+    k2182 = FakeK2182()
+    wrong_ls = FakeTempCtrl(idn="KEITHLEY INSTRUMENTS,MODEL 2400,1,1")
+    be = mod.VT_Backend_Passive()
+    be.rm = FakeRM({
+        "GPIB0::13::INSTR": k6221,
+        "GPIB0::7::INSTR": k2182,
+        "GPIB0::12::INSTR": wrong_ls,
+    })
+    with pytest.raises(RuntimeError, match="Model 350"):
+        be.connect("GPIB0::13::INSTR", "GPIB0::7::INSTR", "GPIB0::12::INSTR")
+    assert wrong_ls.writes == []
+    assert k6221.closed and k2182.closed and wrong_ls.closed

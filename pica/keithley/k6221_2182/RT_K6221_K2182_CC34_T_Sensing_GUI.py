@@ -591,13 +591,15 @@ def ramp_k6221_current(k6221, start_a: float, target_a: float,
 
 
 def setup_k6221(k6221, compliance_v: float, current_range_a=None,
-                initial_current_a: float = 0.0) -> float:
+                initial_current_a: float = 0.0, log_fn=None) -> float:
     """Configure verified Keithley 6221 as a standalone DC current source.
 
     Uses SOUR:CURR:COMP (NOT SOUR:DELT:PROT), SOUR:CURR:RANG or AUTO,
-    SOUR:CURR 0, OUTP ON, then ramps smoothly to initial_current_a.
+    SOUR:CURR 0, OUTP ON (verified via OUTP? and SYST:ERR?), then ramps
+    smoothly to initial_current_a.
     Does NOT send SOUR:FUNC CURR (not supported on K6221).
     """
+    _log = log_fn if callable(log_fn) else None
     validate_k6221_compliance(compliance_v)
     validate_k6221_current(initial_current_a, allow_zero=True)
     k6221.timeout = 10000
@@ -620,21 +622,50 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     k6221.write(f"SOUR:CURR:COMP {float(compliance_v):g}")
     k6221.write("SOUR:CURR 0")
     k6221.write("OUTP ON")
+    # Confirm output actually turned ON (catches open interlock / error +402)
+    try:
+        outp_raw = str(k6221.query("OUTP?")).strip()
+    except Exception as exc:
+        raise RuntimeError(f"K6221 OUTP? readback failed after OUTP ON: {exc}") from exc
+    outp_on = _parse_filter_bool(outp_raw)
+    k6221_errs = []
+    for _ in range(10):
+        try:
+            err = str(k6221.query("SYST:ERR?")).strip()
+        except Exception:
+            break
+        if not err or err.startswith("0") or "no error" in err.lower():
+            break
+        k6221_errs.append(err)
+        if _log is not None:
+            _log(f"WARN: K6221 setup error queue: {err}")
+    if outp_on is not True:
+        err_detail = f" (SYST:ERR?: {'; '.join(k6221_errs)})" if k6221_errs else ""
+        raise RuntimeError(
+            f"Keithley 6221 output failed to turn ON (OUTP?={outp_raw!r}){err_detail}. "
+            "Check the rear-panel interlock and front panel."
+        )
     if float(initial_current_a) != 0.0:
         return ramp_k6221_current(k6221, 0.0, float(initial_current_a),
                                   steps=10, pause=0.05)
     return 0.0
 
 
-def k6221_compliance_tripped(k6221) -> bool:
-    """Return True if K6221 STAT:MEAS:COND? bit B3 (value 8, Compliance) is set."""
+def k6221_compliance_tripped(k6221):
+    """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
+    STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
     if k6221 is None:
         return False
     try:
-        raw = str(k6221.query("STAT:MEAS:COND?")).strip()
-        return bool(int(float(raw)) & K6221_COMPLIANCE_BIT)
+        cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
-        return False
+        return None
+    even = 0
+    try:
+        even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
+    except Exception:
+        even = 0
+    return bool((cond | even) & K6221_COMPLIANCE_BIT)
 
 
 def shutdown_k6221(k6221, last_current_a: float = 0.0, close: bool = True):
@@ -783,10 +814,14 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
+    # Use repeating digital filter so readings do not average stale conversions
+    # across current steps (Keithley 2182A manual §3-9, Table 14-7).
+    k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
     results = configure_k2182_filters(
         k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn
     )
-    # Best-effort drain of K2182/2182A error queue after setup
+    # Best-effort drain and log of K2182/2182A error queue after setup
+    _log = log_fn if callable(log_fn) else None
     for _ in range(10):
         try:
             err = str(k2182.query(":SYST:ERR?")).strip()
@@ -794,6 +829,8 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
             break
         if not err or err.startswith("0") or "no error" in err.lower():
             break
+        if _log is not None:
+            _log(f"WARN: K2182 setup error queue: {err}")
     return results
 
 
@@ -951,19 +988,20 @@ class VT_Backend_Passive:
         # heater, control loops and settings are deliberately left untouched.
         self._configure_args = (current_ma, compliance_v, enable_lpas, enable_dfil)
 
-        # Keithley 6221 + 2182/2182A setup (non-Delta, separate GPIB)
+        # Keithley 2182/2182A FIRST, then 6221 DC source (non-Delta, separate GPIB)
         current_a = float(current_ma) * 1e-3
         rng = abs(current_a) if abs(current_a) > 0 else None
         self.last_compliance_tripped = False
-        self.last_current_a = setup_k6221(
-            self.k6221, float(compliance_v),
-            current_range_a=rng,
-            initial_current_a=current_a,
-        )
         self.filter_results = setup_k2182(
             self.k2182,
             enable_lpas=bool(enable_lpas),
             enable_dfil=bool(enable_dfil),
+            log_fn=log_fn,
+        )
+        self.last_current_a = setup_k6221(
+            self.k6221, float(compliance_v),
+            current_range_a=rng,
+            initial_current_a=current_a,
             log_fn=log_fn,
         )
         return self.filter_results
@@ -1027,6 +1065,7 @@ class VT_Backend_Passive:
         if self.k2182:
             try:
                 self.k2182.write("*RST")
+                self.k2182.write(":INIT:CONT ON")
             except Exception:
                 pass
             finally:
@@ -1603,7 +1642,8 @@ class VT_GUI_Passive:
                 f.write(_ascii_safe(f"# {format_k2182_filter_header(self.params.get('enable_lpas', False), self.params.get('enable_dfil', True), self.params.get('filter_results'))}") + "\n")
                 writer = csv.writer(f)
                 writer.writerow(["Temperature (K)", "Voltage (V)",
-                                "Resistance (Ohm)", "Elapsed Time (s)"])
+                                "Resistance (Ohm)", "Elapsed Time (s)",
+                                "Compliance"])
 
             self.set_ui_state(running=True)
             for key in self.data_storage:
@@ -1619,12 +1659,12 @@ class VT_GUI_Passive:
             self._set_keep_awake(True)   # overnight run: no system sleep
             self._schedule(100, self._experiment_loop)
         except Exception as e:
+            self._set_keep_awake(False)
+            self.backend.shutdown()
             self.log(f"ERROR: {traceback.format_exc()}")
             # Pre-run and user-initiated (Start was just clicked), so a
             # dialog is fine here; nothing after this point opens one.
             messagebox.showerror("Start Failed", f"{e}")
-            self._set_keep_awake(False)
-            self.backend.shutdown()
 
     def stop_experiment(self, reason=""):
         if not self.is_running:
@@ -1662,8 +1702,12 @@ class VT_GUI_Passive:
             return
         self._comm_failures = 0
         try:
-            tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))
-            if tripped and not getattr(self, '_compliance_active', False):
+            tripped_raw = getattr(self.backend, 'last_compliance_tripped', False)
+            tripped = bool(tripped_raw) if tripped_raw is not None else False
+            comp_str = "?" if tripped_raw is None else ("1" if tripped else "0")
+            if tripped_raw is None:
+                self.log("WARN: K6221 compliance status query failed (unknown).")
+            elif tripped and not getattr(self, '_compliance_active', False):
                 self.log(
                     "WARNING: Keithley 6221 voltage compliance tripped! "
                     "Check sample connections, sensing wires, interlock, or compliance limit.")
@@ -1682,7 +1726,8 @@ class VT_GUI_Passive:
             # plain numbers need no quoting and the excel dialect ends a
             # row with \r\n. Written with fsync, buffered on a disk error.
             row = ",".join([f"{temp:.4f}", f"{voltage:.6e}",
-                            f"{resistance:.6e}", f"{elapsed:.2f}"]) + "\r\n"
+                            f"{resistance:.6e}", f"{elapsed:.2f}",
+                            comp_str]) + "\r\n"
             self._flush_pending_rows()
             self._write_or_buffer(self.data_filepath, row)
             self.line_main.set_data(

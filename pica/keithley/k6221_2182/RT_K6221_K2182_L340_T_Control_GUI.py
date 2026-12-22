@@ -289,13 +289,15 @@ def ramp_k6221_current(k6221, start_a: float, target_a: float,
 
 
 def setup_k6221(k6221, compliance_v: float, current_range_a=None,
-                initial_current_a: float = 0.0) -> float:
+                initial_current_a: float = 0.0, log_fn=None) -> float:
     """Configure verified Keithley 6221 as a standalone DC current source.
 
     Uses SOUR:CURR:COMP (NOT SOUR:DELT:PROT), SOUR:CURR:RANG or AUTO,
-    SOUR:CURR 0, OUTP ON, then ramps smoothly to initial_current_a.
+    SOUR:CURR 0, OUTP ON (verified via OUTP? and SYST:ERR?), then ramps
+    smoothly to initial_current_a.
     Does NOT send SOUR:FUNC CURR (not supported on K6221).
     """
+    _log = log_fn if callable(log_fn) else None
     validate_k6221_compliance(compliance_v)
     validate_k6221_current(initial_current_a, allow_zero=True)
     k6221.timeout = 10000
@@ -318,21 +320,50 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     k6221.write(f"SOUR:CURR:COMP {float(compliance_v):g}")
     k6221.write("SOUR:CURR 0")
     k6221.write("OUTP ON")
+    # Confirm output actually turned ON (catches open interlock / error +402)
+    try:
+        outp_raw = str(k6221.query("OUTP?")).strip()
+    except Exception as exc:
+        raise RuntimeError(f"K6221 OUTP? readback failed after OUTP ON: {exc}") from exc
+    outp_on = _parse_filter_bool(outp_raw)
+    k6221_errs = []
+    for _ in range(10):
+        try:
+            err = str(k6221.query("SYST:ERR?")).strip()
+        except Exception:
+            break
+        if not err or err.startswith("0") or "no error" in err.lower():
+            break
+        k6221_errs.append(err)
+        if _log is not None:
+            _log(f"WARN: K6221 setup error queue: {err}")
+    if outp_on is not True:
+        err_detail = f" (SYST:ERR?: {'; '.join(k6221_errs)})" if k6221_errs else ""
+        raise RuntimeError(
+            f"Keithley 6221 output failed to turn ON (OUTP?={outp_raw!r}){err_detail}. "
+            "Check the rear-panel interlock and front panel."
+        )
     if float(initial_current_a) != 0.0:
         return ramp_k6221_current(k6221, 0.0, float(initial_current_a),
                                   steps=10, pause=0.05)
     return 0.0
 
 
-def k6221_compliance_tripped(k6221) -> bool:
-    """Return True if K6221 STAT:MEAS:COND? bit B3 (value 8, Compliance) is set."""
+def k6221_compliance_tripped(k6221):
+    """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
+    STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
     if k6221 is None:
         return False
     try:
-        raw = str(k6221.query("STAT:MEAS:COND?")).strip()
-        return bool(int(float(raw)) & K6221_COMPLIANCE_BIT)
+        cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
-        return False
+        return None
+    even = 0
+    try:
+        even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
+    except Exception:
+        even = 0
+    return bool((cond | even) & K6221_COMPLIANCE_BIT)
 
 
 def shutdown_k6221(k6221, last_current_a: float = 0.0, close: bool = True):
@@ -481,10 +512,14 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
+    # Use repeating digital filter so readings do not average stale conversions
+    # across current steps (Keithley 2182A manual §3-9, Table 14-7).
+    k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
     results = configure_k2182_filters(
         k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn
     )
-    # Best-effort drain of K2182/2182A error queue after setup
+    # Best-effort drain and log of K2182/2182A error queue after setup
+    _log = log_fn if callable(log_fn) else None
     for _ in range(10):
         try:
             err = str(k2182.query(":SYST:ERR?")).strip()
@@ -492,6 +527,8 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
             break
         if not err or err.startswith("0") or "no error" in err.lower():
             break
+        if _log is not None:
+            _log(f"WARN: K2182 setup error queue: {err}")
     return results
 
 
@@ -704,19 +741,20 @@ class VT_Backend:
         time.sleep(0.2)
         limits = self.prepare_loop(self.control_input)
 
-        # Keithley 6221 + 2182/2182A setup (non-Delta, separate GPIB)
+        # Keithley 2182/2182A FIRST, then 6221 DC source (non-Delta, separate GPIB)
         current_a = float(current_ma) * 1e-3
         rng = abs(current_a) if abs(current_a) > 0 else None
         self.last_compliance_tripped = False
-        self.last_current_a = setup_k6221(
-            self.k6221, float(compliance_v),
-            current_range_a=rng,
-            initial_current_a=current_a,
-        )
         self.filter_results = setup_k2182(
             self.k2182,
             enable_lpas=bool(enable_lpas),
             enable_dfil=bool(enable_dfil),
+            log_fn=log_fn,
+        )
+        self.last_current_a = setup_k6221(
+            self.k6221, float(compliance_v),
+            current_range_a=rng,
+            initial_current_a=current_a,
             log_fn=log_fn,
         )
         return limits
@@ -815,9 +853,22 @@ class VT_Backend:
         self._ls_write(f'SETP 1,{end_temp}')
 
     def stop_ramp(self):
-        """RAMP off and heater off (RANGE 0). Loop stays enabled."""
-        self._ls_write('RAMP 1,0,0')
-        self._ls_write('RANGE 0')
+        """Heater off (RANGE 0) first with retry, then RAMP off. Loop stays enabled."""
+        heater_off_ok = False
+        last_exc = None
+        for _ in range(2):
+            try:
+                self._ls_write('RANGE 0')
+                heater_off_ok = True
+                break
+            except Exception as exc:
+                last_exc = exc
+        try:
+            self._ls_write('RAMP 1,0,0')
+        except Exception:
+            pass
+        if not heater_off_ok and last_exc is not None:
+            raise last_exc
 
     def get_heater_output(self):
         """HTR? -> Loop 1 heater output in percent.  No argument on a 340."""
@@ -843,15 +894,32 @@ class VT_Backend:
         self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage, rd_status
 
-    def shutdown(self):
+    def shutdown(self, log_fn=None):
+        _log = log_fn if callable(log_fn) else print
         self.last_compliance_tripped = False
+        heater_off_ok = True
+        # Turn LS340 heater OFF first for hardware safety
+        if self.lakeshore:
+            try:
+                self.stop_ramp()
+            except Exception as e:
+                heater_off_ok = False
+                _log(f"  WARN: LS340 heater-off failed during shutdown: {e}")
+            finally:
+                try:
+                    self.lakeshore.close()
+                except Exception:
+                    pass
+                self.lakeshore = None
         if self.k6221:
-            shutdown_k6221(self.k6221, last_current_a=self.last_current_a, close=True)
+            for prob in shutdown_k6221(self.k6221, last_current_a=self.last_current_a, close=True):
+                _log(f"  WARN: {prob}")
             self.k6221 = None
             self.last_current_a = 0.0
         if self.k2182:
             try:
                 self.k2182.write("*RST")
+                self.k2182.write(":INIT:CONT ON")
             except Exception:
                 pass
             finally:
@@ -860,18 +928,8 @@ class VT_Backend:
                 except Exception:
                     pass
                 self.k2182 = None
-        if self.lakeshore:
-            try:
-                self.stop_ramp()
-            except Exception:
-                pass
-            finally:
-                try:
-                    self.lakeshore.close()
-                except Exception:
-                    pass
-                self.lakeshore = None
-        print("  Instruments shut down and disconnected.")
+        _log("  Instruments shut down and disconnected.")
+        return heater_off_ok
 
 
 # -------------------------------------------------------------------------------
@@ -1339,22 +1397,28 @@ class VT_GUI_Active:
             self.data_filepath = os.path.join(
                 self.params['save_path'], filename)
             with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
-                f.write(_ascii_safe(f"# {format_k2182_filter_header(self.params.get('enable_lpas', False), self.params.get('enable_dfil', True), self.params.get('filter_results'))}") + "\n")
+                f.write(_ascii_safe(f"# Sample: {self.params['name']} | Current_A: {self.params['current_ma'] * 1e-3:.6e} | Compliance_V: {self.params['compliance_v']:g} | {format_k2182_filter_header(self.params.get('enable_lpas', False), self.params.get('enable_dfil', True), self.params.get('filter_results'))}") + "\n")
                 f.write(
                     f"# Instrument: Keithley 6221 at {self.params['k6221_visa']} "
                     f"(DC current source, non-Delta), "
-                    f"Keithley 2182 at {self.params['k2182_visa']}\n")
+                    f"Keithley 2182 at {self.params['k2182_visa']}, "
+                    f"LS340 at {self.params['ls_visa']}\n")
                 writer = csv.writer(f)
                 writer.writerow(
-                    ["Temperature (K)", "Voltage (V)", "Elapsed Time (s)"])
+                    ["Temperature (K)", "Voltage (V)", "Resistance (Ohm)",
+                     "Current (A)", "Compliance", "Elapsed Time (s)"])
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
+            self._invalid_temp_count = 0
+            self._k2182_miss_count = 0
             for key in self.data_storage:
                 self.data_storage[key].clear()
+            self.data_storage.setdefault('resistance', []).clear()
             self.line_main.set_data([], [])
             self.ax_main.set_title(f"R-T Curve: {self.params['name']}")
-            self.ax_main.set_yscale('log')
+            self.ax_main.set_ylabel("Resistance (Ω)")
+            self.ax_main.set_yscale('linear')
             self._plot_dirty = False
             self.canvas.draw_idle()
 
@@ -1363,9 +1427,9 @@ class VT_GUI_Active:
             self.root.after(100, self._experiment_loop)
             self.root.after(250, self._refresh_plot)
         except Exception as e:
+            self.backend.shutdown(log_fn=self.log)
             self.log(f"ERROR: {traceback.format_exc()}")
             messagebox.showerror("Start Failed", f"{e}")
-            self.backend.shutdown()
 
     def stop_experiment(self, reason=""):
         if self.experiment_state == 'idle':
@@ -1373,7 +1437,7 @@ class VT_GUI_Active:
         self.log(
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.experiment_state = 'idle'
-        self.backend.shutdown()
+        heater_off_ok = self.backend.shutdown(log_fn=self.log)
         self.set_ui_state(running=False)
         # Final flush: state is already 'idle', so this won't reschedule.
         self._refresh_plot()
@@ -1382,7 +1446,10 @@ class VT_GUI_Active:
         self.canvas.draw_idle()
         if reason:
             # Unattended-safe: no dialog after a run. Console + title + beep.
-            self.log(f"Experiment finished: {reason} Heater is OFF.")
+            if heater_off_ok:
+                self.log(f"Experiment finished: {reason} Heater is OFF.")
+            else:
+                self.log(f"CRITICAL: Experiment finished ({reason}), but LS340 HEATER OFF WAS NOT CONFIRMED! Check front panel.")
             self._beep()
 
     def _check_heater_status(self):
@@ -1405,11 +1472,18 @@ class VT_GUI_Active:
             start_temp = self.params['start_temp']
             self._check_heater_status()
             if rd_text:
-                # Not a valid sample: do not act on it, poll again.
+                # Not a valid sample: do not act on it; abort after 10 consecutive faults.
+                self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                 self.log(f"RDGST {self.backend.control_input}: {rd_text} "
-                         f"(reading {current_temp:.4f} K ignored)")
+                         f"(reading {current_temp:.4f} K ignored, "
+                         f"{self._invalid_temp_count}/10)")
+                if self._invalid_temp_count >= 10:
+                    self.stop_experiment(
+                        f"LS340 sensor fault ({rd_text} for 10 consecutive reads)")
+                    return
                 self.root.after(2000, self._stabilization_loop)
                 return
+            self._invalid_temp_count = 0
 
             if current_temp > start_temp + 0.2:
                 self.log(
@@ -1443,6 +1517,16 @@ class VT_GUI_Active:
                 return
 
             elif self.experiment_state == 'ramping_setup':
+                rd_text = describe_reading_status(self.backend.get_reading_status())
+                if rd_text:
+                    self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
+                    self.log(f"WARN: RDGST {self.backend.control_input}: {rd_text} before ramp start ({self._invalid_temp_count}/10).")
+                    if self._invalid_temp_count >= 10:
+                        self.stop_experiment(f"LS340 sensor fault ({rd_text})")
+                        return
+                    self.root.after(2000, self._experiment_loop)
+                    return
+                self._invalid_temp_count = 0
                 temp_now = self.backend.get_temperature()
                 self.backend.start_ramp(
                     self.params['end_temp'], self.params['rate'], temp_now)
@@ -1456,9 +1540,24 @@ class VT_GUI_Active:
                 return
 
             elif self.experiment_state == 'ramping':
-                temp, voltage, rd_status = self.backend.get_measurement()
-                tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))
-                if tripped and not getattr(self, '_compliance_active', False):
+                try:
+                    temp, voltage, rd_status = self.backend.get_measurement()
+                    self._k2182_miss_count = 0
+                except Exception as read_exc:
+                    self._k2182_miss_count = getattr(self, '_k2182_miss_count', 0) + 1
+                    self.log(f"WARN: K2182 read miss {self._k2182_miss_count}/3: {read_exc}")
+                    if self._k2182_miss_count >= 3:
+                        raise
+                    temp = self.backend.get_temperature()
+                    rd_status = self.backend.get_reading_status()
+                    voltage = float('nan')
+
+                tripped_raw = getattr(self.backend, 'last_compliance_tripped', False)
+                tripped = bool(tripped_raw) if tripped_raw is not None else False
+                comp_str = "?" if tripped_raw is None else ("1" if tripped else "0")
+                if tripped_raw is None:
+                    self.log("WARN: K6221 compliance status query failed (unknown).")
+                elif tripped and not getattr(self, '_compliance_active', False):
                     self.log(
                         "WARNING: Keithley 6221 voltage compliance tripped! "
                         "Check sample connections, sensing wires, interlock, or compliance limit.")
@@ -1467,27 +1566,37 @@ class VT_GUI_Active:
                 self._compliance_active = tripped
                 rd_text = describe_reading_status(rd_status)
                 elapsed = time.time() - self.start_time
-                resistance = voltage / \
-                    (self.params['current_ma'] * 1e-3) if self.params['current_ma'] != 0 else float('inf')
+                current_a = self.params['current_ma'] * 1e-3
+                resistance = voltage / current_a if current_a != 0 else float('inf')
                 line = f"T: {temp:.3f} K | R: {resistance:.4e} Ω"
                 if rd_text:
-                    line += f" | RDGST {self.backend.control_input}: {rd_text}"
+                    self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
+                    line += f" | RDGST {self.backend.control_input}: {rd_text} ({self._invalid_temp_count}/10)"
+                else:
+                    self._invalid_temp_count = 0
                 self.log(line)
                 self._check_heater_status()
 
                 self.data_storage['temperature'].append(temp)
                 self.data_storage['voltage'].append(voltage)
+                self.data_storage.setdefault('resistance', []).append(resistance)
                 with open(self.data_filepath, 'a', newline='') as f:
                     csv.writer(f).writerow(
-                        [f"{temp:.4f}", f"{voltage:.6e}", f"{elapsed:.2f}"])
+                        [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
+                         f"{current_a:.6e}", comp_str, f"{elapsed:.2f}"])
 
                 self._plot_dirty = True
 
-                # Check end conditions (only on a valid reading)
+                # Check end conditions (only on a valid reading; direction-aware cutoff)
                 if rd_text:
+                    if self._invalid_temp_count >= 10:
+                        self.stop_experiment(
+                            f"LS340 sensor fault ({rd_text} for 10 consecutive reads)")
+                        return
                     self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)
-                elif temp >= self.params['cutoff']:
+                elif (self.params['rate'] > 0 and temp >= self.params['cutoff']) or \
+                     (self.params['rate'] < 0 and temp <= self.params['cutoff']):
                     self.stop_experiment(
                         f"Safety cutoff reached at {temp:.2f} K.")
                 elif (self.params['rate'] > 0 and temp >= self.params['end_temp']) or \
@@ -1513,12 +1622,12 @@ class VT_GUI_Active:
             self._plot_dirty = False
 
             temps = self.data_storage['temperature']
-            volts = self.data_storage['voltage']
+            res = self.data_storage.get('resistance', self.data_storage['voltage'])
 
-            self.line_main.set_data(temps, volts)
+            self.line_main.set_data(temps, res)
 
-            # Recompute and apply limits.
-            self._autoscale_axis(self.ax_main, x=temps, y=volts, log_y=True)
+            # Recompute and apply limits (linear so negative voltages/R remain visible).
+            self._autoscale_axis(self.ax_main, x=temps, y=res, log_y=False)
 
             # Full redraw keeps ticks/labels/gridlines correct and is
             # resize-proof. draw_idle() coalesces redraws efficiently.

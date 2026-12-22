@@ -296,13 +296,15 @@ def ramp_k6221_current(k6221, start_a: float, target_a: float,
 
 
 def setup_k6221(k6221, compliance_v: float, current_range_a=None,
-                initial_current_a: float = 0.0) -> float:
+                initial_current_a: float = 0.0, log_fn=None) -> float:
     """Configure verified Keithley 6221 as a standalone DC current source.
 
     Uses SOUR:CURR:COMP (NOT SOUR:DELT:PROT), SOUR:CURR:RANG or AUTO,
-    SOUR:CURR 0, OUTP ON, then ramps smoothly to initial_current_a.
+    SOUR:CURR 0, OUTP ON (verified via OUTP? and SYST:ERR?), then ramps
+    smoothly to initial_current_a.
     Does NOT send SOUR:FUNC CURR (not supported on K6221).
     """
+    _log = log_fn if callable(log_fn) else None
     validate_k6221_compliance(compliance_v)
     validate_k6221_current(initial_current_a, allow_zero=True)
     k6221.timeout = 10000
@@ -325,21 +327,50 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     k6221.write(f"SOUR:CURR:COMP {float(compliance_v):g}")
     k6221.write("SOUR:CURR 0")
     k6221.write("OUTP ON")
+    # Confirm output actually turned ON (catches open interlock / error +402)
+    try:
+        outp_raw = str(k6221.query("OUTP?")).strip()
+    except Exception as exc:
+        raise RuntimeError(f"K6221 OUTP? readback failed after OUTP ON: {exc}") from exc
+    outp_on = _parse_filter_bool(outp_raw)
+    k6221_errs = []
+    for _ in range(10):
+        try:
+            err = str(k6221.query("SYST:ERR?")).strip()
+        except Exception:
+            break
+        if not err or err.startswith("0") or "no error" in err.lower():
+            break
+        k6221_errs.append(err)
+        if _log is not None:
+            _log(f"WARN: K6221 setup error queue: {err}")
+    if outp_on is not True:
+        err_detail = f" (SYST:ERR?: {'; '.join(k6221_errs)})" if k6221_errs else ""
+        raise RuntimeError(
+            f"Keithley 6221 output failed to turn ON (OUTP?={outp_raw!r}){err_detail}. "
+            "Check the rear-panel interlock and front panel."
+        )
     if float(initial_current_a) != 0.0:
         return ramp_k6221_current(k6221, 0.0, float(initial_current_a),
                                   steps=10, pause=0.05)
     return 0.0
 
 
-def k6221_compliance_tripped(k6221) -> bool:
-    """Return True if K6221 STAT:MEAS:COND? bit B3 (value 8, Compliance) is set."""
+def k6221_compliance_tripped(k6221):
+    """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
+    STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
     if k6221 is None:
         return False
     try:
-        raw = str(k6221.query("STAT:MEAS:COND?")).strip()
-        return bool(int(float(raw)) & K6221_COMPLIANCE_BIT)
+        cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
-        return False
+        return None
+    even = 0
+    try:
+        even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
+    except Exception:
+        even = 0
+    return bool((cond | even) & K6221_COMPLIANCE_BIT)
 
 
 def shutdown_k6221(k6221, last_current_a: float = 0.0, close: bool = True):
@@ -488,10 +519,14 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
+    # Use repeating digital filter so readings do not average stale conversions
+    # across current steps (Keithley 2182A manual §3-9, Table 14-7).
+    k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
     results = configure_k2182_filters(
         k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn
     )
-    # Best-effort drain of K2182/2182A error queue after setup
+    # Best-effort drain and log of K2182/2182A error queue after setup
+    _log = log_fn if callable(log_fn) else None
     for _ in range(10):
         try:
             err = str(k2182.query(":SYST:ERR?")).strip()
@@ -499,6 +534,8 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
             break
         if not err or err.startswith("0") or "no error" in err.lower():
             break
+        if _log is not None:
+            _log(f"WARN: K2182 setup error queue: {err}")
     return results
 
 
@@ -695,19 +732,20 @@ class VT_Backend_Passive:
             print(f"  Lakeshore 340 heater left as found: RANGE? = {rng} "
                   f"({'off' if rng == 0 else 'ON'}).")
 
-        # Keithley 6221 + 2182/2182A setup (non-Delta, separate GPIB)
+        # Keithley 2182/2182A FIRST, then 6221 DC source (non-Delta, separate GPIB)
         current_a = float(current_ma) * 1e-3
         rng = abs(current_a) if abs(current_a) > 0 else None
         self.last_compliance_tripped = False
-        self.last_current_a = setup_k6221(
-            self.k6221, float(compliance_v),
-            current_range_a=rng,
-            initial_current_a=current_a,
-        )
         self.filter_results = setup_k2182(
             self.k2182,
             enable_lpas=bool(enable_lpas),
             enable_dfil=bool(enable_dfil),
+            log_fn=log_fn,
+        )
+        self.last_current_a = setup_k6221(
+            self.k6221, float(compliance_v),
+            current_range_a=rng,
+            initial_current_a=current_a,
             log_fn=log_fn,
         )
         return self.filter_results
@@ -736,6 +774,7 @@ class VT_Backend_Passive:
         if self.k2182:
             try:
                 self.k2182.write("*RST")
+                self.k2182.write(":INIT:CONT ON")
             except Exception:
                 pass
             finally:
@@ -1237,9 +1276,10 @@ class VT_GUI_Passive:
                 f.write(hdr + "\n")
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)",
-                                "LS340 Reading Status"])
+                                "LS340 Reading Status", "Compliance"])
 
             self.set_ui_state(running=True)
+            self._k2182_miss_count = 0
             for key in self.data_storage:
                 self.data_storage[key].clear()
             self.line_main.set_data([], [])
@@ -1249,9 +1289,9 @@ class VT_GUI_Passive:
             self.start_time = time.time()
             self.root.after(100, self._experiment_loop)
         except Exception as e:
+            self.backend.shutdown()
             self.log(f"ERROR: {traceback.format_exc()}")
             messagebox.showerror("Start Failed", f"{e}")
-            self.backend.shutdown()
 
     def stop_experiment(self, reason=""):
         if not self.is_running:
@@ -1264,16 +1304,34 @@ class VT_GUI_Passive:
         self.ax_main.set_title("Logging stopped.")
         self.canvas.draw_idle()
         if reason:
-            messagebox.showinfo("Experiment Finished", f"Reason: {reason}")
+            self.log(f"Experiment finished: {reason}")
+            try:
+                self.root.bell()
+            except Exception:
+                pass
 
     def _experiment_loop(self):
         if not self.is_running:
             return
         try:
-            temp, voltage, status = self.backend.get_measurement(
-                self.params['sensor'])
-            tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))
-            if tripped and not getattr(self, '_compliance_active', False):
+            try:
+                temp, voltage, status = self.backend.get_measurement(
+                    self.params['sensor'])
+                self._k2182_miss_count = 0
+            except Exception as read_exc:
+                self._k2182_miss_count = getattr(self, '_k2182_miss_count', 0) + 1
+                self.log(f"WARN: K2182 read miss {self._k2182_miss_count}/3: {read_exc}")
+                if self._k2182_miss_count >= 3:
+                    raise
+                temp = float(self.backend.lakeshore.query(f"KRDG? {self.params['sensor']}").strip())
+                status = int(float(self.backend.lakeshore.query(f"RDGST? {self.params['sensor']}").strip()))
+                voltage = float('nan')
+            tripped_raw = getattr(self.backend, 'last_compliance_tripped', False)
+            tripped = bool(tripped_raw) if tripped_raw is not None else False
+            comp_str = "?" if tripped_raw is None else ("1" if tripped else "0")
+            if tripped_raw is None:
+                self.log("WARN: K6221 compliance status query failed (unknown).")
+            elif tripped and not getattr(self, '_compliance_active', False):
                 self.log(
                     "WARNING: Keithley 6221 voltage compliance tripped! "
                     "Check sample connections, sensing wires, interlock, or compliance limit.")
@@ -1296,7 +1354,7 @@ class VT_GUI_Passive:
             with open(self.data_filepath, 'a', newline='') as f:
                 csv.writer(f).writerow(
                     [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}",
-                     status])
+                     status, comp_str])
             self.line_main.set_data(
                 self.data_storage['temperature'],
                 self.data_storage['resistance'])
@@ -1309,8 +1367,7 @@ class VT_GUI_Passive:
 
         except Exception as e:
             self.log(f"CRITICAL ERROR: {traceback.format_exc()}")
-            messagebox.showerror("Runtime Error", f"{e}")
-            self.stop_experiment("Runtime Error")
+            self.stop_experiment(f"Runtime Error: {e}")
 
     def _validate_and_get_params(self):
         try:
