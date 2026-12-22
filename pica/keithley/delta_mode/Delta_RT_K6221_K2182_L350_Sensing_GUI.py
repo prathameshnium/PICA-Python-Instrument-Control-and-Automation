@@ -10,6 +10,7 @@ v8.2, 20 Dec 2026 (issue #53 H): pressing Start again after a run no
 
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, messagebox, scrolledtext, Canvas, filedialog
+import math
 import sys
 import os
 import time
@@ -875,9 +876,27 @@ class Combined_Backend(K6221BackendMixin):
 
             # --- Initialize Lakeshore 350 (Passive Mode) ---
             print("  Connecting to Lakeshore 350 for passive monitoring...")
-            self.lakeshore = self.rm.open_resource(
-                self.params['lakeshore_visa'])
-            print(f"    Connected to: {self.lakeshore.query('*IDN?').strip()}")
+            ls_addr = self.params['lakeshore_visa']
+            dev = self.rm.open_resource(ls_addr)
+            try:
+                dev.timeout = 10000
+                ls_idn = str(dev.query('*IDN?')).strip()
+                fields = ls_idn.upper().replace(' ', '').split(',')
+                model_field = fields[1] if len(fields) > 1 else fields[0]
+                if 'MODEL350' not in model_field:
+                    raise RuntimeError(
+                        f"'{ls_addr}' answered '{ls_idn}', not a Lake Shore Model 350. "
+                        "Check that the VISA addresses are not swapped.")
+            except Exception:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+                raise
+            self.lakeshore = dev
+            self.lakeshore_idn = ls_idn
+            self.last_reading_status = 0
+            print(f"    Connected to: {ls_idn}")
             print("  Lakeshore 350 connection is passive. No settings will be changed.")
 
             print("--- [Backend] Instrument Initialization Complete ---")
@@ -894,6 +913,8 @@ class Combined_Backend(K6221BackendMixin):
         raw_data = self.keithley.query('SENSe:DATA:FRESh?')
         data_points = raw_data.strip().split(',')
         voltage = float(data_points[0])
+        if not (math.isfinite(voltage) and abs(voltage) < 9.9e37):
+            voltage = float('nan')
 
         # Avoid division by zero if current is zero
         if self.params['apply_current'] != 0:
@@ -901,9 +922,14 @@ class Combined_Backend(K6221BackendMixin):
         else:
             resistance = float('inf')
 
-        # Get data from Lakeshore
+        # Get data from Lakeshore (+ RDGST? A status; never mask query error as 0)
         temp_str = self.lakeshore.query('KRDG? A').strip()
         temperature = float(temp_str)
+        try:
+            self.last_reading_status = int(float(self.lakeshore.query('RDGST? A').strip()))
+        except Exception as exc:
+            self.last_reading_status = -1
+            print(f"  WARN: Lakeshore 350 RDGST? A query failed: {exc}")
 
         return resistance, voltage, temperature
 
@@ -1536,6 +1562,12 @@ class MeasurementAppGUI(K6221GuiMixin):
             if not all(params.values()) or not self.file_location_path:
                 raise ValueError(
                     "All fields, VISA addresses, and a save location are required.")
+            if not (math.isfinite(params['apply_current']) and 0 < abs(params['apply_current']) <= 0.105):
+                raise ValueError(
+                    "Apply Current must be a finite non-zero number within +/-0.105 A.")
+            if not (math.isfinite(params['compliance_v']) and 0.1 <= params['compliance_v'] <= 105.0):
+                raise ValueError(
+                    "Compliance Voltage must be a finite number between 0.1 and 105 V.")
             params['check_filters'] = True
             params['enable_2182_analog_filter'] = (
                 bool(self.filter_2182_analog_var.get())
@@ -1561,7 +1593,7 @@ class MeasurementAppGUI(K6221GuiMixin):
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 filter_hdr = format_filter_header(
                     enable_2182_analog_filter=params['enable_2182_analog_filter'],
@@ -1576,7 +1608,10 @@ class MeasurementAppGUI(K6221GuiMixin):
                                  "Elapsed Time (s)",
                                  "Temperature (K)",
                                  "Voltage (V)",
-                                 "Resistance (Ohm)"])
+                                 "Resistance (Ohm)",
+                                 "LS350 Reading Status"])
+                f.flush()
+                os.fsync(f.fileno())
 
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
@@ -1719,9 +1754,10 @@ class MeasurementAppGUI(K6221GuiMixin):
                 run_id is None or run_id == getattr(self, '_run_id', None)):
             try:
                 res, volt, temp = self.backend.get_measurement()
+                rdgst = getattr(self.backend, 'last_reading_status', -1)
                 elapsed = time.time() - self.start_time
-                # Put the acquired data into the queue for the main thread
-                q.put((res, volt, temp, elapsed))
+                # Put the acquired data (+ RDGST? A status) into the queue
+                q.put((res, volt, temp, rdgst, elapsed))
                 if stop_ev is not None:
                     if stop_ev.wait(1):
                         break
@@ -1768,12 +1804,27 @@ class MeasurementAppGUI(K6221GuiMixin):
 
     def _handle_new_data_point(self, data):
         """Helper: Unpacks, logs, and saves a single data point."""
-        res, volt, temp, elapsed = data
-        self.log(f"T: {temp:.3f} K | R: {res:.4e} Ω | V: {volt:.4e} V")
-        with open(self.data_filepath, 'a', newline='') as f:
+        if len(data) == 5:
+            res, volt, temp, rdgst, elapsed = data
+        else:
+            res, volt, temp, elapsed = data
+            rdgst = getattr(getattr(self, 'backend', None), 'last_reading_status', 0)
+        if isinstance(rdgst, int) and rdgst < 0:
+            self.log(f"T: {temp:.3f} K | R: {res:.4e} Ω | V: {volt:.4e} V   [LS350 RDGST? A = UNKNOWN]")
+            status_cell = "UNKNOWN"
+        elif rdgst:
+            self.log(f"T: {temp:.3f} K | R: {res:.4e} Ω | V: {volt:.4e} V   [LS350 RDGST? A = {rdgst}]")
+            status_cell = rdgst
+        else:
+            self.log(f"T: {temp:.3f} K | R: {res:.4e} Ω | V: {volt:.4e} V")
+            status_cell = 0
+        with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             writer.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                             f"{elapsed:.2f}", f"{temp:.4f}", f"{volt:.6e}", f"{res:.6e}"])
+                             f"{elapsed:.2f}", f"{temp:.4f}", f"{volt:.6e}", f"{res:.6e}",
+                             status_cell])
+            f.flush()
+            os.fsync(f.fileno())
 
         self.data_storage['time'].append(elapsed)
         self.data_storage['temperature'].append(temp)
@@ -1850,7 +1901,7 @@ class MeasurementAppGUI(K6221GuiMixin):
     def _visa_scan_worker(self):
         """Worker function that performs the slow VISA scan."""
         if not pyvisa:
-            self.log("ERROR: PyVISA is not installed.")
+            self.visa_queue.put(RuntimeError("PyVISA is not installed."))
             return
         try:
             rm = pyvisa.ResourceManager()

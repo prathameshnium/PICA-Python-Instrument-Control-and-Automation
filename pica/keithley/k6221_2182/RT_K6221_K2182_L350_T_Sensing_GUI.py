@@ -618,6 +618,8 @@ class VT_Backend_Passive:
             except Exception as e:
                 print(f"Could not initialize VISA: {e}")
                 self.rm = None
+        else:
+            self.rm = None
         self.last_compliance_tripped = False
 
     def connect(self, k6221_visa, k2182_visa, ls_visa):
@@ -676,11 +678,32 @@ class VT_Backend_Passive:
         self.lakeshore_idn = ls_idn
         print(f"  Lakeshore Connected: {ls_idn}")
 
-    def configure_instruments(self, current_ma, compliance_v,
+    def get_heater_range(self):
+        """RANGE? 1 -> 0 (off) .. 5."""
+        return int(float(self.lakeshore.query('RANGE? 1').strip()))
+
+    def configure_instruments(self, current_ma, compliance_v, heater_off=False,
                               enable_lpas=False, enable_dfil=True, log_fn=None):
-        # Lakeshore setup for passive monitoring (verified MODEL350; ensure heater OFF)
+        _log = log_fn if callable(log_fn) else print
+        # Lakeshore setup for passive monitoring (verified MODEL350;
+        # heater is left untouched unless explicitly requested via checkbox).
         self.lakeshore.write('*CLS')
-        self.lakeshore.write('RANGE 1,0')  # Ensure heater is OFF
+        if heater_off:
+            self.lakeshore.write('RANGE 1,0')  # Opt-in: turn heater OFF at start
+            time.sleep(0.3)
+            rng = self.get_heater_range()
+            if rng != 0:
+                raise RuntimeError(
+                    f"Sent RANGE 1,0 but RANGE? 1 reads back {rng}. Heater is "
+                    "NOT off. Check the front panel (Remote/Local) and try again.")
+            _log("  Lakeshore 350 heater turned OFF (RANGE 1,0 sent, RANGE? 1 = 0).")
+        else:
+            try:
+                rng = self.get_heater_range()
+                _log(f"  Lakeshore 350 heater left as found: RANGE? 1 = {rng} "
+                     f"({'off' if rng == 0 else 'ON'}).")
+            except Exception:
+                _log("  Lakeshore 350 heater left as found (passive mode).")
 
         # Keithley 2182/2182A FIRST, then 6221 DC source (non-Delta, separate GPIB)
         current_a = float(current_ma) * 1e-3
@@ -741,16 +764,14 @@ class VT_Backend_Passive:
                 self.k2182 = None
         if self.lakeshore:
             try:
-                self.lakeshore.write("RANGE 1,0")
-            except Exception as e:
-                _log(f"  WARN: LS350 heater-off failed during shutdown: {e}")
+                # Passive monitor: heater state is NOT touched at close.
+                self.lakeshore.close()
+            except Exception:
+                pass
             finally:
-                try:
-                    self.lakeshore.close()
-                except Exception:
-                    pass
                 self.lakeshore = None
-        _log("  Instruments shut down and disconnected.")
+        _log("  Instruments shut down and disconnected. "
+             "Lakeshore heater state was not touched.")
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -791,6 +812,7 @@ class VT_GUI_Passive:
             'resistance': []}
         self.filter_2182_analog_var = tk.BooleanVar(master=self.root, value=False)
         self.filter_2182_digital_var = tk.BooleanVar(master=self.root, value=True)
+        self.heater_off_var = tk.BooleanVar(master=self.root, value=False)
         self.setup_styles()
         self.create_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -1123,6 +1145,12 @@ class VT_GUI_Passive:
             visa_frame, "Keithley 6221 VISA", 1)
         self.k2182_cb = self._create_combobox(
             visa_frame, "Keithley 2182/2182A VISA", 2)
+        self.heater_off_cb = ttk.Checkbutton(
+            visa_frame,
+            text="Turn heater OFF at start (RANGE 1,0)",
+            variable=self.heater_off_var)
+        self.heater_off_cb.grid(
+            row=3, column=0, columnspan=4, sticky='w', padx=10, pady=(3, 6))
 
     def _create_control_panel(self, parent, grid_row):
         frame = ttk.LabelFrame(parent, text='File Control')
@@ -1187,6 +1215,7 @@ class VT_GUI_Passive:
                 self.params['ls_visa'])
             flt_res = self.backend.configure_instruments(
                 self.params['current_ma'], self.params['compliance_v'],
+                heater_off=self.params.get('heater_off', False),
                 enable_lpas=self.params.get('enable_lpas', False),
                 enable_dfil=self.params.get('enable_dfil', True),
                 log_fn=self.log)
@@ -1208,6 +1237,8 @@ class VT_GUI_Passive:
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)",
                                 "Compliance", "LS350 Reading Status"])
+                f.flush()
+                os.fsync(f.fileno())
 
             self.set_ui_state(running=True)
             self._k2182_miss_count = 0
@@ -1279,10 +1310,12 @@ class VT_GUI_Passive:
             self.data_storage['temperature'].append(temp)
             self.data_storage['voltage'].append(voltage)
             self.data_storage['resistance'].append(resistance)
-            with open(self.data_filepath, 'a', newline='') as f:
+            with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
                 csv.writer(f).writerow(
                     [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
                      f"{elapsed:.2f}", comp_str, rd_status])
+                f.flush()
+                os.fsync(f.fileno())
             self.line_main.set_data(
                 self.data_storage['temperature'],
                 self.data_storage['resistance'])
@@ -1317,8 +1350,9 @@ class VT_GUI_Passive:
                         params['k6221_visa'], params['k2182_visa']]):
                 raise ValueError("All fields must be filled.")
             validate_k6221_params(params['current_ma'], params['compliance_v'])
-            if params['delay_s'] <= 0:
-                raise ValueError("Logging Delay (s) must be greater than 0.")
+            if not math.isfinite(params['delay_s']) or params['delay_s'] <= 0:
+                raise ValueError("Logging Delay (s) must be a finite number greater than 0.")
+            params['heater_off'] = bool(self.heater_off_var.get()) if hasattr(self, 'heater_off_var') else False
             return params
         except Exception as e:
             raise ValueError(f"Invalid parameter input: {e}")
@@ -1335,7 +1369,8 @@ class VT_GUI_Passive:
             if cb is not None:
                 cb.config(state=cb_state)
         for w in (getattr(self, 'filter_2182_analog_cb', None),
-                  getattr(self, 'filter_2182_digital_cb', None)):
+                  getattr(self, 'filter_2182_digital_cb', None),
+                  getattr(self, 'heater_off_cb', None)):
             if w is not None:
                 w.config(state=state)
         self.stop_button.config(state='normal' if running else 'disabled')

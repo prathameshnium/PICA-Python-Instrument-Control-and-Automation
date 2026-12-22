@@ -561,6 +561,9 @@ class FakeSource:
     def read_error(self):
         return 0, "No error"
 
+    def drain_errors(self, max_reads=16):
+        return []
+
     def close(self):
         self.closed = True
 

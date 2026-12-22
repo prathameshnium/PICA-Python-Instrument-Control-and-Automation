@@ -3,8 +3,12 @@ Module: Delta_K6221_K2182_L350_T_Sensing_Backend_v1.py
 Purpose: GUI module for Delta K6221 K2182 L350 T Sensing Backend v1.
 """
 
+import math
+import os
 import pyvisa
 import time
+
+MAX_INVALID_READINGS = 10
 
 # --- Configuration ---
 # Centralized configuration for easy modification.
@@ -111,9 +115,11 @@ def run_combined_measurement():
         print("-" * 30)
 
         # --- 3. Data Logging Setup ---
-        with open(OUTPUT_FILENAME, 'w', newline='') as file:
+        with open(OUTPUT_FILENAME, 'w', newline='', encoding='utf-8') as file:
             file.write(
                 "Time (s),Current (A),Voltage (V),Resistance (Ohm),Temperature (K)\n")
+            file.flush()
+            os.fsync(file.fileno())
 
         # --- 4. Measurement Loop ---
         print("\n--- Measurement Started ---")
@@ -127,6 +133,7 @@ def run_combined_measurement():
         print("-" * len(header))
 
         start_time = time.time()
+        invalid_temp_count = 0
         while True:
             # Get elapsed time
             elapsed_time = time.time() - start_time
@@ -135,30 +142,45 @@ def run_combined_measurement():
             raw_data = keithley_6221.query('SENSe:DATA:FRESh?')
             data_points = raw_data.strip().split(',')
             voltage = float(data_points[0])
-            if not abs(voltage) < 9.9e37:   # overflow / no-data code
+            if not (math.isfinite(voltage) and abs(voltage) < 9.9e37):
                 voltage = float('nan')
             resistance = voltage / DELTA_CURRENT
 
-            # Query Lakeshore 350
+            # Query Lakeshore 350 temperature and reading status (RDGST? A)
             temperature_str = lakeshore_350.query('KRDG? A').strip()
             temperature = float(temperature_str)
+            rdgst = int(float(lakeshore_350.query('RDGST? A').strip()))
 
             # Print to console
             log_msg = (
                 f"{elapsed_time:<12.2f} | {DELTA_CURRENT:<12.3f} | "
                 f"{voltage:<15.9f} | {resistance:<18.9f} | {temperature:.3f}"
             )
+            if rdgst != 0 or not math.isfinite(temperature):
+                invalid_temp_count += 1
+                log_msg += f"  [INVALID RDGST? A={rdgst} ({invalid_temp_count}/{MAX_INVALID_READINGS})]"
+            else:
+                invalid_temp_count = 0
             print(log_msg)
 
             # Append to file
-            with open(OUTPUT_FILENAME, 'a', newline='') as file:
+            with open(OUTPUT_FILENAME, 'a', newline='', encoding='utf-8') as file:
                 file.write(
                     f"{elapsed_time:.2f},{DELTA_CURRENT},{voltage},{resistance},{temperature}\n")
+                file.flush()
+                os.fsync(file.fileno())
 
-            # Check for temperature limit
-            if temperature > TEMPERATURE_LIMIT:
+            # Over-temperature cutoff acts immediately even on flagged readings
+            # (stopping is the safe direction).
+            if math.isfinite(temperature) and temperature > TEMPERATURE_LIMIT:
                 print(
                     f"\nTemperature limit of {TEMPERATURE_LIMIT} K reached. Stopping measurement.")
+                break
+
+            if invalid_temp_count >= MAX_INVALID_READINGS:
+                print(
+                    f"\nABORT: {MAX_INVALID_READINGS} consecutive invalid LS350 readings "
+                    f"(RDGST? A = {rdgst}). Turning heater off.")
                 break
 
             # Wait before next measurement

@@ -220,6 +220,8 @@ def test_delta_tcontrol_real_update_path_rescales_log_axis():
     gui.params = {'current': 1e-3, 'cutoff': 999.0, 'end_temp': 999.0}
     gui.backend = MagicMock()
     gui.backend.get_temperature.return_value = 50.0
+    gui.backend.get_reading_status.return_value = 0
+    gui.backend.get_heater_status.return_value = (0, "No error")
     gui.backend.get_heater_output.return_value = 12.0
     gui.backend.get_delta_measurement.return_value = 0.02
 

@@ -37,6 +37,7 @@ from tkinter import ttk, Label, Entry, LabelFrame, messagebox, scrolledtext, Can
 import sys
 import os
 import re
+import math
 import time
 import traceback
 import ctypes  # stdlib: Windows keep-awake (SetThreadExecutionState) during a run; the call is a try/except no-op elsewhere
@@ -1215,6 +1216,8 @@ class Combined_Backend(K6221BackendMixin):
         raw_data = self.keithley.query('SENSe:DATA:FRESh?')
         data_points = raw_data.strip().split(',')
         voltage = float(data_points[0])
+        if not (math.isfinite(voltage) and abs(voltage) < 9.9e37):
+            voltage = float('nan')
 
         # Avoid division by zero if current is zero
         if self.params['apply_current'] != 0:
@@ -2028,6 +2031,12 @@ class MeasurementAppGUI(K6221GuiMixin):
             if not all(params.values()) or not self.file_location_path:
                 raise ValueError(
                     "All fields, VISA addresses, and a save location are required.")
+            if not (math.isfinite(params['apply_current']) and 0 < abs(params['apply_current']) <= 0.105):
+                raise ValueError(
+                    "Apply Current must be a finite non-zero number within +/-0.105 A.")
+            if not (math.isfinite(params['compliance_v']) and 0.1 <= params['compliance_v'] <= 105.0):
+                raise ValueError(
+                    "Compliance Voltage must be a finite number between 0.1 and 105 V.")
             params['check_filters'] = True
             params['enable_2182_analog_filter'] = (
                 bool(self.filter_2182_analog_var.get())
@@ -2052,7 +2061,7 @@ class MeasurementAppGUI(K6221GuiMixin):
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 filter_hdr = format_filter_header(
                     enable_2182_analog_filter=params['enable_2182_analog_filter'],
@@ -2153,7 +2162,7 @@ class MeasurementAppGUI(K6221GuiMixin):
             return
         if t is not None and t.is_alive():
             self.log(f"WARNING: worker did not exit in {self.STOP_WAIT_S:g} s; "
-                     "closing sessions anyway.")
+                     "marking K6221 state unconfirmed.")
         self._finalize_stop(from_user)
 
     def _finalize_stop(self, from_user):
@@ -2175,15 +2184,16 @@ class MeasurementAppGUI(K6221GuiMixin):
             if _cb is not None:
                 _cb.config(state='normal')
         try:
-            self.backend.close_instruments()
             t = self.measurement_thread
             if t is not None and t.is_alive():
-                # Still inside a VISA call or a reconnect, which may own the
-                # 6221 session at this moment: its state is not known.
+                # Do not touch PyVISA sessions while the worker is still blocked
+                # inside a VISA call or reconnect; mark K6221 state unconfirmed.
                 self.backend.k6221_status = "not_confirmed"
                 self.backend.k6221_problems = ["the worker thread is still busy"]
-            if not self.k6221_unconfirmed():
-                self.log("Instrument connections closed.")
+            else:
+                self.backend.close_instruments()
+                if not self.k6221_unconfirmed():
+                    self.log("Instrument connections closed.")
         except Exception as e:
             self.log(f"WARNING: error closing instruments: {e}")
         self._stopping = False
@@ -2346,7 +2356,7 @@ class MeasurementAppGUI(K6221GuiMixin):
     def _durable_write(self, path, text):
         """Append text and force it to the physical disk immediately."""
         # newline='' keeps the csv '\r\n' row ending exactly as before.
-        with open(path, 'a', newline='') as fh:
+        with open(path, 'a', newline='', encoding='utf-8') as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())

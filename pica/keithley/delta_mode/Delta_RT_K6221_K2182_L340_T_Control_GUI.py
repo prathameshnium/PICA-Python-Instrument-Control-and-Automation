@@ -51,6 +51,7 @@ Commands used (all verified against the Model 340 User's Manual, Chapter 9):
 
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, messagebox, scrolledtext, Canvas, filedialog
+import math
 import os
 import sys
 import time
@@ -1094,21 +1095,32 @@ class Active_Delta_Backend(K6221BackendMixin):
             f'RAMP 1,{1 if ramp_on else 0},{rate_k_per_min if ramp_on else 0}')
         time.sleep(0.5)
 
-    def start_ramp(self, target_k, rate_k_per_min, current_temperature):
-        """Setpoint = now (ramp off), then ramp on and target.
+    def start_ramp(self, target_k, rate_k_per_min, current_temperature,
+                   heater_range='high'):
+        """Ramp off, setpoint = now, ramp on + target, then heater range ON.
 
         The 340 ramps from the current setpoint; pinning it to the present
-        temperature first makes the ramp start from where the sample is.
+        temperature BEFORE enabling RANGE 5 avoids driving full power toward
+        any stale setpoint. Only the magnitude of the rate is sent (0.1-100 K/min).
         """
-        if not (0.1 <= rate_k_per_min <= 100):
+        rate = abs(float(rate_k_per_min))
+        if not (math.isfinite(rate) and 0.1 <= rate <= 100):
             raise ValueError(
                 f"Ramp rate must be 0.1-100 K/min on a Model 340, "
                 f"got {rate_k_per_min}")
+        t_now = float(current_temperature)
+        t_end = float(target_k)
+        if not (math.isfinite(t_now) and 0 < t_now < 1500):
+            raise RuntimeError(
+                f"Cannot start ramp from a reading of {t_now} K.")
+        if not math.isfinite(t_end):
+            raise ValueError(f"Target temperature must be finite, got {target_k}")
         self._ls_write('RAMP 1,0,0')
-        self._ls_write(f'SETP 1,{current_temperature:.3f}')
+        self._ls_write(f'SETP 1,{t_now:.3f}')
         time.sleep(0.2)
-        self._ls_write(f'RAMP 1,1,{rate_k_per_min}')
-        self._ls_write(f'SETP 1,{target_k}')
+        self._ls_write(f'RAMP 1,1,{rate:g}')
+        self._ls_write(f'SETP 1,{t_end}')
+        self.set_heater_range(heater_range)
 
     def stop_ramp(self):
         """RAMP off and heater off (RANGE 0). Loop stays enabled."""
@@ -1140,20 +1152,42 @@ class Active_Delta_Backend(K6221BackendMixin):
             return 0.0
         raw_data = self.keithley.query('SENSe:DATA:FRESh?')
         voltage = float(raw_data.strip().split(',')[0])
+        if not (math.isfinite(voltage) and abs(voltage) < 9.9e37):
+            return float('nan')
         return voltage
 
     def close_instruments(self):
         print("--- [Backend] Closing instrument connections. ---")
-        # Heater first; each instrument in its own try block, so a silent
+        # Heater first (RANGE 0 with clear + retry + RANGE? readback,
+        # then RAMP 1,0,0); each instrument in its own try block, so a silent
         # Lakeshore never skips ending Delta Mode on the 6221.
         if self.lakeshore:
             self.heater_problem = ""
+            heater_off_ok = False
+            last_err = ""
+            for attempt in range(2):
+                try:
+                    if attempt:
+                        try:
+                            self.lakeshore.clear()
+                        except Exception:
+                            pass
+                    print("  SAFETY: RANGE 0 (Lakeshore 340 heater OFF).")
+                    self._ls_write('RANGE 0')
+                    back = self.get_heater_range()
+                    if back == 0:
+                        heater_off_ok = True
+                        break
+                    last_err = f"RANGE? returned {back} (expected 0)"
+                except Exception as e:
+                    last_err = str(e)
+            if not heater_off_ok:
+                self.heater_problem = f"RANGE 0 not confirmed: {last_err}"
+                print(f"  CRITICAL: heater OFF failed, check the Lakeshore 340: {self.heater_problem}")
             try:
-                print("  SAFETY: RAMP 1,0,0 and RANGE 0 (Lakeshore heater OFF).")
-                self.stop_ramp()
+                self._ls_write('RAMP 1,0,0')
             except Exception as e:
-                self.heater_problem = str(e)
-                print(f"  CRITICAL: heater OFF failed, check the Lakeshore 340: {e}")
+                print(f"  WARNING: RAMP 1,0,0 failed during shutdown: {e}")
         self.shutdown_k6221()                       # never raises
         if self.lakeshore:
             try:
@@ -1170,6 +1204,7 @@ class Active_Delta_Backend(K6221BackendMixin):
 # -------------------------------------------------------------------------------
 class Advanced_Delta_GUI(K6221GuiMixin):
     PROGRAM_VERSION = "2.1"
+    MAX_INVALID_READINGS = 10
     LOGO_SIZE = 110
     try:
         SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1857,6 +1892,15 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             if not all(self.params.values()) or not self.file_location_path:
                 raise ValueError(
                     "All fields, VISA addresses, and save location are required.")
+            for key in ('start_temp', 'end_temp', 'rate', 'cutoff', 'current', 'compliance'):
+                if not math.isfinite(self.params[key]):
+                    raise ValueError(f"{key} must be a finite number.")
+            if not (0 < abs(self.params['current']) <= 0.105):
+                raise ValueError(
+                    "Apply Current must be non-zero and within +/-0.105 A for K6221 Delta Mode.")
+            if not (0.1 <= self.params['compliance'] <= 105.0):
+                raise ValueError(
+                    "Compliance must be between 0.1 and 105 V for K6221 Delta Mode.")
             if not (self.params['start_temp'] <
                     self.params['end_temp'] < self.params['cutoff']):
                 raise ValueError(
@@ -1920,7 +1964,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             file_name = f"{self.params['sample_name']}_{ts}_Delta_RT.dat"
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
-            self.data_file_handle = open(self.data_filepath, 'w', newline='')
+            self.data_file_handle = open(self.data_filepath, 'w', newline='', encoding='utf-8')
             writer = csv.writer(self.data_file_handle)
             filter_hdr = format_filter_header(
                 enable_2182_analog_filter=bool(self.filter_2182_analog_var.get()),
@@ -1938,6 +1982,9 @@ class Advanced_Delta_GUI(K6221GuiMixin):
                              "Heater Output (%)",
                              "Measured Voltage (V)",
                              "Resistance (Ohm)"])
+            self.data_file_handle.flush()
+            os.fsync(self.data_file_handle.fileno())
+            self._invalid_temp_count = 0
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
@@ -2072,11 +2119,22 @@ class Advanced_Delta_GUI(K6221GuiMixin):
         try:
             current_temp, status = self._read_temperature_status()
             self._check_heater_status()
-            if status:
-                # Flagged reading: neither drive the heater on it nor let
-                # it pass the stabilisation test.
+            if status or not math.isfinite(current_temp):
+                # Flagged or non-finite reading: do not drive the heater on it,
+                # and abort after MAX_INVALID_READINGS consecutive faults.
+                self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
+                self.log(
+                    f"WARN: invalid temperature reading during stabilization "
+                    f"({self._invalid_temp_count}/{self.MAX_INVALID_READINGS}).")
+                if self._invalid_temp_count >= self.MAX_INVALID_READINGS:
+                    self.log(
+                        f"ABORT: {self.MAX_INVALID_READINGS} consecutive invalid "
+                        "Lakeshore 340 readings during stabilization.")
+                    self.stop_measurement()
+                    return
                 self.root.after(2000, self._stabilization_loop)
                 return
+            self._invalid_temp_count = 0
             if current_temp > self.params['start_temp'] + 0.2:
                 self.log(
                     f"Stabilizing (Cooling)... Current: {current_temp:.4f} K > Target: {self.params['start_temp']} K")
@@ -2086,11 +2144,13 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             else:
                 self.log(
                     f"Stabilizing (Heating)... Current: {current_temp:.4f} K <= Target: {self.params['start_temp']} K")
+                # Disarm any leftover ramp and write SETP BEFORE turning heater ON.
+                if hasattr(self.backend, '_ls_write') and getattr(self.backend, 'lakeshore', None) is not None:
+                    self.backend._ls_write('RAMP 1,0,0')
+                self.backend.set_setpoint(self.params['start_temp'])
                 if self.current_heater_range != 'high':
                     self.backend.set_heater_range('high')  # RANGE 5, verified
                     self.current_heater_range = 'high'
-                # Ramp is off (prepare_loop), so SETP 1 takes effect at once.
-                self.backend.set_setpoint(self.params['start_temp'])
             self._set_ls_banner(
                 f"Lakeshore 340: stabilising at {self.params['start_temp']} K | "
                 f"heater {self.current_heater_range}")
@@ -2113,14 +2173,22 @@ class Advanced_Delta_GUI(K6221GuiMixin):
         if not self.is_stabilizing:
             return   # stopped during the 5 s wait
         try:
-            # 340 order: RANGE before the ramp (no PID panel in this module),
-            # then the pinned ramp: RAMP 1,0,0; SETP 1,<T now>;
-            # RAMP 1,1,<rate>; SETP 1,<end>.  A 340 ramps from its current
-            # setpoint, so the setpoint is pinned to the present temperature
-            # first.
+            # Verify sensor reading is valid before arming ramp, then pin
+            # setpoint BEFORE enabling RANGE 5 inside start_ramp().
+            present_temp, status = self._read_temperature_status()
+            if status or not math.isfinite(present_temp):
+                self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
+                self.log(
+                    f"WARN: invalid LS340 reading before ramp start "
+                    f"({self._invalid_temp_count}/{self.MAX_INVALID_READINGS}).")
+                if self._invalid_temp_count >= self.MAX_INVALID_READINGS:
+                    self.log("ABORT: 10 consecutive invalid readings before ramp start.")
+                    self.stop_measurement()
+                    return
+                self._ramp_after_id = self.root.after(2000, self._start_hardware_ramp)
+                return
+            self._invalid_temp_count = 0
             self.current_heater_range = 'high'
-            self.backend.set_heater_range(self.current_heater_range)
-            present_temp = self.backend.get_temperature()
             self.backend.start_ramp(
                 self.params['end_temp'], self.params['rate'], present_temp)
         except Exception as e:
@@ -2160,6 +2228,8 @@ class Advanced_Delta_GUI(K6221GuiMixin):
                 csv.writer(self.data_file_handle).writerow([
                     datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     f"{elapsed:.2f}", f"{temp:.4f}", f"{htr:.2f}", f"{voltage:.4e}", f"{res:.4e}"])
+                self.data_file_handle.flush()
+                os.fsync(self.data_file_handle.fileno())
 
             self.data_storage['time'].append(elapsed)
             self.data_storage['temperature'].append(temp)
@@ -2168,13 +2238,23 @@ class Advanced_Delta_GUI(K6221GuiMixin):
 
             self._plot_dirty = True
 
+            if status or not math.isfinite(temp):
+                self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
+            else:
+                self._invalid_temp_count = 0
+
             # The safety cutoff acts on every sample (stopping is the safe
             # direction); the end-of-ramp test only on a valid one
-            # (RDGST? = 0).
-            if temp >= self.params['cutoff']:
+            # (RDGST? = 0). Sustained invalid readings also abort safely.
+            if math.isfinite(temp) and temp >= self.params['cutoff']:
                 self.log(f"!!! SAFETY CUTOFF REACHED at {temp:.4f} K !!!")
                 self.stop_measurement()
-            elif status == 0 and temp >= self.params['end_temp']:
+            elif self._invalid_temp_count >= self.MAX_INVALID_READINGS:
+                self.log(
+                    f"ABORT: {self.MAX_INVALID_READINGS} consecutive invalid "
+                    "Lakeshore 340 readings during ramp.")
+                self.stop_measurement()
+            elif status == 0 and math.isfinite(temp) and temp >= self.params['end_temp']:
                 self.log("Target temperature reached. Measurement complete.")
                 self.stop_measurement()
             else:
@@ -2254,7 +2334,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
     def _visa_scan_worker(self):
         """Worker function that performs the slow VISA scan."""
         if not pyvisa:
-            self.log("ERROR: PyVISA is not installed.")
+            self.visa_queue.put(RuntimeError("PyVISA is not installed."))
             return
         try:
             rm = pyvisa.ResourceManager()

@@ -670,13 +670,19 @@ class VT_Backend:
 
     def configure_instruments(self, current_ma, compliance_v,
                               enable_lpas=False, enable_dfil=True, log_fn=None):
+        _log = log_fn if callable(log_fn) else print
         # Lakeshore setup: explicitly clear heater/ramp/manual-output state
-        # without *RST so user PID & sensor curves are preserved.
+        # without *RST so user PID, heater setup & sensor curves are preserved.
         self.lakeshore.write('*CLS')
         self.lakeshore.write('RANGE 1,0')     # Ensure heater is OFF before configuring
         self.lakeshore.write('RAMP 1,0,0')    # Disable any leftover ramp
         self.lakeshore.write('MOUT 1,0')      # Clear any leftover manual output
-        self.lakeshore.write('HTRSET 1,1,2,0,1')  # 25Ω heater, 1A max
+        # Never overwrite the cryostat's wired HTRSET; query and log it instead.
+        try:
+            htrset_reply = self.lakeshore.query('HTRSET? 1').strip()
+            _log(f"  LS350 existing HTRSET? 1: {htrset_reply}")
+        except Exception as exc:
+            _log(f"  WARN: LS350 HTRSET? 1 query failed: {exc}")
         self.lakeshore.write('OUTMODE 1,1,1,0')  # closed-loop PID on input A
 
         # Keithley 2182/2182A FIRST, then 6221 DC source (non-Delta, separate GPIB)
@@ -754,21 +760,39 @@ class VT_Backend:
         self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage
 
+    def get_heater_range(self, output=1):
+        """RANGE? <output> -> 0 (off) .. 5."""
+        return int(float(self.lakeshore.query(f'RANGE? {output}').strip()))
+
     def shutdown(self, log_fn=None):
         _log = log_fn if callable(log_fn) else print
         self.last_compliance_tripped = False
+        self.heater_problem = ""
         heater_off_ok = True
-        # Turn LS350 heater OFF first (in its own try with 1 retry so a failed
-        # RAMP write can never skip RANGE 1,0).
+        # Turn LS350 heater OFF first (in its own try with clear + retry +
+        # RANGE? 1 readback so a failed RAMP write can never skip RANGE 1,0).
         if self.lakeshore:
             heater_off_ok = False
+            last_err = ""
             for attempt in range(2):
                 try:
+                    if attempt:
+                        try:
+                            self.lakeshore.clear()
+                        except Exception:
+                            pass
                     self.lakeshore.write("RANGE 1,0")
-                    heater_off_ok = True
-                    break
+                    back = self.get_heater_range(1)
+                    if back == 0:
+                        heater_off_ok = True
+                        break
+                    last_err = f"RANGE? 1 returned {back} (expected 0)"
+                    _log(f"  WARN: LS350 {last_err} (attempt {attempt + 1}/2)")
                 except Exception as e:
+                    last_err = str(e)
                     _log(f"  WARN: LS350 RANGE 1,0 failed (attempt {attempt + 1}/2): {e}")
+            if not heater_off_ok:
+                self.heater_problem = f"RANGE 1,0 not confirmed: {last_err}"
             try:
                 self.lakeshore.write("RAMP 1,0,0")
             except Exception as e:
@@ -1244,6 +1268,8 @@ class VT_GUI_Active:
                 writer.writerow(
                     ["Temperature (K)", "Voltage (V)", "Resistance (Ohm)",
                      "Current (A)", "Compliance", "Elapsed Time (s)"])
+                f.flush()
+                os.fsync(f.fileno())
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
@@ -1297,10 +1323,10 @@ class VT_GUI_Active:
             rd_status = self.backend.get_reading_status()
             current_temp = self.backend.get_temperature()
             start_temp = self.params['start_temp']
-            if rd_status != 0:
+            if rd_status != 0 or not math.isfinite(current_temp):
                 self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                 self.log(
-                    f"WARN: LS350 RDGST? A = {rd_status} (invalid reading {current_temp:.4f} K, "
+                    f"WARN: LS350 invalid reading (RDGST? A = {rd_status}, T = {current_temp} K, "
                     f"{self._invalid_temp_count}/10); skipping heater update.")
                 if self._invalid_temp_count >= 10:
                     self.stop_experiment(f"LS350 sensor fault (RDGST? A = {rd_status} for 10 reads)")
@@ -1342,9 +1368,11 @@ class VT_GUI_Active:
 
             elif self.experiment_state == 'ramping_setup':
                 rd_status = self.backend.get_reading_status()
-                if rd_status != 0:
+                temp_now = self.backend.get_temperature()
+                if rd_status != 0 or not math.isfinite(temp_now):
                     self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
-                    self.log(f"WARN: LS350 RDGST? A = {rd_status} before ramp start ({self._invalid_temp_count}/10).")
+                    self.log(f"WARN: LS350 invalid reading before ramp start "
+                             f"(RDGST? A = {rd_status}, T = {temp_now} K, {self._invalid_temp_count}/10).")
                     if self._invalid_temp_count >= 10:
                         self.stop_experiment(f"LS350 sensor fault (RDGST? A = {rd_status})")
                         return
@@ -1352,7 +1380,7 @@ class VT_GUI_Active:
                     return
                 self._invalid_temp_count = 0
                 self.backend.start_ramp(
-                    self.params['end_temp'], self.params['rate'])
+                    self.params['end_temp'], self.params['rate'], temp_now)
                 self.log(f"Ramp started towards {self.params['end_temp']} K.")
                 self.experiment_state = 'ramping'
                 self.start_time = time.time()
@@ -1388,10 +1416,11 @@ class VT_GUI_Active:
                 elapsed = time.time() - self.start_time
                 current_a = self.params['current_ma'] * 1e-3
                 resistance = voltage / current_a if current_a != 0 else float('inf')
-                if rd_status != 0:
+                if rd_status != 0 or not math.isfinite(temp):
                     self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                     self.log(
-                        f"WARN: LS350 RDGST? A = {rd_status} ({self._invalid_temp_count}/10) | "
+                        f"WARN: LS350 invalid reading (RDGST? A = {rd_status}, "
+                        f"{self._invalid_temp_count}/10) | "
                         f"T: {temp:.3f} K | R: {resistance:.4e} Ω")
                     if self._invalid_temp_count >= 10:
                         self.stop_experiment(f"LS350 sensor fault (RDGST? A = {rd_status} for 10 reads)")
@@ -1403,15 +1432,17 @@ class VT_GUI_Active:
                 self.data_storage['temperature'].append(temp)
                 self.data_storage['voltage'].append(voltage)
                 self.data_storage.setdefault('resistance', []).append(resistance)
-                with open(self.data_filepath, 'a', newline='') as f:
+                with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
                     csv.writer(f).writerow(
                         [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
                          f"{current_a:.6e}", comp_str, f"{elapsed:.2f}"])
+                    f.flush()
+                    os.fsync(f.fileno())
 
                 self._plot_dirty = True
 
-                # Check end conditions (only on valid temperature reading; direction-aware cutoff)
-                if rd_status != 0:
+                # Check end conditions (only on valid finite temperature reading; direction-aware cutoff)
+                if rd_status != 0 or not math.isfinite(temp):
                     self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)
                 elif (self.params['rate'] > 0 and temp >= self.params['cutoff']) or \
@@ -1504,11 +1535,18 @@ class VT_GUI_Active:
                         params['k6221_visa'], params['k2182_visa']]):
                 raise ValueError("A required field is empty.")
             validate_k6221_params(params['current_ma'], params['compliance_v'])
+            for k_name in ('start_temp', 'end_temp', 'rate', 'cutoff', 'delay_s'):
+                if not math.isfinite(params[k_name]):
+                    raise ValueError(f"{k_name} must be a finite number.")
             if params['delay_s'] <= 0:
                 raise ValueError("Logging Delay (s) must be greater than 0.")
             if params['rate'] == 0:
                 raise ValueError(
                     "Ramp Rate cannot be zero for an active sweep.")
+            if not (0.001 <= abs(params['rate']) <= 100):
+                raise ValueError(
+                    "Ramp rate magnitude must be 0.001-100 K/min on a Model 350 "
+                    "(negative = cooling sweep).")
             if params['rate'] > 0 and not (
                     params['start_temp'] < params['end_temp'] < params['cutoff']):
                 raise ValueError(

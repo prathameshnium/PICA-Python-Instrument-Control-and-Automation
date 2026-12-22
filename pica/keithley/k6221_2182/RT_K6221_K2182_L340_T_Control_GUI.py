@@ -748,29 +748,69 @@ class VT_Backend:
         print(f"  K2182/2182A Connected: {k2182_idn}")
 
         self.control_input = str(control_input).strip().upper() or 'A'
-        self.lakeshore = self.rm.open_resource(ls_visa)
-        self.lakeshore.timeout = 10000
-        # The 340 answers with <CR><LF> and EOI by default (IEEE command,
-        # printed 9-33); '\n' as read terminator works on the lab's 340.
-        self.lakeshore.read_termination = '\n'
-        self.lakeshore.write_termination = '\n'
-        self.lakeshore_idn = self._ls_query('*IDN?')
-        print(f"  Lakeshore Connected: {self.lakeshore_idn}")
-        if not self.is_model_340():
-            raise RuntimeError(
-                f"'{ls_visa}' answered '{self.lakeshore_idn}', which is not a "
-                "Lake Shore Model 340. Refusing to send 340-only commands "
-                "(CSET, RANGE n) to it. Pick the right address.")
+        lakeshore = self.rm.open_resource(ls_visa)
+        try:
+            lakeshore.timeout = 10000
+            # The 340 answers with <CR><LF> and EOI by default (IEEE command,
+            # printed 9-33); '\n' as read terminator works on the lab's 340.
+            lakeshore.read_termination = '\n'
+            lakeshore.write_termination = '\n'
+            ls_idn = lakeshore.query('*IDN?').strip()
+            print(f"  Lakeshore Connected: {ls_idn}")
+            idn_norm = ls_idn.upper().replace(' ', '')
+            if not any(tok.replace(' ', '') in idn_norm for tok in self.MODEL_TOKENS):
+                raise RuntimeError(
+                    f"'{ls_visa}' answered '{ls_idn}', which is not a "
+                    "Lake Shore Model 340. Refusing to send 340-only commands "
+                    "(CSET, RANGE n) to it. Pick the right address.")
+        except Exception:
+            try:
+                lakeshore.close()
+            except Exception:
+                pass
+            try:
+                self.k2182.close()
+            except Exception:
+                pass
+            self.k2182 = None
+            shutdown_k6221(self.k6221, close=True)
+            self.k6221 = None
+            raise
+        self.lakeshore = lakeshore
+        self.lakeshore_idn = ls_idn
 
     def configure_instruments(self, current_ma, compliance_v,
-                              enable_lpas=False, enable_dfil=True, log_fn=None):
+                              enable_lpas=False, enable_dfil=True, log_fn=None,
+                              start_temp=None, end_temp=None,
+                              check_heater_status=False):
         """Lakeshore: *CLS, Loop 1 enabled and verified, ramp off, CLIMIT?
-        read. Keithley 6221: non-Delta DC current source;
+        read (and optionally checked against start/end + HTRST? BEFORE K6221
+        DC output is turned on). Keithley 6221: non-Delta DC current source;
         K2182 measures V. Returns the CLIMIT? dict."""
         # No *RST: on a 340 it resets loop, setpoint and ramp (printed 9-24).
         self._ls_write('*CLS')
         time.sleep(0.2)
         limits = self.prepare_loop(self.control_input)
+
+        if start_temp is not None or end_temp is not None:
+            targets = [t for t in (start_temp, end_temp) if t is not None]
+            highest = max(targets)
+            if highest > limits['sp_limit']:
+                raise ValueError(
+                    f"Target {highest:g} K is above the 340's setpoint limit "
+                    f"of {limits['sp_limit']:g} K (CLIMIT). Raise the limit "
+                    "in the Direct Control module first.")
+            if self.RAMP_RANGE > limits['max_range']:
+                raise ValueError(
+                    f"This module ramps on heater range {self.RAMP_RANGE}, "
+                    f"but the 340's max range is {limits['max_range']} "
+                    "(CLIMIT). Raise the limit first.")
+        if check_heater_status:
+            code, text = self.get_heater_status()
+            if code != 0:
+                raise RuntimeError(
+                    f"Heater error HTRST? {code:02d}: {text}. "
+                    "Fix the heater circuit before ramping.")
 
         # Keithley 2182/2182A FIRST, then 6221 DC source (non-Delta, separate GPIB)
         current_a = float(current_ma) * 1e-3
@@ -865,41 +905,57 @@ class VT_Backend:
         self._ls_write(f'SETP 1,{temperature_k}')
 
     def start_ramp(self, end_temp, rate_k_min, current_temperature):
-        """Range 5, then setpoint = now (ramp off), then ramp on and target.
+        """Ramp off, setpoint = now, ramp on + target, then Range 5.
 
         The 340 ramps from the current setpoint; pinning it to the present
-        temperature first makes the ramp start from where the sample is.
-        Only the magnitude of the rate is sent (0.1-100 K/min).
+        temperature BEFORE enabling RANGE 5 avoids driving full power toward
+        any stale setpoint. Only the magnitude of the rate is sent (0.1-100 K/min).
         """
         rate = abs(float(rate_k_min))
-        if not (0.1 <= rate <= 100):
+        if not (math.isfinite(rate) and 0.1 <= rate <= 100):
             raise ValueError(
                 f"Ramp rate must be 0.1-100 K/min on a Model 340, "
                 f"got {rate_k_min}")
-        self.set_heater_range(self.RAMP_RANGE)  # Heater High for ramp
+        t_now = float(current_temperature)
+        t_end = float(end_temp)
+        if not (math.isfinite(t_now) and 0 < t_now < 1500):
+            raise RuntimeError(
+                f"Cannot start ramp from a reading of {t_now} K.")
+        if not math.isfinite(t_end):
+            raise ValueError(f"End temperature must be finite, got {end_temp}")
         self._ls_write('RAMP 1,0,0')
-        self._ls_write(f'SETP 1,{current_temperature:.3f}')
+        self._ls_write(f'SETP 1,{t_now:.3f}')
         time.sleep(0.2)
-        self._ls_write(f'RAMP 1,1,{rate}')
-        self._ls_write(f'SETP 1,{end_temp}')
+        self._ls_write(f'RAMP 1,1,{rate:g}')
+        self._ls_write(f'SETP 1,{t_end}')
+        self.set_heater_range(self.RAMP_RANGE)  # Heater High ONLY after SETP pinned
 
     def stop_ramp(self):
-        """Heater off (RANGE 0) first with retry, then RAMP off. Loop stays enabled."""
+        """Heater off (RANGE 0) first with retry + clear + RANGE? readback,
+        then RAMP off. Loop stays enabled."""
         heater_off_ok = False
         last_exc = None
-        for _ in range(2):
+        for attempt in range(2):
             try:
+                if attempt:
+                    try:
+                        self.lakeshore.clear()
+                    except Exception:
+                        pass
                 self._ls_write('RANGE 0')
-                heater_off_ok = True
-                break
+                back = self.get_heater_range()
+                if back == 0:
+                    heater_off_ok = True
+                    break
+                last_exc = RuntimeError(f"RANGE 0 readback was {back} (expected 0)")
             except Exception as exc:
                 last_exc = exc
         try:
             self._ls_write('RAMP 1,0,0')
         except Exception:
             pass
-        if not heater_off_ok and last_exc is not None:
-            raise last_exc
+        if not heater_off_ok:
+            raise last_exc if last_exc is not None else RuntimeError("RANGE 0 not confirmed")
 
     def get_heater_output(self):
         """HTR? -> Loop 1 heater output in percent.  No argument on a 340."""
@@ -928,6 +984,7 @@ class VT_Backend:
     def shutdown(self, log_fn=None):
         _log = log_fn if callable(log_fn) else print
         self.last_compliance_tripped = False
+        self.heater_problem = ""
         heater_off_ok = True
         # Turn LS340 heater OFF first for hardware safety
         if self.lakeshore:
@@ -935,6 +992,7 @@ class VT_Backend:
                 self.stop_ramp()
             except Exception as e:
                 heater_off_ok = False
+                self.heater_problem = str(e)
                 _log(f"  WARN: LS340 heater-off failed during shutdown: {e}")
             finally:
                 try:
@@ -1407,7 +1465,10 @@ class VT_GUI_Active:
                 self.params['current_ma'], self.params['compliance_v'],
                 enable_lpas=self.params.get('enable_lpas', False),
                 enable_dfil=self.params.get('enable_dfil', True),
-                log_fn=self.log)
+                log_fn=self.log,
+                start_temp=self.params['start_temp'],
+                end_temp=self.params['end_temp'],
+                check_heater_status=True)
             self.params['filter_results'] = self.backend.filter_results
             cur = self.backend.MAX_CURRENT_CODES.get(
                 limits['max_current'], f"code {limits['max_current']}")
@@ -1415,21 +1476,6 @@ class VT_GUI_Active:
                      f"(kelvin), Manual PID. CLIMIT: setpoint <= "
                      f"{limits['sp_limit']:g} K, max current {cur}, "
                      f"max range {limits['max_range']}.")
-            highest = max(self.params['start_temp'], self.params['end_temp'])
-            if highest > limits['sp_limit']:
-                raise ValueError(
-                    f"Target {highest:g} K is above the 340's setpoint limit "
-                    f"of {limits['sp_limit']:g} K (CLIMIT). Raise the limit "
-                    "in the Direct Control module first.")
-            if self.backend.RAMP_RANGE > limits['max_range']:
-                raise ValueError(
-                    f"This module ramps on heater range {self.backend.RAMP_RANGE}, "
-                    f"but the 340's max range is {limits['max_range']} "
-                    "(CLIMIT). Raise the limit first.")
-            code, text = self.backend.get_heater_status()
-            if code != 0:
-                raise RuntimeError(f"Heater error HTRST? {code:02d}: {text}. "
-                                   "Fix the heater circuit before ramping.")
             self.last_htr_error = 0
             self.log(
                 f"All instruments connected and configured "
@@ -1450,6 +1496,8 @@ class VT_GUI_Active:
                 writer.writerow(
                     ["Temperature (K)", "Voltage (V)", "Resistance (Ohm)",
                      "Current (A)", "Compliance", "Elapsed Time (s)"])
+                f.flush()
+                os.fsync(f.fileno())
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
@@ -1514,15 +1562,16 @@ class VT_GUI_Active:
             rd_text = describe_reading_status(self.backend.get_reading_status())
             start_temp = self.params['start_temp']
             self._check_heater_status()
-            if rd_text:
+            if rd_text or not math.isfinite(current_temp):
                 # Not a valid sample: do not act on it; abort after 10 consecutive faults.
                 self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
-                self.log(f"RDGST {self.backend.control_input}: {rd_text} "
+                reason_txt = rd_text or f"non-finite temp {current_temp}"
+                self.log(f"RDGST {self.backend.control_input}: {reason_txt} "
                          f"(reading {current_temp:.4f} K ignored, "
                          f"{self._invalid_temp_count}/10)")
                 if self._invalid_temp_count >= 10:
                     self.stop_experiment(
-                        f"LS340 sensor fault ({rd_text} for 10 consecutive reads)")
+                        f"LS340 sensor fault ({reason_txt} for 10 consecutive reads)")
                     return
                 self.root.after(2000, self._stabilization_loop)
                 return
@@ -1535,8 +1584,11 @@ class VT_GUI_Active:
             else:
                 self.log(
                     f"Heating... Current: {current_temp:.4f} K <= Target: {start_temp} K")
-                self.backend.set_heater_range('high')
+                # Disarm any leftover ramp and write SETP BEFORE turning heater ON.
+                if hasattr(self.backend, '_ls_write') and getattr(self.backend, 'lakeshore', None) is not None:
+                    self.backend._ls_write('RAMP 1,0,0')
                 self.backend.set_setpoint(start_temp)
+                self.backend.set_heater_range('high')
 
             if abs(current_temp - start_temp) < 5:
                 self.log(
@@ -1623,10 +1675,12 @@ class VT_GUI_Active:
                 self.data_storage['temperature'].append(temp)
                 self.data_storage['voltage'].append(voltage)
                 self.data_storage.setdefault('resistance', []).append(resistance)
-                with open(self.data_filepath, 'a', newline='') as f:
+                with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
                     csv.writer(f).writerow(
                         [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
                          f"{current_a:.6e}", comp_str, f"{elapsed:.2f}"])
+                    f.flush()
+                    os.fsync(f.fileno())
 
                 self._plot_dirty = True
 
@@ -1732,6 +1786,9 @@ class VT_GUI_Active:
                         params['k2182_visa']]):
                 raise ValueError("A required field is empty.")
             validate_k6221_params(params['current_ma'], params['compliance_v'])
+            for k_name in ('start_temp', 'end_temp', 'rate', 'cutoff', 'delay_s'):
+                if not math.isfinite(params[k_name]):
+                    raise ValueError(f"{k_name} must be a finite number.")
             if params['delay_s'] <= 0:
                 raise ValueError("Logging Delay (s) must be greater than 0.")
             if params['rate'] == 0:

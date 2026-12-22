@@ -45,6 +45,7 @@ v8.2, 20 Dec 2026 (issue #53 H): pressing Start again after a run no
 
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, messagebox, scrolledtext, Canvas, filedialog
+import math
 import sys
 import os
 import time
@@ -945,22 +946,31 @@ class Combined_Backend(K6221BackendMixin):
 
             # --- Initialize Lakeshore 340 (Passive Mode) ---
             print("  Connecting to Lakeshore 340 for passive monitoring...")
-            self.lakeshore = self.rm.open_resource(
-                self.params['lakeshore_visa'])
-            self.lakeshore.timeout = 10000
-            # The 340 answers with <CR><LF> and EOI by default (IEEE
-            # command, printed 9-33); '\n' as read terminator works on the
-            # lab's 340.
-            self.lakeshore.read_termination = '\n'
-            self.lakeshore.write_termination = '\n'
-            self.lakeshore_idn = self.lakeshore.query('*IDN?').strip()
-            print(f"    Connected to: {self.lakeshore_idn}")
-            if not self.is_model_340():
-                raise RuntimeError(
-                    f"'{self.params['lakeshore_visa']}' answered "
-                    f"'{self.lakeshore_idn}', which is not a Lake Shore "
-                    "Model 340. Refusing to send RANGE 0 to an unknown "
-                    "instrument. Pick the right address.")
+            dev = self.rm.open_resource(self.params['lakeshore_visa'])
+            try:
+                dev.timeout = 10000
+                # The 340 answers with <CR><LF> and EOI by default (IEEE
+                # command, printed 9-33); '\n' as read terminator works on the
+                # lab's 340.
+                dev.read_termination = '\n'
+                dev.write_termination = '\n'
+                ls_idn = dev.query('*IDN?').strip()
+                print(f"    Connected to: {ls_idn}")
+                idn_norm = ls_idn.upper().replace(' ', '')
+                if not any(tok.replace(' ', '') in idn_norm for tok in self.MODEL_TOKENS):
+                    raise RuntimeError(
+                        f"'{self.params['lakeshore_visa']}' answered "
+                        f"'{ls_idn}', which is not a Lake Shore "
+                        "Model 340. Refusing to send RANGE 0 to an unknown "
+                        "instrument. Pick the right address.")
+            except Exception:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+                raise
+            self.lakeshore = dev
+            self.lakeshore_idn = ls_idn
             # No *RST: on a 340 that resets loop, setpoint and ramp.
             self.lakeshore.write('*CLS')
             time.sleep(0.2)
@@ -1002,6 +1012,8 @@ class Combined_Backend(K6221BackendMixin):
         raw_data = self.keithley.query('SENSe:DATA:FRESh?')
         data_points = raw_data.strip().split(',')
         voltage = float(data_points[0])
+        if not (math.isfinite(voltage) and abs(voltage) < 9.9e37):
+            voltage = float('nan')
 
         # Avoid division by zero if current is zero
         if self.params['apply_current'] != 0:
@@ -1684,6 +1696,12 @@ class MeasurementAppGUI(K6221GuiMixin):
             if not all(params.values()) or not self.file_location_path:
                 raise ValueError(
                     "All fields, VISA addresses, and a save location are required.")
+            if not (math.isfinite(params['apply_current']) and 0 < abs(params['apply_current']) <= 0.105):
+                raise ValueError(
+                    "Apply Current must be a finite non-zero number within +/-0.105 A.")
+            if not (math.isfinite(params['compliance_v']) and 0.1 <= params['compliance_v'] <= 105.0):
+                raise ValueError(
+                    "Compliance Voltage must be a finite number between 0.1 and 105 V.")
             # Added after the all() check: a False checkbox is a valid value.
             params['sensor'] = self.sensor_var.get()
             params['heater_off'] = bool(self.heater_off_var.get())
@@ -1718,7 +1736,7 @@ class MeasurementAppGUI(K6221GuiMixin):
             self.data_filepath = os.path.join(
                 self.file_location_path, file_name)
 
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 filter_hdr = format_filter_header(
                     enable_2182_analog_filter=params['enable_2182_analog_filter'],
@@ -1739,6 +1757,8 @@ class MeasurementAppGUI(K6221GuiMixin):
                                  "Voltage (V)",
                                  "Resistance (Ohm)",
                                  "LS340 Reading Status"])
+                f.flush()
+                os.fsync(f.fileno())
 
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
@@ -1943,11 +1963,13 @@ class MeasurementAppGUI(K6221GuiMixin):
                      f"   [RDGST {status}: {status_text}]")
         else:
             self.log(f"T: {temp:.3f} K | R: {res:.4e} Ω | V: {volt:.4e} V")
-        with open(self.data_filepath, 'a', newline='') as f:
+        with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             writer.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                              f"{elapsed:.2f}", f"{temp:.4f}", f"{volt:.6e}", f"{res:.6e}",
                              status])
+            f.flush()
+            os.fsync(f.fileno())
 
         self.data_storage['time'].append(elapsed)
         self.data_storage['temperature'].append(temp)

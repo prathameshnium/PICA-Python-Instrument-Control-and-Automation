@@ -1649,9 +1649,12 @@ class IV_GUI:
 
         def _num(key, label):
             try:
-                return float(self.entries[key].get().strip())
+                val = float(self.entries[key].get().strip())
             except ValueError:
                 raise ValueError(f"{label} must be a number.")
+            if not math.isfinite(val):
+                raise ValueError(f"{label} must be a finite number.")
+            return val
 
         try:
             params['num_loops'] = int(self.entries["Loops"].get().strip())

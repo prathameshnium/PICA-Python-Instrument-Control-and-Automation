@@ -728,7 +728,10 @@ def setup_keithley_delta(
 
 def read_keithley_delta_voltage(keithley):
     raw = keithley.query("SENSe:DATA:FRESh?").strip()
-    return float(raw.split(",")[0])
+    val = float(raw.split(",")[0])
+    if not (math.isfinite(val) and abs(val) < 9.9e37):
+        return float("nan")
+    return val
 
 
 class LS350Reader:

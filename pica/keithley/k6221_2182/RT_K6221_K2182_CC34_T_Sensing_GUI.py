@@ -926,6 +926,8 @@ class VT_Backend_Passive:
             except Exception as e:
                 print(f"Could not initialize VISA: {e}")
                 self.rm = None
+        else:
+            self.rm = None
         self.last_compliance_tripped = False
 
     def connect(self, k6221_visa, k2182_visa, cc_visa):
@@ -965,9 +967,25 @@ class VT_Backend_Passive:
         # very first query of a session died inside viWrite with
         # VI_ERROR_TMO seconds after a bus scan had identified the
         # instrument. open_cryocon_session also refuses a non-Cryocon.
-        self.cryocon, cc_idn = open_cryocon_session(cc_visa)
-        print(f"  Cryocon Connected: {cc_idn}")
-        self._verify_units()
+        try:
+            self.cryocon, cc_idn = open_cryocon_session(cc_visa)
+            print(f"  Cryocon Connected: {cc_idn}")
+            self._verify_units()
+        except Exception:
+            if self.cryocon is not None:
+                try:
+                    self.cryocon.close()
+                except Exception:
+                    pass
+                self.cryocon = None
+            try:
+                self.k2182.close()
+            except Exception:
+                pass
+            self.k2182 = None
+            shutdown_k6221(self.k6221, close=True)
+            self.k6221 = None
+            raise
 
     def _verify_units(self):
         """Confirm the channel reports Kelvin.
@@ -1844,8 +1862,8 @@ class VT_GUI_Passive:
                         params['k6221_visa'], params['k2182_visa']]):
                 raise ValueError("All fields must be filled.")
             validate_k6221_params(params['current_ma'], params['compliance_v'])
-            if params['delay_s'] <= 0:
-                raise ValueError("Logging Delay (s) must be greater than 0.")
+            if not math.isfinite(params['delay_s']) or params['delay_s'] <= 0:
+                raise ValueError("Logging Delay (s) must be a finite number greater than 0.")
             return params
         except Exception as e:
             raise ValueError(f"Invalid parameter input: {e}")

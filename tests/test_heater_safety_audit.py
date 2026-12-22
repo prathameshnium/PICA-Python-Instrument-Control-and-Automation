@@ -318,6 +318,8 @@ def test_delta_l350_idn_overflow_and_stop_during_the_wait(monkeypatch):
     gui.params = dict(start_temp=300.0, end_temp=310.0, rate=2.0)
     gui.is_stabilizing, gui.is_running = True, False
     gui.backend.get_temperature.return_value = 300.0
+    gui.backend.get_reading_status.return_value = 0
+    gui.backend.get_heater_status.return_value = (0, "No error")
     gui.root.after.return_value = "after#7"
     gui._stabilization_loop()
     gui.root.after.assert_called_once_with(5000, gui._start_hardware_ramp)

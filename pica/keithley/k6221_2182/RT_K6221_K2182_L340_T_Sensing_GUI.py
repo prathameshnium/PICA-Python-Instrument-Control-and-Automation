@@ -687,6 +687,8 @@ class VT_Backend_Passive:
             except Exception as e:
                 print(f"Could not initialize VISA: {e}")
                 self.rm = None
+        else:
+            self.rm = None
         self.last_compliance_tripped = False
 
     def connect(self, k6221_visa, k2182_visa, ls_visa):
@@ -720,19 +722,36 @@ class VT_Backend_Passive:
             raise
         self.k2182 = k2182
         print(f"  K2182/2182A Connected: {k2182_idn}")
-        self.lakeshore = self.rm.open_resource(ls_visa)
-        self.lakeshore.timeout = 10000
-        # The 340 answers with <CR><LF> and EOI by default (IEEE command,
-        # printed 9-33); '\n' as read terminator works on the lab's 340.
-        self.lakeshore.read_termination = '\n'
-        self.lakeshore.write_termination = '\n'
-        self.lakeshore_idn = self.lakeshore.query('*IDN?').strip()
-        print(f"  Lakeshore Connected: {self.lakeshore_idn}")
-        if not self.is_model_340():
-            raise RuntimeError(
-                f"'{ls_visa}' answered '{self.lakeshore_idn}', which is not "
-                "a Lake Shore Model 340. Refusing to send RANGE 0 to an "
-                "unknown instrument. Pick the right address.")
+        lakeshore = self.rm.open_resource(ls_visa)
+        try:
+            lakeshore.timeout = 10000
+            # The 340 answers with <CR><LF> and EOI by default (IEEE command,
+            # printed 9-33); '\n' as read terminator works on the lab's 340.
+            lakeshore.read_termination = '\n'
+            lakeshore.write_termination = '\n'
+            ls_idn = lakeshore.query('*IDN?').strip()
+            print(f"  Lakeshore Connected: {ls_idn}")
+            idn_norm = ls_idn.upper().replace(' ', '')
+            if not any(tok.replace(' ', '') in idn_norm for tok in self.MODEL_TOKENS):
+                raise RuntimeError(
+                    f"'{ls_visa}' answered '{ls_idn}', which is not "
+                    "a Lake Shore Model 340. Refusing to send RANGE 0 to an "
+                    "unknown instrument. Pick the right address.")
+        except Exception:
+            try:
+                lakeshore.close()
+            except Exception:
+                pass
+            try:
+                self.k2182.close()
+            except Exception:
+                pass
+            self.k2182 = None
+            shutdown_k6221(self.k6221, close=True)
+            self.k6221 = None
+            raise
+        self.lakeshore = lakeshore
+        self.lakeshore_idn = ls_idn
 
     def is_model_340(self):
         idn = self.lakeshore_idn.upper().replace(' ', '')
@@ -1307,7 +1326,7 @@ class VT_GUI_Passive:
             filename = f"{self.params['name']}_{ts}_RT_Passive.csv"
             self.data_filepath = os.path.join(
                 self.params['save_path'], filename)
-            with open(self.data_filepath, 'w', newline='') as f:
+            with open(self.data_filepath, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 hdr = _ascii_safe(
                     f"# Lakeshore 340: {self.backend.lakeshore_idn} | "
@@ -1320,6 +1339,8 @@ class VT_GUI_Passive:
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)",
                                 "Compliance", "LS340 Reading Status"])
+                f.flush()
+                os.fsync(f.fileno())
 
             self.set_ui_state(running=True)
             self._k2182_miss_count = 0
@@ -1394,10 +1415,12 @@ class VT_GUI_Passive:
             self.data_storage['temperature'].append(temp)
             self.data_storage['voltage'].append(voltage)
             self.data_storage['resistance'].append(resistance)
-            with open(self.data_filepath, 'a', newline='') as f:
+            with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
                 csv.writer(f).writerow(
                     [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}",
                      comp_str, status])
+                f.flush()
+                os.fsync(f.fileno())
             self.line_main.set_data(
                 self.data_storage['temperature'],
                 self.data_storage['resistance'])
@@ -1432,8 +1455,8 @@ class VT_GUI_Passive:
                         params['k6221_visa'], params['k2182_visa']]):
                 raise ValueError("All fields must be filled.")
             validate_k6221_params(params['current_ma'], params['compliance_v'])
-            if params['delay_s'] <= 0:
-                raise ValueError("Logging Delay (s) must be greater than 0.")
+            if not math.isfinite(params['delay_s']) or params['delay_s'] <= 0:
+                raise ValueError("Logging Delay (s) must be a finite number greater than 0.")
             # Added after the required-fields check: a False checkbox is a valid value.
             params['sensor'] = self.sensor_var.get()
             params['heater_off'] = bool(self.heater_off_var.get())

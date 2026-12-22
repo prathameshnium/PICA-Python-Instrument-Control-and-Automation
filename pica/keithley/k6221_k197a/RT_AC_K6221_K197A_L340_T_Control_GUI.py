@@ -443,7 +443,10 @@ def meter_health(volts, spread, frequency_hz, readings):
             "%.4g Hz: the meter is rolling the signal off and the resistance "
             "is low by an unknown factor."
             % (frequency_hz, K197A_ACV_BAND_MIN, K197A_ACV_BAND_MAX))
-    if volts <= 0:
+    if not math.isfinite(volts):
+        problems.append(
+            "The meter returned a non-finite or overflow reading.")
+    elif volts <= 0:
         problems.append(
             "The meter returned %.4g V. An AC volts reading cannot be zero or "
             "negative: check that the meter is on ACV and the leads are on "
@@ -536,6 +539,8 @@ class Keithley197AMeter:
         if value is None:
             raise ValueError(
                 "The 197A answered %r, which holds no number." % raw)
+        if not math.isfinite(value) or abs(value) >= 9.9e37:
+            return float('nan')
         return value
 
     def read_average(self, count, interval=K197A_MIN_READ_INTERVAL):
@@ -553,6 +558,8 @@ class Keithley197AMeter:
             if index:
                 time.sleep(gap)
             readings.append(self.read_once())
+        if any(not math.isfinite(r) for r in readings):
+            return float('nan'), float('nan'), readings
         mean = sum(readings) / len(readings)
         spread = max(readings) - min(readings)
         return mean, spread, readings
@@ -616,7 +623,12 @@ K6221_IDN_MARKER = "6221"
 
 def is_k6221_idn(idn):
     """True if a *IDN? reply came from a Keithley 6221 current source."""
-    return K6221_IDN_MARKER in str(idn).upper()
+    if not idn:
+        return False
+    parts = [p.strip().upper() for p in str(idn).split(",")]
+    if len(parts) < 2:
+        return False
+    return "KEITHLEY" in parts[0] and K6221_IDN_MARKER in parts[1].replace(" ", "")
 
 
 # SOUR:WAVE:FREQuency <NRf>. Section 7-6 "Frequency" gives the usable setting
@@ -658,6 +670,9 @@ def peak_from_rms(rms_amps):
 
 def validate_drive(frequency_hz, current_peak_a, compliance_v):
     """Refuse anything the 6221 would clamp or reject, before it is sent."""
+    if not (math.isfinite(frequency_hz) and math.isfinite(current_peak_a)
+            and math.isfinite(compliance_v)):
+        raise ValueError("Frequency, current, and compliance must be finite numbers.")
     if not WAVE_FREQ_MIN <= frequency_hz <= WAVE_FREQ_MAX:
         raise ValueError(
             "Frequency %g Hz is outside the 6221 wave range %g to %g Hz."
@@ -771,6 +786,18 @@ class K6221WaveSource:
             return None, reply
         return code, tail.strip().strip('"')
 
+    def drain_errors(self, max_reads=16):
+        """Drain the SYST:ERR? queue and return all non-zero (code, text) pairs."""
+        errors = []
+        for _ in range(max_reads):
+            code, text = self.read_error()
+            if code == 0:
+                break
+            errors.append((code, text))
+            if code is None:
+                break
+        return errors
+
     def abort(self):
         """Stop generating. Safe to call when nothing is running."""
         try:
@@ -779,13 +806,28 @@ class K6221WaveSource:
             print("Warning: SOUR:WAVE:ABOR failed: %s" % exc)
 
     def output_off(self):
-        """Current off. Called on stop, on error and on the way out."""
-        self.abort()
-        try:
-            self.instrument.write('OUTP OFF')
-        except Exception as exc:
-            print("Warning: OUTP OFF failed: %s" % exc)
+        """Current off with OUTP? readback verification. Safe on error/exit."""
+        self.output_off_verified = False
+        for attempt in range(2):
+            self.abort()
+            try:
+                self.instrument.write('OUTP OFF')
+            except Exception as exc:
+                print("Warning: OUTP OFF failed (attempt %d/2): %s"
+                      % (attempt + 1, exc))
+            try:
+                reply = str(self.instrument.query('OUTP?')).strip().upper()
+                if reply in ('0', 'OFF', '0.0'):
+                    self.output_off_verified = True
+                    self.output_on = False
+                    return True
+                print("Warning: OUTP? readback was %r after OUTP OFF (attempt %d/2)."
+                      % (reply, attempt + 1))
+            except Exception as exc:
+                print("Warning: OUTP? readback failed (attempt %d/2): %s"
+                      % (attempt + 1, exc))
         self.output_on = False
+        return False
 
     def close(self):
         if self.instrument is not None:
@@ -889,6 +931,7 @@ MAX_CURRENT_CODES = {1: "0.25 A", 2: "0.5 A", 3: "1.0 A", 4: "2.0 A",
 
 # RAMP 1,<on/off>,<K per minute>. The 340 accepts 0.1 to 100 K/min.
 RAMP_RATE_MIN, RAMP_RATE_MAX = 0.1, 100.0
+MAX_INVALID_READINGS = 10
 
 
 class Lakeshore340Controller:
@@ -1072,22 +1115,34 @@ class Lakeshore340Controller:
         self._write('SETP %d,%.4f' % (self.LOOP, temperature_k))
 
     def start_ramp(self, end_temp_k, rate_k_per_min, heater_range,
-                   current_temperature):
+                   current_temperature=None):
         """Pin the setpoint to the present temperature, then ramp.
 
         A 340 ramps from the CURRENT SETPOINT, not from the temperature, so
         the order is: RAMP off; SETP <T now>; heater range; RAMP on at the
-        rate; SETP <target>. The heater range is set before the ramp is
-        armed, with the setpoint already sitting at the sample temperature,
-        so the 340 never sees a live heater with the old setpoint in it.
+        rate; SETP <target>. Validates RDGST? and finite bounds before writing.
         """
-        rate = abs(rate_k_per_min)
-        if not RAMP_RATE_MIN <= rate <= RAMP_RATE_MAX:
+        rate = abs(float(rate_k_per_min))
+        if not (math.isfinite(rate) and RAMP_RATE_MIN <= rate <= RAMP_RATE_MAX):
             raise ValueError(
-                "Ramp rate must be %g-%g K/min on a Model 340, got %g."
-                % (RAMP_RATE_MIN, RAMP_RATE_MAX, rate))
+                "Ramp rate must be %g-%g K/min on a Model 340, got %r."
+                % (RAMP_RATE_MIN, RAMP_RATE_MAX, rate_k_per_min))
+        if not math.isfinite(float(end_temp_k)):
+            raise ValueError("End temperature must be finite, got %r." % (end_temp_k,))
+        if current_temperature is None:
+            t_now, rdgst = self.read_temperature_status()
+            if rdgst != 0:
+                raise RuntimeError(
+                    "Cannot start ramp: Lakeshore 340 RDGST? %s = %d (%s) at "
+                    "%.3f K." % (self.channel, rdgst,
+                                 describe_reading_status(rdgst), t_now))
+        else:
+            t_now = float(current_temperature)
+        if not (math.isfinite(t_now) and 0.0 < t_now < 1500.0):
+            raise RuntimeError(
+                "Cannot start ramp from a reading of %r K." % (t_now,))
         self._write('RAMP %d,0,0' % self.LOOP)
-        self.set_setpoint(current_temperature)
+        self.set_setpoint(t_now)
         time.sleep(0.2)
         self.set_heater_range(heater_range)
         self._write('RAMP %d,1,%.4f' % (self.LOOP, rate))
@@ -1097,15 +1152,41 @@ class Lakeshore340Controller:
         self._write('RAMP %d,0,0' % self.LOOP)
 
     def shutdown(self):
-        """Heater off (RANGE 0) and ramping disarmed. Safe to call twice."""
+        """Heater off FIRST (RANGE 0 with clear + retry + RANGE? readback),
+        then ramp disarmed. Returns True iff RANGE? confirmed 0."""
+        self.heater_problem = ""
         if self.instrument is None:
-            return
-        for command in ('RAMP %d,0,0' % self.LOOP, 'RANGE 0'):
+            return True
+        heater_off_ok = False
+        last_err = ""
+        for attempt in range(2):
             try:
-                self.instrument.write(command)
+                if attempt:
+                    try:
+                        self.instrument.clear()
+                    except Exception:
+                        pass
+                self.instrument.write('RANGE 0')
+                back = self.read_heater_range()
+                if back == 0:
+                    heater_off_ok = True
+                    break
+                last_err = "RANGE? reads %d (expected 0)" % back
+                print("Warning: Lakeshore 340 %s (attempt %d/2)."
+                      % (last_err, attempt + 1))
             except Exception as exc:
-                print("Warning: '%s' failed on the Lakeshore 340: %s"
-                      % (command, exc))
+                last_err = str(exc)
+                print("Warning: 'RANGE 0' failed on the Lakeshore 340 "
+                      "(attempt %d/2): %s" % (attempt + 1, exc))
+        if not heater_off_ok:
+            self.heater_problem = "RANGE 0 not confirmed: %s" % last_err
+            print("CRITICAL: Lakeshore 340 heater OFF (RANGE 0) was not confirmed!")
+        try:
+            self.instrument.write('RAMP %d,0,0' % self.LOOP)
+        except Exception as exc:
+            print("Warning: 'RAMP %d,0,0' failed on the Lakeshore 340: %s"
+                  % (self.LOOP, exc))
+        return heater_off_ok
 
     def close(self):
         if self.instrument is not None:
@@ -1300,11 +1381,19 @@ class ACResistanceTControlGUI:
         self.params = None
         # Last HTRST? code seen; a change is logged once (beep + banner).
         self.last_htr_error = 0
+        self._worker_thread = None
+        self._action_after_id = None
+        self._queue_after_id = None
+        self._close_after_id = None
+        self._closing_pending = False
+        self._close_deadline = 0.0
+        self._output_off_confirmed = True
+        self._heater_off_confirmed = True
 
         self.setup_styles()
         self.create_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
-        self.root.after(150, self._process_action_queue)
+        self._action_after_id = self.root.after(150, self._process_action_queue)
 
     # ------------------------------------------------------------- appearance
     def setup_styles(self):
@@ -1817,7 +1906,19 @@ class ACResistanceTControlGUI:
         self.console_widget.config(state='disabled')
 
     # --------------------------------------------------------- worker plumbing
+    CLOSE_WAIT_S = 35.0
+
+    def _cancel_after(self, attr_name):
+        after_id = getattr(self, attr_name, None)
+        setattr(self, attr_name, None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+
     def _process_action_queue(self):
+        self._action_after_id = None
         try:
             while True:
                 kind, description, payload, callback = \
@@ -1840,7 +1941,7 @@ class ACResistanceTControlGUI:
                         callback(payload)
         except queue.Empty:
             pass
-        self.root.after(150, self._process_action_queue)
+        self._action_after_id = self.root.after(150, self._process_action_queue)
 
     def _set_controls_enabled(self, connected):
         state = 'normal' if connected else 'disabled'
@@ -1957,9 +2058,15 @@ class ACResistanceTControlGUI:
         self._set_controls_enabled(True)
 
     def disconnect(self):
+        worker = getattr(self, '_worker_thread', None)
+        if worker is not None and worker.is_alive():
+            self.log("WARNING: worker thread is still busy; refusing to close "
+                     "VISA sessions underneath it.")
+            return False
         if self.is_running:
             self.stop_run()
-        for name in ('source', 'detector', 'thermometer'):
+        unconfirmed = False
+        for name in ('thermometer', 'source', 'detector'):
             instrument = getattr(self, name)
             if instrument is None:
                 continue
@@ -1967,11 +2074,21 @@ class ACResistanceTControlGUI:
             try:
                 with self.io_lock:
                     instrument.close()
+                if name == 'source' and getattr(instrument, 'output_off_verified', True) is False:
+                    unconfirmed = True
+                if name == 'thermometer' and getattr(instrument, 'heater_problem', ''):
+                    unconfirmed = True
             except Exception as exc:
+                if name in ('source', 'thermometer'):
+                    unconfirmed = True
                 self.log("Warning during disconnect (%s): %s" % (name, exc))
         self.idn_var.set("Not connected.")
         self._set_controls_enabled(False)
-        self.log("Disconnected. The 6221 output was switched off.")
+        if unconfirmed or self._shutdown_unconfirmed():
+            self.status_var.set("OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL")
+            self.log("CRITICAL: Disconnected, but OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL.")
+        else:
+            self.log("Disconnected. The 6221 output was switched off.")
 
     # ---------------------------------------------------------------- reading
     def _read_parameters(self):
@@ -1979,9 +2096,12 @@ class ACResistanceTControlGUI:
         def number(key, label):
             text = self.entries[key].get().strip()
             try:
-                return float(text)
+                val = float(text)
             except ValueError:
                 raise ValueError("%s: '%s' is not a number." % (label, text))
+            if not math.isfinite(val):
+                raise ValueError("%s must be a finite number." % label)
+            return val
 
         compliance = number('compliance', "Compliance")
         pmark_line = PMARK_LINE_DEFAULT
@@ -2108,6 +2228,10 @@ class ACResistanceTControlGUI:
 
     # -------------------------------------------------------------- the run
     def start_run(self):
+        worker = getattr(self, '_worker_thread', None)
+        if worker is not None and worker.is_alive():
+            self.log("Previous run is still shutting down; please wait.")
+            return
         if self.source is None or self.detector is None:
             self.log("Not connected. Press Connect first.")
             return
@@ -2152,8 +2276,9 @@ class ACResistanceTControlGUI:
         self.log("Run started. %s" % params['drive_description'])
         self.log("Settling %.3f s at each setpoint." % params['settle'])
 
-        threading.Thread(target=self._run_worker, daemon=True).start()
-        self.root.after(100, self._process_data_queue)
+        self._worker_thread = threading.Thread(target=self._run_worker, daemon=True)
+        self._worker_thread.start()
+        self._queue_after_id = self.root.after(100, self._process_data_queue)
 
     def stop_run(self):
         """Ask the worker to stop. The current goes off in the worker thread."""
@@ -2168,11 +2293,13 @@ class ACResistanceTControlGUI:
         filename = "%s_%s_%s.dat" % (
             self.params['sample'], stamp, FILE_SUFFIX)
         self.data_filepath = os.path.join(self.file_location_path, filename)
-        with open(self.data_filepath, 'w') as handle:
+        with open(self.data_filepath, 'w', encoding='utf-8') as handle:
             handle.write(build_log_header(
                 self.params['sample'], self.params['operator'],
                 self.source, self.detector, self.thermometer,
                 detector_settings, self.params))
+            handle.flush()
+            os.fsync(handle.fileno())
         return filename
 
     def _detector_settings(self):
@@ -2231,11 +2358,11 @@ class ACResistanceTControlGUI:
             self.source.prepare(
                 params['compliance'], USE_PHASE_MARKER,
                 params['pmark_line'], params['pmark_phase'])
-            code, text = self.source.read_error()
+            errors = self.source.drain_errors()
             settings = self._detector_settings()
-        if code:
+        for code, text in errors:
             self.data_queue.put(
-                ('log', "6221 reported error %d: %s" % (code, text)))
+                ('log', "6221 reported error %s: %s" % (code, text)))
         return self._open_log_file(settings)
 
     def _apply_drive(self, frequency, current_peak):
@@ -2287,23 +2414,33 @@ class ACResistanceTControlGUI:
             # too hot only makes the wait longer.
             self.data_queue.put((
                 'status', "Stabilising at %.3f K." % control['start_temp']))
+            invalid_count = 0
             while not self.stop_requested:
                 with self.io_lock:
                     temperature, status = \
                         self.thermometer.read_temperature_status()
                     self._check_heater_status()
-                if status:
-                    # A flagged reading (RDGST? != 0) is logged and never
-                    # used to decide that the sample has stabilised.
+                if status or not math.isfinite(temperature):
+                    invalid_count += 1
                     self.data_queue.put((
                         'log', "Lakeshore 340 RDGST? %s = %d (%s) at "
-                        "%.3f K; sample ignored for the stabilisation test."
+                        "%.3f K (%d/%d); sample ignored for stabilisation."
                         % (self.thermometer.channel, status,
-                           describe_reading_status(status), temperature)))
+                           describe_reading_status(status), temperature,
+                           invalid_count, MAX_INVALID_READINGS)))
+                    if invalid_count >= MAX_INVALID_READINGS:
+                        reason = (
+                            "Aborted: %d consecutive invalid temperature "
+                            "readings (RDGST? %s = %d)."
+                            % (invalid_count, self.thermometer.channel,
+                               status))
+                        terminal_event = ('done', reason)
+                        return
                     if not self._sleep_interruptibly(
                             max(2.0, control['interval'])):
                         break
                     continue
+                invalid_count = 0
                 error = temperature - control['start_temp']
                 if abs(error) <= control['stabilise_window']:
                     self.data_queue.put((
@@ -2314,6 +2451,7 @@ class ACResistanceTControlGUI:
                     if error > control['stabilise_window']:
                         self.thermometer.set_heater_range("Off")
                     else:
+                        self.thermometer.stop_ramp()
                         self.thermometer.set_setpoint(control['start_temp'])
                         self.thermometer.set_heater_range(
                             control['heater_range'])
@@ -2347,19 +2485,47 @@ class ACResistanceTControlGUI:
             first_point = False
 
             # --- 3. Ramp, logging as it goes --------------------------------
+            pin_temp = None
+            pin_invalid = 0
+            while not self.stop_requested:
+                with self.io_lock:
+                    t_read, st_read = \
+                        self.thermometer.read_temperature_status()
+                if st_read == 0 and math.isfinite(t_read):
+                    pin_temp = t_read
+                    break
+                pin_invalid += 1
+                self.data_queue.put((
+                    'log', "Lakeshore 340 RDGST? %s = %d (%s) before ramp "
+                    "start (%d/%d); waiting for valid reading."
+                    % (self.thermometer.channel, st_read,
+                       describe_reading_status(st_read), pin_invalid,
+                       MAX_INVALID_READINGS)))
+                if pin_invalid >= MAX_INVALID_READINGS:
+                    reason = (
+                        "Aborted before ramp: %d consecutive invalid "
+                        "temperature readings (RDGST? %s = %d)."
+                        % (pin_invalid, self.thermometer.channel, st_read))
+                    terminal_event = ('done', reason)
+                    return
+                if not self._sleep_interruptibly(1.0):
+                    break
+            if self.stop_requested or pin_temp is None:
+                terminal_event = ('done', reason)
+                return
             with self.io_lock:
-                temperature = self.thermometer.read_temperature()
                 self.thermometer.start_ramp(
                     control['end_temp'], control['rate'],
-                    control['heater_range'], temperature)
+                    control['heater_range'], pin_temp)
             self.data_queue.put((
                 'log', "Ramp armed from %.3f K (setpoint pinned there "
                 "first): %.3f K at %.4f K/min, heater %s (RANGE %d)."
-                % (temperature, control['end_temp'], control['rate'],
+                % (pin_temp, control['end_temp'], control['rate'],
                    control['heater_range'],
                    heater_range_code(control['heater_range']))))
             self.start_time = time.time()
 
+            invalid_count = 0
             while not self.stop_requested:
                 with self.io_lock:
                     temperature, status = \
@@ -2367,7 +2533,7 @@ class ACResistanceTControlGUI:
                     heater_percent = self.thermometer.read_heater_output()
                     self._check_heater_status()
                 point = self._measure_point(frequency, current_rms)
-                if status:
+                if status or not math.isfinite(temperature):
                     point['problems'].append(
                         "Lakeshore 340 RDGST? %s = %d (%s)"
                         % (self.thermometer.channel, status,
@@ -2380,12 +2546,19 @@ class ACResistanceTControlGUI:
                     "heater %.1f %%."
                     % (control['end_temp'], temperature,
                        point['resistance'], heater_percent)))
-                if status:
-                    # A flagged reading never ends the run or trips the
-                    # cutoff; the next good sample decides.
+                if status or not math.isfinite(temperature):
+                    invalid_count += 1
+                    if invalid_count >= MAX_INVALID_READINGS:
+                        reason = (
+                            "Aborted: %d consecutive invalid temperature "
+                            "readings (RDGST? %s = %d)."
+                            % (invalid_count, self.thermometer.channel,
+                               status))
+                        break
                     if not self._sleep_interruptibly(control['interval']):
                         break
                     continue
+                invalid_count = 0
 
                 # The cutoff is checked before the end temperature, because a
                 # run that has passed its cutoff is a run whose heater is to
@@ -2432,27 +2605,55 @@ class ACResistanceTControlGUI:
             self.data_queue.put((
                 'log', "Lakeshore 340 heater error cleared (HTRST? = 0)."))
 
+    def _shutdown_unconfirmed(self):
+        out_ok = getattr(self, '_output_off_confirmed', True)
+        htr_ok = getattr(self, '_heater_off_confirmed', True)
+        src = getattr(self, 'source', None)
+        if src is not None and getattr(src, 'output_off_verified', True) is False:
+            out_ok = False
+        thm = getattr(self, 'thermometer', None)
+        if thm is not None and getattr(thm, 'heater_problem', ''):
+            htr_ok = False
+        return (not out_ok) or (not htr_ok)
+
     def _safe_shutdown(self):
-        """The current comes off here, in the thread that put it on.
+        """Heater OFF FIRST, then current source OFF, in the worker thread.
 
         Every exit path from the worker arrives here: finished, stopped, or
-        thrown. The heater, where there is one, goes off with it.
+        thrown. Captures verification results so the GUI never claims OFF
+        when readback failed.
         """
-        try:
-            with self.io_lock:
-                if self.source is not None:
-                    self.source.output_off()
-        except Exception as exc:
-            self.data_queue.put(
-                ('log', "Warning: could not switch the 6221 output off: %s"
-                 % exc))
+        self._heater_off_confirmed = True
+        self._output_off_confirmed = True
         try:
             with self.io_lock:
                 if self.thermometer is not None:
-                    self.thermometer.shutdown()
+                    htr_ok = self.thermometer.shutdown()
+                    if htr_ok is False or getattr(self.thermometer, 'heater_problem', ''):
+                        self._heater_off_confirmed = False
         except Exception as exc:
+            self._heater_off_confirmed = False
             self.data_queue.put(
                 ('log', "Warning during thermometry shutdown: %s" % exc))
+        if not self._heater_off_confirmed:
+            self.data_queue.put((
+                'log', "CRITICAL: Lakeshore 340 heater OFF was NOT confirmed! "
+                "OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL."))
+        try:
+            with self.io_lock:
+                if self.source is not None:
+                    out_ok = self.source.output_off()
+                    if out_ok is False or getattr(self.source, 'output_off_verified', True) is False:
+                        self._output_off_confirmed = False
+        except Exception as exc:
+            self._output_off_confirmed = False
+            self.data_queue.put(
+                ('log', "Warning: could not switch the 6221 output off: %s"
+                 % exc))
+        if not self._output_off_confirmed:
+            self.data_queue.put((
+                'log', "CRITICAL: Keithley 6221 output OFF was NOT confirmed! "
+                "OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL."))
 
     def _sleep_interruptibly(self, seconds):
         """Sleep in slices so Stop does not have to wait out a 10 s settle."""
@@ -2463,7 +2664,9 @@ class ACResistanceTControlGUI:
             time.sleep(min(0.1, max(0.0, deadline - time.time())))
         return not self.stop_requested
 
-    def _process_data_queue(self):
+    def _process_data_queue(self, reschedule=True):
+        self._queue_after_id = None
+        terminated = False
         try:
             while True:
                 kind, payload = self.data_queue.get_nowait()
@@ -2480,19 +2683,27 @@ class ACResistanceTControlGUI:
                     self._record_point(payload)
                 elif kind == 'failed':
                     self.log("RUNTIME ERROR: %s" % payload)
-                    self.status_var.set("Stopped on an error. Current is off.")
+                    if self._shutdown_unconfirmed():
+                        self.status_var.set("OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL")
+                        self.log("CRITICAL: Stopped on an error; OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL.")
+                    else:
+                        self.status_var.set("Stopped on an error. Current is off.")
                     self._finish_run()
-                    return
+                    terminated = True
                 elif kind == 'done':
                     message = payload or "Finished."
-                    self.status_var.set("%s The 6221 output is off." % message)
-                    self.log("%s The 6221 output is off." % message)
+                    if self._shutdown_unconfirmed():
+                        self.status_var.set("OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL")
+                        self.log("CRITICAL: %s OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL." % message)
+                    else:
+                        self.status_var.set("%s The 6221 output is off." % message)
+                        self.log("%s The 6221 output is off." % message)
                     self._finish_run()
-                    return
+                    terminated = True
         except queue.Empty:
             pass
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        if reschedule and not terminated and self.is_running:
+            self._queue_after_id = self.root.after(200, self._process_data_queue)
 
     def _record_point(self, point):
         self.readout_vars['resistance'].set("%.5G" % point['resistance'])
@@ -2524,8 +2735,10 @@ class ACResistanceTControlGUI:
                 "" if point['sheet'] is None else "%.6E" % point['sheet'],
                 flags.replace(',', ';'),
             ])
-            with open(self.data_filepath, 'a') as handle:
+            with open(self.data_filepath, 'a', encoding='utf-8') as handle:
                 handle.write(",".join(fields) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
 
         self.data_storage['x'].append(point['temperature'])
         self.data_storage['y'].append(point['resistance'])
@@ -2541,6 +2754,7 @@ class ACResistanceTControlGUI:
         self.canvas.draw_idle()
 
     def _finish_run(self):
+        self._cancel_after('_queue_after_id')
         self.is_running = False
         self.stop_requested = False
         self.start_button.config(state='normal')
@@ -2556,20 +2770,57 @@ class ACResistanceTControlGUI:
             self.log("Save location set to: %s" % path)
 
     def _on_closing(self):
-        if self.is_running:
+        if getattr(self, '_closing_pending', False):
+            return
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if self.is_running or worker_alive:
             if not messagebox.askyesno(
                     "Exit",
                     "A measurement is running. Stop it, switch the current "
                     "off and exit?"):
                 return
+            self._closing_pending = True
             self.stop_run()
-            # Give the worker a moment to reach its finally block and drop the
-            # current before the VISA session is closed underneath it.
-            for _ in range(50):
-                if not self.is_running:
-                    break
-                self.root.update()
-                time.sleep(0.1)
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+            self._poll_close_ready()
+            return
+        self._cancel_after('_action_after_id')
+        self._cancel_after('_queue_after_id')
+        self._cancel_after('_close_after_id')
+        self._process_data_queue(reschedule=False)
+        self.disconnect()
+        self.root.destroy()
+
+    def _poll_close_ready(self):
+        self._close_after_id = None
+        worker = getattr(self, '_worker_thread', None)
+        worker_alive = worker is not None and worker.is_alive()
+        if worker_alive and time.monotonic() < self._close_deadline:
+            self._close_after_id = self.root.after(200, self._poll_close_ready)
+            return
+        if worker_alive:
+            self.log(
+                "WARNING: worker did not finish in %.0f s; VISA sessions left "
+                "untouched to avoid racing active I/O." % self.CLOSE_WAIT_S)
+            if not messagebox.askyesno(
+                    "Worker Still Busy - Instrument State Unknown",
+                    "The measurement worker has not finished shutting down. "
+                    "Close anyway?\n\nCheck the Keithley 6221 and Lakeshore "
+                    "front panels before leaving."):
+                self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+                self._close_after_id = self.root.after(200, self._poll_close_ready)
+                return
+            self._cancel_after('_action_after_id')
+            self._cancel_after('_queue_after_id')
+            self._cancel_after('_close_after_id')
+            self._process_data_queue(reschedule=False)
+            self.root.destroy()
+            return
+        self._cancel_after('_action_after_id')
+        self._cancel_after('_queue_after_id')
+        self._cancel_after('_close_after_id')
+        self._process_data_queue(reschedule=False)
         self.disconnect()
         self.root.destroy()
 

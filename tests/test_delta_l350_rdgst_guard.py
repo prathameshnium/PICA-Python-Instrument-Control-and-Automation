@@ -34,6 +34,7 @@ def _make_gui(temp, status, end_temp=300.0, cutoff=350.0):
     gui.backend = MagicMock()
     gui.backend.get_temperature.return_value = temp
     gui.backend.get_reading_status.return_value = status
+    gui.backend.get_heater_status.return_value = (0, "No error")
     gui.backend.get_heater_output.return_value = 10.0
     gui.backend.get_delta_measurement.return_value = 0.02
     return gui

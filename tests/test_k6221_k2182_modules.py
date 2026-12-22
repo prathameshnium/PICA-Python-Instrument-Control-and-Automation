@@ -951,13 +951,14 @@ def test_l350_control_idn_no_rst_ramp_order_and_shutdown_order():
 
     assert "*RST" not in ls350.writes
     assert "OUTMODE 1,1,1,0" in ls350.writes
-    # Explicit pre-config safe clears before HTRSET / OUTMODE
+    # Explicit pre-config safe clears before OUTMODE (and no blind HTRSET overwrite)
     i_range0 = ls350.writes.index("RANGE 1,0")
     i_ramp0 = ls350.writes.index("RAMP 1,0,0")
     i_mout0 = ls350.writes.index("MOUT 1,0")
-    i_htrset = ls350.writes.index("HTRSET 1,1,2,0,1")
     i_outmode = ls350.writes.index("OUTMODE 1,1,1,0")
-    assert max(i_range0, i_ramp0, i_mout0) < i_htrset < i_outmode
+    assert not any(w.startswith("HTRSET ") for w in ls350.writes)
+    assert "HTRSET? 1" in ls350.queries
+    assert max(i_range0, i_ramp0, i_mout0) < i_outmode
     # Ramp sequence pins setpoint before RAMP on and target
     i_pin = ls350.writes.index("SETP 1,250.000")
     i_ramp_on = ls350.writes.index("RAMP 1,1,2.5")
