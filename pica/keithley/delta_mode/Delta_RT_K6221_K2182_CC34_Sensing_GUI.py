@@ -1851,20 +1851,34 @@ class MeasurementAppGUI(K6221GuiMixin):
 
     def log(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S")
-        self.console_widget.config(state='normal')
-        self.console_widget.insert('end', f"[{timestamp}] {message}\n")
-        # Trim to the last CONSOLE_MAX_LINES: an unbounded Text widget is
-        # the main cause of Tk slowdown/freeze on overnight runs.
+        if threading.current_thread() is not threading.main_thread():
+            root = getattr(self, 'root', None)
+            if root is not None:
+                try:
+                    root.after(0, self._append_log_line, timestamp, message)
+                except (tk.TclError, RuntimeError):
+                    pass
+            return
+        self._append_log_line(timestamp, message)
+
+    def _append_log_line(self, timestamp, message):
         try:
-            line_count = int(
-                self.console_widget.index('end-1c').split('.')[0])
-            if line_count > self.CONSOLE_MAX_LINES:
-                self.console_widget.delete(
-                    '1.0', f'{line_count - self.CONSOLE_MAX_LINES + 1}.0')
+            self.console_widget.config(state='normal')
+            self.console_widget.insert('end', f"[{timestamp}] {message}\n")
+            # Trim to the last CONSOLE_MAX_LINES: an unbounded Text widget is
+            # the main cause of Tk slowdown/freeze on overnight runs.
+            try:
+                line_count = int(
+                    self.console_widget.index('end-1c').split('.')[0])
+                if line_count > self.CONSOLE_MAX_LINES:
+                    self.console_widget.delete(
+                        '1.0', f'{line_count - self.CONSOLE_MAX_LINES + 1}.0')
+            except tk.TclError:
+                pass
+            self.console_widget.see('end')
+            self.console_widget.config(state='disabled')
         except tk.TclError:
             pass
-        self.console_widget.see('end')
-        self.console_widget.config(state='disabled')
 
     def _log_from_any_thread(self, message):
         """A reconnect runs the backend in the worker thread, which must not

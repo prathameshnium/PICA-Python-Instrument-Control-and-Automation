@@ -64,6 +64,8 @@
 ===============================================================================
 """
 
+# AUDIT-FIX-2026-12-22: strict Model 350 IDN + RDGST?/HTRST?/RANGE? helpers,
+# worker done-event guarantee, and main-thread channel read.
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, filedialog, messagebox, scrolledtext, Canvas
@@ -701,13 +703,47 @@ class K6221WaveSource:
 # address -- so an address that "looks like the Lakeshore's" proves nothing.
 # -----------------------------------------------------------------------------
 
-LAKESHORE_IDN_MARKERS = ("LSCI", "LAKESHORE", "LAKE SHORE")
+LAKESHORE350_MODEL_TOKENS = ("MODEL350", "MODEL 350")
 LAKESHORE_INPUT_CHANNELS = ["A", "B", "C", "D"]
 
 
 def is_lakeshore_idn(idn):
-    """True if a *IDN? reply came from a Lakeshore temperature instrument."""
-    return any(marker in str(idn).upper() for marker in LAKESHORE_IDN_MARKERS)
+    """True only if a *IDN? reply came from a Lake Shore Model 350."""
+    reply = str(idn).upper().replace(' ', '')
+    return any(token.replace(' ', '') in reply
+               for token in LAKESHORE350_MODEL_TOKENS)
+
+
+# RDGST? bit weights, Model 350 manual section 6.6.4.
+RDGST_BITS = (
+    (1, "invalid reading"),
+    (16, "temp underrange"),
+    (32, "temp overrange"),
+    (64, "sensor units zero"),
+    (128, "sensor units overrange"),
+)
+
+
+def describe_reading_status(status):
+    """Turn an RDGST? integer into readable text ('' when the reading is good)."""
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return "unparseable status '%s'" % (status,)
+    if status == 0:
+        return ""
+    names = [name for bit, name in RDGST_BITS if status & bit]
+    if not names:
+        names = ["unknown bit(s) %d" % status]
+    return ", ".join(names)
+
+
+# HTRST? <output> codes, Model 350 manual section 6.6.4.
+HEATER_ERROR_TEXT = {
+    0: "No error",
+    1: "Heater open load",
+    2: "Heater short (Output 1) / compliance (Output 2)",
+}
 
 
 class Lakeshore350Monitor:
@@ -741,14 +777,38 @@ class Lakeshore350Monitor:
             finally:
                 self.instrument = None
             raise ConnectionError(
-                "%s is not a Lakeshore: it identifies itself as '%s'. Scan "
-                "the bus and use the Lakeshore's actual address."
+                "%s is not a Lake Shore Model 350: it identifies itself as "
+                "'%s'. Scan the bus and use the Model 350's actual address."
                 % (visa_address, self.idn))
 
     def read_temperature(self):
         """KRDG? <channel> -> Kelvin."""
         return float(
             self.instrument.query('KRDG? %s' % self.channel).strip())
+
+    def read_status(self):
+        """RDGST? <channel> -> bit-weighted status (0 = good)."""
+        return int(float(
+            self.instrument.query('RDGST? %s' % self.channel).strip()))
+
+    def read_reading_status(self):
+        """Alias for read_status()."""
+        return self.read_status()
+
+    def read_temperature_status(self):
+        """(Kelvin, RDGST? status) taken back to back."""
+        return self.read_temperature(), self.read_status()
+
+    def read_heater_range(self, output=1):
+        """RANGE? <output> -> 0 (off) .. 5 (read-only query)."""
+        return int(float(
+            self.instrument.query('RANGE? %d' % int(output)).strip()))
+
+    def read_heater_status(self, output=1):
+        """HTRST? <output> -> (code, text); 0 = no error."""
+        code = int(float(
+            self.instrument.query('HTRST? %d' % int(output)).strip()))
+        return code, HEATER_ERROR_TEXT.get(code, "unknown code %d" % code)
 
     def shutdown(self):
         """Nothing to undo: this module never wrote to the instrument."""
@@ -1488,12 +1548,14 @@ class ACResistanceTSensingGUI:
                      "Each address belongs to exactly one instrument.")
             return
 
+        channel = self.channel_cb.get()
         self.connect_button.config(state='disabled')
         self.log("Connecting to %s ..." % ", ".join(addresses))
         threading.Thread(
-            target=self._connect_worker, args=(addresses,), daemon=True).start()
+            target=self._connect_worker, args=(addresses, channel),
+            daemon=True).start()
 
-    def _connect_worker(self, addresses):
+    def _connect_worker(self, addresses, channel="A"):
         opened = []
 
         def fail(what, address, exc):
@@ -1524,7 +1586,7 @@ class ACResistanceTSensingGUI:
         try:
             with self.io_lock:
                 thermometer = Lakeshore350Monitor(
-                    addresses[2], self.channel_cb.get())
+                    addresses[2], channel)
             opened.append(thermometer)
         except Exception as exc:
             fail("Lakeshore 350", addresses[2], exc)
@@ -1823,6 +1885,7 @@ class ACResistanceTSensingGUI:
         current_rms = rms_from_peak(current_peak)
         first_point = True
         reason = "Stopped."
+        terminal_event = None
         try:
             self.data_queue.put(
                 ('log', "Output file: %s" % self._prepare_instruments()))
@@ -1832,16 +1895,29 @@ class ACResistanceTSensingGUI:
                 'status', "Drive on at %.4f Hz, %.4E A rms. Settling %.2f s."
                 % (frequency, current_rms, params['settle'])))
             if not self._sleep_interruptibly(params['settle']):
+                terminal_event = ('done', reason)
                 return
             if self._auto_functions(first_point):
                 if not self._sleep_interruptibly(params['settle']):
+                    terminal_event = ('done', reason)
                     return
+            if self.stop_requested:
+                terminal_event = ('done', reason)
+                return
             first_point = False
 
             while not self.stop_requested:
                 with self.io_lock:
                     temperature = self.thermometer.read_temperature()
+                    reading_status = self.thermometer.read_status()
+                status_text = describe_reading_status(reading_status)
                 point = self._measure_point(frequency, current_rms)
+                if status_text:
+                    point['problems'].append(
+                        "Lakeshore 350 RDGST? %d on input %s: %s. This "
+                        "sample is not used for the stop-window test."
+                        % (reading_status, self.thermometer.channel,
+                           status_text))
                 self._emit_point(point, frequency, current_peak, current_rms,
                                  temperature)
                 self.data_queue.put((
@@ -1852,7 +1928,13 @@ class ACResistanceTSensingGUI:
 
                 # The stop window is the only thing that ends a passive run by
                 # itself: this module is not driving the temperature, so there
-                # is no end setpoint to arrive at.
+                # is no end setpoint to arrive at. A sample with a non-zero
+                # RDGST? (e.g. 0.000 K on an underrange input) must not end it.
+                if status_text:
+                    if not self._sleep_interruptibly(
+                            temperature_params['interval']):
+                        break
+                    continue
                 if temperature <= temperature_params['stop_low']:
                     reason = ("Temperature fell to %.3f K, below the %.3f K "
                               "stop." % (temperature,
@@ -1867,11 +1949,12 @@ class ACResistanceTSensingGUI:
                         temperature_params['interval']):
                     break
 
-            self.data_queue.put(('done', reason))
+            terminal_event = ('done', reason)
         except Exception as exc:
-            self.data_queue.put(('failed', exc))
+            terminal_event = ('failed', exc)
         finally:
             self._safe_shutdown()
+            self.data_queue.put(terminal_event or ('done', reason))
 
     def _safe_shutdown(self):
         """The current comes off here, in the thread that put it on.

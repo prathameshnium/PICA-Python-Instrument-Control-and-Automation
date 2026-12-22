@@ -1638,12 +1638,14 @@ class ACResistanceTSensingGUI:
                      "Each address belongs to exactly one instrument.")
             return
 
+        channel = self.channel_cb.get()
         self.connect_button.config(state='disabled')
         self.log("Connecting to %s ..." % ", ".join(addresses))
         threading.Thread(
-            target=self._connect_worker, args=(addresses,), daemon=True).start()
+            target=self._connect_worker, args=(addresses, channel),
+            daemon=True).start()
 
-    def _connect_worker(self, addresses):
+    def _connect_worker(self, addresses, channel="A"):
         opened = []
 
         def fail(what, address, exc):
@@ -1674,7 +1676,7 @@ class ACResistanceTSensingGUI:
         try:
             with self.io_lock:
                 thermometer = Lakeshore340Monitor(
-                    addresses[2], self.channel_cb.get())
+                    addresses[2], channel)
             opened.append(thermometer)
         except Exception as exc:
             fail("Lakeshore 340", addresses[2], exc)
@@ -1987,6 +1989,7 @@ class ACResistanceTSensingGUI:
         current_rms = rms_from_peak(current_peak)
         first_point = True
         reason = "Stopped."
+        terminal_event = None
         try:
             self.data_queue.put(
                 ('log', "Output file: %s" % self._prepare_instruments()))
@@ -1996,10 +1999,15 @@ class ACResistanceTSensingGUI:
                 'status', "Drive on at %.4f Hz, %.4E A rms. Settling %.2f s."
                 % (frequency, current_rms, params['settle'])))
             if not self._sleep_interruptibly(params['settle']):
+                terminal_event = ('done', reason)
                 return
             if self._auto_functions(first_point):
                 if not self._sleep_interruptibly(params['settle']):
+                    terminal_event = ('done', reason)
                     return
+            if self.stop_requested:
+                terminal_event = ('done', reason)
+                return
             first_point = False
 
             while not self.stop_requested:
@@ -2047,11 +2055,12 @@ class ACResistanceTSensingGUI:
                         temperature_params['interval']):
                     break
 
-            self.data_queue.put(('done', reason))
+            terminal_event = ('done', reason)
         except Exception as exc:
-            self.data_queue.put(('failed', exc))
+            terminal_event = ('failed', exc)
         finally:
             self._safe_shutdown()
+            self.data_queue.put(terminal_event or ('done', reason))
 
     def _safe_shutdown(self):
         """The current comes off here, in the thread that put it on.

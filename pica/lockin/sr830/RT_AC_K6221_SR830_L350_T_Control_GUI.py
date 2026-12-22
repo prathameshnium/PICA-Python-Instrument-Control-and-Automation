@@ -804,13 +804,48 @@ class K6221WaveSource:
 # address -- so an address that "looks like the Lakeshore's" proves nothing.
 # -----------------------------------------------------------------------------
 
-LAKESHORE_IDN_MARKERS = ("LSCI", "LAKESHORE", "LAKE SHORE")
+LAKESHORE350_MODEL_TOKENS = ("MODEL350", "MODEL 350")
 LAKESHORE_INPUT_CHANNELS = ["A", "B", "C", "D"]
+INPUT_NUMBERS = {"A": 1, "B": 2, "C": 3, "D": 4}
 
 
 def is_lakeshore_idn(idn):
-    """True if a *IDN? reply came from a Lakeshore temperature instrument."""
-    return any(marker in str(idn).upper() for marker in LAKESHORE_IDN_MARKERS)
+    """True only if a *IDN? reply came from a Lake Shore Model 350."""
+    reply = str(idn).upper().replace(' ', '')
+    return any(token.replace(' ', '') in reply
+               for token in LAKESHORE350_MODEL_TOKENS)
+
+
+# RDGST? bit weights, Model 350 manual section 6.6.4.
+RDGST_BITS = (
+    (1, "invalid reading"),
+    (16, "temp underrange"),
+    (32, "temp overrange"),
+    (64, "sensor units zero"),
+    (128, "sensor units overrange"),
+)
+
+
+def describe_reading_status(status):
+    """Turn an RDGST? integer into readable text ('' when the reading is good)."""
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return "unparseable status '%s'" % (status,)
+    if status == 0:
+        return ""
+    names = [name for bit, name in RDGST_BITS if status & bit]
+    if not names:
+        names = ["unknown bit(s) %d" % status]
+    return ", ".join(names)
+
+
+# HTRST? <output> codes, Model 350 manual section 6.6.4.
+HEATER_ERROR_TEXT = {
+    0: "No error",
+    1: "Heater open load",
+    2: "Heater short (Output 1) / compliance (Output 2)",
+}
 
 # RANGE <output>,<code>: 0 off, 1 low, 2 medium, 3 high on outputs 3 and 4;
 # on the 25 ohm heater outputs 1 and 2 the codes run 0 off, 1..5. The map
@@ -818,8 +853,9 @@ def is_lakeshore_idn(idn):
 HEATER_RANGE_LABELS = ["Off", "Low", "Medium", "High"]
 HEATER_RANGE_CODES = {"Off": 0, "Low": 2, "Medium": 4, "High": 5}
 
-# RAMP <output>,<on/off>,<K per minute>. The 350 accepts 0.1 to 100 K/min.
+# RAMP <output>,<on/off>,<K per minute>. The 350 accepts 0.001 to 100 K/min.
 RAMP_RATE_MIN, RAMP_RATE_MAX = 0.001, 100.0
+MAX_INVALID_READINGS = 10
 
 
 class Lakeshore350Controller:
@@ -851,59 +887,146 @@ class Lakeshore350Controller:
             finally:
                 self.instrument = None
             raise ConnectionError(
-                "%s is not a Lakeshore: it identifies itself as '%s'. "
-                "Refusing to send heater commands. Scan the bus and use the "
-                "Lakeshore's actual address." % (visa_address, self.idn))
+                "%s is not a Lake Shore Model 350: it identifies itself as "
+                "'%s'. Refusing to send 350-only heater commands. Scan the "
+                "bus and use the Model 350's actual address."
+                % (visa_address, self.idn))
 
     def prepare(self):
-        """HTRSET for the 25 ohm, 1 A heater, with the heater left off.
+        """Configure Closed Loop PID on the chosen input, ramp off, heater off.
 
-        The heater is deliberately not switched on here. It comes on in the
-        stabilise step, once the run knows which side of the start
-        temperature the sample is on.
+        *CLS only, never *RST. OUTMODE <out>,1,<in>,0 is read back and must
+        stick. RAMP is disarmed so the stabilisation setpoint takes effect at
+        once, and the heater stays off until stabilisation starts.
         """
+        inp = INPUT_NUMBERS[self.channel]
+        self.instrument.write('*CLS')
+        time.sleep(0.1)
+        self.instrument.write('RANGE %d,0' % self.output)
+        self.instrument.write('RAMP %d,0,0' % self.output)
+        self.instrument.write('MOUT %d,0' % self.output)
         self.instrument.write('HTRSET %d,1,2,0,1' % self.output)
+        self.instrument.write('OUTMODE %d,1,%d,0' % (self.output, inp))
+        time.sleep(0.2)
+        mode = self.read_output_mode()
+        if mode['mode'] != 1 or mode['input'] != inp:
+            raise RuntimeError(
+                "OUTMODE %d,1,%d,0 did not stick: OUTMODE? %d reads %s. "
+                "Check the front panel (Remote/Local) and retry."
+                % (self.output, inp, self.output, mode))
         self.set_heater_range("Off")
+
+    def read_output_mode(self):
+        """OUTMODE? <output> -> dict(mode, input, powerup)."""
+        parts = [p.strip() for p in self.instrument.query(
+            'OUTMODE? %d' % self.output).strip().split(',')]
+        if len(parts) < 3:
+            raise ValueError(
+                "unexpected OUTMODE? reply '%s'" % ",".join(parts))
+        return {'mode': int(float(parts[0])),
+                'input': int(float(parts[1])),
+                'powerup': int(float(parts[2]))}
 
     def read_temperature(self):
         """KRDG? <channel> -> Kelvin."""
         return float(
             self.instrument.query('KRDG? %s' % self.channel).strip())
 
+    def read_reading_status(self):
+        """RDGST? <channel> -> bit-weighted status, 0 = good."""
+        return int(float(
+            self.instrument.query('RDGST? %s' % self.channel).strip()))
+
+    def read_temperature_status(self):
+        """(Kelvin, RDGST? status) taken back to back."""
+        return self.read_temperature(), self.read_reading_status()
+
+    def read_heater_output(self):
+        """HTR? <output> -> heater output in percent."""
+        return float(
+            self.instrument.query('HTR? %d' % self.output).strip())
+
+    def read_heater_status(self):
+        """HTRST? <output> -> (code, text); 0 = no error."""
+        code = int(float(
+            self.instrument.query('HTRST? %d' % self.output).strip()))
+        return code, HEATER_ERROR_TEXT.get(code, "unknown code %d" % code)
+
+    def read_heater_range(self):
+        """RANGE? <output> -> 0 (off) .. 5."""
+        return int(float(
+            self.instrument.query('RANGE? %d' % self.output).strip()))
+
     def set_heater_range(self, label):
         code = HEATER_RANGE_CODES.get(str(label).title())
         if code is None:
             raise ValueError("Unknown heater range %r." % (label,))
         self.instrument.write('RANGE %d,%d' % (self.output, code))
+        time.sleep(0.1)
+        back = self.read_heater_range()
+        if back != code:
+            raise RuntimeError(
+                "RANGE %d,%d did not stick: RANGE? %d = %d. Check the "
+                "front panel (Remote/Local) or heater setup."
+                % (self.output, code, self.output, back))
 
     def set_setpoint(self, temperature_k):
         self.instrument.write('SETP %d,%.4f' % (self.output, temperature_k))
 
-    def start_ramp(self, end_temp_k, rate_k_per_min, heater_range):
-        """Setpoint first, then the ramp, then the heater.
+    def start_ramp(self, end_temp_k, rate_k_per_min, heater_range,
+                   current_temperature=None):
+        """Pin the setpoint to the present temperature, then arm and start ramp.
 
-        RAMP is armed before the heater range is opened so that the 350 never
-        sees a live heater with the old setpoint still in it.
+        A 350 ramps from the CURRENT SETPOINT, not from the sample temperature,
+        so the verified order is: RAMP off; SETP <T now>; heater range; RAMP on
+        at the rate; SETP <target>.
         """
-        self.set_setpoint(end_temp_k)
-        self.instrument.write(
-            'RAMP %d,1,%.4f' % (self.output, abs(rate_k_per_min)))
+        rate = abs(float(rate_k_per_min))
+        if not (math.isfinite(rate) and RAMP_RATE_MIN <= rate <= RAMP_RATE_MAX):
+            raise ValueError(
+                "Ramp rate must be %g-%g K/min on a Model 350, got %r."
+                % (RAMP_RATE_MIN, RAMP_RATE_MAX, rate_k_per_min))
+        if current_temperature is None:
+            t_now, rdgst = self.read_temperature_status()
+            if rdgst != 0:
+                raise RuntimeError(
+                    "Cannot start ramp: Lakeshore 350 RDGST? %s = %d (%s) at "
+                    "%.3f K." % (self.channel, rdgst,
+                                 describe_reading_status(rdgst), t_now))
+        else:
+            t_now = float(current_temperature)
+        if not (math.isfinite(t_now) and 0.0 < t_now < 1500.0):
+            raise RuntimeError(
+                "Cannot start ramp from a reading of %r K." % (t_now,))
+        self.instrument.write('RAMP %d,0,0' % self.output)
+        self.set_setpoint(t_now)
+        time.sleep(0.2)
         self.set_heater_range(heater_range)
+        self.instrument.write('RAMP %d,1,%.4f' % (self.output, rate))
+        self.set_setpoint(end_temp_k)
 
     def stop_ramp(self):
         self.instrument.write('RAMP %d,0,0' % self.output)
 
     def shutdown(self):
-        """Heater off and ramping disarmed. Safe to call more than once."""
+        """Heater off first, then ramp disarmed, with RANGE? readback."""
         if self.instrument is None:
             return
-        for command in ('RAMP %d,0,0' % self.output,
-                        'RANGE %d,0' % self.output):
+        for command in ('RANGE %d,0' % self.output,
+                        'RAMP %d,0,0' % self.output):
             try:
                 self.instrument.write(command)
             except Exception as exc:
-                print("Warning: '%s' failed on the Lakeshore: %s"
+                print("Warning: '%s' failed on the Lakeshore 350: %s"
                       % (command, exc))
+        try:
+            back = self.read_heater_range()
+            if back != 0:
+                print("Warning: Lakeshore 350 RANGE? %d reads %d after "
+                      "shutdown (expected 0)." % (self.output, back))
+        except Exception as exc:
+            print("Warning: Lakeshore 350 RANGE? %d readback failed: %s"
+                  % (self.output, exc))
 
     def close(self):
         if self.instrument is not None:
@@ -1102,6 +1225,7 @@ class ACResistanceTControlGUI:
         self.data_queue = queue.Queue()
         self.is_running = False
         self.stop_requested = False
+        self.last_htr_error = 0
         self.start_time = None
         self.data_storage = {'x': [], 'y': [], 'sub_x': [], 'sub_y': []}
         self.file_location_path = ""
@@ -1688,12 +1812,14 @@ class ACResistanceTControlGUI:
                      "Each address belongs to exactly one instrument.")
             return
 
+        channel = self.channel_cb.get()
         self.connect_button.config(state='disabled')
         self.log("Connecting to %s ..." % ", ".join(addresses))
         threading.Thread(
-            target=self._connect_worker, args=(addresses,), daemon=True).start()
+            target=self._connect_worker, args=(addresses, channel),
+            daemon=True).start()
 
-    def _connect_worker(self, addresses):
+    def _connect_worker(self, addresses, channel="A"):
         opened = []
 
         def fail(what, address, exc):
@@ -1724,7 +1850,7 @@ class ACResistanceTControlGUI:
         try:
             with self.io_lock:
                 thermometer = Lakeshore350Controller(
-                    addresses[2], self.channel_cb.get())
+                    addresses[2], channel)
             opened.append(thermometer)
         except Exception as exc:
             fail("Lakeshore 350", addresses[2], exc)
@@ -1941,6 +2067,7 @@ class ACResistanceTControlGUI:
         self.params = params
         self.is_running = True
         self.stop_requested = False
+        self.last_htr_error = 0
         self.start_button.config(state='disabled')
         self.stop_button.config(state='normal')
         self.disconnect_button.config(state='disabled')
@@ -2108,6 +2235,7 @@ class ACResistanceTControlGUI:
         heating = control['end_temp'] > control['start_temp']
         first_point = True
         reason = "Stopped."
+        terminal_event = None
         try:
             self.data_queue.put(
                 ('log', "Output file: %s" % self._prepare_instruments()))
@@ -2119,9 +2247,33 @@ class ACResistanceTControlGUI:
             # too hot only makes the wait longer.
             self.data_queue.put((
                 'status', "Stabilising at %.3f K." % control['start_temp']))
+            invalid_count = 0
             while not self.stop_requested:
                 with self.io_lock:
-                    temperature = self.thermometer.read_temperature()
+                    temperature, status = \
+                        self.thermometer.read_temperature_status()
+                    self._check_heater_status()
+                if status:
+                    invalid_count += 1
+                    self.data_queue.put((
+                        'log', "Lakeshore 350 RDGST? %s = %d (%s) at "
+                        "%.3f K (%d/%d); sample ignored for stabilisation."
+                        % (self.thermometer.channel, status,
+                           describe_reading_status(status), temperature,
+                           invalid_count, MAX_INVALID_READINGS)))
+                    if invalid_count >= MAX_INVALID_READINGS:
+                        reason = (
+                            "Aborted: %d consecutive invalid temperature "
+                            "readings (RDGST? %s = %d)."
+                            % (invalid_count, self.thermometer.channel,
+                               status))
+                        terminal_event = ('done', reason)
+                        return
+                    if not self._sleep_interruptibly(
+                            max(2.0, control['interval'])):
+                        break
+                    continue
+                invalid_count = 0
                 error = temperature - control['start_temp']
                 if abs(error) <= control['stabilise_window']:
                     self.data_queue.put((
@@ -2132,6 +2284,7 @@ class ACResistanceTControlGUI:
                     if error > control['stabilise_window']:
                         self.thermometer.set_heater_range("Off")
                     else:
+                        self.thermometer.stop_ramp()
                         self.thermometer.set_setpoint(control['start_temp'])
                         self.thermometer.set_heater_range(
                             control['heater_range'])
@@ -2144,6 +2297,7 @@ class ACResistanceTControlGUI:
                         max(2.0, control['interval'])):
                     break
             if self.stop_requested:
+                terminal_event = ('done', reason)
                 return
 
             # --- 2. Drive on, and settle before the ramp starts --------------
@@ -2152,34 +2306,92 @@ class ACResistanceTControlGUI:
                 'status', "Drive on at %.4f Hz, %.4E A rms. Settling %.2f s."
                 % (frequency, current_rms, params['settle'])))
             if not self._sleep_interruptibly(params['settle']):
+                terminal_event = ('done', reason)
                 return
             if self._auto_functions(first_point):
                 if not self._sleep_interruptibly(params['settle']):
+                    terminal_event = ('done', reason)
                     return
+            if self.stop_requested:
+                terminal_event = ('done', reason)
+                return
             first_point = False
 
             # --- 3. Ramp, logging as it goes --------------------------------
+            pin_temp = None
+            pin_invalid = 0
+            while not self.stop_requested:
+                with self.io_lock:
+                    t_read, st_read = \
+                        self.thermometer.read_temperature_status()
+                if st_read == 0:
+                    pin_temp = t_read
+                    break
+                pin_invalid += 1
+                self.data_queue.put((
+                    'log', "Lakeshore 350 RDGST? %s = %d (%s) before ramp "
+                    "start (%d/%d); waiting for valid reading."
+                    % (self.thermometer.channel, st_read,
+                       describe_reading_status(st_read), pin_invalid,
+                       MAX_INVALID_READINGS)))
+                if pin_invalid >= MAX_INVALID_READINGS:
+                    reason = (
+                        "Aborted before ramp: %d consecutive invalid "
+                        "temperature readings (RDGST? %s = %d)."
+                        % (pin_invalid, self.thermometer.channel, st_read))
+                    terminal_event = ('done', reason)
+                    return
+                if not self._sleep_interruptibly(1.0):
+                    break
+            if self.stop_requested or pin_temp is None:
+                terminal_event = ('done', reason)
+                return
             with self.io_lock:
                 self.thermometer.start_ramp(
                     control['end_temp'], control['rate'],
-                    control['heater_range'])
+                    control['heater_range'], pin_temp)
             self.data_queue.put((
-                'log', "Ramp armed: %.3f K at %.4f K/min, heater %s."
-                % (control['end_temp'], control['rate'],
-                   control['heater_range'])))
+                'log', "Ramp armed from %.3f K (setpoint pinned there "
+                "first): %.3f K at %.4f K/min, heater %s (RANGE %d,%d)."
+                % (pin_temp, control['end_temp'], control['rate'],
+                   control['heater_range'], self.thermometer.output,
+                   HEATER_RANGE_CODES[control['heater_range']])))
             self.start_time = time.time()
 
+            invalid_count = 0
             while not self.stop_requested:
                 with self.io_lock:
-                    temperature = self.thermometer.read_temperature()
+                    temperature, status = \
+                        self.thermometer.read_temperature_status()
+                    heater_percent = self.thermometer.read_heater_output()
+                    self._check_heater_status()
                 point = self._measure_point(frequency, current_rms)
+                if status:
+                    point['problems'].append(
+                        "Lakeshore 350 RDGST? %s = %d (%s)"
+                        % (self.thermometer.channel, status,
+                           describe_reading_status(status)))
                 self._emit_point(point, frequency, current_peak, current_rms,
                                  temperature)
                 self.data_queue.put((
                     'status',
-                    "Ramping to %.3f K: T = %.3f K, R = %.5G Ohm."
+                    "Ramping to %.3f K: T = %.3f K, R = %.5G Ohm, "
+                    "heater %.1f %%."
                     % (control['end_temp'], temperature,
-                       point['resistance'])))
+                       point['resistance'], heater_percent)))
+                if status:
+                    invalid_count += 1
+                    if invalid_count >= MAX_INVALID_READINGS:
+                        reason = (
+                            "Aborted: %d consecutive invalid temperature "
+                            "readings (RDGST? %s = %d)."
+                            % (invalid_count, self.thermometer.channel,
+                               status))
+                        break
+                    if not self._sleep_interruptibly(control['interval']):
+                        break
+                    continue
+                invalid_count = 0
 
                 # The cutoff is checked before the end temperature, because a
                 # run that has passed its cutoff is a run whose heater is to
@@ -2197,11 +2409,35 @@ class ACResistanceTControlGUI:
                 if not self._sleep_interruptibly(control['interval']):
                     break
 
-            self.data_queue.put(('done', reason))
+            terminal_event = ('done', reason)
         except Exception as exc:
-            self.data_queue.put(('failed', exc))
+            terminal_event = ('failed', exc)
         finally:
             self._safe_shutdown()
+            self.data_queue.put(terminal_event or ('done', reason))
+
+    def _check_heater_status(self):
+        """HTRST? once per poll; a change is logged once (beep + status).
+
+        Runs in the worker with io_lock already held. No dialog: the run
+        may be unattended.
+        """
+        code, text = self.thermometer.read_heater_status()
+        if code == getattr(self, 'last_htr_error', 0):
+            return
+        self.last_htr_error = code
+        if code:
+            self.data_queue.put((
+                'log', "!!! Lakeshore 350 HEATER ERROR: HTRST? %d = %d (%s) !!!"
+                % (self.thermometer.output, code, text)))
+            self.data_queue.put((
+                'status', "Lakeshore 350 heater error %d: %s. Check the "
+                "heater leads." % (code, text)))
+            self.data_queue.put(('bell', None))
+        else:
+            self.data_queue.put((
+                'log', "Lakeshore 350 heater error cleared (HTRST? %d = 0)."
+                % self.thermometer.output))
 
     def _safe_shutdown(self):
         """The current comes off here, in the thread that put it on.
@@ -2242,6 +2478,11 @@ class ACResistanceTControlGUI:
                     self.log(payload)
                 elif kind == 'status':
                     self.status_var.set(payload)
+                elif kind == 'bell':
+                    try:
+                        self.root.bell()
+                    except tk.TclError:
+                        pass
                 elif kind == 'point':
                     self._record_point(payload)
                 elif kind == 'lockin_state':

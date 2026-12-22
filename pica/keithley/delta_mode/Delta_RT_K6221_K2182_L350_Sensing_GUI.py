@@ -1412,10 +1412,24 @@ class MeasurementAppGUI(K6221GuiMixin):
 
     def log(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S")
-        self.console_widget.config(state='normal')
-        self.console_widget.insert('end', f"[{timestamp}] {message}\n")
-        self.console_widget.see('end')
-        self.console_widget.config(state='disabled')
+        if threading.current_thread() is not threading.main_thread():
+            root = getattr(self, 'root', None)
+            if root is not None:
+                try:
+                    root.after(0, self._append_log_line, timestamp, message)
+                except (tk.TclError, RuntimeError):
+                    pass
+            return
+        self._append_log_line(timestamp, message)
+
+    def _append_log_line(self, timestamp, message):
+        try:
+            self.console_widget.config(state='normal')
+            self.console_widget.insert('end', f"[{timestamp}] {message}\n")
+            self.console_widget.see('end')
+            self.console_widget.config(state='disabled')
+        except tk.TclError:
+            pass
 
     def start_measurement(self):
         worker = getattr(self, 'measurement_thread', None)

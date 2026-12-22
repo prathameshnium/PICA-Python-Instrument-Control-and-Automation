@@ -1276,7 +1276,7 @@ class VT_GUI_Passive:
                 f.write(hdr + "\n")
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)",
-                                "LS340 Reading Status", "Compliance"])
+                                "Compliance", "LS340 Reading Status"])
 
             self.set_ui_state(running=True)
             self._k2182_miss_count = 0
@@ -1354,7 +1354,7 @@ class VT_GUI_Passive:
             with open(self.data_filepath, 'a', newline='') as f:
                 csv.writer(f).writerow(
                     [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}",
-                     status, comp_str])
+                     comp_str, status])
             self.line_main.set_data(
                 self.data_storage['temperature'],
                 self.data_storage['resistance'])

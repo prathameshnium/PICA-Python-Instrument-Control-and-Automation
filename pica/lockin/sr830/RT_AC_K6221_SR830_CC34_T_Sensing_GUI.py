@@ -1926,12 +1926,14 @@ class ACResistanceCC34SensingGUI:
                      "Each address belongs to exactly one instrument.")
             return
 
+        channel = self.channel_cb.get()
         self.connect_button.config(state='disabled')
         self.log("Connecting to %s ..." % ", ".join(addresses))
         threading.Thread(
-            target=self._connect_worker, args=(addresses,), daemon=True).start()
+            target=self._connect_worker, args=(addresses, channel),
+            daemon=True).start()
 
-    def _connect_worker(self, addresses):
+    def _connect_worker(self, addresses, channel="A"):
         opened = []
 
         def fail(what, address, exc):
@@ -1962,7 +1964,7 @@ class ACResistanceCC34SensingGUI:
         try:
             with self.io_lock:
                 thermometer = Cryocon34Monitor(
-                    addresses[2], self.channel_cb.get())
+                    addresses[2], channel)
             opened.append(thermometer)
         except Exception as exc:
             fail("Cryocon 34", addresses[2], exc)
