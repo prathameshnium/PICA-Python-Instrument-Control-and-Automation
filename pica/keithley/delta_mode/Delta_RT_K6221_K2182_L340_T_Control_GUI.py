@@ -377,6 +377,11 @@ K6221_ON_HELP = (
     "or click Start to auto-recover (the 6221 is cleared before the new run)."
 )
 K6221_FATAL_ARM_ERRORS = (-221, -241, 419)
+K6221_ARM_TIMEOUT_MS = 5000       # SOUR:DELT:ARM? while arming
+# After a failed clear or write the next command waits this long only: a live
+# 6221 takes a command within milliseconds, a dead bus takes none.
+K6221_DEAD_TIMEOUT_MS = 1000
+K6221_BUS_DEAD = "bus dead (no command and no device clear got through)"
 _NO_TIMEOUT = object()
 
 
@@ -446,8 +451,10 @@ def recover_k6221_delta(inst, log_fn=None, timeout_ms=3000, sleep_fn=None):
     """Take a 6221 out of Delta Mode and check it: (ok, problems).
 
     Device clear, SOUR:SWE:ABOR, SOUR:CLE:IMM, then SOUR:DELT:ARM? and OUTP?
-    must both read 0; two attempts. Only for a session that *IDN? has shown to
-    be a 6221, or one reopened on that same address in the same run.
+    must both read 0; two attempts. If the clear and both writes fail, the bus
+    is dead: the check and the second attempt are left out, as they could only
+    time out again. Only for a session that *IDN? has shown to be a 6221, or
+    one reopened on that same address in the same run.
     """
     sleep = sleep_fn if callable(sleep_fn) else time.sleep
     problems = []
@@ -461,16 +468,27 @@ def recover_k6221_delta(inst, log_fn=None, timeout_ms=3000, sleep_fn=None):
     try:
         for attempt in (1, 2):
             tag = f"K6221 recovery {attempt}/2"
+            _swap_k6221_timeout(inst, timeout_ms)
+            dead_ms = min(timeout_ms, K6221_DEAD_TIMEOUT_MS)
             error = _clear_k6221(inst)
-            if error is not None:
+            if error is None:
+                sleep(0.2)
+            else:
                 note(f"{tag}: device clear failed: {error}")
-            sleep(0.2)
+                _swap_k6221_timeout(inst, dead_ms)
+            sent = 0
             for command in ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"):
                 try:
                     inst.write(command)
                 except Exception as e:
                     note(f"{tag}: {command} failed: {e}")
-                sleep(0.2)
+                    _swap_k6221_timeout(inst, dead_ms)
+                else:
+                    sent += 1
+                    sleep(0.2)
+            if error is not None and not sent:
+                note(f"{tag}: {K6221_BUS_DEAD}")
+                break
             try:
                 armed = str(inst.query("SOUR:DELT:ARM?")).strip()
                 output = str(inst.query("OUTP?")).strip()
@@ -497,9 +515,9 @@ def shutdown_k6221_delta(inst, rm=None, visa_addr=None, close_session=True,
         return "never_connected", []
     problems = []
 
-    def attempt(session):
+    def attempt(session, wait_ms):
         try:
-            ok, found = recover_k6221_delta(session, log_fn, timeout_ms, sleep_fn)
+            ok, found = recover_k6221_delta(session, log_fn, wait_ms, sleep_fn)
         except Exception as e:
             ok, found = False, [f"K6221 recovery failed: {e}"]
         problems.extend(found)
@@ -511,7 +529,7 @@ def shutdown_k6221_delta(inst, rm=None, visa_addr=None, close_session=True,
         except Exception as e:
             problems.append(f"K6221 close failed: {e}")
 
-    ok = attempt(inst)
+    ok = attempt(inst, timeout_ms)
     reopen = not ok and rm is not None and bool(visa_addr)
     if close_session or reopen:
         close(inst)
@@ -521,9 +539,16 @@ def shutdown_k6221_delta(inst, rm=None, visa_addr=None, close_session=True,
         except Exception as e:
             problems.append(f"K6221 reopen failed: {e}")
         else:
-            ok = attempt(fresh)
+            ok = attempt(fresh, min(timeout_ms, 1500))
             close(fresh)
     return ("verified_off" if ok else "not_confirmed"), problems
+
+
+def k6221_bus_dead(status, problems):
+    """True if the shutdown ended with a 6221 that took neither an OFF command
+    nor a device clear (on the reopened session too, if there was one)."""
+    tries = [p for p in problems if p.startswith("K6221 recovery ")]
+    return status == "not_confirmed" and bool(tries) and tries[-1].endswith(K6221_BUS_DEAD)
 
 
 def k6221_shutdown_report(status, problems, others=(), unresolved=(),
@@ -616,14 +641,25 @@ def setup_keithley_delta(
     enable_2182_analog_filter=False,
     enable_2182_digital_filter=True,
     enable_6221_avg_filter=False,
+    stop_event=None,
 ):
-    """Arm verified Keithley 6221 + 2182A for Delta Mode without addressing 2182A."""
+    """Arm verified Keithley 6221 + 2182A for Delta Mode without addressing 2182A.
+
+    stop_event (optional): once it is set this returns early, perhaps with the
+    6221 armed. The caller checks it next and runs shutdown_k6221_delta().
+    """
     say = log_fn if callable(log_fn) else print
+
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
+
     keithley.write("*rst; status:preset; *cls")
     nvpr = None
     for attempt in range(4):
         if attempt:
             time.sleep(0.3)
+        if stopped():
+            return None
         try:
             nvpr = int(float(_k6221_query(keithley, "SOUR:DELT:NVPR?")))
         except Exception as e:
@@ -644,6 +680,8 @@ def setup_keithley_delta(
             enable_6221_avg_filter=enable_6221_avg_filter,
             log_fn=log_fn,
         )
+    if stopped():
+        return filter_results
     # A leftover "1" here would pass for a successful arm further down.
     try:
         armed = _k6221_query(keithley, "SOUR:DELT:ARM?")
@@ -665,14 +703,18 @@ def setup_keithley_delta(
     if failure is not None:
         say(f"WARN: K6221 SYST:ERR? failed before arming: {failure}")
         _clear_k6221(keithley)
+    if stopped():
+        return filter_results
     keithley.write("SOUR:DELT:ARM")
     armed = None
     for wait_s in (0.8, 0.5, 0.5, 0.5):
         time.sleep(wait_s)
-        # Session timeout and no retry on an error: a late reply to this query
-        # would be taken for the first Delta reading.
+        if stopped():
+            return filter_results
+        # No retry on an error: a late reply to this query would be taken for
+        # the first Delta reading.
         try:
-            armed = str(keithley.query("SOUR:DELT:ARM?")).strip()
+            armed = _k6221_query(keithley, "SOUR:DELT:ARM?", K6221_ARM_TIMEOUT_MS)
         except Exception as e:
             raise RuntimeError(f"Keithley 6221 did not confirm Delta Mode: {e}")
         if _parse_filter_bool(armed) is True:
@@ -690,6 +732,8 @@ def setup_keithley_delta(
         raise RuntimeError(
             f"Keithley 6221 failed to arm Delta Mode (SOUR:DELT:ARM? = {armed}"
             + (f"; {text})." if text else ")."))
+    if stopped():
+        return filter_results
     keithley.write("INIT:IMM")
     return filter_results
 # END OF K6221 DELTA RECOVERY BLOCK

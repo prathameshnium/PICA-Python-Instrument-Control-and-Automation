@@ -986,6 +986,10 @@ def handover_decision(
 # 50 ms after the last one completes, at most 20 per second.
 LS_COMMAND_GAP_S = 0.05
 
+# Once a write has failed at shutdown the next ones wait this long only: a live
+# instrument takes a command within milliseconds, a dead bus takes none.
+DEAD_BUS_TIMEOUT_MS = 1000
+
 
 class LS350Control:
     """Verified Lake Shore Model 350 backend with dual-heater handover.
@@ -1044,6 +1048,7 @@ class LS350Control:
         self.timeout_ms = 5000
         self._sleep = sleep_fn
         self._last_io = 0.0               # time.monotonic() when the last I/O ended
+        self.bus_dead = False             # set by safe_off(), read by last_resort_ifc()
         if resource_manager is not None:
             self.rm = resource_manager
         else:
@@ -1499,17 +1504,25 @@ class LS350Control:
         code = int(float(self._query(f"HTRST? {output}")))
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
-    def check_analog_outputs_active(self) -> List[int]:
-        """Return analog outputs (3, 4) currently in a control mode (mode != 0)."""
-        active = []
+    def _analog_output_modes(self) -> Dict[int, int]:
+        """OUTMODE? mode of analog outputs 3 and 4 (those that answer)."""
+        modes = {}
         for out in (3, 4):
             try:
-                m = self.get_output_mode(out)
-                if m.get("mode", 0) != 0:
-                    active.append(out)
+                modes[out] = int(self.get_output_mode(out).get("mode", 0))
             except Exception:
                 pass
-        return active
+        return modes
+
+    def check_analog_outputs_active(self) -> List[int]:
+        """Analog outputs (3, 4) that control or supply something: closed loop
+        PID, zone, open loop or warmup supply (OUTMODE 1, 2, 3, 5). Off (0) and
+        Monitor Out (4, a reading as a voltage) heat nothing and do not count."""
+        return [out for out, mode in self._analog_output_modes().items() if mode not in (0, 4)]
+
+    def check_analog_monitor_outputs(self) -> List[int]:
+        """Analog outputs (3, 4) in Monitor Out mode (OUTMODE 4)."""
+        return [out for out, mode in self._analog_output_modes().items() if mode == 4]
 
     # -- Safe stop & shutdown --
 
@@ -1534,54 +1547,75 @@ class LS350Control:
         except Exception:
             pass
 
-    def _range_off(self, output: int, verify: bool) -> str:
-        """RANGE n,0 once, read back if asked. -> problem text or ''."""
+    def _range_off(self, output: int, verify: bool) -> Tuple[str, bool]:
+        """RANGE n,0 once, read back if asked. -> (problem or '', write sent)."""
+        sent = False
         try:
             self._write(f"RANGE {output},0")
+            sent = True
             if verify:
                 back = int(float(self._paced(self.lakeshore.query, f"RANGE? {output}").strip()))
                 if back != 0:
-                    return f"RANGE? {output} read back {back} after RANGE {output},0"
+                    return f"RANGE? {output} read back {back} after RANGE {output},0", sent
         except Exception as e:
-            return f"RANGE {output},0 failed: {e}"
-        return ""
+            return f"RANGE {output},0 failed: {e}", sent
+        return "", sent
 
     def safe_off(self, outputs: Sequence[int] = (1, 2), verify: bool = True) -> List[str]:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
         Up to 3 rounds: as is, after a device clear, after reopening the VISA
         session.  Every round tries each output that is not yet confirmed off,
-        so a fault on one never delays the other.  Later steps run in their
-        own try blocks.  Returns the list of problem strings; one starting
-        with "RANGE" or "LS350" means that the heater state is not known to
-        be off.
+        so a fault on one never delays the other.  When no write AND no device
+        clear gets through, the second round is left out and the waits are cut
+        to DEAD_BUS_TIMEOUT_MS (about 6 s in all on a dead bus); bus_dead is
+        then True unless the reopened session takes a write.  Later steps run
+        in their own try blocks.  Returns the list of problem strings; one
+        starting with "RANGE" or "LS350" means that the heater state is not
+        known to be off.
         """
+        self.bus_dead = False
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
-        self._set_timeout(min(int(self.timeout_ms), self.OFF_TIMEOUT_MS))
+        off_ms = min(int(self.timeout_ms), self.OFF_TIMEOUT_MS)
+        dead_ms = min(off_ms, DEAD_BUS_TIMEOUT_MS)
         failed: Dict[int, str] = {n: "" for n in outputs}
-        for prepare in (None, lambda: self._paced(self.lakeshore.clear), self._reopen):
-            if prepare is not None:
+        sent = True                       # did a write of the last round get through
+        clear_failed = False
+        for step in ("as is", "device clear", "reopen"):
+            self._set_timeout(off_ms if sent else dead_ms)
+            if step == "device clear":
                 try:
-                    prepare()
+                    self._paced(self.lakeshore.clear)
+                except Exception:
+                    clear_failed = True
+                    if not sent:
+                        continue              # nothing gets through: no second round
+            elif step == "reopen":
+                try:
+                    self._reopen()
                 except Exception:
                     pass                      # still try RANGE 0 on what is there
-                self._set_timeout(min(int(self.timeout_ms), self.OFF_TIMEOUT_MS))
-            failed = {n: self._range_off(n, verify) for n in failed}
+                self._set_timeout(off_ms if sent else dead_ms)
+            sent = False
+            for n in list(failed):
+                failed[n], ok = self._range_off(n, verify)
+                sent = sent or ok
+                self._set_timeout(off_ms if ok else dead_ms)
             failed = {n: text for n, text in failed.items() if text}
             if not failed:
                 break
+        self.bus_dead = clear_failed and not sent
         problems: List[str] = list(failed.values())
-        for n in outputs:
-            try:
-                self._write(f"RAMP {n},0,0")
-            except Exception as e:
-                problems.append(f"RAMP {n},0,0 failed: {e}")
-        for n in outputs:
-            try:
-                self._write(f"MOUT {n},0")
-            except Exception as e:
-                problems.append(f"MOUT {n},0 failed: {e}")
+        if self.bus_dead:
+            problems.append("LS350 takes no command: RAMP n,0,0 and MOUT n,0 not sent")
+        else:
+            for cmd in [f"RAMP {n},0,0" for n in outputs] + [f"MOUT {n},0" for n in outputs]:
+                try:
+                    self._write(cmd)
+                except Exception as e:
+                    problems.append(f"{cmd} failed: {e}")
+                    self._set_timeout(dead_ms)
         self._set_timeout(self.timeout_ms)
         return problems
 
@@ -2015,6 +2049,156 @@ def safe_shutdown(
             ls340.close()
 
     return problems
+
+
+def cap_timeout(inst: Any, timeout_ms: int) -> None:
+    """Shorten a session timeout for the shutdown (never lengthens it)."""
+    try:
+        if inst.timeout is None or inst.timeout > timeout_ms:
+            inst.timeout = timeout_ms
+    except Exception:
+        pass
+
+
+def reads_off(reply: Any) -> bool:
+    """True for a '0' / 'OFF' reply to an output or range query."""
+    text = str(reply).strip().upper()
+    try:
+        return text == "OFF" or float(text) == 0.0
+    except ValueError:
+        return False
+
+
+def gpib_board(address: Any) -> Optional[int]:
+    """'GPIB0::12::INSTR' -> 0; None for anything that is not GPIB."""
+    head = str(address or "").strip().upper().split("::", 1)[0]
+    if head == "GPIB":
+        return 0
+    return int(head[4:]) if head.startswith("GPIB") and head[4:].isdigit() else None
+
+
+@dataclass
+class PrimaryOff:
+    """How to turn a primary instrument OFF once more, and whether its
+    shutdown failed. checks: (query, accept(reply)); OFF is confirmed only
+    when all of them hold."""
+
+    name: str
+    address: str
+    dead: bool                            # OFF write AND device clear both failed
+    commands: Sequence[str] = ()
+    checks: Sequence[Tuple[str, Callable[[str], bool]]] = ()
+    termination: Optional[str] = None     # None: leave the PyVISA defaults
+
+
+def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], None],
+                         timeout_ms: int = 1500) -> List[str]:
+    """One OFF try on a new session: device clear, commands, read-back.
+    -> problems; empty only when every check confirmed OFF. Never raises."""
+    try:
+        inst = rm.open_resource(item.address)
+    except Exception as e:
+        return [f"{item.name} could not be reopened: {e}"]
+    problems: List[str] = []
+    try:
+        if item.termination is not None:
+            inst.read_termination = item.termination
+            inst.write_termination = item.termination
+        inst.timeout = timeout_ms
+        lost = False
+        try:
+            inst.clear()
+            sleep_fn(0.2)
+        except Exception as e:
+            problems.append(f"{item.name} device clear failed: {e}")
+            cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+            lost = True
+        for n, cmd in enumerate(item.commands, 1):
+            try:
+                inst.write(cmd)
+                lost = False
+                sleep_fn(0.1)
+            except Exception as e:
+                problems.append(f"{item.name} {cmd} failed: {e}")
+                cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+                if lost and n >= min(2, len(item.commands)):
+                    return problems           # dead: no more timeouts
+        for idx, (query, accept) in enumerate(item.checks):
+            if idx:
+                sleep_fn(LS_COMMAND_GAP_S)
+            reply = str(inst.query(query))
+            if not accept(reply):
+                return problems + [f"{item.name} {query} reads '{reply.strip()}'"]
+        return []
+    except Exception as e:
+        return problems + [f"{item.name} OFF read-back failed: {e}"]
+    finally:
+        try:
+            inst.close()
+        except Exception:
+            pass
+
+
+def last_resort_ifc(
+    ls350: Optional[LS350Control],
+    source: Optional[PrimaryOff],
+    source_problems: Sequence[str],
+    ls350_problems: Sequence[str],
+    log_fn: Optional[Callable[[str], None]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Tuple[List[str], List[str], bool]:
+    """One GPIB Interface Clear at the end of a failed shutdown, then one more
+    OFF try on each instrument. Never raises.
+    -> (source problems, LS350 problems, was it sent).
+
+    IFC resets the bus interface of EVERY instrument on the board, so it is
+    sent only when BOTH primary instruments of the run, the electrical one
+    (source or LCR meter) and the LS350, took neither their OFF command nor a
+    device clear and sit on the same GPIB board. Shutdown only, once at most.
+    The LS340 and the Cryo-Con hang by themselves now and then; there is no
+    way to pass one in here, so they can neither trigger nor add to it.
+    """
+    src, lak = list(source_problems), list(ls350_problems)
+    say = log_fn if callable(log_fn) else print
+    sleep = sleep_fn if callable(sleep_fn) else time.sleep
+    if source is None or source.dead is not True or getattr(ls350, "bus_dead", None) is not True:
+        return src, lak, False
+    board = gpib_board(source.address)
+    if board is None or board != gpib_board(ls350.address):
+        return src, lak, False
+    ls350.bus_dead = False                    # once per shutdown
+    both = f"{source.name} and LS350"
+    try:
+        intfc = ls350.rm.open_resource(f"GPIB{board}::INTFC")
+        try:
+            intfc.send_ifc()
+        finally:
+            try:
+                intfc.close()
+            except Exception:
+                pass
+    except Exception as e:
+        say(f"WARN: {both} do not answer on GPIB{board}, and the last-resort "
+            f"interface clear (IFC) could not be sent: {e}")
+        return src, lak, False
+    say(f"LAST RESORT: {both} took neither the OFF command nor a device clear. "
+        f"One GPIB interface clear (IFC) was sent on GPIB{board}; "
+        "trying OFF once more on each.")
+    sleep(0.3)
+    heaters = PrimaryOff(
+        "LS350", ls350.address, True,
+        ("RANGE 1,0", "RANGE 2,0", "RAMP 1,0,0", "RAMP 2,0,0", "MOUT 1,0", "MOUT 2,0"),
+        (("RANGE? 1", reads_off), ("RANGE? 2", reads_off)), "\n")
+    results = []
+    for item, before in ((source, src), (heaters, lak)):      # current / HV first
+        after = off_on_fresh_session(ls350.rm, item, sleep)
+        if after:
+            say(f"CRITICAL: {item.name} OFF is still NOT confirmed after the interface "
+                "clear. Check its front panel.")
+        else:
+            say(f"{item.name} OFF confirmed by read-back after the interface clear.")
+        results.append(before + after if after else [])
+    return results[0], results[1], True
 
 
 class RateTracker:
@@ -2626,12 +2810,23 @@ def validate_k2182_idn(idn: str) -> None:
 
 
 def connect_k2182(rm, address: str):
-    """Open the 2182/2182A and check *IDN? before anything is written to it."""
+    """Open the 2182/2182A and check *IDN? before anything is written to it.
+    A silent *IDN? is asked once more after a device clear."""
     dev = rm.open_resource(address)
-    dev.timeout = 15000  # 15 s (PyVISA takes milliseconds)
     try:
-        idn = dev.query("*IDN?").strip()
+        dev.timeout = 5000                # two tries must not take 2 x 15 s
+        try:
+            idn = dev.query("*IDN?").strip()
+        except Exception:
+            if hasattr(dev, "clear"):
+                try:
+                    dev.clear()
+                except Exception:
+                    pass
+            time.sleep(0.2)
+            idn = dev.query("*IDN?").strip()
         validate_k2182_idn(idn)
+        dev.timeout = 15000  # 15 s (PyVISA takes milliseconds)
     except Exception:
         try:
             dev.close()
@@ -2783,22 +2978,34 @@ def read_k2182_voltage(k2182) -> float:
         k2182.write(":TRAC:CLE")
         voltages = k2182.query_ascii_values(":READ?")
     except Exception as exc:
-        if hasattr(k2182, "clear"):
-            try:
-                k2182.clear()
-            except Exception:
-                pass
-        try:
-            k2182.write(":ABOR")
-        except Exception:
-            pass
+        # 2 s per step: on a dead bus each one would otherwise wait out the
+        # 15 s read timeout before the 2400 output goes off.
         err_detail = ""
         prev_timeout = getattr(k2182, "timeout", None)
         try:
-            k2182.timeout = 2000
-            err_detail = f" (K2182 :SYST:ERR?: {k2182.query(':SYST:ERR?').strip()})"
-        except Exception:
-            pass
+            try:
+                k2182.timeout = 2000
+            except Exception:
+                pass
+            if hasattr(k2182, "clear"):
+                try:
+                    k2182.clear()
+                except Exception:
+                    try:
+                        k2182.timeout = 1000
+                    except Exception:
+                        pass
+            abor_ok = False
+            try:
+                k2182.write(":ABOR")
+                abor_ok = True
+            except Exception:
+                pass
+            if abor_ok:
+                try:
+                    err_detail = f" (K2182 :SYST:ERR?: {k2182.query(':SYST:ERR?').strip()})"
+                except Exception:
+                    pass
         finally:
             if prev_timeout is not None:
                 try:
@@ -2839,23 +3046,36 @@ def k2400_compliance_tripped(k2400):
         return "unknown"
 
 
-def k2400_output_off(k2400) -> List[str]:
-    """Sibling shutdown(): PyMeasure shutdown(), falling back to OUTPUT OFF."""
+def k2400_output_off(k2400, dead=None) -> List[str]:
+    """Sibling shutdown(): PyMeasure shutdown(), falling back to a device clear
+    and OUTPUT OFF. dead (a list) gets an entry if neither of these got through."""
     if k2400 is None:
         return []
+    conn = getattr(getattr(k2400, "adapter", None), "connection", None)
+    cap_timeout(conn, 2000)
     try:
         k2400.shutdown()
         return []
     except Exception as e:
+        cap_timeout(conn, DEAD_BUS_TIMEOUT_MS)
+        clear_failed = False
+        if conn is not None:
+            try:
+                conn.clear()
+            except Exception:
+                clear_failed = True
         try:
             k2400.write("OUTPUT OFF")
             return []
         except Exception as e2:
+            if clear_failed and dead is not None:
+                dead.append(True)
             return [f"K2400 output off failed ({e}); OUTPUT OFF failed ({e2})"]
 
 
 def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None, k2182=None,
-                        turn_off_ls350=True, close_sessions=True) -> List[str]:
+                        turn_off_ls350=True, close_sessions=True,
+                        k2400_address="", log_fn=None) -> List[str]:
     """safe_shutdown() from the CCR COMMON BLOCK plus the Keithley 2400.
 
     The block's safe_shutdown() sends delta-mode current-source commands to
@@ -2863,25 +3083,35 @@ def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None, k2182=None,
     is handled here.  Order:
     LS350 heaters off (if asked), then the 2400 output off, then every
     session closed.  Every step runs on its own; nothing here raises.
+    With k2400_address, two dead instruments get last_resort_ifc() at the end.
     """
+    ls_probs: List[str] = []
     problems: List[str] = []
+    k_dead: List[bool] = []
     try:
-        problems.extend(safe_shutdown(
+        ls_probs.extend(safe_shutdown(
             ls350=ls350, ls340=ls340, keithley=None,
             turn_off_ls350=turn_off_ls350, turn_off_ls340=False, close_sessions=False,
         ))
     except Exception as e:
-        problems.append(f"LS350 shutdown failed: {e}")
-    problems.extend(k2400_output_off(k2400))
+        ls_probs.append(f"LS350 shutdown failed: {e}")
+    k_probs = k2400_output_off(k2400, k_dead)
     if k2182 is not None:
+        read_timeout = getattr(k2182, "timeout", None)
+        cap_timeout(k2182, 2000)
         try:
             k2182.write(":ABOR")   # end a :READ? that is still running
         except Exception:
-            pass
+            cap_timeout(k2182, DEAD_BUS_TIMEOUT_MS)
         try:
             k2182.write("*rst")
         except Exception as e:
             problems.append(f"K2182/2182A reset failed: {e}")
+        if read_timeout is not None:
+            try:
+                k2182.timeout = read_timeout
+            except Exception:
+                pass
     if close_sessions:
         if k2400 is not None:
             close_k2400(k2400)
@@ -2897,7 +3127,11 @@ def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None, k2182=None,
             ))
         except Exception as e:
             problems.append(f"Lake Shore close failed: {e}")
-    return problems
+    k_probs, ls_probs, _sent = last_resort_ifc(
+        ls350, PrimaryOff("K2400", k2400_address, bool(k_dead),
+                          ("OUTP OFF",), (("OUTP?", reads_off),)),
+        k_probs, ls_probs, log_fn=log_fn)
+    return ls_probs + k_probs + problems
 
 
 class _ToolTip:
@@ -3642,7 +3876,9 @@ class K2400K2182CCRSensingGUI:
             self._set_state(rb, idle)
         self._set_state(self.browse_btn, idle)
         self._set_state(self.start_button, idle and not self._visa_busy)
-        self._set_state(self.stop_button, self.is_running)
+        stopping = self.is_running and self.stop_event.is_set()
+        self._set_state(self.stop_button, self.is_running and not stopping)
+        self.stop_button.config(text="STOPPING..." if stopping else "Stop")
         self._refresh_channel_titles()
 
     def _update_y_scale(self):
@@ -4132,9 +4368,54 @@ class K2400K2182CCRSensingGUI:
             messagebox.showerror("Start Error", str(e))
 
     def stop_measurement(self):
-        if self.is_running:
+        if self.is_running and not self.stop_event.is_set():      # one click is enough
             self.log(f"Stopping Passive {self._passive_word('title')} R-T...")
             self.stop_event.set()
+            self._show_stopping()
+
+    def _show_stopping(self):
+        """STOPPING... on the banner, and _refresh_states() greys out the button,
+        until the run has ended."""
+        if getattr(self, '_ui_ready', False):
+            self.lbl_status.config(text="STOPPING...")
+            self._refresh_states()
+
+    def _stopped_early(self):
+        """Stop pressed during the start-up? Checked between its steps."""
+        if not self.stop_event.is_set():
+            return False
+        self.data_queue.put(("log", "Stopped during the start-up."))
+        return True
+
+    def _guard_lines(self, notes, analog, at_start):
+        """Console lines of one guard check. An analog output warning is shown
+        at the start and when the set changes; the data note always has it."""
+        lines = [n for n in notes if not n.startswith("WARN LS350 analog out")]
+        seen = () if at_start else getattr(self, '_guard_analog', ())
+        self._guard_analog = tuple(analog)
+        if self._guard_analog != seen:
+            lines.append(f"WARN LS350 analog out {analog} active" if analog
+                         else "LS350 analog outputs 3/4: none reported active now.")
+        return lines
+
+    def _note_monitor_outputs(self, ls350):
+        """Once, at the start. Monitor Out only repeats a reading as a voltage."""
+        try:
+            monitor = ls350.check_analog_monitor_outputs()
+        except Exception:
+            return
+        if monitor:
+            self.data_queue.put(("log", f"Note: LS350 analog out {monitor} in Monitor Out mode (a reading as a voltage, no heating)."))
+
+    def _note_guard_error(self, err):
+        """One console line when the periodic guard check starts to fail (or
+        fails in another way) and one when it works again."""
+        kind = "" if err is None else type(err).__name__
+        last, self._guard_error = getattr(self, '_guard_error', ""), kind
+        if kind and kind != last:
+            self.data_queue.put(("log", f"WARN: heater guard check failed ({kind}: {err}); heater state not checked."))
+        elif last and not kind:
+            self.data_queue.put(("log", "Heater guard check works again."))
 
     def _run_guard(self, ls350, ls340, mode, at_start=False):
         r1 = ls350.get_heater_range(1)
@@ -4178,14 +4459,16 @@ class K2400K2182CCRSensingGUI:
                 except Exception:
                     pass
         self.data_queue.put(("heaters", (r1, r2)))
-        if notes:
-            msg = "; ".join(notes)
-            self.data_queue.put(("log", msg))
-            return msg
-        return ""
+        if at_start:
+            self._note_monitor_outputs(ls350)
+        lines = self._guard_lines(notes, analog, at_start)
+        if lines:
+            self.data_queue.put(("log", "; ".join(lines)))
+        return "; ".join(notes)
 
     def _run_worker(self, cfg):
         ls350 = LS350Control()
+        self._guard_error = ""
         ls340 = LS340Reader(resource_manager=ls350.rm)
         keithley = None
         k2182 = None
@@ -4211,6 +4494,8 @@ class K2400K2182CCRSensingGUI:
             except Exception:
                 pass
 
+            if self._stopped_early():
+                return
             if cfg['ls340_visa']:
                 err340 = ls340.try_connect(cfg['ls340_visa'], timeout_ms=2000)
                 if err340:
@@ -4224,13 +4509,21 @@ class K2400K2182CCRSensingGUI:
                         pass
                     self.data_queue.put(("log", f"LS340 connected (A/B log): {ls340.idn}"))
 
+            if self._stopped_early():
+                return
             self._run_guard(ls350, ls340, cfg['guard'], at_start=True)
+            if self._stopped_early():
+                return
 
             # *IDN? is checked before anything is written to either Keithley.
             keithley, k_idn = connect_k2400(cfg['k_visa'])
             self.data_queue.put(("log", f"K2400 connected: {k_idn}"))
+            if self._stopped_early():
+                return
             k2182, k2182_idn = connect_k2182(ls350.rm, cfg['k2182_visa'])
             self.data_queue.put(("log", f"K2182A connected: {k2182_idn}"))
+            if self._stopped_early():
+                return
             # Terminals are set with the output OFF; enable_source() comes last.
             for msg in setup_k2400(keithley, cfg['current_ma'], cfg['compliance'],
                                    terminals=cfg['terminals'], idn=k_idn):
@@ -4244,6 +4537,8 @@ class K2400K2182CCRSensingGUI:
                 f"K2400 output ON: I={cfg['current']:.4e} A, {cfg['terminals']} terminals; "
                 "K2182A reads the sample voltage.")))
 
+            if self._stopped_early():
+                return
             fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
             writer = csv.writer(fh)
             fh.write(ascii_label(
@@ -4345,11 +4640,13 @@ class K2400K2182CCRSensingGUI:
                 for msg in ls340.pop_events():          # LS340 recovery steps
                     self.data_queue.put(("log", msg))
                 if ls340.is_requested:
-                    if ls340.consecutive_errors > 0:
-                        if ls340.consecutive_errors in (1, 3) or ls340.consecutive_errors % 10 == 0:
-                            self.data_queue.put(("log", f"WARN LS340 ({ls340.consecutive_errors}): {ls340.last_error}"))
-                        ls340_last_err = ls340.consecutive_errors
-                    elif ls340_last_err > 0:
+                    n340 = ls340.consecutive_errors
+                    if n340 > ls340_last_err:
+                        # Only a growing count: it stands still between recovery tries.
+                        if n340 in (1, 3) or n340 % 10 == 0:
+                            self.data_queue.put(("log", f"WARN LS340 ({n340}): {ls340.last_error}"))
+                        ls340_last_err = n340
+                    elif n340 == 0 and ls340_last_err > 0 and not ls340.dropout:
                         self.data_queue.put(("log", "LS340 communications recovered."))
                         ls340_last_err = 0
 
@@ -4357,8 +4654,9 @@ class K2400K2182CCRSensingGUI:
                 if poll_n % self.GUARD_CHECK_EVERY == 0:
                     try:
                         note = self._run_guard(ls350, ls340, cfg['guard'], at_start=False)
-                    except Exception:
-                        pass
+                        self._note_guard_error(None)
+                    except Exception as ge:
+                        self._note_guard_error(ge)
 
                 if k_tripped:
                     note = "; ".join(p for p in (note, "k2400_compliance") if p)
@@ -4421,6 +4719,8 @@ class K2400K2182CCRSensingGUI:
             probs = safe_shutdown_k2400(
                 ls350=ls350, ls340=ls340, k2400=keithley, k2182=k2182,
                 turn_off_ls350=enforce, close_sessions=True,
+                k2400_address=cfg['k_visa'],
+                log_fn=lambda m: self.data_queue.put(("log", m)),
             )
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]

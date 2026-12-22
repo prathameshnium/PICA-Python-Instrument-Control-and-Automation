@@ -778,9 +778,14 @@ def test_ccr_run_worker_mock_execution_and_setup_order(filename, is_sensing, tmp
     cls = mod.K6221K2182CCRSensingGUI if is_sensing else mod.K6221K2182CCRTControlGUI
     gui = object.__new__(cls)
     gui.data_queue = queue.Queue()
-    gui.stop_event = threading.Event()
-    gui.stop_event.set()  # run connect/setup/header/shutdown cleanly without looping
+    gui.stop_event = threading.Event()  # set after header/metadata so start-up completes cleanly
     gui.worker_done = threading.Event()
+    orig_meta_start = mod.CCRRunMetadata.start
+
+    def _stop_after_header(self_meta, *a, **kw):
+        res = orig_meta_start(self_meta, *a, **kw)
+        gui.stop_event.set()
+        return res
     gui.PROGRAM_VERSION = "1.0"
     gui.CLR_ACCENT_GREEN = "#0f0"
     gui.CLR_FRAME_BG = "#eee"
@@ -833,6 +838,7 @@ def test_ccr_run_worker_mock_execution_and_setup_order(filename, is_sensing, tmp
     with mock.patch.object(mod, "LS350Control", FakeLS350), \
             mock.patch.object(mod, "setup_k2182", spy_setup_2182), \
             mock.patch.object(mod, "setup_k6221", spy_setup_6221), \
+            mock.patch.object(mod.CCRRunMetadata, "start", _stop_after_header), \
             mock.patch.object(mod.time, "sleep", return_value=None):
         gui._run_worker(cfg)
 

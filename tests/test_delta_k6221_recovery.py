@@ -218,9 +218,17 @@ def test_recovery_blocks_are_identical_and_outside_the_ccr_block():
 def test_no_bus_wide_action_and_no_old_shutdown(rel):
     def code_of(text):
         return "\n".join(ln.split("#", 1)[0] for ln in text.splitlines())
-    code = code_of(S.read_text(rel))
+    raw = S.read_text(rel)
+    code = code_of(raw)
     block = code_of(_block(rel, "# K6221 DELTA RECOVERY BLOCK", "# END OF K6221 DELTA RECOVERY BLOCK"))
-    assert "send_ifc" not in code and "rm.close" not in block
+    assert "send_ifc" not in block and "rm.close" not in block
+    if rel in (CCR_SENS, CCR_CTRL):
+        # Last-resort shutdown IFC lives exclusively in CCR COMMON BLOCK's last_resort_ifc().
+        ccr_end = raw.index(S.END)
+        assert "send_ifc" not in code_of(raw[ccr_end:])
+        assert code_of(raw[:ccr_end]).count("send_ifc(") == 1
+    else:
+        assert "send_ifc" not in code
     assert '"SOUR:CLE"' not in code
     assert not re.search(r"""keithley\.write\(["']\*RST""", code)
     # Every 6221 goes through the verified connect.

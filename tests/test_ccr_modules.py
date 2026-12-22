@@ -1382,9 +1382,10 @@ class _DictRM:
 
 
 def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode, primary=None):
-    """Run a Keithley passive worker up to its file header (Stop is already
-    set, so no point is taken) and return the CSV rows. primary = a choice
-    of the big-readout selector, set on the GUI before the worker runs."""
+    """Run a Keithley passive worker up to its file header (Stop is set once
+    metadata starts, so start-up finishes and no point is taken) and return
+    the CSV rows. primary = a choice of the big-readout selector, set on the
+    GUI before the worker runs."""
     import queue
     import tempfile
     import threading
@@ -1392,7 +1393,6 @@ def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode, primary=No
     mod = _load(rel)
     g = object.__new__(_gui_class(mod))
     g.stop_event = threading.Event()
-    g.stop_event.set()
     g.data_queue = queue.Queue()
     g.cmd_queue = queue.Queue()
     g.worker_done = threading.Event()
@@ -1400,9 +1400,17 @@ def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode, primary=No
         g.primary_sensor_var = _FakeVar(primary)
     ls350 = FakeInst("LSCI,MODEL350,1234,1.0", {"RANGE? 1": "0", "RANGE? 2": "0"})
     rm = _DictRM({"GPIB0::12::INSTR": ls350, "GPIB0::24::INSTR": FakeInst(k_idn)})
-    saved = (mod._pyvisa, getattr(mod, setup_name))
+    orig_meta_start = mod.CCRRunMetadata.start
+
+    def _stop_after_header(self_meta, *a, **k):
+        res = orig_meta_start(self_meta, *a, **k)
+        g.stop_event.set()
+        return res
+
+    saved = (mod._pyvisa, getattr(mod, setup_name), orig_meta_start)
     mod._pyvisa = types.SimpleNamespace(ResourceManager=lambda: rm)
     setattr(mod, setup_name, lambda *a, **k: None)
+    mod.CCRRunMetadata.start = _stop_after_header
     path = os.path.join(tempfile.mkdtemp(), "run.csv")
     cfg = {'sample': "TestSample", 'delay': 0.2, 'window_s': 30.0, 'stop_temp': None,
            'input': "A", 'k_visa': "GPIB0::24::INSTR", 'ls350_visa': "GPIB0::12::INSTR",
@@ -1414,6 +1422,7 @@ def _passive_keithley_header(rel, setup_name, k_idn, extra_cfg, mode, primary=No
     finally:
         mod._pyvisa = saved[0]
         setattr(mod, setup_name, saved[1])
+        mod.CCRRunMetadata.start = saved[2]
     msgs = []
     while not g.data_queue.empty():
         msgs.append(g.data_queue.get_nowait())
