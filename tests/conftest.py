@@ -22,6 +22,9 @@ except ImportError:          # Python built without Tk: nothing to clean up
 # have switched on in pica/staging/ (tests/test_module_workbench.py turns the
 # switch off again where overrides are the subject).
 os.environ["PICA_NO_STAGED_OVERRIDES"] = "1"
+# Keep pytest runs from writing automatic console logs into pica/logs/
+# (tests/test_console_log.py clears this and redirects PICA_LOG_DIR to tmp_path).
+os.environ["PICA_NO_CONSOLE_LOG"] = "1"
 
 # ---- No windows on anybody's desktop by default -------------------------
 # Tests that put a real Tk window on screen (in this process or in a child

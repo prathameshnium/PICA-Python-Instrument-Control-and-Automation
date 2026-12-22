@@ -4184,6 +4184,8 @@ class PICALauncherV2:
         # Local modules and quick-fix copies in pica/staging/.
         tools_menu.add_command(label="Module Workbench…",
                                command=lambda: self.launch_script("Module Workbench"))
+        tools_menu.add_command(label="Open Console Logs Folder",
+                               command=self.open_console_logs_folder)
         tools_menu.add_command(label="PICA Utils…", accelerator="Ctrl+U",
                                command=self.open_tools_popup)
         menubar.add_cascade(label="Tools", menu=tools_menu)
@@ -9458,6 +9460,20 @@ class PICALauncherV2:
             self._open_path(folder)
         else:
             messagebox.showwarning("Not Found", f"Folder not found:\n\n{folder}")
+
+    def open_console_logs_folder(self):
+        """Open the folder where automatic per-run console logs are saved."""
+        try:
+            from pica.console_log import default_logs_folder
+            folder = default_logs_folder(create=True)
+        except Exception:
+            folder = None
+        if folder and os.path.isdir(folder):
+            self._open_path(folder)
+        else:
+            messagebox.showwarning(
+                "Console Logs",
+                "Could not open or create the console logs folder.")
 
     def open_legacy_launcher(self):
         try:

@@ -2953,7 +2953,11 @@ class ModuleWorkbenchApp:
         if self.current:
             argv = ["--set", f"Module={self.current}"]
         cmd = sm.run_command(script, argv)
-        popen_kw = {'cwd': os.path.dirname(script), 'close_fds': True}
+        popen_kw = {
+            'cwd': os.path.dirname(script),
+            'env': sm.run_environment(badge=False, source="workbench"),
+            'close_fds': True,
+        }
         if sys.platform == 'win32':
             flags = (getattr(subprocess, 'CREATE_NO_WINDOW', 0)
                      | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))

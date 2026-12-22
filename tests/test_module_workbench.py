@@ -619,7 +619,7 @@ def test_packaging_ships_the_readme_only():
     assert (lines.index("recursive-include pica *.py") < lines.index("prune pica/staging")
             < lines.index("include pica/staging/README.md"))
     project = _read("pyproject.toml")
-    assert 'exclude = ["pica.staging*"]' in project and '"staging/README.md"' in project
+    assert '"pica.staging*"' in project and '"staging/README.md"' in project
 
 
 def test_neutral_wording():

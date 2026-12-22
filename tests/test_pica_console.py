@@ -128,7 +128,10 @@ def test_check_argv_keeps_fields_and_drops_start():
     assert argv[4:] == ["--set", "Sample Name=A", "--cmd", "B=1; start", "--set=C=2"]
     assert "--start" not in argv
     launch = c.launch_argv("RT_K2400_CCR_T_Control_GUI", ["--start"])
-    assert launch[1:] == [c.module_path("RT_K2400_CCR_T_Control_GUI"), "--start"]
+    assert launch[0] == sys.executable and launch[1] == "-c"
+    assert "run_script_process" in launch[2]
+    assert launch[4] == c.module_path("RT_K2400_CCR_T_Control_GUI")
+    assert launch[5:] == ["--start"]
 
 
 def test_read_check_output_takes_the_last_json_line():
@@ -228,8 +231,11 @@ def test_window_launch_needs_a_clean_preview():
     with mock.patch.object(c.subprocess, "Popen") as popen:
         app.launch()
     argv = popen.call_args[0][0]
-    assert argv[1].endswith("RT_K2400_CCR_T_Control_GUI.py")
-    assert argv[2:] == ["--set", "Sample Name=Sample_A", "--start"]
+    kwargs = popen.call_args[1]
+    assert argv[0] == sys.executable and argv[1] == "-c"
+    assert argv[4].endswith("RT_K2400_CCR_T_Control_GUI.py")
+    assert argv[5:] == ["--set", "Sample Name=Sample_A", "--start"]
+    assert kwargs["cwd"] == os.path.dirname(argv[4])
     _type(app, 'RT_K2400_CCR_T_Control_GUI --set "Sample Name=Other" --start')
     assert not app.can_launch()                       # changed since the preview
     with mock.patch.object(c.subprocess, "Popen") as popen:
@@ -266,10 +272,26 @@ def test_window_check_that_cannot_run_still_allows_launch_with_warning():
 def test_window_close_cancels_the_poll():
     c, app, root = _app()
     app._poll_id = "after#1"
+    app._launch_check_ids.append("after#launch")
     with mock.patch.object(root, "after_cancel", create=True) as cancel:
         app._on_closing()
-    cancel.assert_called_once_with("after#1")
+    cancel.assert_any_call("after#1")
+    cancel.assert_any_call("after#launch")
     assert app._poll_id is None
+    assert app._launch_check_ids == []
+
+
+def test_window_launch_warns_on_immediate_exit():
+    c, app, root = _app()
+    callbacks = []
+    root.after = lambda ms, fn: (callbacks.append(fn), "after#early")[1]
+    fake_proc = mock.MagicMock()
+    fake_proc.poll.return_value = 2
+    app._schedule_launch_check(fake_proc, "RT_K2400_CCR_T_Control_GUI")
+    assert len(callbacks) == 1
+    callbacks[0]()
+    assert "exited immediately (exit code 2)" in _status(app)
+    assert app._launch_check_ids == []
 
 
 if __name__ == "__main__":

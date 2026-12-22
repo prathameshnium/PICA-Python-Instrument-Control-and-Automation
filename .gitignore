@@ -175,3 +175,5 @@ docs/_build/
 !/docs/requirements.txt
 !/examples/**
 !/publications/**
+pica/logs/*
+!pica/logs/README.txt

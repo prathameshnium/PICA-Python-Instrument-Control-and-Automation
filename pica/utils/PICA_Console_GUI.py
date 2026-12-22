@@ -275,8 +275,18 @@ def check_argv(stem, args):
     return [sys.executable, module_path(stem), '--check', '--json'] + keep
 
 
+_LAUNCH_RUNNER = (
+    "import sys; root, script = sys.argv[1:3]; "
+    "sys.path[:] = [root] + [p for p in sys.path if p]; "
+    "from pica.spawn_target import run_script_process; "
+    "run_script_process(script, sys.argv[3:], source='console')"
+)
+
+
 def launch_argv(stem, args):
-    return [sys.executable, module_path(stem)] + list(args)
+    pkg_parent = os.path.dirname(PICA_DIR)
+    return [sys.executable, "-c", _LAUNCH_RUNNER, pkg_parent,
+            module_path(stem)] + list(args)
 
 
 def read_check_output(stdout):
@@ -358,6 +368,7 @@ class PICAConsoleApp:
         self.root.minsize(820, 520)
         self.results = queue.Queue()
         self._poll_id = None
+        self._launch_check_ids = []
         self._parsed = None          # last preview: parse_console_command() result
         self._report = None          # its --check report (None until it is back)
         self._check_error = None
@@ -556,13 +567,61 @@ class PICAConsoleApp:
         if getattr(sys, 'frozen', False):
             self.say("ERROR: launching needs a Python install of PICA.", 'err')
             return
+        target_script = module_path(self._parsed['stem'])
         argv = launch_argv(self._parsed['stem'], self._parsed['args'])
+        popen_kw = {'cwd': os.path.dirname(target_script)}
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        if flags:
+            popen_kw['creationflags'] = flags
         try:
-            subprocess.Popen(argv, cwd=os.path.dirname(argv[1]))
+            proc = subprocess.Popen(argv, **popen_kw)
         except OSError as e:
             self.say(f"ERROR: could not launch: {e}", 'err')
             return
-        self.say(f"Launched {self._parsed['stem']} ({action_text(self._parsed['req'])})", 'ok')
+        try:
+            from pica.spawn_target import allow_foreground
+            allow_foreground(proc.pid)
+        except Exception:
+            pass
+        stem = self._parsed['stem']
+        self.say(f"Launched {stem} ({action_text(self._parsed['req'])})", 'ok')
+        self._schedule_launch_check(proc, stem)
+
+    def _schedule_launch_check(self, proc, stem, delay_ms=3000):
+        """Flag a module that exits immediately after launch (hidden console)."""
+        if not hasattr(self.root, 'after'):
+            return
+        holder = [None]
+
+        def _check():
+            aid = holder[0]
+            if aid in self._launch_check_ids:
+                self._launch_check_ids.remove(aid)
+            try:
+                code = proc.poll()
+            except Exception:
+                return
+            if code is not None:
+                log_loc = "pica/logs/"
+                try:
+                    from pica.console_log import default_logs_folder
+                    folder = default_logs_folder(create=False)
+                    if folder:
+                        log_loc = folder
+                except Exception:
+                    pass
+                self.say(
+                    f"WARNING: {stem} exited immediately (exit code {code}). "
+                    f"Check {log_loc} or run from a terminal for details.",
+                    'err')
+
+        try:
+            aid = self.root.after(delay_ms, _check)
+            if aid is not None:
+                holder[0] = aid
+                self._launch_check_ids.append(aid)
+        except Exception:
+            pass
 
     def _insert_example(self):
         self.cmd_text.delete('1.0', 'end')
@@ -582,6 +641,12 @@ class PICAConsoleApp:
         if self._poll_id is not None:
             self.root.after_cancel(self._poll_id)
             self._poll_id = None
+        for aid in list(self._launch_check_ids):
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._launch_check_ids.clear()
         self.root.destroy()
 
 

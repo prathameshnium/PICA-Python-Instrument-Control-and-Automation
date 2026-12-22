@@ -90,16 +90,45 @@ def run_script_process(script_path, argv=None):
     staged = take_staged_flag()     # only set for scripts from pica/staging/
     if staged:
         badge_staged_windows()
+    log_session = None
+    close_reason = "window closed"
+    try:
+        from pica import console_log
+        default_source = "legacy-launcher-staged" if staged else "legacy-launcher"
+        env_source = console_log.take_launch_source(default_source)
+        log_session = console_log.install(
+            script_path, source=env_source, staged=staged)
+    except Exception:
+        log_session = None
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
         runpy.run_path(script_path, run_name="__main__")
+    except KeyboardInterrupt:
+        close_reason = "interrupted"
+        raise
+    except SystemExit as e:
+        try:
+            from pica import console_log as _cl
+            close_reason = _cl.handle_system_exit(log_session, e)
+        except Exception:
+            close_reason = "exit 1"
+        raise
     except Exception as e:
+        close_reason = "exception"
+        if log_session is not None:
+            import traceback
+            log_session.write_traceback(traceback.format_exc())
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
         print(e)
         print("-------------------------")
         if staged:
+            if log_session is not None:
+                log_session.close("exception")
             fail_staged_run()
+    finally:
+        if log_session is not None:
+            log_session.close(close_reason)
 
 
 def _start_in_front(proc):

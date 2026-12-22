@@ -714,11 +714,13 @@ def check_command(path):
     return [_python_exe(), "-u", path, "--check", "--json"]
 
 
-def run_environment(badge=True):
+def run_environment(badge=True, source=None):
     env = dict(os.environ, PYTHONIOENCODING="utf-8:backslashreplace")
     env.pop("PICA_STAGED_BADGE", None)
+    env.pop("PICA_LAUNCH_SOURCE", None)
     if badge:
         env["PICA_STAGED_BADGE"] = "1"      # pica.spawn_target.STAGED_BADGE_ENV
+    env["PICA_LAUNCH_SOURCE"] = source or ("workbench-staged" if badge else "workbench")
     return env
 
 

@@ -988,7 +988,7 @@ def optimize_tk_responsiveness():
         pass
 
 
-def run_script_process(script_path, argv=None):
+def run_script_process(script_path, argv=None, source=None):
     """
     Execute a script with runpy, from its own directory, as __main__.
     os.chdir is fine here: this runs in a separate spawned process and does
@@ -1005,23 +1005,53 @@ def run_script_process(script_path, argv=None):
     staged = take_staged_flag()     # only set for scripts from pica/staging/
     if staged:
         badge_staged_windows()
+    log_session = None
+    close_reason = "window closed"
+    try:
+        from pica import console_log
+        default_source = "launcher-staged" if staged else "launcher"
+        env_source = console_log.take_launch_source(default_source)
+        launch_source = source or env_source
+        log_session = console_log.install(
+            script_path, source=launch_source, staged=staged)
+    except Exception:
+        log_session = None
     try:
         os.chdir(os.path.dirname(script_path))
         sys.argv = [script_path] + list(argv or [])
         runpy.run_path(script_path, run_name="__main__")
+    except KeyboardInterrupt:
+        close_reason = "interrupted"
+        raise
+    except SystemExit as e:
+        try:
+            from pica import console_log as _cl
+            close_reason = _cl.handle_system_exit(log_session, e)
+        except Exception:
+            close_reason = "exit 1"
+        raise
     except Exception as e:
+        close_reason = "exception"
+        if log_session is not None:
+            import traceback
+            log_session.write_traceback(traceback.format_exc())
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
         print(e)
         print("-------------------------")
         if staged:
+            if log_session is not None:
+                log_session.close("exception")
             fail_staged_run()
+    finally:
+        if log_session is not None:
+            log_session.close(close_reason)
 
 
-def run_staged_process(script_path, argv=None):
+def run_staged_process(script_path, argv=None, source="launcher-staged"):
     """run_script_process for a script from pica/staging/: [STAGED] in the
     window titles, and a full traceback if it fails."""
     os.environ[STAGED_BADGE_ENV] = "1"
-    run_script_process(script_path, argv)
+    run_script_process(script_path, argv, source=source)
 
 
 # ------------------------------------------------------------ warm spare

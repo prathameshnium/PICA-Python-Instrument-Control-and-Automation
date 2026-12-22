@@ -27,6 +27,9 @@ recursive-include pica *.py
 # (pyproject.toml keeps pica/staging out of the wheel's packages as well.)
 prune pica/staging
 include pica/staging/README.md
+# Local console logs never ship: only the README that explains the format.
+prune pica/logs
+include pica/logs/README.txt
 recursive-include tests *.py
 prune tests/__pycache__
 

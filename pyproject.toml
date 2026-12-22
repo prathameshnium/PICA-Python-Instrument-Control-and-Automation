@@ -87,13 +87,13 @@ version = {attr = "pica.__version__"}
 # Documentation shown by the launcher's Help menu. setup.py copies these
 # from the repository root into pica/ at build time; they are gitignored.
 [tool.setuptools.package-data]
-pica = ["README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "docs/*.md", "staging/README.md"]
+pica = ["README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "docs/*.md", "staging/README.md", "logs/README.txt"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["pica*"]
-# Scripts staged on this PC must not be built into a wheel.
-exclude = ["pica.staging*"]
+# Scripts staged on this PC and local console logs must not be built into a wheel.
+exclude = ["pica.staging*", "pica.logs*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
