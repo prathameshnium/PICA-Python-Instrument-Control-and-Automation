@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -137,6 +138,9 @@ class FakeK6517B:
         self.opened_in = threading.current_thread().name
         self.id = "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,FAKE,A09"
         self._sv = 0.0
+        self.output_on = False
+        self.adapter = SimpleNamespace(
+            close=lambda: self.events.append(("adapter.close", ())))
         self.fail_after_reads = None
         self.reads = 0
         FakeK6517B.instances.append(self)
@@ -166,11 +170,29 @@ class FakeK6517B:
             raise IOError("simulated GPIB timeout on :READ?")
         return 9.9e37 if self._sv == 0 else self.R_SAMPLE   # instrument overflows at 0 V
 
+    def enable_source(self):
+        self.events.append(("enable_source", ()))
+        self.output_on = True
+
+    def ask(self, cmd):
+        self.events.append(("ask", (cmd,)))
+        if cmd != ":OUTP?":
+            raise AssertionError(f"unexpected query {cmd!r}")
+        return "1\n" if self.output_on else "0\n"
+
     def shutdown(self):
         self.events.append(("shutdown", ()))
+        self.output_on = False
 
 
-def run_case(title, app, root, start, fake_cls, expect, stop_after_points=None, mb=None):
+# How every K6517B run must end: 0 V first, output off, zero check on, output
+# state read back, and only then the VISA session closed.
+K6517B_SHUTDOWN = [("set:source_voltage", 0.0), ("shutdown", ()), ("write", (":SYST:ZCH ON",)),
+                   ("ask", (":OUTP?",)), ("adapter.close", ())]
+
+
+def run_case(title, app, root, start, fake_cls, expect, stop_after_points=None, mb=None,
+             shutdown_events=(("shutdown", ()),)):
     print(f"\n[{title}]")
     n_before = len(fake_cls.instances)
     start()
@@ -188,7 +210,9 @@ def run_case(title, app, root, start, fake_cls, expect, stop_after_points=None, 
     inst = fake_cls.instances[-1]
     check(len(fake_cls.instances) == n_before + 1, "exactly one instrument session opened")
     check(inst.opened_in != threading.main_thread().name, f"instrument opened in the worker thread ({inst.opened_in})")
-    check(inst.events[-1][0] == "shutdown", f"last instrument action is shutdown ({inst.events[-1][0]})")
+    tail = inst.events[-len(shutdown_events):]
+    check(tail == list(shutdown_events), f"run ends with the shutdown sequence ({tail})")
+    check([e[0] for e in inst.events].count("shutdown") == 1, "shutdown exactly once")
     check(str(app.start_button['state']) == 'normal', "Start button re-enabled")
     check(str(app.stop_button['state']) == 'disabled', "Stop button disabled")
     title_now = root.title()
@@ -344,7 +368,7 @@ def sim_k6517b(tmp):
     set_entry("Delay (s)", "0.02"); set_entry("Loops", "1")
     check(app.sweep_type_var.get() == m.SWEEP_LINEAR, "linear is the default sweep type")
     inst = run_case("K6517B run 1: linear -10..10 V, finished", app, root, app.start_measurement,
-                    FakeK6517B, {'key': 'voltage_applied', 'banner': 'SWEEP COMPLETE'}, mb=m.messagebox)
+                    FakeK6517B, {'key': 'voltage_applied', 'banner': 'SWEEP COMPLETE'}, mb=m.messagebox, shutdown_events=K6517B_SHUTDOWN)
     hdr, cols, body = rows_of(app.data_filepath)
     check(cols == "Time (s),Applied Voltage (V),Measured Current (A),Resistance (Ohms)", "file columns")
     check(len(body) == 5, f"5 rows ({len(body)})")
@@ -355,14 +379,14 @@ def sim_k6517b(tmp):
           "I = V/R, nan at 0 V (instrument overflow)")
     writes = [e[1][0] for e in inst.events if e[0] == "write"]
     check(writes == [':SYSTem:ZCHeck ON', ':SYSTem:ZCORrect:ACQuire', ':SYSTem:ZCHeck OFF',
-                     ':SYSTem:ZCORrect ON', ':SOURce:VOLTage:RANGe 100'], f"zero-correct + range writes {writes}")
+                     ':SYSTem:ZCORrect ON', ':SOURce:VOLTage:RANGe 100', ':SYST:ZCH ON'],
+          f"zero-correct + range writes, zero check back on at the end {writes}")
     names = [e[0] for e in inst.events]
     i_on = names.index("enable_source")
     check(inst.events[i_on - 1] == ("set:source_voltage", 0), "output ON at 0 V")
     check(names.index("reset") < names.index("measure_resistance") < names.index("set:current_nplc") < i_on, "init order")
     sets = [e[1] for e in inst.events if e[0] == "set:source_voltage"]
-    check(sets == [0, -10, -5, 0, 5, 10], f"voltage set sequence {sets}")
-    check(names.count("shutdown") == 1 and names[-1] == "shutdown", "shutdown once, last")
+    check(sets == [0, -10, -5, 0, 5, 10, 0], f"voltage set sequence, back to 0 V {sets}")
     check(any("source range: 100 V" in h for h in hdr), "header records the 100 V range")
 
     # ---- run 2: Loop 0..500 V step 250, 1000 V range, Stop after 2 points
@@ -371,7 +395,7 @@ def sim_k6517b(tmp):
     set_entry("Max V", "500"); set_entry("Step V", "250"); set_entry("Delay (s)", "3")
     t0 = time.time()
     inst = run_case("K6517B run 2: Loop to 500 V, Stop mid-sweep", app, root, app.start_measurement,
-                    FakeK6517B, {'key': 'voltage_applied', 'banner': 'STOPPED'}, stop_after_points=2, mb=m.messagebox)
+                    FakeK6517B, {'key': 'voltage_applied', 'banner': 'STOPPED'}, stop_after_points=2, mb=m.messagebox, shutdown_events=K6517B_SHUTDOWN)
     check(time.time() - t0 < 12, f"stop honoured quickly despite 3 s delay ({time.time() - t0:.1f} s)")
     writes = [e[1][0] for e in inst.events if e[0] == "write"]
     check(':SOURce:VOLTage:RANGe 1000' in writes, "1000 V range selected for a 500 V sweep")
@@ -383,7 +407,7 @@ def sim_k6517b(tmp):
     set_entry("Delay (s)", "0.01")
     check(app.custom_list_text.get("1.0", tk.END).strip() == m.CUSTOM_LIST_EXAMPLE.strip(), "example pre-filled")
     inst = run_case("K6517B run 3: Custom List (example), finished", app, root, app.start_measurement,
-                    FakeK6517B, {'key': 'voltage_applied', 'banner': 'SWEEP COMPLETE'}, mb=m.messagebox)
+                    FakeK6517B, {'key': 'voltage_applied', 'banner': 'SWEEP COMPLETE'}, mb=m.messagebox, shutdown_events=K6517B_SHUTDOWN)
     hdr, _, body = rows_of(app.data_filepath)
     n_expected = len(m.parse_custom_list(m.CUSTOM_LIST_EXAMPLE))
     check(len(body) == n_expected, f"{n_expected} rows ({len(body)})")
@@ -402,7 +426,7 @@ def sim_k6517b(tmp):
     FakeK6517B.__init__ = failing_init
     try:
         inst = run_case("K6517B run 4: GPIB error mid-sweep", app, root, app.start_measurement,
-                        FakeK6517B, {'key': 'voltage_applied', 'banner': 'ABORTED'}, mb=m.messagebox)
+                        FakeK6517B, {'key': 'voltage_applied', 'banner': 'ABORTED'}, mb=m.messagebox, shutdown_events=K6517B_SHUTDOWN)
     finally:
         FakeK6517B.__init__ = orig_init
     _, _, body = rows_of(app.data_filepath)

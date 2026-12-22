@@ -54,6 +54,8 @@ def test_gui_module_initialization(module_path, safe_matplotlib):
         num_params = len(sig.parameters)
 
         mock_root = MagicMock()
+        mock_root.winfo_screenwidth.return_value = 1920
+        mock_root.winfo_screenheight.return_value = 1080
 
         # 4. Instantiate with Patching
         # We patch 'log' to prevent errors on a non-existent console widget.

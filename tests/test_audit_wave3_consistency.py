@@ -224,31 +224,42 @@ def test_full_stack_lakeshore_test_strictly_requires_range_1_0():
     assert "or spy_instr.close.called" not in src
     assert 'any("RANGE 1,0" in c for c in write_calls)' in src
 
-    # Behavioral check: a mock module that sends HTRSET and calls close()
-    # WITHOUT sending RANGE 1,0 must fail the test.
+    # Behavioral check: each mock module below breaks exactly one rule, so the
+    # test must fail on that rule and not on an earlier one.
     case = fss.TestDeepSimulation()
     case.setUp()
 
-    fake_mod = types.ModuleType("_fake_ls350_no_heater_off")
-
-    def _main_without_heater_off():
-        import pyvisa
-        rm = pyvisa.ResourceManager()
-        inst = rm.open_resource("GPIB1::12::INSTR")
-        inst.write("HTRSET 1,1,2,0,1")
-        inst.close()
-
-    fake_mod.main = _main_without_heater_off
-
     real_import_module = fss.importlib.import_module
     target = "pica.lakeshore.Instrument_Control.T_Control_L350_Simple_Instrument_Control"
-    with patch.object(
-        fss.importlib,
-        "import_module",
-        side_effect=_only_import(real_import_module, target, fake_mod),
-    ):
-        with pytest.raises(AssertionError, match="RANGE 1,0"):
+
+    def _run_with_writes(*commands):
+        def _main():
+            import pyvisa
+            rm = pyvisa.ResourceManager()
+            inst = rm.open_resource("GPIB1::12::INSTR")
+            for command in commands:
+                inst.write(command)
+            inst.close()
+
+        fake_mod = types.ModuleType("_fake_ls350")
+        fake_mod.main = _main
+        with patch.object(
+            fss.importlib,
+            "import_module",
+            side_effect=_only_import(real_import_module, target, fake_mod),
+        ):
             case.test_lakeshore_visa_communication()
+
+    # Control: a well-behaved module passes.
+    _run_with_writes("SETP 1,10.0", "RANGE 1,0")
+
+    # close() WITHOUT sending RANGE 1,0 must fail.
+    with pytest.raises(AssertionError, match="RANGE 1,0"):
+        _run_with_writes("SETP 1,10.0")
+
+    # A blind HTRSET must fail even when the heater is turned off.
+    with pytest.raises(AssertionError, match="HTRSET"):
+        _run_with_writes("HTRSET 1,1,2,0,1", "SETP 1,10.0", "RANGE 1,0")
 
 
 # ---------------------------------------------------------------------------

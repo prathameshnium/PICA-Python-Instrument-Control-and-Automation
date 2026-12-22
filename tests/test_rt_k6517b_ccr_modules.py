@@ -92,11 +92,13 @@ def test_no_delta_leftovers_outside_common_block():
 
 
 def test_launch_paths_reach_pica_root():
-    for rel in FILES:
+    for rel, mod in zip(FILES, MODS):
         src = _read(rel)
         assert '"..", "..", "..", "utils"' in src and '"..", "..", "utils"' not in src.replace(
             '"..", "..", "..", "utils"', "")
-        assert '"..", "..", "..", "assets"' in src
+        assert "resolve_logo_path" in src
+        logo_path = mod._pica_logo_path()
+        assert logo_path and os.path.isfile(logo_path), f"{rel}: {logo_path!r}"
 
 
 def test_idn_check():

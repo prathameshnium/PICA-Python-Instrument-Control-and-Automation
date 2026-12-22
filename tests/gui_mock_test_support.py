@@ -9,8 +9,21 @@ subsequent ``from pica.utils import Module_Workbench_GUI`` returns the mocked
 module instead of importing a fresh one with real ``tkinter``.
 """
 import contextlib
+import importlib.machinery
 import sys
 import types
+from unittest.mock import MagicMock
+
+
+def make_pil_stub():
+    """A MagicMock stand-in for Pillow that ``importlib.util.find_spec`` accepts.
+
+    Modules probe Pillow with ``find_spec("PIL")``, which raises ValueError for
+    a ``sys.modules`` entry without a ``__spec__``. Real Pillow always has one.
+    """
+    stub = MagicMock()
+    stub.__spec__ = importlib.machinery.ModuleSpec("PIL", loader=None)
+    return stub
 
 
 def snapshot_pica_pkg_submodules():

@@ -24,7 +24,7 @@ import pytest
 matplotlib.use("Agg")
 
 from pica import cli
-from tests.gui_mock_test_support import preserve_pica_pkg_submodules  # noqa: E402
+from tests.gui_mock_test_support import make_pil_stub, preserve_pica_pkg_submodules  # noqa: E402
 
 PICA_ROOT = pathlib.Path(__file__).resolve().parent.parent / "pica"
 
@@ -104,7 +104,7 @@ def deep_mock_gui_env():
         "pymeasure.instruments": mock_pymeasure.instruments,
         "pymeasure.instruments.keithley": mock_pymeasure.instruments.keithley,
         "pymeasure.instruments.agilent": mock_pymeasure.instruments.agilent,
-        "PIL": MagicMock(),
+        "PIL": make_pil_stub(),
         "PIL.Image": MagicMock(),
         "PIL.ImageTk": MagicMock(),
     }

@@ -13,7 +13,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from tests.gui_mock_test_support import preserve_pica_pkg_submodules  # noqa: E402
+from tests.gui_mock_test_support import make_pil_stub, preserve_pica_pkg_submodules  # noqa: E402
 
 GUI_TARGETS = [
     "pica.keithley.k6517b.High_Resistance.IV_K6517B_GUI",
@@ -66,7 +66,7 @@ def safe_gui_environment():
                 'tkinter.simpledialog': MagicMock(),
                 'pyvisa': MagicMock(),
                 'pymeasure': MagicMock(),
-                'PIL': MagicMock(),
+                'PIL': make_pil_stub(),
                 'PIL.Image': MagicMock(),
                 'PIL.ImageTk': MagicMock()
             }):
