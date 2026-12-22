@@ -813,12 +813,22 @@ def test_a_pending_search_on_a_closed_window_is_harmless(app):
     assert str(win) not in app._search_panels
 
 
+def _unzoom_and_resize(root, width, height):
+    """Leave zoomed/maximised state on Windows so geometry() actually resizes."""
+    try:
+        root.state("normal")
+    except Exception:
+        pass
+    root.geometry(f"{width}x{height}+0+0")
+    _pump(root, 120)
+    assert abs(root.winfo_width() - width) <= 30, (root.winfo_width(), width)
+
+
 def test_the_panel_stays_centred_after_a_resize(app):
     entry = _ctrl_f(app, app.cat_combo)
     _type(app, entry, "delta")
     _settle_search(app)
-    app.root.geometry("1200x800+0+0")
-    _pump(app.root, 120)
+    _unzoom_and_resize(app.root, 1200, 800)
     panel = app._search_win
     left = panel.winfo_x()
     right = app.root.winfo_width() - (left + panel.winfo_width())
@@ -827,12 +837,130 @@ def test_the_panel_stays_centred_after_a_resize(app):
 
 
 def test_the_panel_fits_a_narrow_window(app):
-    app.root.geometry("700x600+0+0")
-    _pump(app.root, 80)
+    _unzoom_and_resize(app.root, 700, 600)
     _ctrl_f(app, app.cat_combo)
     panel = app._search_win
     assert panel.winfo_x() >= 0
     assert panel.winfo_x() + panel.winfo_width() <= app.root.winfo_width()
+
+
+def test_search_panel_keeps_one_fixed_size_across_modes_and_queries(app):
+    """Typing across hint, 1 match, many matches, and 0 matches never resizes
+    or shifts the search overlay, row widgets are pooled and reused, Folder
+    buttons stay visible on long names (even in narrow windows), long cards
+    scroll to their bottom field, and tooltips clear on update/close."""
+    _unzoom_and_resize(app.root, 1280, 820)
+    entry = _ctrl_f(app, app.cat_combo)
+    panel_frame = app._search_win
+    _pump(app.root, 30)
+
+    def _geom():
+        return (panel_frame.winfo_x(), panel_frame.winfo_y(),
+                panel_frame.winfo_width(), panel_frame.winfo_height())
+
+    base = _geom()
+    assert base[2] >= 1000 and base[3] >= 600
+
+    # 1 match ("wo"), 14+ matches ("wor"), 0 matches ("zzqx"), hint (""),
+    # then 20 matches ("24"): every state must hold the exact same geometry.
+    row0_widget = None
+    for query, expect_mode in (
+        ("w", "results"),
+        ("wo", "results"),
+        ("wor", "results"),
+        ("zzqx", "empty"),
+        ("", "hint"),
+        ("24", "results"),
+    ):
+        entry.delete(0, "end")
+        if query:
+            entry.insert(0, query)
+        app.run_search(entry)
+        _pump(app.root, 30)
+        assert _geom() == base, (query, _geom(), base)
+        pdict = app._current_panel()
+        assert pdict["_mode"] == expect_mode, (query, pdict["_mode"])
+        if expect_mode == "results":
+            assert pdict["body"].winfo_ismapped()
+            if row0_widget is None:
+                row0_widget = app._search_list.row_widgets[0]
+            else:
+                # Row widgets are reused from the pool, never destroyed/rebuilt.
+                assert app._search_list.row_widgets[0] is row0_widget
+        elif expect_mode == "empty":
+            assert pdict["empty_pane"].winfo_ismapped()
+        else:
+            assert pdict["hint_pane"].winfo_ismapped()
+
+    # Longest module name: Folder button stays fully visible inside the row at
+    # both 1280x820 and a narrow 860x640 window (long name ellipsizes instead
+    # of pushing Folder off-screen).
+    for win_w, win_h in ((1280, 820), (860, 640)):
+        _unzoom_and_resize(app.root, win_w, win_h)
+        entry.delete(0, "end")
+        entry.insert(0, "Alpha-AN Diagnostics")
+        app.run_search(entry)
+        _pump(app.root, 40)
+        lb = app._search_list
+        assert lb.records and lb.records[0]["key"] == "Alpha-AN Diagnostics"
+        row0 = lb.row_widgets[0]
+        fbtn0 = lb.folder_buttons[0]
+        assert fbtn0 is not None and fbtn0.winfo_ismapped()
+        assert fbtn0.winfo_width() >= 45, (win_w, fbtn0.winfo_width())
+        assert fbtn0.winfo_x() + fbtn0.winfo_width() <= row0.winfo_width(), (
+            win_w, fbtn0.winfo_x(), fbtn0.winfo_width(), row0.winfo_width())
+
+    # Longest module card: card viewport scrolls cleanly so the bottom row
+    # (SCRIPT) is reachable even when the card is taller than the panel, and
+    # the category label fits inside the card width without clipping beside
+    # the T CONTROL + EXPERIMENTAL badges.
+    _unzoom_and_resize(app.root, 1280, 820)
+    entry.delete(0, "end")
+    entry.insert(0, "Alpha-AN Temp. Scan CCR")
+    app.run_search(entry)
+    _pump(app.root, 40)
+    pdict = app._current_panel()
+    card_vp = pdict["card_vp"]
+    card_vp.yview_moveto(1.0)
+    _pump(app.root, 20)
+    vh, ch = card_vp._heights()
+    assert card_vp._offset + vh >= ch - 2, (card_vp._offset, vh, ch)
+    assert "SCRIPT" in _labels(app._search_card)
+    cat_lbl = app._search_card._pica_info_slots["cat"]
+    assert cat_lbl.winfo_reqwidth() <= app._search_card.winfo_width(), (
+        cat_lbl.winfo_reqwidth(), app._search_card.winfo_width())
+
+    # Tooltip on a pooled Folder button clears when armed (within delay) or open.
+    fbtn0 = app._search_list.folder_buttons[0]
+    fbtn0.event_generate("<Enter>")
+    _pump(app.root, 20)
+    assert getattr(app, "_pending_tooltip_hide", None) is not None
+    entry.delete(0, "end")
+    entry.insert(0, "k2400")
+    app.run_search(entry)
+    _pump(app.root, app.TOOLTIP_DELAY_MS + 50)
+    assert getattr(app, "_pending_tooltip_hide", None) is None
+    assert getattr(app, "_active_tooltip_hide", None) is None
+
+    # Once opened after TOOLTIP_DELAY_MS, refreshing results clears it too.
+    fbtn0 = app._search_list.folder_buttons[0]
+    fbtn0.event_generate("<Enter>")
+    _pump(app.root, app.TOOLTIP_DELAY_MS + 50)
+    assert getattr(app, "_active_tooltip_hide", None) is not None
+    entry.delete(0, "end")
+    entry.insert(0, "delta")
+    app.run_search(entry)
+    _pump(app.root, 20)
+    assert getattr(app, "_active_tooltip_hide", None) is None
+
+    # Closing and reopening at 1280x820 keeps the exact same geometry.
+    app.close_search()
+    _pump(app.root, 20)
+    _ctrl_f(app, app.cat_combo)
+    _pump(app.root, 30)
+    assert _geom() == base
+
+
 
 
 def test_ctrl_f_opens_search_while_a_quick_select_dropdown_is_open(app):
@@ -1040,17 +1168,17 @@ def test_reopening_advanced_reuses_the_scaled_logo(app):
 
 
 def test_the_scanner_is_not_started_for_a_closed_advanced_window(app):
-    started = []
+    opened = []
     win = _open_advanced(app)
     _close_by_title_bar(win)
     _pump(app.root, 30)
-    launcher_scanner = launcher.launch_gpib_scanner
-    launcher.launch_gpib_scanner = lambda: started.append(1)
+    orig = app.open_instrument_status
+    app.open_instrument_status = lambda: opened.append(1)
     try:
         V2._auto_launch_gpib_scanner(app)   # the timer firing late
     finally:
-        launcher.launch_gpib_scanner = launcher_scanner
-    assert started == []
+        app.open_instrument_status = orig
+    assert opened == []
 
 
 # ------------------------------------------------- menus, PICA Utils, Help

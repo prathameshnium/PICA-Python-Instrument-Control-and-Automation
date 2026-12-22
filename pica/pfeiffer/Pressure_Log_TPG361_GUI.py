@@ -5,15 +5,21 @@ Purpose: GUI module for logging vacuum pressure vs. time from a Pfeiffer
 
   Instrument: Pfeiffer Vacuum TPG 361 SingleGauge
               D-35614 Asslar  |  P/N PT G28 040  |  S/N 44877780
+              Verified lab identity: TPG361,PTG28040,44877780
               Mains 100-240 V, 50-60 Hz, 40 VA
   Interface:  There is no GPIB on this box, so it never appears in the
               launcher's GPIB scan. The TPG 36x family talks over three
               rear-panel ports, and this module handles the two the lab
               can use:
 
-                USB (type B socket)  -> an FTDI virtual COM port. Windows
-                                        shows it as "USB Serial Port (COMn)";
-                                        PyVISA sees it as ASRLn::INSTR.
+                USB (type B socket)  -> default lab link: FTDI FT232R virtual
+                                        COM port (VID 0403 / PID 6001, serial
+                                        AR0JZGTT) on COM3 @ 9600 baud (8-N-1).
+                                        Windows shows it as "USB Serial Port
+                                        (COM3)"; PyVISA sees ASRL3::INSTR.
+                                        If Device Manager reports Code 28 on
+                                        FT232R USB UART, install FTDI VCP
+                                        driver 2.12.36.20 manually.
                 Ethernet (RJ45)      -> the same protocol on TCP port 8000
                                         (fixed). PyVISA resource
                                         TCPIP0::<ip>::8000::SOCKET.
@@ -88,6 +94,36 @@ import csv
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib as mpl
+
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
 
 # --- Pillow for Logo Image ---
 try:
@@ -551,20 +587,19 @@ class PressureMonitorGUI:
 
     # The controller's BAU parameter offers these five; USB / serial only.
     BAUD_RATES = ("9600", "19200", "38400", "57600", "115200")
-    # The lab TPG 361's FTDI USB port. Only pre-fills the address box.
+    # Verified lab TPG 361 defaults (TPG361,PTG28040,44877780 over FTDI FT232R
+    # USB-serial VID 0403 / PID 6001, serial AR0JZGTT): USB on COM3 @ 9600 8-N-1.
+    # Pre-fills the form only; nothing is opened until the user clicks Start.
+    DEFAULT_COMM_TYPE = "usb"
     DEFAULT_PORT = "COM3"
+    DEFAULT_BAUD = "9600"
     # Per-host timeouts for the LAN search, kept short: 254 pings at 300 ms
     # on 32 threads is a few seconds, and an AYT to a Pfeiffer host that is
     # not a TPG (a turbo controller, say) must not hang the button.
     LAN_PING_TIMEOUT_MS = 300
     LAN_AYT_TIMEOUT_MS = 1500
 
-    try:
-        SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
-    except NameError:
-        LOGO_FILE_PATH = "../assets/LOGO/UGC_DAE_CSR_NBG.png"
+    LOGO_FILE_PATH = _pica_logo_path()
 
     # --- Modern Dark Theme (PICA Standard) ---
     CLR_BG_DARK = '#B8A392'
@@ -641,6 +676,12 @@ class PressureMonitorGUI:
                         foreground=self.CLR_FG_LIGHT,
                         font=self.FONT_BASE)
         style.map('TCheckbutton',
+                  background=[('active', self.CLR_BG_DARK)])
+        style.configure('TRadiobutton',
+                        background=self.CLR_BG_DARK,
+                        foreground=self.CLR_FG_LIGHT,
+                        font=self.FONT_BASE)
+        style.map('TRadiobutton',
                   background=[('active', self.CLR_BG_DARK)])
 
         # --- Style for Entry and Combobox widgets for better visibility ---
@@ -889,36 +930,55 @@ class PressureMonitorGUI:
         self.entries["Delay"].grid(row=3, column=0, padx=10, pady=(0, 5), sticky='ew')
         self.entries["Delay"].insert(0, "2.0")
 
-        ttk.Label(frame, text="TPG 361 Address (COM port, IP address or VISA):").grid(
+        ttk.Label(frame, text="Communication Type:").grid(
             row=4, column=0, padx=10, pady=pady_val, sticky='w')
+        self.comm_type_var = tk.StringVar(value=self.DEFAULT_COMM_TYPE)
+        comm_row = ttk.Frame(frame)
+        comm_row.grid(row=5, column=0, padx=10, pady=(0, 6), sticky='ew')
+        self.usb_radio = ttk.Radiobutton(
+            comm_row, text="USB (FTDI COM port)",
+            value="usb", variable=self.comm_type_var,
+            command=self._on_comm_type_change)
+        self.usb_radio.pack(side='left', padx=(0, 14))
+        self.lan_radio = ttk.Radiobutton(
+            comm_row, text="Ethernet (LAN, TCP 8000)",
+            value="lan", variable=self.comm_type_var,
+            command=self._on_comm_type_change)
+        self.lan_radio.pack(side='left')
+
+        ttk.Label(frame, text="TPG 361 Address (COM port, IP address or VISA):").grid(
+            row=6, column=0, padx=10, pady=pady_val, sticky='w')
         # Editable, not readonly: a COM port that VISA does not enumerate,
         # or an IP address (which VISA never enumerates), can be typed in
-        # by hand -- "COM5", "192.168.1.50" and full VISA strings all work.
+        # by hand -- "COM3", "192.168.1.50" and full VISA strings all work.
         self.port_cb = ttk.Combobox(frame, font=self.FONT_BASE)
         # Pre-filled with the lab gauge's port (FTDI USB -> COM3). Nothing is
         # opened until Start; overwrite it, or use Scan / Find, elsewhere.
         self.port_cb.set(self.DEFAULT_PORT)
-        self.port_cb.grid(row=5, column=0, padx=10, pady=(0, 0), sticky='ew')
-        ttk.Label(frame, text="e.g.  COM5   |   192.168.1.50   |   ASRL5::INSTR",
-                  font=self.FONT_SUB_LABEL).grid(
-            row=6, column=0, padx=10, pady=(0, 6), sticky='w')
+        self.port_cb.grid(row=7, column=0, padx=10, pady=(0, 0), sticky='ew')
+        self.address_hint_lbl = ttk.Label(
+            frame,
+            text="Lab default: USB on COM3 @ 9600 baud (8-N-1)  |  or IP / ASRL3::INSTR",
+            font=self.FONT_SUB_LABEL)
+        self.address_hint_lbl.grid(
+            row=8, column=0, padx=10, pady=(0, 6), sticky='w')
 
         ttk.Label(frame, text="Baud Rate (USB / serial only, ignored over LAN):").grid(
-            row=7, column=0, padx=10, pady=pady_val, sticky='w')
+            row=9, column=0, padx=10, pady=pady_val, sticky='w')
         self.baud_cb = ttk.Combobox(frame, font=self.FONT_BASE, state='readonly',
                                     values=self.BAUD_RATES)
-        self.baud_cb.set("9600")   # TPG 36x factory default
-        self.baud_cb.grid(row=8, column=0, padx=10, pady=(0, 10), sticky='ew')
+        self.baud_cb.set(self.DEFAULT_BAUD)   # TPG 36x factory & lab default
+        self.baud_cb.grid(row=10, column=0, padx=10, pady=(0, 10), sticky='ew')
 
         self.log_scale_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             frame, text="Logarithmic pressure axis",
             variable=self.log_scale_var,
             command=self._apply_axis_scale).grid(
-            row=9, column=0, padx=10, pady=(0, 5), sticky='w')
+            row=11, column=0, padx=10, pady=(0, 5), sticky='w')
 
         find_row = ttk.Frame(frame)
-        find_row.grid(row=10, column=0, padx=10, pady=4, sticky='ew')
+        find_row.grid(row=12, column=0, padx=10, pady=4, sticky='ew')
         find_row.columnconfigure(0, weight=1)
         find_row.columnconfigure(1, weight=1)
         self.scan_button = ttk.Button(
@@ -931,16 +991,17 @@ class PressureMonitorGUI:
         # Off by default: a ping sweep touches every address on the subnet.
         # The ARP table alone is enough once the gauge has spoken to anyone.
         self.lan_sweep_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        self.lan_sweep_chk = ttk.Checkbutton(
             find_row, text="Ping-sweep the local subnet first (if the ARP table is empty)",
-            variable=self.lan_sweep_var).grid(
+            variable=self.lan_sweep_var)
+        self.lan_sweep_chk.grid(
             row=1, column=0, columnspan=2, sticky='w', pady=(2, 0))
         self.file_button = ttk.Button(
             frame, text="Browse Save Location...", command=self._browse_file_location)
-        self.file_button.grid(row=11, column=0, padx=10, pady=4, sticky='ew')
+        self.file_button.grid(row=13, column=0, padx=10, pady=4, sticky='ew')
 
         control_frame = ttk.Frame(frame)
-        control_frame.grid(row=12, column=0, padx=10, pady=(10, 10), sticky='ew')
+        control_frame.grid(row=14, column=0, padx=10, pady=(10, 10), sticky='ew')
         control_frame.columnconfigure(0, weight=1)
         control_frame.columnconfigure(1, weight=1)
 
@@ -952,6 +1013,7 @@ class PressureMonitorGUI:
             control_frame, text="Stop", command=self.stop_measurement,
             style='Stop.TButton', state='disabled')
         self.stop_button.grid(row=0, column=1, sticky='ew', padx=(5, 0))
+        self._sync_comm_controls()
 
     def create_status_frame(self, parent):
         """Live pressure, plus the gauge's own status line underneath it."""
@@ -979,8 +1041,9 @@ class PressureMonitorGUI:
             frame, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG_LIGHT,
             font=self.FONT_CONSOLE, wrap='word', bd=0, relief='flat')
         self.console_widget.pack(pady=5, padx=5, fill='both', expand=True)
-        self.log("Console initialized. Enter the TPG 361's COM port (USB) or IP "
-                 "address (LAN), or use the Scan / Find buttons, then Start.")
+        self.log("Console initialized. Defaults match the lab TPG 361: USB "
+                 "(FTDI COM3 @ 9600 baud, 8-N-1). You can also switch to "
+                 "Ethernet (TCP 8000) or use Scan / Find, then Start.")
         if not PYVISA_AVAILABLE:
             self.log("CRITICAL: PyVISA not found.")
         return frame
@@ -1003,6 +1066,32 @@ class PressureMonitorGUI:
 
         self.figure.tight_layout(pad=3.0)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+    def _sync_comm_controls(self):
+        """Sync hint text and baud widget state to comm_type_var without
+        ever overwriting the address box."""
+        is_lan = self.comm_type_var.get() == "lan"
+        if is_lan:
+            self.address_hint_lbl.config(
+                text="Ethernet: enter IP or hostname (TCP port 8000 implied), e.g. 192.168.1.50")
+            self.baud_cb.config(state='disabled')
+        else:
+            self.address_hint_lbl.config(
+                text="Lab default: USB on COM3 @ 9600 baud (8-N-1)  |  e.g. COM3, ASRL3::INSTR")
+            self.baud_cb.config(state='readonly')
+
+    def _on_comm_type_change(self):
+        """Handle a user click on the USB / Ethernet radio buttons."""
+        self._sync_comm_controls()
+        is_lan = self.comm_type_var.get() == "lan"
+        cur_raw = resource_from_choice(self.port_cb.get())
+        cur_norm = normalise_resource(cur_raw) if cur_raw else ""
+        if is_lan:
+            if cur_norm.upper().startswith("ASRL"):
+                self.port_cb.set("")
+        else:
+            if not cur_raw or is_network_resource(cur_norm):
+                self.port_cb.set(self.DEFAULT_PORT)
 
     def _apply_axis_scale(self):
         """Log or linear y-axis.
@@ -1116,8 +1205,22 @@ class PressureMonitorGUI:
             self.stop_button.config(state='normal')
             # The scans share pyvisa's ResourceManager with the run; keep
             # them out of the way while it is logging.
+            # Keep the radio selection in sync with the address actually opened
+            # (e.g. when an IP is typed directly or set via the Parameter API)
+            # without altering the address box.
+            if hasattr(self, 'comm_type_var'):
+                self.comm_type_var.set(
+                    "lan" if is_network_resource(params['port']) else "usb")
+                if hasattr(self, '_sync_comm_controls'):
+                    self._sync_comm_controls()
             self.scan_button.config(state='disabled')
             self.lan_button.config(state='disabled')
+            if hasattr(self, 'lan_sweep_chk'):
+                self.lan_sweep_chk.config(state='disabled')
+            if hasattr(self, 'usb_radio'):
+                self.usb_radio.config(state='disabled')
+            if hasattr(self, 'lan_radio'):
+                self.lan_radio.config(state='disabled')
             for key in self.data_storage:
                 self.data_storage[key].clear()
             self.line_main.set_data([], [])
@@ -1169,6 +1272,15 @@ class PressureMonitorGUI:
         self.stop_button.config(state='disabled')
         self.scan_button.config(state='normal')
         self.lan_button.config(state='normal')
+        if hasattr(self, 'lan_sweep_chk'):
+            self.lan_sweep_chk.config(state='normal')
+        if hasattr(self, 'usb_radio'):
+            self.usb_radio.config(state='normal')
+        if hasattr(self, 'lan_radio'):
+            self.lan_radio.config(state='normal')
+        # Restore widget states only -- never overwrite the user's address box.
+        if hasattr(self, '_sync_comm_controls'):
+            self._sync_comm_controls()
         self._set_keep_awake(False)
         self.gauge_status_var.set("Disconnected")
 
@@ -1395,24 +1507,31 @@ class PressureMonitorGUI:
             # TPG361_Backend.close), and listing opens no session.
             rm = pyvisa.ResourceManager()
             self.log("Scanning for serial (ASRL) resources...")
-            resources = [r for r in rm.list_resources()
+            # Query ASRL resources only so NI-VISA does not perform a GPIB
+            # find-listeners pass while another measurement may be running.
+            resources = [r for r in rm.list_resources("ASRL?*::INSTR")
                          if r.upper().startswith("ASRL")]
             if resources:
                 choices = serial_port_choices(resources)
                 for c in choices:
                     self.log(f"  {c}")
+                if hasattr(self, 'comm_type_var') and self.comm_type_var.get() != "usb":
+                    self.comm_type_var.set("usb")
+                    self._sync_comm_controls()
                 self.port_cb['values'] = choices
                 if not self.port_cb.get():
                     self.port_cb.set(choices[0])
                 if not any("FTDI" in c for c in choices):
                     self.log("None of these is an FTDI port. If the gauge is on "
                              "USB, check Device Manager for 'USB Serial Port' "
-                             "or install the FTDI VCP driver; if it is on the "
-                             "LAN, use Find on LAN or type its IP address.")
+                             "(Code 28 on FT232R USB UART needs FTDI VCP "
+                             "driver 2.12.36.20); if it is on the LAN, switch "
+                             "to Ethernet and use Find on LAN.")
             else:
                 self.log("No serial resources found. If the gauge is on USB, "
-                         "plug it in / install the FTDI VCP driver. If it is "
-                         "on the LAN, use Find on LAN or type its IP address.")
+                         "plug it in (Code 28 on FT232R USB UART needs FTDI "
+                         "VCP driver 2.12.36.20). If it is on the LAN, switch "
+                         "to Ethernet and use Find on LAN.")
         except Exception as e:
             self.log(f"ERROR during serial scan: {e}")
 
@@ -1558,6 +1677,11 @@ class PressureMonitorGUI:
                      else self.lan_button.config(state='normal'))
 
     def _offer_lan_choices(self, choices):
+        if self.is_running:
+            return
+        if hasattr(self, 'comm_type_var'):
+            self.comm_type_var.set("lan")
+            self._sync_comm_controls()
         self.port_cb['values'] = choices
         self.port_cb.set(choices[0])
         self.log(f"Gauge address set to {choices[0]}. Press Start.")

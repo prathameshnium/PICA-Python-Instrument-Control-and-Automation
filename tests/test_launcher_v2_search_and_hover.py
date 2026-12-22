@@ -584,3 +584,104 @@ def test_the_dc_sweep_is_still_found_by_its_old_delta_name():
     for query in ("delta", "delta mode i-v sweep", "dc sweep"):
         keys = [r["key"] for r in mi.search_modules(INDEX, query, limit=12)]
         assert "K6221 + 2182A DC Sweep I-V" in keys, (query, keys)
+
+
+def test_single_character_and_spaced_pair_queries_never_flash_empty():
+    assert _keys("w", limit=5)[0] == "Module Workbench"
+    top_2 = _keys("2", limit=5)
+    assert top_2 and all("2400" in k or "2182" in k for k in top_2)
+    assert _keys("k", limit=5)[0].startswith("K")
+    assert _keys("p", limit=5)
+    # Multi-token mid-typing single-char prefixes must not flash 0 matches.
+    for seq in (("k", "k 2", "k 24", "k 2400"),
+                ("r", "r v", "r vs", "r vs t"),
+                ("2", "2 w", "2 wi", "2 wire"),
+                ("p", "p e", "p e lo")):
+        for q in seq:
+            assert _keys(q, limit=12), f"{q!r} unexpectedly returned 0 matches"
+    # Every 1..3-letter prefix of common lab/corpus words must never flash 0.
+    for word in ("warming", "hysteresis", "leakage", "ferroelectric",
+                 "phase", "pulse", "dwell", "cooling", "workbench",
+                 "dielectric", "resistance", "lakeshore"):
+        for n in (1, 2, 3):
+            assert _keys(word[:n], limit=12), f"{word[:n]!r} flashed 0 matches"
+    # 4-probe and 4-wire queries both find four-wire R-T modules.
+    assert "K2400_2182 R-T" in _keys("4 probe rt", limit=12)
+    assert "K2400_2182 R-T" in _keys("4 wire rt", limit=12)
+    # Space-separated domain pairs resolve to the same top results as joined ones.
+    assert _keys("r t", limit=6) == _keys("rt", limit=6)
+    assert _keys("i v", limit=6) == _keys("iv", limit=6)
+    assert _keys("c v", limit=6) == _keys("cv", limit=6)
+    assert _keys("p e", limit=6) == _keys("pe", limit=6)
+    assert _keys("m t", limit=6) == _keys("mt", limit=6)
+    assert _keys("m h", limit=6) == _keys("mh", limit=6)
+    # Single-character punctuation or whitespace still returns nothing.
+    assert _keys("-") == []
+    assert _keys(" ") == []
+
+
+def test_ccr_cooling_finds_all_passive_ccr_modules():
+    expected = {k for k, (_m, variant) in mi.CCR_EDITIONS.items()
+                if variant == "passive"}
+    hits = set(_keys("ccr cooling", limit=24))
+    assert expected <= hits, expected - hits
+    assert expected <= set(_keys("cooling", limit=24))
+
+
+def test_search_panel_updates_without_per_query_resize_or_idletasks():
+    """Behavioral guard: run_search does not re-place an already-placed panel
+    or flush update_idletasks on every query."""
+    app = object.__new__(launcher.PICALauncherV2)
+    app._search_index = INDEX
+    app._search_results = []
+    app._search_window = "win"
+    app._search_win = "frame"
+    app._search_card = None
+
+    class _FakeEntry:
+        def __init__(self, text=""):
+            self._text = text
+            self._search_after = None
+            self._search_shown = None
+        def get(self):
+            return self._text
+
+    class _FakeRowList:
+        def __init__(self):
+            self.calls = []
+            self.sel = None
+        def set_records(self, recs):
+            self.calls.append([r["key"] for r in recs])
+        def selection_clear(self, *_a):
+            self.sel = None
+        def selection_set(self, i):
+            self.sel = i
+        def activate(self, _i):
+            pass
+        def see(self, _i):
+            pass
+
+    entry = _FakeEntry("wo")
+    row_list = _FakeRowList()
+    app._search_list = row_list
+    mode_log = []
+    place_calls = []
+    panel = {"entry": entry, "list": row_list, "_placed": True, "_mode": "hint",
+             "_last_keys": None}
+    app._current_panel = lambda: panel
+    app._cancel_search_timer = lambda _e: None
+    app._set_search_mode = lambda _p, m: (mode_log.append(m), panel.__setitem__("_mode", m))
+    app._set_search_status = lambda _p, _t: None
+    app._place_search_panel = lambda *a, **kw: place_calls.append((a, kw))
+    app._search_refresh_card = lambda: None
+
+    for q in ("w", "wo", "wor", "zzqx", "", "24"):
+        entry._text = q
+        app.run_search(entry)
+
+    # Already-placed panel is never re-placed while typing across any mode.
+    assert place_calls == []
+    assert mode_log == ["results", "results", "results", "empty", "hint", "results"]
+    assert len(row_list.calls) == 4
+
+

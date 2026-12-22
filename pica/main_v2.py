@@ -67,6 +67,7 @@
 '''
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, font, scrolledtext, Toplevel
+import contextlib
 import json
 import math
 import os
@@ -619,10 +620,72 @@ GAUGE_ENQ = b'\x05'
 GAUGE_TIMEOUT_MS = 1500
 GAUGE_TCP_PORT = 8000            # fixed on the TPG 36x Ethernet interface
 PFEIFFER_OUI = "00-A0-41"        # first three octets of every Pfeiffer MAC
-# Pre-filled in the setup dialog only (the lab's TPG 361 sits on COM3 via its
-# FTDI USB chip). It is NOT read until somebody presses Save: the gauge stays
-# opt-in, because COM3 on another PC may be anything at all.
+# Verified lab TPG 361 defaults (TPG361,PTG28040,44877780 over FTDI FT232R
+# USB-serial VID 0403 / PID 6001, serial AR0JZGTT): USB on COM3 @ 9600 8-N-1.
+# Pre-filled in the setup dialog only. It is NOT read until somebody presses
+# Save: the gauge stays opt-in, because COM3 on another PC may be anything at
+# all. Most of the time the pressure gauge is NOT hooked up to the system --
+# that is completely normal and optional; its absence must never raise an error
+# or disturb any measurement.
 GAUGE_DEFAULT_PORT = "COM3"
+GAUGE_DEFAULT_BAUD = 9600
+GAUGE_DEFAULT_LINK = "usb"
+
+# Disjoint worker-thread I/O locks so launcher bus scans, deferred optional
+# T/P reads, continuous logging ticks, and gauge test reads never overlap on
+# the GPIB bus or the TPG 361 serial/TCP port. Never acquired on the Tk thread,
+# and never nested inside each other (zero deadlock risk).
+_GPIB_IO_LOCK = threading.Lock()
+_GAUGE_IO_LOCK = threading.Lock()
+
+# Error fragments that indicate a busy/in-use port vs an unplugged/absent gauge.
+_GAUGE_BUSY_HINTS = (
+    "vi_error_rsrc_busy",
+    "permissionerror",
+    "access is denied",
+)
+_GAUGE_UNREACHABLE_HINTS = (
+    "vi_error_rsrc_nfound",
+    "vi_error_tmo",
+    "vi_error_conn_lost",
+    "vi_error_ncic",
+    "vi_error_intf_num_nconfig",
+    "could not open port",
+    "cannot find the file",
+    "no such file",
+    "filenotfounderror",
+    "serialexception",
+    "timed out",
+    "timeout",
+    "connection refused",
+    "host unreachable",
+    "network is unreachable",
+    "no ack",
+    "pyvisa not installed",
+)
+
+
+def _is_gauge_busy_error(err_text):
+    """True when err_text indicates the gauge port is currently held by another program."""
+    low = (err_text or "").lower()
+    return any(hint in low for hint in _GAUGE_BUSY_HINTS)
+
+
+def _is_gauge_unreachable_error(err_text):
+    """True when err_text indicates an absent/unplugged optional gauge."""
+    low = (err_text or "").lower()
+    return any(hint in low for hint in _GAUGE_UNREACHABLE_HINTS)
+
+
+def is_valid_gauge_resource(resource):
+    """Only ASRL serial ports and TCPIP SOCKET endpoints are valid TPG 361
+    resources -- never GPIB or arbitrary USB instruments."""
+    up = (resource or "").strip().upper()
+    if up.startswith("ASRL") and up.endswith("::INSTR"):
+        return True
+    if up.startswith("TCPIP") and up.endswith("::SOCKET"):
+        return True
+    return False
 
 
 def normalise_gauge_resource(text):
@@ -690,11 +753,14 @@ def load_pressure_gauge(path=None):
     resource = data.get('resource')
     if not isinstance(resource, str) or not resource.strip():
         return None
+    norm = normalise_gauge_resource(resource)
+    if not is_valid_gauge_resource(norm):
+        return None
     try:
-        baud = int(data.get('baud', 9600))
+        baud = int(data.get('baud', GAUGE_DEFAULT_BAUD))
     except (TypeError, ValueError):
-        baud = 9600
-    return {'resource': normalise_gauge_resource(resource), 'baud': baud}
+        baud = GAUGE_DEFAULT_BAUD
+    return {'resource': norm, 'baud': baud}
 
 
 def save_pressure_gauge(resource, baud=9600, path=None):
@@ -703,6 +769,8 @@ def save_pressure_gauge(resource, baud=9600, path=None):
     and losing the setting is not a reason to fail."""
     path = path or PRESSURE_GAUGE_FILE
     resource = normalise_gauge_resource(resource)
+    if resource and not is_valid_gauge_resource(resource):
+        return False
     try:
         if not resource:
             if os.path.exists(path):
@@ -763,7 +831,7 @@ def gauge_port_choices(resources):
 
 def gauge_resource_from_choice(text):
     """The bare VISA resource from a (possibly annotated) dropdown choice."""
-    return (text or "").split("—")[0].strip()
+    return (text or "").split("—")[0].split(" -- ")[0].strip()
 
 
 def _gauge_query(inst, mnemonic):
@@ -791,49 +859,62 @@ def _gauge_query(inst, mnemonic):
 def read_pressure_gauge(rm, gauge):
     """Read one pressure from the configured gauge.
 
-    Returns a dict with 'pressure', 'units', 'source' and 'error'; any of the
-    first three may be None. Read-only: UNI and PR1 are both queries, so a
-    scan can never disturb a gauge that is guarding somebody's pump-down.
+    Returns a dict with 'pressure', 'units', 'source', 'error',
+    'not_connected' and 'busy'; any of the first three may be None.
+    Read-only: UNI and PR1 are both queries, so a scan can never disturb a
+    gauge that is guarding somebody's pump-down. Serialized by _GAUGE_IO_LOCK
+    so Test, Save, deferred refresh and continuous logging never contend for
+    the same COM port or TCP socket.
     """
-    out = {'pressure': None, 'units': None, 'source': None, 'error': None}
+    out = {'pressure': None, 'units': None, 'source': None, 'error': None,
+           'not_connected': False, 'busy': False}
+    if not gauge or not is_valid_gauge_resource(gauge.get('resource')):
+        out['error'] = "invalid gauge resource (expected COM/ASRL or TCP SOCKET)"
+        return out
     inst = None
-    try:
-        inst = rm.open_resource(gauge['resource'])
-        inst.timeout = GAUGE_TIMEOUT_MS
-        if not is_network_gauge(gauge['resource']):
-            try:
-                inst.baud_rate = gauge['baud']
-                inst.data_bits = 8
-                inst.parity = _visa().constants.Parity.none
-                inst.stop_bits = _visa().constants.StopBits.one
-            except Exception:
-                pass                  # backend without full serial control
-        inst.write_termination = '\r\n'
-        inst.read_termination = '\r\n'
-
+    with _GAUGE_IO_LOCK:
         try:
-            unit_code = int(_gauge_query(inst, 'UNI'))
-        except Exception:
-            unit_code = 0             # label falls back to mbar, reading stands
-        out['units'] = GAUGE_UNITS.get(unit_code, f"unit-{unit_code}")
+            inst = rm.open_resource(gauge['resource'])
+            inst.timeout = GAUGE_TIMEOUT_MS
+            if not is_network_gauge(gauge['resource']):
+                try:
+                    inst.baud_rate = gauge['baud']
+                    inst.data_bits = 8
+                    inst.parity = _visa().constants.Parity.none
+                    inst.stop_bits = _visa().constants.StopBits.one
+                except Exception:
+                    pass                  # backend without full serial control
+            inst.write_termination = '\r\n'
+            inst.read_termination = '\r\n'
 
-        status_str, value_str = (_gauge_query(inst, 'PR1').split(',') + [''])[:2]
-        status = int(status_str)
-        if status == 0:
-            out['pressure'] = float(value_str)
-            out['source'] = f"Pfeiffer TPG 361 · {gauge['resource']}"
-        else:
-            # An underrange at the end of a pump-down is normal, not a fault,
-            # so the state is reported in words rather than as an error.
-            out['error'] = GAUGE_STATUS.get(status, f"status {status}")
-    except Exception as e:
-        out['error'] = str(e) or e.__class__.__name__
-    finally:
-        if inst is not None:
             try:
-                inst.close()
+                unit_code = int(_gauge_query(inst, 'UNI'))
             except Exception:
-                pass
+                unit_code = 0             # label falls back to mbar, reading stands
+            out['units'] = GAUGE_UNITS.get(unit_code, f"unit-{unit_code}")
+
+            status_str, value_str = (_gauge_query(inst, 'PR1').split(',') + [''])[:2]
+            status = int(status_str)
+            if status == 0:
+                out['pressure'] = float(value_str)
+                out['source'] = f"Pfeiffer TPG 361 · {gauge['resource']}"
+            else:
+                # An underrange at the end of a pump-down is normal, not a fault,
+                # so the state is reported in words rather than as an error.
+                out['error'] = GAUGE_STATUS.get(status, f"status {status}")
+        except Exception as e:
+            err_text = str(e) or e.__class__.__name__
+            out['error'] = err_text
+            if _is_gauge_busy_error(err_text):
+                out['busy'] = True
+            else:
+                out['not_connected'] = (inst is None) or _is_gauge_unreachable_error(err_text)
+        finally:
+            if inst is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
     return out
 
 
@@ -865,87 +946,306 @@ def _ascii(text):
             .encode("ascii", "replace").decode("ascii"))
 
 
-def read_temperature_snapshot(rm, detected):
+def read_temperature_snapshot(rm, detected, should_abort=None,
+                              abort_reason="skipped: a measurement is running"):
     """One temperature from whichever controller the last scan found.
 
     Same priority and the same read-only queries as scan_instruments: a
-    Lakeshore 350, then a 340, then the Cryocon 34. Returns
+    Lakeshore 350, then a 340, then the Cryocon 34. If the first detected
+    controller fails or has a faulted reading, falls through cleanly to the
+    next detected controller instead of giving up early. If should_abort()
+    becomes True after acquiring _GPIB_IO_LOCK or before opening a controller,
+    aborts immediately without touching GPIB. Returns
     (temperature, units, source, error); temperature is None on failure or
     when no controller was found.
     """
     detected = detected or {}
+    errors = []
+    with _GPIB_IO_LOCK:
+        for name in ("Lakeshore 350", "Lakeshore 340"):
+            res = detected.get(name)
+            if not res:
+                continue
+            if should_abort is not None and should_abort():
+                return None, None, None, abort_reason
+            inst = None
+            try:
+                inst = rm.open_resource(res)
+                inst.timeout = TEMP_TIMEOUT_MS
+                temp = float(inst.query("KRDG? A").strip("\x00 \r\n\t"))
+                if not (math.isfinite(temp) and 0.0 < temp < 1e9):
+                    raise ValueError(f"invalid Kelvin reading {temp!r}")
+                return (temp, 'K', f"{name} · Input A", None)
+            except Exception as e:
+                errors.append(f"{name}: {str(e) or e.__class__.__name__}")
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+        res = detected.get("Cryocon 34")
+        if res:
+            if should_abort is not None and should_abort():
+                return None, None, None, abort_reason
+            inst = None
+            try:
+                inst = rm.open_resource(res)
+                inst.timeout = TEMP_TIMEOUT_MS
+                temp = float(inst.query("INPUT? A").strip())
+                if not math.isfinite(temp):
+                    raise ValueError(f"non-finite temperature reading {temp!r}")
+                units = inst.query("INPUT A:UNITS?").strip().upper()[:1] or 'K'
+                return temp, units, "Cryocon 34 · Input A", None
+            except Exception as e:
+                errors.append(f"Cryocon 34: {str(e) or e.__class__.__name__}")
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+    if errors:
+        return None, None, None, "; ".join(errors)
+    return None, None, None, "no temperature controller found by the last scan"
+
+
+def _read_temperature_controllers_locked(rm, detected, should_abort=None):
+    """Internal body for read_temperature_controllers (caller holds _GPIB_IO_LOCK)."""
+    detected = detected or {}
+    temperatures = {}
+    errors = {}
+    aborted = False
+
     for name in ("Lakeshore 350", "Lakeshore 340"):
         res = detected.get(name)
         if not res:
             continue
+        if should_abort is not None and should_abort():
+            aborted = True
+            break
         inst = None
         try:
             inst = rm.open_resource(res)
             inst.timeout = TEMP_TIMEOUT_MS
-            temp = float(inst.query("KRDG? A").strip())
-            if not (math.isfinite(temp) and 0.0 < temp < 1e9):
-                raise ValueError(f"invalid Kelvin reading {temp!r}")
-            return (temp, 'K', f"{name} · Input A", None)
+            raw = inst.query("KRDG? A").strip("\x00 \r\n\t")
+            t_val = float(raw)
+            if not (math.isfinite(t_val) and 0.0 < t_val < 1e9):
+                raise ValueError(f"invalid Kelvin reading {t_val!r}")
+            try:
+                rdgst = str(inst.query("RDGST? A")).strip("\x00 \r\n\t")
+                if rdgst and int(rdgst) != 0:
+                    raise ValueError(f"sensor status RDGST? A = {rdgst}")
+            except ValueError:
+                raise
+            except Exception:
+                pass
+            temperatures[name] = {
+                'value': t_val, 'units': 'K', 'source': f"{name} · Input A"}
         except Exception as e:
-            return None, None, None, f"{name}: {str(e) or e.__class__.__name__}"
+            errors[name] = str(e) or e.__class__.__name__
         finally:
             if inst is not None:
                 try:
                     inst.close()
                 except Exception:
                     pass
-    res = detected.get("Cryocon 34")
-    if res:
-        inst = None
-        try:
-            inst = rm.open_resource(res)
-            inst.timeout = TEMP_TIMEOUT_MS
-            temp = float(inst.query("INPUT? A").strip())
-            if not math.isfinite(temp):
-                raise ValueError(f"non-finite temperature reading {temp!r}")
-            units = inst.query("INPUT A:UNITS?").strip().upper()[:1] or 'K'
-            return temp, units, "Cryocon 34 · Input A", None
-        except Exception as e:
-            return None, None, None, f"Cryocon 34: {str(e) or e.__class__.__name__}"
-        finally:
-            if inst is not None:
-                try:
-                    inst.close()
-                except Exception:
-                    pass
-    return None, None, None, "no temperature controller found by the last scan"
+
+    cryo_res = detected.get("Cryocon 34")
+    if cryo_res and not temperatures and not aborted:
+        if should_abort is not None and should_abort():
+            aborted = True
+        else:
+            inst = None
+            try:
+                inst = rm.open_resource(cryo_res)
+                inst.timeout = TEMP_TIMEOUT_MS
+                temp = float(inst.query("INPUT? A").strip())
+                if not math.isfinite(temp):
+                    raise ValueError(f"non-finite Cryocon reading {temp!r}")
+                units = inst.query("INPUT A:UNITS?").strip().upper()[:1] or 'K'
+                temperatures["Cryocon 34"] = {
+                    'value': temp, 'units': units, 'source': "Cryocon 34 · Input A"}
+            except Exception as e:
+                errors["Cryocon 34"] = str(e) or e.__class__.__name__
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+
+    primary_name = next(
+        (n for n in ("Lakeshore 350", "Lakeshore 340", "Cryocon 34")
+         if n in temperatures),
+        None)
+    if primary_name is not None:
+        primary = temperatures[primary_name]
+        source = primary['source']
+        if "Lakeshore 350" in temperatures and "Lakeshore 340" in temperatures:
+            l340 = temperatures["Lakeshore 340"]
+            source = f"Lakeshore 350 · L340 {l340['value']:.1f} {l340['units']}"
+        return {
+            'temperature': primary['value'],
+            'temp_units': primary['units'],
+            'temp_source': source,
+            'temp_note': None,
+            'temperatures': temperatures,
+            'temp_errors': errors,
+        }
+
+    if aborted:
+        note = "paused: measurement running"
+    elif not errors:
+        note = "no Lakeshore / Cryocon reading (optional)"
+    else:
+        note = "temp controller unreachable (optional)"
+    return {
+        'temperature': None,
+        'temp_units': 'K',
+        'temp_source': None,
+        'temp_note': note,
+        'temperatures': temperatures,
+        'temp_errors': errors,
+    }
+
+
+def read_temperature_controllers(rm, detected, should_abort=None):
+    """Read-only snapshot across ALL detected temperature controllers.
+
+    Queries both Lake Shore controllers (350 and 340) when present on the
+    CCR rack, and falls back to Cryocon 34 if present. Everything here is
+    strictly optional and read-only (KRDG? A / RDGST? A / INPUT? A /
+    INPUT A:UNITS?): missing or faulted controllers never raise and never
+    alter any instrument setting. Serialized by _GPIB_IO_LOCK so it can
+    never overlap with a bus scan or continuous-logging GPIB query.
+    """
+    with _GPIB_IO_LOCK:
+        return _read_temperature_controllers_locked(
+            rm, detected, should_abort=should_abort)
+
+
+def read_optional_tp_snapshot(detected, gauge, read_temperature=True,
+                              read_pressure=True,
+                              temp_skip_reason="paused: measurement running",
+                              pressure_skip_reason="paused: pressure logger running",
+                              should_abort_temp=None,
+                              should_abort_pressure=None):
+    """One-shot, read-only optional T & P snapshot run AFTER the bus scan.
+
+    Runs in a worker thread -- touches no Tk object and never raises.
+    Both temperature controllers (Lakeshore 350 & 340, plus Cryocon 34) and
+    the opt-in Pfeiffer TPG 361 pressure gauge are strictly optional
+    convenience readings: if none are attached or responding, the launcher
+    keeps working normally with no error dialog and without disturbing any
+    measurement.
+    """
+    snap = {
+        'time': datetime.now(),
+        'temperature': None,
+        'temp_units': 'K',
+        'temp_source': None,
+        'temp_note': None,
+        'temperatures': {},
+        'temp_errors': {},
+        'pressure': None,
+        'pressure_units': None,
+        'pressure_source': None,
+        'pressure_error': None,
+        'pressure_not_connected': False,
+        'pressure_busy': False,
+        'pressure_configured': bool(gauge),
+    }
+    if not PYVISA_AVAILABLE:
+        snap['temp_note'] = "PyVISA not installed"
+        snap['pressure_error'] = "PyVISA not installed" if gauge else None
+        snap['pressure_not_connected'] = bool(gauge)
+        return snap
+
+    rm = None
+    try:
+        rm = _visa().ResourceManager()
+        if read_temperature:
+            t_res = read_temperature_controllers(
+                rm, detected, should_abort=should_abort_temp)
+            snap.update(t_res)
+        else:
+            snap['temp_note'] = temp_skip_reason
+
+        if not read_pressure or (should_abort_pressure is not None
+                                 and should_abort_pressure()):
+            snap['pressure_error'] = pressure_skip_reason
+        elif gauge:
+            reading = read_pressure_gauge(rm, gauge)
+            snap['pressure'] = reading['pressure']
+            snap['pressure_units'] = reading['units']
+            snap['pressure_source'] = reading['source']
+            snap['pressure_error'] = reading['error']
+            snap['pressure_not_connected'] = bool(reading.get('not_connected'))
+            snap['pressure_busy'] = bool(reading.get('busy'))
+    except Exception as e:
+        err_txt = str(e) or e.__class__.__name__
+        snap['temp_note'] = snap['temp_note'] or f"optional T read skipped ({err_txt})"
+        if gauge:
+            snap['pressure_error'] = snap['pressure_error'] or err_txt
+            if _is_gauge_busy_error(err_txt):
+                snap['pressure_busy'] = True
+            else:
+                snap['pressure_not_connected'] = True
+    finally:
+        _close_non_singleton_rm(rm)
+    return snap
 
 
 def read_logging_snapshot(detected, gauge, read_temperature=True,
-                          temp_skip_reason="skipped"):
+                          temp_skip_reason="skipped",
+                          read_pressure=True,
+                          pressure_skip_reason="skipped: pressure logger is running",
+                          should_abort_temp=None,
+                          should_abort_pressure=None):
     """Temperature + pressure for one logging tick. Runs in a worker thread;
     touches no Tk object and never raises."""
     snap = {'time': datetime.now(), 'temperature': None, 'temp_units': None,
             'temp_source': None, 'temp_note': None, 'pressure': None,
             'pressure_units': None, 'pressure_source': None,
-            'pressure_error': None}
+            'pressure_error': None, 'pressure_not_connected': False,
+            'pressure_busy': False, 'pressure_configured': bool(gauge)}
     if not PYVISA_AVAILABLE:
         snap['temp_note'] = snap['pressure_error'] = "PyVISA not installed"
+        snap['pressure_not_connected'] = bool(gauge)
         return snap
     rm = None
     try:
         rm = _visa().ResourceManager()
         if read_temperature:
             (snap['temperature'], snap['temp_units'], snap['temp_source'],
-             snap['temp_note']) = read_temperature_snapshot(rm, detected)
+             snap['temp_note']) = read_temperature_snapshot(
+                rm, detected, should_abort=should_abort_temp,
+                abort_reason=temp_skip_reason)
         else:
             snap['temp_note'] = temp_skip_reason
-        if gauge:
+        if not read_pressure or (should_abort_pressure is not None
+                                 and should_abort_pressure()):
+            snap['pressure_error'] = pressure_skip_reason
+        elif gauge:
             reading = read_pressure_gauge(rm, gauge)
             snap['pressure'] = reading['pressure']
             snap['pressure_units'] = reading['units']
             snap['pressure_source'] = reading['source']
             snap['pressure_error'] = reading['error']
+            snap['pressure_not_connected'] = bool(reading.get('not_connected'))
+            snap['pressure_busy'] = bool(reading.get('busy'))
         else:
             snap['pressure_error'] = "no gauge configured"
     except Exception as e:
-        snap['temp_note'] = snap['temp_note'] or f"VISA backend error: {e}"
-        snap['pressure_error'] = snap['pressure_error'] or f"VISA backend error: {e}"
+        err_txt = str(e) or e.__class__.__name__
+        snap['temp_note'] = snap['temp_note'] or f"VISA backend error: {err_txt}"
+        snap['pressure_error'] = snap['pressure_error'] or f"VISA backend error: {err_txt}"
+        if gauge:
+            if _is_gauge_busy_error(err_txt):
+                snap['pressure_busy'] = True
+            else:
+                snap['pressure_not_connected'] = True
     # Do NOT close rm: PyVISA's ResourceManager() is a shared process-wide
     # singleton; closing it from the logging worker invalidates live sessions
     # opened concurrently by scan_instruments() or the gauge dialog.
@@ -1006,7 +1306,7 @@ def scan_row(resource, name, reply):
 
 
 def scan_instruments(skip_addresses=None, gauge=None, progress=None,
-                     skip_secondary=False):
+                     skip_secondary=False, read_sensors=True):
     """Perform a one-shot, read-only VISA scan.
 
     Runs in a worker thread -- must not touch any Tk object. Returns a plain
@@ -1019,6 +1319,12 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
 
     With skip_secondary, GPIB secondary-address resources (GPIB1::12::5::INSTR)
     are dropped before anything is probed; how many is in 'secondary_skipped'.
+
+    With read_sensors=False, the scan completes immediately after identifying
+    all VISA addresses (without rushing or delaying the Instrument Status
+    window for optional temperature/pressure queries); the launcher then runs
+    a single deferred background read of the optional temperature controllers
+    and pressure gauge once the status scan has finished.
 
     Never probes an address listed in SKIP_GPIB_ADDRESSES, in the persistent
     protected-address file, or in the caller-supplied 'skip_addresses'.
@@ -1079,11 +1385,19 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
         'temperature': None,
         'temp_units': 'K',
         'temp_source': None,
-        # Pressure comes from the opt-in serial gauge, not from the bus scan.
+        'temp_note': None,
+        'temperatures': {},
+        # Pressure comes from the opt-in serial/LAN gauge, not the bus scan.
         'pressure': None,
         'pressure_units': None,
         'pressure_source': None,
         'pressure_error': None,
+        'pressure_not_connected': False,
+        'pressure_busy': False,
+        'pressure_configured': False,
+        'sensors_pending': not read_sensors,
+        'temp_at': None,
+        'pressure_at': None,
         'timestamp': datetime.now().strftime("%H:%M:%S"),
     }
     if not PYVISA_AVAILABLE:
@@ -1091,164 +1405,113 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
         return result
 
     gauge = load_pressure_gauge() if gauge is None else gauge
+    result['pressure_configured'] = bool(gauge)
 
     rm = None
     try:
-        rm = _visa().ResourceManager()
-        resources = list(rm.list_resources())
-    except Exception as e:
-        result['error'] = f"VISA backend error: {e}"
-        return result
-    if skip_secondary:
-        kept = [res for res in resources if not _is_secondary_gpib(res)]
-        result['secondary_skipped'] = len(resources) - len(kept)
-        resources = kept
-
-    result['resources'] = resources
-    report(None, None, None)
-    lakeshore_resource = None
-    lakeshore_name = "Lakeshore 350"
-    cryocon_resource = None
-
-    try:
-        for res in resources:
-            addr = _gpib_address_of(res)
-            if addr is not None and addr in protected:
-                result['skipped'].append(res)   # protected: never opened
-                result['skip_reason'][res] = "protected — never probed"
-                report(res, "—", result['skip_reason'][res])
-                continue
-            if gauge and res.strip().upper() == gauge['resource'].upper():
-                # The gauge speaks Pfeiffer mnemonics, not SCPI. It is read
-                # below with its own protocol and must never see a *IDN?,
-                # even if VISA has it registered as a TCPIP/USB resource.
-                result['skipped'].append(res)
-                result['skip_reason'][res] = "pressure gauge — read by its own protocol"
-                report(res, "—", result['skip_reason'][res])
-                continue
-            if not _is_probeable(res):
-                result['skipped'].append(res)   # serial: see the gauge policy
-                result['skip_reason'][res] = (
-                    "serial port — only the configured pressure gauge is read")
-                report(res, "—", result['skip_reason'][res])
-                continue
-
-            idn = None
-            inst = None
-            t0 = time.perf_counter()
+        with _GPIB_IO_LOCK:
             try:
-                inst = rm.open_resource(res)
-                inst.timeout = IDN_TIMEOUT_MS
-                if addr == 10:
-                    try:
-                        inst.read_termination = ""
-                        inst.write_termination = ""
-                        inst.send_end = True
-                    except Exception:
-                        pass
-                idn = inst.query("*IDN?").strip("\x00 \r\n\t")
-            except Exception:
+                rm = _visa().ResourceManager()
+                resources = list(rm.list_resources())
+            except Exception as e:
+                result['error'] = f"VISA backend error: {e}"
+                return result
+            if skip_secondary:
+                kept = [res for res in resources if not _is_secondary_gpib(res)]
+                result['secondary_skipped'] = len(resources) - len(kept)
+                resources = kept
+
+            result['resources'] = resources
+            report(None, None, None)
+
+            for res in resources:
+                addr = _gpib_address_of(res)
+                if addr is not None and addr in protected:
+                    result['skipped'].append(res)   # protected: never opened
+                    result['skip_reason'][res] = "protected — never probed"
+                    report(res, "—", result['skip_reason'][res])
+                    continue
+                if gauge and res.strip().upper() == gauge['resource'].upper():
+                    # The gauge speaks Pfeiffer mnemonics, not SCPI. It is read
+                    # below with its own protocol and must never see a *IDN?,
+                    # even if VISA has it registered as a TCPIP/USB resource.
+                    result['skipped'].append(res)
+                    result['skip_reason'][res] = "pressure gauge — read by its own protocol"
+                    report(res, "—", result['skip_reason'][res])
+                    continue
+                if not _is_probeable(res):
+                    result['skipped'].append(res)   # serial: see the gauge policy
+                    result['skip_reason'][res] = (
+                        "serial port — only the configured pressure gauge is read")
+                    report(res, "—", result['skip_reason'][res])
+                    continue
+
                 idn = None
-            finally:
-                # 'inst' stays None when open_resource itself failed, so this
-                # can never close a stale handle from an earlier iteration.
-                if inst is not None:
-                    try:
-                        inst.close()
-                    except Exception:
-                        pass
-
-            result['idns'][res] = idn
-            result['probe_s'][res] = time.perf_counter() - t0
-            if not idn:
-                report(res, "—", "no reply")
-                continue
-
-            head = _idn_head(idn)
-            matched = None
-            for name, subs in KNOWN_INSTRUMENTS:
-                if any(_idn_matches(head, s) for s in subs):
-                    matched = name
-                    result['detected'][name] = res
-                    if name == "Lakeshore 350":
-                        lakeshore_resource = res
-                        lakeshore_name = name
-                    elif name == "Lakeshore 340" and not lakeshore_resource:
-                        # Same KRDG? query; a 350 on the bus takes priority.
-                        lakeshore_resource = res
-                        lakeshore_name = name
-                    elif name == "Cryocon 34":
-                        cryocon_resource = res
-            chip = matched
-            if not matched:
-                chip = _idn_short_name(idn)
-                result['unknown'][chip] = res
-                matched = f"{chip} (new)"
-            report(res, matched, idn, chip=chip)
-
-        # One temperature snapshot: the Lakeshore if present, otherwise the
-        # Cryocon. Both are single read-only queries; nothing is configured.
-        if lakeshore_resource:
-            inst = None
-            try:
-                inst = rm.open_resource(lakeshore_resource)
-                inst.timeout = TEMP_TIMEOUT_MS
-                temp = inst.query("KRDG? A").strip("\x00 \r\n\t")
-                t_val = float(temp)
-                if not (math.isfinite(t_val) and t_val > 0.0 and t_val < 1e9):
-                    raise ValueError(f"invalid Kelvin reading {t_val!r}")
+                inst = None
+                t0 = time.perf_counter()
                 try:
-                    rdgst = str(inst.query("RDGST? A")).strip("\x00 \r\n\t")
-                    if rdgst and int(rdgst) != 0:
-                        raise ValueError(f"sensor status RDGST? A = {rdgst}")
-                except ValueError:
-                    raise
+                    inst = rm.open_resource(res)
+                    inst.timeout = IDN_TIMEOUT_MS
+                    if addr == 10:
+                        try:
+                            inst.read_termination = ""
+                            inst.write_termination = ""
+                            inst.send_end = True
+                        except Exception:
+                            pass
+                    idn = inst.query("*IDN?").strip("\x00 \r\n\t")
                 except Exception:
-                    pass
-                result['temperature'] = t_val
-                result['temp_source'] = f"{lakeshore_name} · Input A"
-            except Exception:
-                result['temperature'] = None
-            finally:
-                if inst is not None:
-                    try:
-                        inst.close()
-                    except Exception:
-                        pass
+                    idn = None
+                finally:
+                    # 'inst' stays None when open_resource itself failed, so this
+                    # can never close a stale handle from an earlier iteration.
+                    if inst is not None:
+                        try:
+                            inst.close()
+                        except Exception:
+                            pass
 
-        if result['temperature'] is None and cryocon_resource:
-            inst = None
-            try:
-                inst = rm.open_resource(cryocon_resource)
-                inst.timeout = TEMP_TIMEOUT_MS
-                # INPUT? reports in the channel's own display units, so the
-                # units are read too rather than assumed to be Kelvin.
-                temp = inst.query("INPUT? A").strip()
-                t_val = float(temp)
-                if not math.isfinite(t_val):
-                    raise ValueError(f"non-finite Cryocon reading {t_val!r}")
-                units = inst.query("INPUT A:UNITS?").strip().upper()
-                result['temperature'] = t_val
-                result['temp_units'] = units[:1] or 'K'
-                result['temp_source'] = "Cryocon 34 · Input A"
-            except Exception:
-                result['temperature'] = None
-            finally:
-                if inst is not None:
-                    try:
-                        inst.close()
-                    except Exception:
-                        pass
+                result['idns'][res] = idn
+                result['probe_s'][res] = time.perf_counter() - t0
+                if not idn:
+                    report(res, "—", "no reply")
+                    continue
 
-        # Pressure snapshot, only if a gauge has been configured. Its port is
-        # in result['skipped'] like every other serial resource -- the scan
-        # still does not probe it, it reads the one it was told about.
-        if gauge:
+                head = _idn_head(idn)
+                matched = None
+                for name, subs in KNOWN_INSTRUMENTS:
+                    if any(_idn_matches(head, s) for s in subs):
+                        matched = name
+                        result['detected'][name] = res
+                chip = matched
+                if not matched:
+                    chip = _idn_short_name(idn)
+                    result['unknown'][chip] = res
+                    matched = f"{chip} (new)"
+                report(res, matched, idn, chip=chip)
+
+            if read_sensors:
+                # Optional read-only temperature snapshot across both Lakeshore
+                # controllers (350 & 340) and Cryocon 34 if present.
+                t_res = _read_temperature_controllers_locked(rm, result['detected'])
+                result['temperature'] = t_res['temperature']
+                result['temp_units'] = t_res['temp_units']
+                result['temp_source'] = t_res['temp_source']
+                result['temp_note'] = t_res['temp_note']
+                result['temperatures'] = t_res['temperatures']
+                result['temp_at'] = datetime.now().strftime("%H:%M:%S")
+
+        # _GPIB_IO_LOCK is released BEFORE reading the pressure gauge so the
+        # two locks are strictly disjoint (never nested).
+        if read_sensors and gauge:
             reading = read_pressure_gauge(rm, gauge)
             result['pressure'] = reading['pressure']
             result['pressure_units'] = reading['units']
             result['pressure_source'] = reading['source']
             result['pressure_error'] = reading['error']
+            result['pressure_not_connected'] = bool(reading.get('not_connected'))
+            result['pressure_busy'] = bool(reading.get('busy'))
+            result['pressure_at'] = datetime.now().strftime("%H:%M:%S")
     finally:
         _close_non_singleton_rm(rm)
 
@@ -3017,6 +3280,11 @@ class _OverlayPopup:
 
         self._bind_toplevel(self.top)
         self._place()
+        try:
+            self._top_geom = (self.top.winfo_x(), self.top.winfo_y(),
+                              self.top.winfo_width(), self.top.winfo_height())
+        except tk.TclError:
+            self._top_geom = None
 
     @classmethod
     def _bind_toplevel(cls, top):
@@ -3039,6 +3307,10 @@ class _OverlayPopup:
     def _on_top_configure(cls, event):
         active = cls._active
         if active is not None and event.widget is active.top:
+            geom = (getattr(event, 'x', None), getattr(event, 'y', None),
+                    getattr(event, 'width', None), getattr(event, 'height', None))
+            if active._top_geom is not None and geom == active._top_geom:
+                return
             cls.close_active(restore_focus=False)
 
     @staticmethod
@@ -3337,6 +3609,8 @@ class _ScrollViewport(tk.Frame):
         self._yscrollcommand = yscrollcommand
         self._skip_sync = skip_sync
         self._offset = 0
+        self._in_apply = False
+        self._last_yview = None
         self.content = tk.Frame(self, bg=bg)
         self.content.place(x=0, y=0, relwidth=1.0)
         self.bind("<Configure>", self._on_configure, add='+')
@@ -3348,29 +3622,39 @@ class _ScrollViewport(tk.Frame):
         return vh, ch
 
     def _apply_offset(self, offset):
-        vh, ch = self._heights()
-        max_off = max(0, ch - vh)
-        offset = max(0, min(int(round(offset)), max_off))
-        if offset != self._offset:
-            self._offset = offset
-            self.content.place_configure(y=-offset)
-        if self._yscrollcommand is not None:
-            if ch <= vh:
-                lo, hi = 0.0, 1.0
-            else:
-                lo = self._offset / ch
-                hi = min(1.0, (self._offset + vh) / ch)
-            try:
-                self._yscrollcommand(lo, hi)
-            except tk.TclError:
-                pass
+        if self._in_apply:
+            return
+        self._in_apply = True
+        try:
+            vh, ch = self._heights()
+            max_off = max(0, ch - vh)
+            offset = max(0, min(int(round(offset)), max_off))
+            if offset != self._offset:
+                self._offset = offset
+                self.content.place_configure(y=-offset)
+            if self._yscrollcommand is not None:
+                if ch <= vh:
+                    lo, hi = 0.0, 1.0
+                else:
+                    lo = self._offset / ch
+                    hi = min(1.0, (self._offset + vh) / ch)
+                pair = (lo, hi)
+                if pair != self._last_yview:
+                    self._last_yview = pair
+                    try:
+                        self._yscrollcommand(lo, hi)
+                    except tk.TclError:
+                        pass
+        finally:
+            self._in_apply = False
 
     def _on_configure(self, _event=None):
-        if self._skip_sync is not None and self._skip_sync():
+        if self._in_apply or (self._skip_sync is not None and self._skip_sync()):
             return
         self._apply_offset(self._offset)
 
     def sync(self):
+        self._last_yview = None
         self._apply_offset(self._offset)
 
     def yview(self, *args):
@@ -3398,18 +3682,68 @@ class _ScrollViewport(tk.Frame):
         self._apply_offset(self._offset + delta)
 
 
+@contextlib.contextmanager
+def _freeze_redraw(widget):
+    """Suspend Win32 WM_PAINT while batch-building widgets inside `widget`.
+
+    On Windows Tk 8.6, mapping hundreds of child HWNDs inside a visible
+    parent triggers per-HWND redraws (~3x slower). Pausing WM_SETREDRAW while
+    widgets are created and laid out, then issuing one RedrawWindow at the
+    end, speeds up view switches and prevents mid-build flicker. Safe no-op
+    off Windows or while `widget` is not yet mapped.
+    """
+    if sys.platform != "win32" or widget is None:
+        yield
+        return
+    hwnd = None
+    try:
+        if widget.winfo_exists() and widget.winfo_ismapped():
+            hwnd = widget.winfo_id()
+    except tk.TclError:
+        hwnd = None
+    if not hwnd:
+        yield
+        return
+    import ctypes
+    user32 = ctypes.windll.user32
+    WM_SETREDRAW = 0x000B
+    # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
+    RDW_FLAGS = 0x0001 | 0x0004 | 0x0080 | 0x0100
+    user32.SendMessageW(hwnd, WM_SETREDRAW, 0, 0)
+    try:
+        yield
+        try:
+            if widget.winfo_exists():
+                widget.update_idletasks()
+        except tk.TclError:
+            pass
+    finally:
+        try:
+            if widget.winfo_exists():
+                user32.SendMessageW(hwnd, WM_SETREDRAW, 1, 0)
+                user32.RedrawWindow(hwnd, None, None, RDW_FLAGS)
+        except Exception:
+            pass
+
+
 class _SearchRowList(_ScrollViewport):
     """Scrollable row-frame results list for the Ctrl+F search overlay.
 
     Each row carries a clickable module name on the left and a subtle
     outlined Folder button on the right that opens the containing directory
     without launching the module.
+
+    Row widgets are pooled and reused across queries so typing never destroys
+    and recreates dozens of Win32 child windows or triggers mid-update layout
+    flushes. The Folder pill is packed before the name label and long names
+    are ellipsized so the Folder button is never pushed off-screen.
     """
 
     def __init__(self, parent, *, bg, row_alt, fg, select_bg, select_fg,
                  row_font, folder_icon, icon_font, strip_font,
                  border_color, hover_bg, accent_color,
                  on_select, on_launch, on_folder, on_tooltip,
+                 on_hide_tooltip=None,
                  script_paths=None,
                  yscrollcommand=None, max_rows=10, row_height=28):
         super().__init__(parent, bg=bg, step=row_height,
@@ -3430,154 +3764,358 @@ class _SearchRowList(_ScrollViewport):
         self._on_launch = on_launch
         self._on_folder = on_folder
         self._on_tooltip = on_tooltip
+        self._on_hide_tooltip = on_hide_tooltip
         self._script_paths = script_paths if script_paths is not None else {}
         self._max_rows = max_rows
         self._row_h = row_height
+        self.configure(height=max_rows * row_height)
+        self._pool = []
         self.records = []
         self.row_widgets = []
         self.name_labels = []
         self.folder_buttons = []
         self._sel = -1
         self._hover_idx = -1
-        self._max_req_w = 0
+        self._viewport_w = 0
+        self._measure_font = None
         self.bind("<Leave>", lambda _e: self._set_hover(-1), add='+')
+
+    def _get_measure_font(self):
+        mf = self._measure_font
+        if mf is None:
+            try:
+                mf = font.Font(root=self, font=self._row_font)
+            except tk.TclError:
+                mf = None
+            self._measure_font = mf
+        return mf
+
+    def _format_row_text(self, full_name, has_folder, fbtn=None):
+        full = f" {full_name}"
+        avail_w = self._viewport_w
+        if avail_w <= 1:
+            try:
+                avail_w = self.winfo_width()
+            except tk.TclError:
+                avail_w = 0
+        if avail_w <= 40:
+            return full
+        mf = self._get_measure_font()
+        if mf is None:
+            return full
+        fbtn_w = 0
+        if has_folder:
+            req = 0
+            if fbtn is not None:
+                try:
+                    req = fbtn.winfo_reqwidth()
+                except tk.TclError:
+                    req = 0
+            fbtn_w = max(80, req + 14)
+        max_px = max(48, avail_w - fbtn_w - 16)
+        try:
+            if mf.measure(full) <= max_px:
+                return full
+            ell = "…"
+            if mf.measure(" " + ell) >= max_px:
+                return " " + ell
+            # When a name ends with a parenthesized edition tag like
+            # "(T Control, L350)" or "(CCR Heating, L350 + L340)", prefer
+            # middle truncation so sibling editions stay distinguishable on
+            # narrow windows.
+            if full_name.endswith(")"):
+                open_idx = full_name.rfind(" (")
+                if open_idx > 4:
+                    suffix = full_name[open_idx:]
+                    head = full_name[:open_idx]
+                    min_mid = f" {head[:3]}{ell}{suffix}"
+                    if mf.measure(min_mid) <= max_px:
+                        lo, hi = 3, len(head)
+                        while lo < hi:
+                            mid = (lo + hi + 1) // 2
+                            cand = f" {head[:mid].rstrip()}{ell}{suffix}"
+                            if mf.measure(cand) <= max_px:
+                                lo = mid
+                            else:
+                                hi = mid - 1
+                        return f" {head[:lo].rstrip()}{ell}{suffix}"
+            lo, hi = 1, len(full_name)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                cand = f" {full_name[:mid].rstrip()}{ell}"
+                if mf.measure(cand) <= max_px:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return f" {full_name[:lo].rstrip()}{ell}"
+        except tk.TclError:
+            return full
+
+    def set_viewport_width(self, width):
+        width = int(width)
+        if width <= 1 or width == self._viewport_w:
+            return
+        self._viewport_w = width
+        self._refresh_row_texts()
+
+    def _refresh_row_texts(self):
+        for idx in range(len(self.records)):
+            slot = self._pool[idx]
+            rendered = self._format_row_text(
+                slot['full_name'], slot['fbtn_packed'], slot['fbtn'])
+            if slot['text'] != rendered:
+                slot['text'] = rendered
+                try:
+                    slot['name'].configure(text=rendered)
+                except tk.TclError:
+                    pass
+
+    def _on_configure(self, event=None):
+        super()._on_configure(event)
+        try:
+            w = self.winfo_width()
+        except tk.TclError:
+            return
+        if w > 1 and w != self._viewport_w:
+            self._viewport_w = w
+            self._refresh_row_texts()
 
     def _heights(self):
         vh = self.winfo_height()
         if vh <= 1:
-            vh = max(1, self.winfo_reqheight())
-        ch = max(1, self.content.winfo_reqheight(), self.content.winfo_height())
+            vh = max(self._row_h, self.winfo_reqheight(),
+                     self._max_rows * self._row_h)
+        ch = max(1, len(self.records) * self._row_h)
         return vh, ch
 
-    def clear(self):
-        for child in list(self.content.winfo_children()):
+    def _wheel(self, event):
+        if getattr(event, 'num', None) == 4:
+            delta = -2
+        elif getattr(event, 'num', None) == 5:
+            delta = 2
+        else:
+            delta = -2 if event.delta > 0 else 2 if event.delta < 0 else 0
+        if delta:
+            self.yview_scroll(delta, 'units')
+        return "break"
+
+    def _make_slot(self, idx):
+        row = tk.Frame(self.content, bg=self._bg, height=self._row_h)
+        row.pack_propagate(False)
+
+        # Pack the Folder pill BEFORE the expanding name label so Tk always
+        # reserves its full width on the right even on narrow windows.
+        fbtn = tk.Frame(
+            row, bg=self._row_alt, highlightthickness=1,
+            highlightbackground=self._border_color,
+            highlightcolor=self._border_color, takefocus=0,
+            cursor='hand2')
+        fbtn.pack(side='right', padx=(6, 6), pady=3)
+        ficon = tk.Label(
+            fbtn, text=self._folder_icon, bg=self._row_alt,
+            fg=self._fg, font=self._icon_font, cursor='hand2', padx=2)
+        ficon.pack(side='left', padx=(4, 0), pady=0)
+        ftext = tk.Label(
+            fbtn, text="Folder", bg=self._row_alt, fg=self._fg,
+            font=self._strip_font, cursor='hand2', padx=2)
+        ftext.pack(side='left', padx=(0, 5), pady=0)
+
+        name_lbl = tk.Label(
+            row, text="", bg=self._bg, fg=self._fg,
+            font=self._row_font, anchor='w', padx=4, cursor='hand2')
+        name_lbl.pack(side='left', fill='both', expand=True)
+
+        slot = {
+            'row': row,
+            'name': name_lbl,
+            'fbtn': fbtn,
+            'ficon': ficon,
+            'ftext': ftext,
+            'key': None,
+            'full_name': "",
+            'text': None,
+            'packed': False,
+            'fbtn_packed': True,
+        }
+
+        def _click_row(_e, i=idx):
+            if i < len(self.records):
+                self._on_select(i)
+            return "break"
+
+        def _dbl_row(_e, i=idx):
+            if i < len(self.records):
+                self._on_select(i)
+                self._on_launch()
+            return "break"
+
+        def _click_folder(_e, s=slot):
+            key = s['key']
+            if key is not None:
+                self._on_folder(key)
+            return "break"
+
+        def _folder_hover(on, f=fbtn, ic=ficon, tx=ftext):
+            bg = self._hover_bg if on else self._row_alt
+            bd = self._accent_color if on else self._border_color
             try:
-                child.destroy()
+                f.configure(bg=bg, highlightbackground=bd,
+                            highlightcolor=bd)
+                ic.configure(bg=bg)
+                tx.configure(bg=bg)
             except tk.TclError:
                 pass
+
+        slot['reset_folder_hover'] = lambda fn=_folder_hover: fn(False)
+
+        for w in (row, name_lbl):
+            w.bind("<Button-1>", _click_row)
+            w.bind("<Double-Button-1>", _dbl_row)
+            w.bind("<Enter>", lambda _e, i=idx: self._set_hover(i), add='+')
+            w.bind("<MouseWheel>", self._wheel, add='+')
+            w.bind("<Button-4>", self._wheel, add='+')
+            w.bind("<Button-5>", self._wheel, add='+')
+
+        for w in (fbtn, ficon, ftext):
+            w.bind("<Button-1>", _click_folder)
+            w.bind("<Enter>", lambda _e, fn=_folder_hover, i=idx: (self._set_hover(i), fn(True)), add='+')
+            w.bind("<Leave>", lambda _e, fn=_folder_hover: fn(False), add='+')
+            w.bind("<MouseWheel>", self._wheel, add='+')
+            w.bind("<Button-4>", self._wheel, add='+')
+            w.bind("<Button-5>", self._wheel, add='+')
+
+        # Attach tooltip only to the outer pill frame to prevent flicker.
+        if self._on_tooltip is not None:
+            self._on_tooltip(fbtn, "Open containing folder")
+
+        return slot
+
+    def _pointer_row_index(self, limit):
+        """Return the active row index currently under the pointer, or -1.
+
+        Computed from pointer coordinates and viewport geometry rather than
+        winfo_containing() so it stays accurate right after resetting scroll
+        offset to 0 before Tk repaints child positions.
+        """
+        if limit <= 0:
+            return -1
+        try:
+            if not self.winfo_ismapped():
+                return -1
+            px, py = self.winfo_pointerx(), self.winfo_pointery()
+            rx, ry = self.winfo_rootx(), self.winfo_rooty()
+            rw, rh = self.winfo_width(), self.winfo_height()
+        except tk.TclError:
+            return -1
+        if not (rx <= px < rx + rw and ry <= py < ry + rh):
+            return -1
+        idx = (py - ry + self._offset) // self._row_h
+        return idx if 0 <= idx < limit else -1
+
+    def clear(self):
+        if self._on_hide_tooltip is not None:
+            self._on_hide_tooltip()
+        for slot in self._pool:
+            if slot['packed']:
+                try:
+                    slot['row'].pack_forget()
+                except tk.TclError:
+                    pass
+                slot['packed'] = False
+            slot['key'] = None
+            slot['full_name'] = ""
         self.records = []
         self.row_widgets = []
         self.name_labels = []
         self.folder_buttons = []
         self._sel = -1
         self._hover_idx = -1
-        self._max_req_w = 0
         self._offset = 0
         try:
-            self.content.place_configure(y=0)
+            self.content.place_configure(y=0, height=1)
         except tk.TclError:
             pass
         self.sync()
 
     def set_records(self, records):
-        self.clear()
-        self.records = list(records)
-        if not self.records:
+        if self._on_hide_tooltip is not None:
+            self._on_hide_tooltip()
+        new_records = list(records)
+        n = len(new_records)
+        if n == 0:
+            self.clear()
             return
+
+        # Grow the reusable widget pool on demand (bounded by SEARCH_LIMIT).
+        while len(self._pool) < n:
+            self._pool.append(self._make_slot(len(self._pool)))
+
+        # Hide surplus slots first so packing order stays strictly 0..n-1.
+        for idx in range(n, len(self._pool)):
+            slot = self._pool[idx]
+            if slot['packed']:
+                try:
+                    slot['row'].pack_forget()
+                except tk.TclError:
+                    pass
+                slot['packed'] = False
+            slot['key'] = None
+            slot['full_name'] = ""
+
+        self.records = new_records
+        self._sel = -1
+        self._offset = 0
+
+        row_widgets = []
+        name_labels = []
+        folder_buttons = []
+
         for idx, rec in enumerate(self.records):
-            row = tk.Frame(self.content, bg=self._bg, height=self._row_h)
-            row.pack(fill='x', expand=False)
-            row.pack_propagate(False)
-
-            name_lbl = tk.Label(
-                row, text=f" {rec['name']}", bg=self._bg, fg=self._fg,
-                font=self._row_font, anchor='w', padx=4, cursor='hand2')
-            name_lbl.pack(side='left', fill='both', expand=True)
-
-            def _click_row(_e, i=idx):
-                self._on_select(i)
-                return "break"
-
-            def _dbl_row(_e, i=idx):
-                self._on_select(i)
-                self._on_launch()
-                return "break"
-
-            def _wheel(event):
-                if getattr(event, 'num', None) == 4:
-                    delta = -2
-                elif getattr(event, 'num', None) == 5:
-                    delta = 2
-                else:
-                    delta = -2 if event.delta > 0 else 2 if event.delta < 0 else 0
-                if delta:
-                    self.yview_scroll(delta, 'units')
-                return "break"
-
-            for w in (row, name_lbl):
-                w.bind("<Button-1>", _click_row)
-                w.bind("<Double-Button-1>", _dbl_row)
-                w.bind("<Enter>", lambda _e, i=idx: self._set_hover(i), add='+')
-                w.bind("<MouseWheel>", _wheel, add='+')
-                w.bind("<Button-4>", _wheel, add='+')
-                w.bind("<Button-5>", _wheel, add='+')
+            slot = self._pool[idx]
+            slot['key'] = rec['key']
+            slot['full_name'] = rec['name']
 
             # Omit Folder button for setting dialogs / entries without a script.
             has_folder = (not rec.get('setting')) and (rec['key'] in self._script_paths)
-            fbtn = None
+            if has_folder != slot['fbtn_packed']:
+                if has_folder:
+                    slot['fbtn'].pack(side='right', padx=(6, 6), pady=3,
+                                      before=slot['name'])
+                else:
+                    slot['fbtn'].pack_forget()
+                slot['fbtn_packed'] = has_folder
             if has_folder:
-                # Outlined Folder pill button (muted cream/border, never terracotta).
-                fbtn = tk.Frame(
-                    row, bg=self._row_alt, highlightthickness=1,
-                    highlightbackground=self._border_color,
-                    highlightcolor=self._border_color, takefocus=0,
-                    cursor='hand2')
-                fbtn.pack(side='right', padx=(6, 6), pady=3)
-                ficon = tk.Label(
-                    fbtn, text=self._folder_icon, bg=self._row_alt,
-                    fg=self._fg, font=self._icon_font, cursor='hand2', padx=2)
-                ficon.pack(side='left', padx=(4, 0), pady=0)
-                ftext = tk.Label(
-                    fbtn, text="Folder", bg=self._row_alt, fg=self._fg,
-                    font=self._strip_font, cursor='hand2', padx=2)
-                ftext.pack(side='left', padx=(0, 5), pady=0)
+                slot['reset_folder_hover']()
 
-                def _click_folder(_e, k=rec['key']):
-                    self._on_folder(k)
-                    return "break"
+            label_text = self._format_row_text(
+                rec['name'], has_folder, slot['fbtn'])
+            if slot['text'] != label_text:
+                slot['text'] = label_text
+                slot['name'].configure(text=label_text)
 
-                def _folder_hover(on, f=fbtn, ic=ficon, tx=ftext):
-                    bg = self._hover_bg if on else self._row_alt
-                    bd = self._accent_color if on else self._border_color
-                    try:
-                        f.configure(bg=bg, highlightbackground=bd,
-                                    highlightcolor=bd)
-                        ic.configure(bg=bg)
-                        tx.configure(bg=bg)
-                    except tk.TclError:
-                        pass
+            if not slot['packed']:
+                slot['row'].pack(fill='x', expand=False)
+                slot['packed'] = True
 
-                for w in (fbtn, ficon, ftext):
-                    w.bind("<Button-1>", _click_folder)
-                    w.bind("<Enter>", lambda _e, fn=_folder_hover, i=idx: (self._set_hover(i), fn(True)), add='+')
-                    w.bind("<Leave>", lambda _e, fn=_folder_hover: fn(False), add='+')
-                    w.bind("<MouseWheel>", _wheel, add='+')
-                    w.bind("<Button-4>", _wheel, add='+')
-                    w.bind("<Button-5>", _wheel, add='+')
-                # Attach tooltip only to the outer pill frame to prevent flicker.
-                if self._on_tooltip is not None:
-                    self._on_tooltip(fbtn, "Open containing folder")
+            row_widgets.append(slot['row'])
+            name_labels.append(slot['name'])
+            folder_buttons.append(slot['fbtn'] if has_folder else None)
 
-            self.row_widgets.append(row)
-            self.name_labels.append(name_lbl)
-            self.folder_buttons.append(fbtn)
+        self.row_widgets = row_widgets
+        self.name_labels = name_labels
+        self.folder_buttons = folder_buttons
 
-        # Single layout flush after building all rows.
-        self.content.update_idletasks()
-        max_w = 0
-        for name_lbl, fbtn in zip(self.name_labels, self.folder_buttons):
-            req = name_lbl.winfo_reqwidth() + (fbtn.winfo_reqwidth() if fbtn is not None else 0) + 26
-            if req > max_w:
-                max_w = req
-
-        self._max_req_w = max_w
-        want_rows = max(1, min(self._max_rows, len(self.records)))
-        self.configure(height=want_rows * self._row_h,
-                       width=max(320, max_w))
+        content_h = max(1, n * self._row_h)
+        try:
+            self.content.place_configure(x=0, y=0, relwidth=1.0,
+                                         height=content_h)
+        except tk.TclError:
+            pass
+        # Preserve hover highlight if a stationary pointer is still over an active row.
+        self._hover_idx = self._pointer_row_index(n)
+        for idx in range(n):
+            self._paint_row(idx, selected=False)
         self.sync()
-
-    def max_row_reqwidth(self):
-        return self._max_req_w
 
     def _paint_row(self, index, selected=None):
         if not (0 <= index < len(self.row_widgets)):
@@ -3656,7 +4194,7 @@ class _SearchRowList(_ScrollViewport):
 
 
 class PICALauncherV2:
-    PROGRAM_VERSION = "2.1.0"
+    PROGRAM_VERSION = "2.2.0"
     ADV_TITLE = "PICA — Advanced Options"
 
     # --- Palette: matches the v1 launcher (warm sand / cream / terracotta) ---
@@ -3873,6 +4411,14 @@ class PICALauncherV2:
         self._tplog_ui = None
         self._reload_press_after = None
         self._reload_long_fired = False
+        # Deferred one-shot optional T & P refresh (runs AFTER the startup
+        # Instrument Status bus scan finishes, while the user is selecting
+        # modules; never loops continuously unless Continuous Logging is
+        # explicitly started, and never disturbs an ongoing measurement).
+        self._tp_refresh_after = None
+        self._tp_refresh_gen = 0
+        self._tp_refresh_busy = False
+        self._is_initial_scan = True
         # Ctrl+F search: one index for every window (built on first access via
         # the _search_index property), one panel per window (built on first
         # use), and what is on screen right now.
@@ -4337,28 +4883,52 @@ class PICALauncherV2:
         if compact:
             # Slim single-line status bar for Advanced Options: T, P, latest
             # log ticker (clicks open full Console), and the three action buttons.
-            tk.Label(inner, text="T:", bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
-                     font=self.FONT_LABEL).pack(side='left', padx=(0, 3))
-            strip['temp_value'] = ttk.Label(inner, text="—", style='StripStat.TLabel',
-                                            anchor='w')
+            temp_hit = tk.Frame(inner, bg=self.CLR_PANEL, cursor='hand2')
+            temp_hit.pack(side='left')
+            temp_cap = tk.Label(temp_hit, text="T ▾:", bg=self.CLR_PANEL,
+                                fg=self.CLR_TEXT_FAINT, font=self.FONT_LABEL,
+                                cursor='hand2')
+            temp_cap.pack(side='left', padx=(0, 3))
+            strip['temp_value'] = ttk.Label(temp_hit, text="—",
+                                            style='StripStat.TLabel',
+                                            anchor='w', cursor='hand2')
             strip['temp_value'].pack(side='left')
-            strip['temp_sub'] = tk.Label(inner, text="not scanned",
+            strip['temp_sub'] = tk.Label(temp_hit, text="not scanned",
                                          bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                                         font=self.FONT_ADV_STATUS)
+                                         font=self.FONT_ADV_STATUS,
+                                         cursor='hand2')
             strip['temp_sub'].pack(side='left', padx=(6, 0))
+            strip['temp_tile'] = temp_hit
+            self._wire_clickable_tile(
+                temp_hit, (temp_hit, temp_cap, strip['temp_value'], strip['temp_sub']),
+                temp_cap,
+                lambda _e=None, a=temp_hit: self._open_temperature_menu(a),
+                "Click to configure or open Temperature controls & logging")
 
             tk.Frame(inner, bg=self.CLR_BORDER, width=1, height=18).pack(
                 side='left', padx=10)
 
-            tk.Label(inner, text="P:", bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
-                     font=self.FONT_LABEL).pack(side='left', padx=(0, 3))
-            strip['pres_value'] = ttk.Label(inner, text="—", style='StripStat.TLabel',
-                                            anchor='w')
+            pres_hit = tk.Frame(inner, bg=self.CLR_PANEL, cursor='hand2')
+            pres_hit.pack(side='left')
+            pres_cap = tk.Label(pres_hit, text="P ▾:", bg=self.CLR_PANEL,
+                                fg=self.CLR_TEXT_FAINT, font=self.FONT_LABEL,
+                                cursor='hand2')
+            pres_cap.pack(side='left', padx=(0, 3))
+            strip['pres_value'] = ttk.Label(pres_hit, text="—",
+                                            style='StripStat.TLabel',
+                                            anchor='w', cursor='hand2')
             strip['pres_value'].pack(side='left')
-            strip['pres_sub'] = tk.Label(inner, text="no gauge",
+            strip['pres_sub'] = tk.Label(pres_hit, text="no gauge",
                                          bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                                         font=self.FONT_ADV_STATUS)
+                                         font=self.FONT_ADV_STATUS,
+                                         cursor='hand2')
             strip['pres_sub'].pack(side='left', padx=(6, 0))
+            strip['pres_tile'] = pres_hit
+            self._wire_clickable_tile(
+                pres_hit, (pres_hit, pres_cap, strip['pres_value'], strip['pres_sub']),
+                pres_cap,
+                self._open_pressure_from_tile,
+                "Click to configure Pressure Gauge (Pfeiffer TPG 361)")
 
             tk.Frame(inner, bg=self.CLR_BORDER, width=1, height=18).pack(
                 side='left', padx=10)
@@ -4397,16 +4967,26 @@ class PICALauncherV2:
 
         # Temperature snapshot tile. Fixed width: the value grows from "—" to
         # "300.00 K" on every scan and an elastic tile would shove the rest of
-        # the strip sideways each time.
-        temp_tile = tk.Frame(inner, bg=self.CLR_PANEL)
+        # the strip sideways each time. Clickable to reach temperature config /
+        # logging / direct control without adding startup overhead.
+        temp_tile = tk.Frame(inner, bg=self.CLR_PANEL, cursor='hand2')
         temp_tile.pack(side='left', padx=(0, 12))
-        ttk.Label(temp_tile, text="TEMPERATURE", style='StripCap.TLabel').pack(anchor='w')
+        temp_cap = tk.Label(temp_tile, text="TEMPERATURE ▾", bg=self.CLR_PANEL,
+                            fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP_CAP,
+                            cursor='hand2')
+        temp_cap.pack(anchor='w')
         strip['temp_value'] = ttk.Label(temp_tile, text="—", style='StripStat.TLabel',
-                                        width=10, anchor='w')
+                                        width=10, anchor='w', cursor='hand2')
         strip['temp_value'].pack(anchor='w', fill='x')
         strip['temp_sub'] = ttk.Label(temp_tile, text="not scanned yet",
-                                      style='StripDim.TLabel')
+                                      style='StripDim.TLabel', cursor='hand2')
         strip['temp_sub'].pack(anchor='w')
+        strip['temp_tile'] = temp_tile
+        self._wire_clickable_tile(
+            temp_tile, (temp_tile, temp_cap, strip['temp_value'], strip['temp_sub']),
+            temp_cap,
+            lambda _e=None, a=temp_tile: self._open_temperature_menu(a),
+            "Click to configure or open Temperature controls & logging")
 
         tk.Frame(inner, bg=self.CLR_BORDER, width=1).pack(side='left', fill='y', padx=(0, 12))
 
@@ -4415,16 +4995,26 @@ class PICALauncherV2:
         # reads the temperature and _render_strip fills these two labels
         # from result['pressure'] / result['pressure_units']. With no gauge
         # configured the tile stays dashed -- it is drawn either way so the
-        # strip does not change shape when one is added.
-        pres_tile = tk.Frame(inner, bg=self.CLR_PANEL)
+        # strip does not change shape when one is added. Clickable to open
+        # the Pressure Gauge configuration dialog.
+        pres_tile = tk.Frame(inner, bg=self.CLR_PANEL, cursor='hand2')
         pres_tile.pack(side='left', padx=(0, 12))
-        ttk.Label(pres_tile, text="PRESSURE", style='StripCap.TLabel').pack(anchor='w')
+        pres_cap = tk.Label(pres_tile, text="PRESSURE ▾", bg=self.CLR_PANEL,
+                            fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP_CAP,
+                            cursor='hand2')
+        pres_cap.pack(anchor='w')
         strip['pres_value'] = ttk.Label(pres_tile, text="—", style='StripStat.TLabel',
-                                        width=10, anchor='w')
+                                        width=10, anchor='w', cursor='hand2')
         strip['pres_value'].pack(anchor='w', fill='x')
         strip['pres_sub'] = ttk.Label(pres_tile, text="no gauge configured",
-                                      style='StripDim.TLabel')
+                                      style='StripDim.TLabel', cursor='hand2')
         strip['pres_sub'].pack(anchor='w')
+        strip['pres_tile'] = pres_tile
+        self._wire_clickable_tile(
+            pres_tile, (pres_tile, pres_cap, strip['pres_value'], strip['pres_sub']),
+            pres_cap,
+            self._open_pressure_from_tile,
+            "Click to configure Pressure Gauge (Pfeiffer TPG 361)")
 
         tk.Frame(inner, bg=self.CLR_BORDER, width=1).pack(side='left', fill='y', padx=(0, 12))
 
@@ -4526,6 +5116,83 @@ class PICALauncherV2:
         self._set_strip_chips(strip, chip_names)
         self._mark_strip_scanning(strip)
         return strip
+
+    def _wire_clickable_tile(self, container, widgets, cap_label, on_click,
+                             tooltip_text):
+        """Make a status-strip reading tile clickable with subtle hover cues."""
+        def _enter(_event=None):
+            try:
+                cap_label.configure(fg=self.CLR_ACCENT)
+            except tk.TclError:
+                pass
+
+        def _leave(_event=None):
+            try:
+                cap_label.configure(fg=self.CLR_TEXT_FAINT)
+            except tk.TclError:
+                pass
+
+        def _click(event=None):
+            self._hide_tooltips()
+            on_click(event)
+            return "break"
+
+        for w in widgets:
+            w.bind("<ButtonPress-1>", lambda _e: self._hide_tooltips(), add='+')
+            w.bind("<Button-1>", _click, add='+')
+            w.bind("<Enter>", _enter, add='+')
+            w.bind("<Leave>", _leave, add='+')
+        self._add_tooltip(container, tooltip_text)
+
+    def _open_pressure_from_tile(self, _event=None):
+        """Dismiss any open overlay popup before opening the Pressure dialog."""
+        _OverlayPopup.close_active(restore_focus=False)
+        self.open_pressure_gauge_dialog()
+
+    def _open_temperature_utilities(self):
+        """Open Advanced Options focused directly on Temperature Utilities."""
+        temp_ci = next(
+            (i for i, cat in enumerate(CATALOG)
+             if cat.get('category') == "Temperature Utilities"),
+            None)
+        if temp_ci is not None and not self._alive(self._adv_win):
+            st = self._adv_state()
+            st['view'] = 'list'
+            st['cat'] = temp_ci
+            st['last_cat'] = temp_ci
+            self.open_advanced()
+            return
+        self.open_advanced()
+        if temp_ci is not None:
+            self._adv_pick_category(temp_ci)
+
+    def _open_temperature_menu(self, anchor):
+        """Popup menu anchored to the Temperature tile for configuration & control."""
+        if not self._alive(anchor):
+            return
+        if _OverlayPopup.is_open_for(anchor):
+            _OverlayPopup.close_active(restore_focus=True)
+            return
+        items = [
+            ("TEMPERATURE", None),
+            ("Refresh T & P Readings Now", self.refresh_optional_tp_now),
+            ("Continuous T & P Logging…", self.open_continuous_logging),
+            ("Instrument Status (GPIB Bus Scan)…", self.open_instrument_status),
+            None,
+            ("Browse Temperature Utilities…", self._open_temperature_utilities),
+            None,
+            ("DIRECT CONTROL", None),
+            ("Lakeshore 350 — Direct Control",
+             lambda: self.launch_script("Lakeshore Direct Control")),
+            ("Lakeshore 340 — Direct Control",
+             lambda: self.launch_script("Lakeshore 340 Direct Control")),
+            ("Cryocon 34 — Direct Control",
+             lambda: self.launch_script("Cryocon Direct Control")),
+            ("CCR — Temp Control (L350 + L340)",
+             lambda: self.launch_script("Lakeshore CCR Temp Control")),
+        ]
+        _OverlayPopup.show(anchor, items, self.FONT_ADV_NAV,
+                           self._popup_colours(), initial=0)
 
     def _build_dot_key(self, parent, inline=False):
         """The colour legend for the instrument dots.
@@ -4697,18 +5364,35 @@ class PICALauncherV2:
             strip['status_btn'].config(
                 text=f"⚡ Instrument Status   {n_found}/{n_known} on the bus{new_tail}")
 
-        # A continuous-logging tick refreshes the two readings without a bus
-        # scan; their "as of" is then the tick, not the scan.
-        as_of = r.get('readings_at') or r['timestamp']
+        # Temperature and pressure keep independent "as of" timestamps so a
+        # pressure-only refresh never stamps an older temperature reading with
+        # a new time.
+        temp_as_of = r.get('temp_at') or r.get('readings_at') or r['timestamp']
+        pres_as_of = r.get('pressure_at') or r.get('readings_at') or r['timestamp']
+        compact = bool(strip.get('compact'))
+        pending = bool(r.get('sensors_pending'))
         if strip.get('temp_value'):
             if r['temperature'] is not None:
                 units = r.get('temp_units', 'K')
                 strip['temp_value'].config(text=f"{r['temperature']:.2f} {units}")
-                strip['temp_sub'].config(text=f"{r['temp_source']} · as of {as_of}")
-            else:
+                src = r.get('temp_source') or ""
+                if compact:
+                    short_src = (src.replace("Lakeshore 350", "L350")
+                                    .replace("Lakeshore 340", "L340")
+                                    .replace("Cryocon 34", "CC34")
+                                    .replace(" · Input A", ""))
+                    strip['temp_sub'].config(text=f"{short_src} · {temp_as_of}")
+                else:
+                    strip['temp_sub'].config(text=f"{src} · as of {temp_as_of}")
+            elif pending:
                 strip['temp_value'].config(text="—")
                 strip['temp_sub'].config(
-                    text=r.get('temp_note') or "no Lakeshore / Cryocon reading")
+                    text="reading…" if compact else "reading after bus scan…")
+            else:
+                strip['temp_value'].config(text="—")
+                fallback_t = ("optional" if compact
+                              else "no Lakeshore / Cryocon (optional)")
+                strip['temp_sub'].config(text=r.get('temp_note') or fallback_t)
 
         if strip.get('pres_value'):
             if r.get('pressure') is not None:
@@ -4717,8 +5401,28 @@ class PICALauncherV2:
                 # does not.
                 units = r.get('pressure_units') or "mbar"
                 strip['pres_value'].config(text=f"{r['pressure']:.1E} {units}")
+                if compact:
+                    strip['pres_sub'].config(text=f"TPG361 · {pres_as_of}")
+                else:
+                    strip['pres_sub'].config(
+                        text=f"{r['pressure_source']} · as of {pres_as_of}")
+            elif pending:
+                strip['pres_value'].config(text="—")
+                if r.get('pressure_configured'):
+                    strip['pres_sub'].config(
+                        text="reading…" if compact else "reading after bus scan…")
+                else:
+                    strip['pres_sub'].config(
+                        text="optional" if compact else "optional (not configured)")
+            elif r.get('pressure_busy'):
+                strip['pres_value'].config(text="—")
+                strip['pres_sub'].config(text="port in use (optional)")
+            elif r.get('pressure_not_connected'):
+                # Most runs do not have the Pfeiffer TPG 361 hooked up; show
+                # a calm optional status rather than a raw VISA error code.
+                strip['pres_value'].config(text="—")
                 strip['pres_sub'].config(
-                    text=f"{r['pressure_source']} · as of {as_of}")
+                    text="not connected (optional)")
             elif r.get('pressure_error'):
                 # An underrange at the bottom of a pump-down is a state, not
                 # a failure, so whatever the gauge said goes in the sub-line
@@ -4727,7 +5431,8 @@ class PICALauncherV2:
                 strip['pres_sub'].config(text=f"{r['pressure_error']}")
             else:
                 strip['pres_value'].config(text="—")
-                strip['pres_sub'].config(text="no gauge configured")
+                strip['pres_sub'].config(
+                    text="optional" if compact else "optional (not configured)")
 
         for name, (dot, lbl, mode) in strip['chips'].items():
             if mode == 'protected':
@@ -4924,7 +5629,8 @@ class PICALauncherV2:
     # The ranking lives in pica/module_info.py (search_modules) and has no Tk
     # in it, so it is tested on its own.
     SEARCH_DEBOUNCE_MS = 80     # pause in typing before the list refreshes
-    SEARCH_WIDTH = 1400         # widest the panel gets; narrower on a small window
+    SEARCH_WIDTH = 1240         # fixed max panel width; narrower on small windows
+    SEARCH_HEIGHT = 760         # fixed max panel height; scaled to window height
     SEARCH_HINT = ("Type a module, an instrument, a quantity or an input field "
                    "— for example  k2400 rt,  lakeshore 340,  dielectric,  "
                    "pyro.")
@@ -4999,7 +5705,7 @@ class PICALauncherV2:
             self._show_search_hint(panel)
         else:
             self.run_search(entry)
-        self._place_search_panel()
+        self._place_search_panel(force=True)
         entry.focus_set()
         entry.select_range(0, 'end')
         entry.icursor('end')
@@ -5019,6 +5725,7 @@ class PICALauncherV2:
         if entry is not None:
             self._cancel_search_timer(entry)
             entry._search_shown = None
+        self._hide_tooltips()
         if frame is not None:
             try:
                 frame.place_forget()
@@ -5027,6 +5734,7 @@ class PICALauncherV2:
         panel = self._search_panels.get(str(window)) if window is not None else None
         if panel is not None:
             panel['_placed'] = False
+            panel['_last_geom'] = None
         if restore_focus and window is not None and self._alive(window):
             back = panel.get('return_focus') if panel else None
             try:
@@ -5077,20 +5785,35 @@ class PICALauncherV2:
         entry._search_after = None      # pending debounced search
         entry._search_shown = None      # query the list on screen is for
 
-        hint = tk.Label(frame, text=self.SEARCH_HINT, bg=self.CLR_PANEL,
-                        fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
-                        justify='left', anchor='w', wraplength=900)
-        empty = tk.Label(frame, text="No module matches that. Try an "
-                                     "instrument (2400, lakeshore, lcr), a "
-                                     "quantity (resistance, dielectric, pyro) "
-                                     "or a protocol (rt, iv, sensing).",
-                         bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                         font=self.FONT_SMALL, justify='left', anchor='w',
-                         wraplength=900)
+        keys = tk.Label(frame, text="Up / Down choose   ·   Enter / double-click launches   ·   "
+                                    "Folder opens directory   ·   Esc closes",
+                        bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
+                        font=self.FONT_STRIP, anchor='w')
+        keys.pack(side='bottom', fill='x', padx=14, pady=(6, 8))
 
-        body = tk.Frame(frame, bg=self.CLR_PANEL)
-        left = tk.Frame(body, bg=self.CLR_PANEL)
-        left.pack(side='left', fill='y', padx=(10, 0), pady=(0, 6))
+        stage = tk.Frame(frame, bg=self.CLR_PANEL)
+        stage.pack(side='top', fill='both', expand=True)
+
+        hint_pane = tk.Frame(stage, bg=self.CLR_PANEL2, padx=24, pady=24)
+        hint = tk.Label(hint_pane, text=self.SEARCH_HINT, bg=self.CLR_PANEL2,
+                        fg=self.CLR_TEXT_DIM, font=self.FONT_BASE,
+                        justify='center', anchor='center', wraplength=900)
+        hint.pack(expand=True, fill='both')
+
+        empty_pane = tk.Frame(stage, bg=self.CLR_PANEL2, padx=24, pady=24)
+        empty = tk.Label(empty_pane, text="No module matches that. Try an "
+                                          "instrument (2400, lakeshore, lcr), a "
+                                          "quantity (resistance, dielectric, pyro) "
+                                          "or a protocol (rt, iv, sensing).",
+                         bg=self.CLR_PANEL2, fg=self.CLR_TEXT_DIM,
+                         font=self.FONT_BASE, justify='center', anchor='center',
+                         wraplength=900)
+        empty.pack(expand=True, fill='both')
+
+        body = tk.Frame(stage, bg=self.CLR_PANEL)
+        left = tk.Frame(body, bg=self.CLR_PANEL, width=640)
+        left.pack_propagate(False)
+        left.pack(side='left', fill='y', padx=(10, 0), pady=(0, 2))
         scroll = ttk.Scrollbar(left, orient='vertical')
         row_list = _SearchRowList(
             left,
@@ -5110,25 +5833,45 @@ class PICALauncherV2:
             on_launch=self._search_launch,
             on_folder=self._search_open_folder,
             on_tooltip=self._add_tooltip,
+            on_hide_tooltip=self._hide_tooltips,
             script_paths=self.SCRIPT_PATHS,
             yscrollcommand=scroll.set,
             max_rows=self.SEARCH_ROWS,
             row_height=34,
         )
         scroll.configure(command=row_list.yview)
-        row_list.pack(side='left', fill='y')
-        scroll.pack(side='left', fill='y')
+        scroll.pack(side='right', fill='y')
+        row_list.pack(side='left', fill='both', expand=True)
 
         tk.Frame(body, bg=self.CLR_BORDER, width=1).pack(side='left', fill='y',
-                                                         pady=(0, 6))
-        card = tk.Frame(body, bg=self.CLR_PANEL2, padx=12, pady=10)
-        card.pack(side='left', fill='both', expand=True, padx=(0, 10),
-                  pady=(0, 6))
+                                                         pady=(0, 2))
+        card_box = tk.Frame(body, bg=self.CLR_PANEL2)
+        card_box.pack(side='left', fill='both', expand=True, padx=(0, 10),
+                      pady=(0, 2))
+        card_scroll = ttk.Scrollbar(card_box, orient='vertical')
+        card_vp = _ScrollViewport(card_box, bg=self.CLR_PANEL2, step=28,
+                                  yscrollcommand=card_scroll.set)
+        card_scroll.configure(command=card_vp.yview)
+        card_scroll.pack(side='right', fill='y')
+        card_vp.pack(side='left', fill='both', expand=True)
+        card = tk.Frame(card_vp.content, bg=self.CLR_PANEL2, padx=14, pady=10)
+        card.pack(fill='x', expand=True)
 
-        keys = tk.Label(frame, text="Up / Down choose   ·   Enter / double-click launches   ·   "
-                                    "Folder opens directory   ·   Esc closes",
-                        bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
-                        font=self.FONT_STRIP, anchor='w')
+        def _card_wheel(event, vp=card_vp):
+            if getattr(event, 'num', None) == 4:
+                delta = -2
+            elif getattr(event, 'num', None) == 5:
+                delta = 2
+            else:
+                delta = -2 if event.delta > 0 else 2 if event.delta < 0 else 0
+            if delta:
+                vp.yview_scroll(delta, 'units')
+            return "break"
+
+        for w in (card_vp, card_vp.content, card):
+            w.bind("<MouseWheel>", _card_wheel, add='+')
+            w.bind("<Button-4>", _card_wheel, add='+')
+            w.bind("<Button-5>", _card_wheel, add='+')
 
         entry.bind("<KeyRelease>", lambda e: self._search_typed(entry, e))
         entry.bind("<Down>", lambda _e: self._search_move(entry, +1))
@@ -5150,10 +5893,13 @@ class PICALauncherV2:
                     lambda e: self._search_window_resized(window, e), add='+')
 
         panel = {'frame': frame, 'entry': entry, 'status': status,
-                 'hint': hint, 'empty': empty, 'body': body, 'keys': keys,
-                 'list': row_list, 'card': card, 'return_focus': None,
-                 '_mode': None, '_last_keys': None, '_last_height': None,
-                 '_placed': False}
+                 'stage': stage, 'hint_pane': hint_pane, 'hint': hint,
+                 'empty_pane': empty_pane, 'empty': empty,
+                 'body': body, 'left': left, 'keys': keys,
+                 'list': row_list, 'card': card, 'card_vp': card_vp,
+                 'card_wheel': _card_wheel, 'return_focus': None,
+                 '_mode': None, '_last_keys': None, '_last_geom': None,
+                 '_card_wrap': self.INFO_WRAP, '_placed': False}
         self._search_panels[key] = panel
         return panel
 
@@ -5164,15 +5910,16 @@ class PICALauncherV2:
     def _set_search_mode(self, panel, mode):
         if panel.get('_mode') == mode:
             return
-        for part in ('hint', 'empty', 'body', 'keys'):
+        for part in ('hint_pane', 'empty_pane', 'body'):
             panel[part].pack_forget()
         if mode == 'hint':
-            panel['hint'].pack(fill='x', padx=16, pady=(0, 12))
+            panel['hint_pane'].pack(fill='both', expand=True,
+                                    padx=14, pady=(0, 2))
         elif mode == 'empty':
-            panel['empty'].pack(fill='x', padx=16, pady=(0, 12))
+            panel['empty_pane'].pack(fill='both', expand=True,
+                                     padx=14, pady=(0, 2))
         elif mode == 'results':
             panel['body'].pack(fill='both', expand=True)
-            panel['keys'].pack(fill='x', padx=16, pady=(0, 8))
         panel['_mode'] = mode
 
     def _set_search_status(self, panel, text):
@@ -5190,8 +5937,13 @@ class PICALauncherV2:
         panel['_last_keys'] = None
         self._search_results = []
 
-    def _place_search_panel(self):
-        """Centre the panel near the top of its window."""
+    def _place_search_panel(self, force=False):
+        """Centre the fixed-size search panel near the top of its window.
+
+        Dimensions depend solely on the host window size so typing,
+        switching between hint/empty/results, or changing match counts never
+        makes the overlay jump or pop between sizes.
+        """
         frame, window = self._search_win, self._search_window
         if frame is None or window is None:
             return
@@ -5199,52 +5951,43 @@ class PICALauncherV2:
             panel = self._current_panel()
             win_w = window.winfo_width()
             win_h = window.winfo_height()
-            lb_req = panel['list'].winfo_reqwidth() if panel is not None else 0
-            # Only force a layout flush when dimensions are not known yet;
-            # flushing on every keystroke forces a full-window Tk redraw.
-            if win_w <= 1 or win_h <= 1 or (panel is not None and lb_req <= 1):
+            if win_w <= 1 or win_h <= 1:
                 window.update_idletasks()
                 win_w = window.winfo_width()
                 win_h = window.winfo_height()
-                if panel is not None:
-                    lb_req = panel['list'].winfo_reqwidth()
-            # As wide as the full-width list plus the card, so no row is cut,
-            # but never wider than the window (or SEARCH_WIDTH).
-            need = self.SEARCH_WIDTH
+            width = min(self.SEARCH_WIDTH, max(320, win_w - 40))
+            y = max(12, int(win_h * 0.05))
+            height = min(self.SEARCH_HEIGHT, max(240, win_h - 2 * y))
+            if y + height > win_h - 12:
+                y = max(12, win_h - height - 12)
+            geom = (width, height, y)
+            if (not force and panel is not None and panel.get('_placed')
+                    and panel.get('_last_geom') == geom):
+                return
             if panel is not None:
-                lb = panel['list']
-                if hasattr(lb, 'max_row_reqwidth') and lb.max_row_reqwidth() > 0:
-                    lb_req = lb.max_row_reqwidth()
-                need = lb_req + 36 + self.INFO_WRAP + 70
-            width = min(need, self.SEARCH_WIDTH, max(320, win_w - 40))
-            if panel is not None and lb_req > 0:
-                max_list_w = max(320, width - self.INFO_WRAP - 70)
-                panel['list'].configure(width=min(max(320, lb_req), max_list_w))
-            if panel is not None and panel.get('_last_wrap') != width - 40:
-                panel['_last_wrap'] = width - 40
-                for part in ('hint', 'empty'):
-                    panel[part].configure(wraplength=width - 40)
-            y = max(12, int(win_h * 0.10))
-            place_kw = {'relx': 0.5, 'y': y, 'anchor': 'n',
-                        'width': width, 'height': ''}
-            if panel is not None and panel.get('_mode') == 'results':
-                lb = panel['list']
-                want_rows = max(1, min(self.SEARCH_ROWS, lb.size()))
-                avail_list_h = max(lb._row_h, win_h - 170)
-                fit_rows = max(1, min(want_rows, avail_list_h // lb._row_h))
-                lb.configure(height=fit_rows * lb._row_h)
-                lb.sync()
-                frame.update_idletasks()
-                req_h = frame.winfo_reqheight()
-                if y + req_h > win_h - 12:
-                    y = max(12, win_h - req_h - 12)
-                    place_kw['y'] = y
-                if req_h > win_h - 24 and win_h > 120:
-                    place_kw['height'] = win_h - 24
-            frame.place(**place_kw)
+                # Smoothly monotonic split across all window widths: the card
+                # caps at INFO_WRAP + 56 on wide windows and scales gently on
+                # narrower ones so the list never suddenly shrinks at 900 px.
+                card_w = min(self.INFO_WRAP + 56,
+                             max(200, int((width - 28) * 0.44)))
+                list_w = max(200, width - card_w - 28)
+                panel['left'].configure(width=list_w)
+                panel['list'].set_viewport_width(max(120, list_w - 20))
+                card_wrap = max(160, min(self.INFO_WRAP, card_w - 50))
+                wrap_changed = panel.get('_card_wrap') != card_wrap
+                panel['_card_wrap'] = card_wrap
+                wrap_msg = max(240, width - 96)
+                if panel.get('_last_wrap') != wrap_msg:
+                    panel['_last_wrap'] = wrap_msg
+                    for part in ('hint', 'empty'):
+                        panel[part].configure(wraplength=wrap_msg)
+                if wrap_changed and panel.get('_mode') == 'results':
+                    self._search_refresh_card()
+            frame.place(relx=0.5, y=y, anchor='n', width=width, height=height)
             frame.lift()
             if panel is not None:
                 panel['_placed'] = True
+                panel['_last_geom'] = geom
         except tk.TclError:
             pass
 
@@ -5352,17 +6095,14 @@ class PICALauncherV2:
             panel['_last_keys'] = ()
         else:
             n = len(results)
-            self._set_search_status(
-                panel, f"{n} match{'es' if n != 1 else ''}  ·  Esc closes")
             new_keys = tuple(rec['key'] for rec in results)
             row_list = panel['list']
             if panel.get('_last_keys') != new_keys:
                 panel['_last_keys'] = new_keys
                 row_list.set_records(results)
-                panel['_last_height'] = min(self.SEARCH_ROWS, n)
-                if panel.get('_placed'):
-                    self._place_search_panel()
             self._set_search_mode(panel, 'results')
+            self._set_search_status(
+                panel, f"{n} match{'es' if n != 1 else ''}  ·  Esc closes")
             self._search_select(0)
         entry._search_shown = query
         if not panel.get('_placed'):
@@ -5398,9 +6138,31 @@ class PICALauncherV2:
         card = self._search_card
         if rec is None or card is None:
             return
+        panel = self._current_panel()
+        wrap = panel.get('_card_wrap') if panel is not None else None
         self._fill_module_info(card, rec['key'], rec['label'],
                                rec['category'], rec['family'],
-                               experimental=rec.get('experimental'))
+                               experimental=rec.get('experimental'),
+                               wrap=wrap)
+        if panel is not None:
+            wheel = panel.get('card_wheel')
+            if wheel is not None and not getattr(card, '_pica_wheel_bound', False):
+                card._pica_wheel_bound = True
+                def _bind_tree(widget):
+                    for child in widget.winfo_children():
+                        child.bind("<MouseWheel>", wheel, add='+')
+                        child.bind("<Button-4>", wheel, add='+')
+                        child.bind("<Button-5>", wheel, add='+')
+                        _bind_tree(child)
+                _bind_tree(card)
+            vp = panel.get('card_vp')
+            if vp is not None:
+                vp._offset = 0
+                try:
+                    vp.content.place_configure(y=0)
+                except tk.TclError:
+                    pass
+                vp.sync()
 
     def _search_move(self, entry, delta):
         if self._search_owner is not entry:
@@ -5477,13 +6239,15 @@ class PICALauncherV2:
             title.pack(fill='x', anchor='w')
             meta = tk.Frame(parent, bg=bg)
             meta.pack(fill='x', anchor='w', pady=(3, 8))
-            fam_lbl = tk.Label(meta, text="", bg=bg, fg=self.CLR_TEXT_LIGHT,
+            badges = tk.Frame(meta, bg=bg)
+            fam_lbl = tk.Label(badges, text="", bg=bg, fg=self.CLR_TEXT_LIGHT,
                                font=self.FONT_LABEL, padx=5, pady=1)
-            exp_lbl = tk.Label(meta, text="", bg=self.CLR_WARN,
+            exp_lbl = tk.Label(badges, text="", bg=self.CLR_WARN,
                                fg=self.CLR_TEXT_LIGHT, font=self.FONT_LABEL,
                                padx=5, pady=1)
             cat_lbl = tk.Label(meta, text="", bg=bg, fg=self.CLR_TEXT_DIM,
-                               font=self.FONT_SMALL, wraplength=wrap - 100,
+                               font=self.FONT_SMALL,
+                               wraplength=wrap,
                                justify='left', anchor='w')
             detail_slots = []
             for _ in range(5):
@@ -5493,14 +6257,21 @@ class PICALauncherV2:
                                justify='left')
                 cap.pack(side='left', anchor='n')
                 body = tk.Label(row, text="", bg=bg, fg=self.CLR_TEXT,
-                                font=self.FONT_SMALL, wraplength=wrap - 125,
+                                font=self.FONT_SMALL,
+                                wraplength=max(80, wrap - 125),
                                 justify='left', anchor='w')
                 body.pack(side='left', anchor='n', fill='x')
                 detail_slots.append((row, cap, body))
-            slots = {'title': title, 'fam': fam_lbl, 'exp': exp_lbl,
-                     'cat': cat_lbl, 'rows': detail_slots, 'wrap': wrap,
-                     'last_sig': None}
+            slots = {'title': title, 'badges': badges, 'fam': fam_lbl,
+                     'exp': exp_lbl, 'cat': cat_lbl, 'rows': detail_slots,
+                     'wrap': wrap, 'last_sig': None}
             parent._pica_info_slots = slots
+        elif slots['wrap'] != wrap:
+            slots['wrap'] = wrap
+            slots['title'].configure(wraplength=wrap)
+            slots['cat'].configure(wraplength=wrap)
+            for _row, _cap, body in slots['rows']:
+                body.configure(wraplength=max(80, wrap - 125))
         slots['last_sig'] = sig
 
         # The full name -- instruments, then the label -- on a line of its
@@ -5508,10 +6279,13 @@ class PICALauncherV2:
         # Advanced Options card, and a long name wraps cleanly.
         slots['title'].configure(text=display_name(key, label, family))
 
-        # Under it: the T Control / T Sensing / Master tag, the experimental
-        # mark, then the category. Unused tags are cleared so widget-tree
-        # inspections never see text left over from an earlier selection.
+        # Under it: the T Control / T Sensing / Master and EXPERIMENTAL badges
+        # on their own row when present, then the category at full card width
+        # so long category names never clip beside the badges. Unused tags are
+        # cleared so widget-tree inspections never see text from earlier rows.
+        badges = slots['badges']
         fam_lbl, exp_lbl, cat_lbl = slots['fam'], slots['exp'], slots['cat']
+        badges.pack_forget()
         fam_lbl.pack_forget()
         exp_lbl.pack_forget()
         cat_lbl.pack_forget()
@@ -5530,8 +6304,10 @@ class PICALauncherV2:
             exp_lbl.pack(side='left', padx=(0, 8))
         else:
             exp_lbl.configure(text="")
+        if tag or experimental:
+            badges.pack(fill='x', anchor='w', pady=(0, 3))
         cat_lbl.configure(text=category)
-        cat_lbl.pack(side='left', anchor='w')
+        cat_lbl.pack(fill='x', anchor='w')
 
         rows = [("MEASURES", info['what']),
                 ("INSTRUMENTS", info['instruments']),
@@ -5662,39 +6438,111 @@ class PICALauncherV2:
             except tk.TclError:
                 pass
 
+    def _hide_tooltips(self):
+        """Cancel any armed tooltip and destroy any open hover tooltip."""
+        for attr in ('_pending_tooltip_hide', '_active_tooltip_hide'):
+            cb = getattr(self, attr, None)
+            if cb is not None:
+                setattr(self, attr, None)
+                try:
+                    cb(None)
+                except tk.TclError:
+                    pass
+
+    TOOLTIP_DELAY_MS = 250
+
     def _add_tooltip(self, widget, text):
-        """Hover tooltip, same behaviour as the v1 launcher's."""
-        tip = {'win': None}
+        """Hover tooltip with a brief delay so fast cursor sweeps never thrash
+        Toplevel creation/destruction over the scrollable browser."""
+        tip = {'win': None, 'after': None}
+
+        def cancel_pending():
+            pending = tip['after']
+            tip['after'] = None
+            if pending is not None:
+                try:
+                    self.root.after_cancel(pending)
+                except (tk.TclError, ValueError):
+                    pass
+            if getattr(self, '_pending_tooltip_hide', None) is hide:
+                self._pending_tooltip_hide = None
+
+        def hide(_event=None):
+            cancel_pending()
+            if tip['win'] is not None:
+                try:
+                    tip['win'].destroy()
+                except tk.TclError:
+                    pass
+                tip['win'] = None
+            if getattr(self, '_active_tooltip_hide', None) is hide:
+                self._active_tooltip_hide = None
+
+        def _open():
+            tip['after'] = None
+            if getattr(self, '_pending_tooltip_hide', None) is hide:
+                self._pending_tooltip_hide = None
+            if tip['win'] is not None or not self._alive(widget):
+                return
+            try:
+                if not widget.winfo_viewable():
+                    return
+            except tk.TclError:
+                return
+            self._hide_tooltips()
+            try:
+                x = widget.winfo_rootx() + widget.winfo_width() // 2
+                y = widget.winfo_rooty() + widget.winfo_height() + 4
+                win = Toplevel(widget)
+                win.withdraw()
+                win.wm_overrideredirect(True)
+                tk.Label(win, text=text, bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+                         font=self.FONT_SMALL, bd=1, relief='solid',
+                         padx=6, pady=2).pack()
+                win.update_idletasks()
+                sw = widget.winfo_screenwidth()
+                sh = widget.winfo_screenheight()
+                tw = win.winfo_reqwidth()
+                th = win.winfo_reqheight()
+                if x + tw > sw - 8:
+                    x = max(8, sw - tw - 8)
+                if y + th > sh - 8:
+                    y = max(8, widget.winfo_rooty() - th - 4)
+                win.wm_geometry(f"+{x}+{y}")
+                win.deiconify()
+                tip['win'] = win
+                self._active_tooltip_hide = hide
+            except tk.TclError:
+                pass
 
         def show(_event):
             if tip['win'] is not None:
                 return
-            x = widget.winfo_rootx() + widget.winfo_width() // 2
-            y = widget.winfo_rooty() + widget.winfo_height() + 4
-            win = Toplevel(widget)
-            win.withdraw()
-            win.wm_overrideredirect(True)
-            tk.Label(win, text=text, bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
-                     font=self.FONT_SMALL, bd=1, relief='solid',
-                     padx=6, pady=2).pack()
-            win.wm_geometry(f"+{x}+{y}")
-            win.deiconify()
-            tip['win'] = win
-
-        def hide(_event):
-            if tip['win'] is not None:
-                tip['win'].destroy()
-                tip['win'] = None
+            prev = getattr(self, '_pending_tooltip_hide', None)
+            if prev is not None and prev is not hide:
+                try:
+                    prev(None)
+                except tk.TclError:
+                    pass
+            cancel_pending()
+            try:
+                tip['after'] = self.root.after(self.TOOLTIP_DELAY_MS, _open)
+                self._pending_tooltip_hide = hide
+            except tk.TclError:
+                pass
 
         widget.bind("<Enter>", show, add='+')
         widget.bind("<Leave>", hide, add='+')
+        widget.bind("<ButtonPress>", hide, add='+')
         # A tooltip left parented to a destroyed button would linger on top of
         # every other window, so it is torn down with the button itself.
         widget.bind("<Destroy>", hide, add='+')
+        return hide
 
     def _build_rail(self, parent):
-        # Compact rail header so "Recently used" shows 3–5 entries cleanly
-        # at 1280×720, 1366×768 and 1536×810 (1080p @ 125% DPI).
+        # Compact centered rail (Prototype A) with a slim ~2.5 px white circle
+        # around the UGC-DAE CSR emblem, sized so "Recently used" still shows
+        # 3–5 entries cleanly at 1280×720, 1366×768 and 1536×810.
         rail = tk.Frame(parent, bg=self.CLR_PANEL, width=self.RAIL_WIDTH,
                         highlightthickness=1, highlightbackground=self.CLR_BORDER,
                         highlightcolor=self.CLR_BORDER, takefocus=0)
@@ -5705,14 +6553,17 @@ class PICALauncherV2:
         rail.pack_propagate(False)
 
         pad = tk.Frame(rail, bg=self.CLR_PANEL)
-        pad.pack(fill='both', expand=True, padx=14, pady=8)
+        pad.pack(fill='both', expand=True, padx=14, pady=6)
 
-        # UGC-DAE CSR logo (loaded after the window draws, like the v1 launcher)
+        # UGC-DAE CSR logo inside a slim anti-aliased white circular ring
+        # (even +6 px diameter avoids 1 px odd-rounding clip on the ring).
         self.logo_image = None
-        logo_sz = self.RAIL_LOGO_SIZE
-        self.logo_canvas = tk.Canvas(pad, width=logo_sz, height=logo_sz,
-                                     bg=self.CLR_PANEL, highlightthickness=0)
-        self.logo_canvas.pack(anchor='center', pady=(0, 3))
+        self.logo_ring_image = None
+        badge_d = self.RAIL_LOGO_SIZE + 6
+        self.logo_canvas = tk.Canvas(pad, width=badge_d, height=badge_d,
+                                     bg=self.CLR_PANEL, highlightthickness=0,
+                                     bd=0)
+        self.logo_canvas.pack(anchor='center', pady=(0, 2))
         # Loaded once the canvas has first been painted, not on a timer: the
         # window takes ~0.4 s to map maximised, and a timer fires inside that
         # gap and holds back the first paint by the cost of loading Pillow.
@@ -5722,26 +6573,27 @@ class PICALauncherV2:
             self.root.after_idle(self._reveal)
         bind_id = self.logo_canvas.bind('<Expose>', _first_paint)
 
-        tk.Label(pad, text="UGC-DAE Consortium for Scientific Research, Mumbai Centre",
+        tk.Label(pad, text="UGC-DAE Consortium for\nScientific Research\nMumbai Centre",
                  bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                 font=('Segoe UI', self.FONT_SIZE_BASE - 3, 'bold'),
-                 justify='left', anchor='w',
-                 wraplength=self.RAIL_WIDTH - 28).pack(fill='x', pady=(0, 4))
-        # Wordmark carries the largest type; the expansion sits under it as a
-        # compact subtitle so the acronym is what the eye lands on first.
+                 font=('Segoe UI', self.FONT_SIZE_BASE - 2, 'bold'),
+                 justify='center', anchor='center',
+                 wraplength=self.RAIL_WIDTH - 28).pack(fill='x', pady=(0, 2))
+
+        # Wordmark carries the largest type; the expansion sits centered under
+        # it so the acronym is what the eye lands on first.
         tk.Label(pad, text="PICA", bg=self.CLR_PANEL,
                  fg=self.CLR_ACCENT,
-                 font=('Segoe UI', self.FONT_SIZE_BASE + 7, 'bold'),
-                 anchor='w').pack(fill='x')
+                 font=('Segoe UI', self.FONT_SIZE_BASE + 6, 'bold'),
+                 anchor='center').pack(fill='x')
         tk.Label(pad, text="Python Instrument Control & Automation",
                  bg=self.CLR_PANEL, fg=self.CLR_TEXT,
                  font=('Segoe UI', self.FONT_SIZE_BASE - 3, 'bold'),
-                 justify='left', anchor='w',
-                 wraplength=self.RAIL_WIDTH - 28).pack(fill='x', pady=(0, 5))
+                 justify='center', anchor='center',
+                 wraplength=self.RAIL_WIDTH - 28).pack(fill='x', pady=(0, 2))
         for name, role in (("Prathamesh Deshmukh", "Development"),
                            ("Dr. Sudip Mukherjee", "Vision & Guidance")):
             line = tk.Frame(pad, bg=self.CLR_PANEL)
-            line.pack(fill='x', pady=(0, 1))
+            line.pack(anchor='center')
             tk.Label(line, text=name, bg=self.CLR_PANEL, fg=self.CLR_TEXT,
                      font=('Segoe UI', self.FONT_SIZE_BASE - 4, 'bold'),
                      anchor='w').pack(side='left')
@@ -5750,19 +6602,25 @@ class PICALauncherV2:
                      font=('Segoe UI', self.FONT_SIZE_BASE - 5),
                      anchor='w').pack(side='left')
 
-        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=(4, 3))
+        tk.Frame(pad, bg=self.CLR_BORDER, height=1).pack(fill='x', pady=(3, 2))
 
         links = tk.Frame(pad, bg=self.CLR_PANEL)
-        links.pack(side='bottom', fill='x', pady=(4, 2))
-        ttk.Label(links, text=f"Version {self.PROGRAM_VERSION}",
-                  style='Faint.TLabel').pack(anchor='w', pady=(0, 2))
+        links.pack(side='bottom', fill='x', pady=(2, 0))
+        tk.Label(links, text=f"PICA Launcher · v{self.PROGRAM_VERSION}",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=('Segoe UI', self.FONT_SIZE_BASE - 4, 'bold')).pack(
+            anchor='center', pady=(0, 2))
+        link_row = tk.Frame(links, bg=self.CLR_PANEL)
+        link_row.pack(anchor='center')
         link_font = font.Font(family='Segoe UI', size=self.FONT_SIZE_BASE - 3, underline=True)
-        for text, action in [("Change Log", lambda: self.open_doc("changelog")),
-                             ("User Manual", lambda: self.open_doc("manual")),
-                             ("GitHub", lambda: webbrowser.open(self.REPO_URL))]:
-            lnk = tk.Label(links, text=text, bg=self.CLR_PANEL, fg=self.CLR_ACCENT,
+        for idx, (text, action) in enumerate([
+            ("Change Log", lambda: self.open_doc("changelog")),
+            ("User Manual", lambda: self.open_doc("manual")),
+            ("GitHub", lambda: webbrowser.open(self.REPO_URL)),
+        ]):
+            lnk = tk.Label(link_row, text=text, bg=self.CLR_PANEL, fg=self.CLR_ACCENT,
                            font=link_font, cursor="hand2")
-            lnk.pack(side='left', padx=(0, 10))
+            lnk.pack(side='left', padx=(0 if idx == 0 else 10, 0))
             lnk.bind("<Button-1>", lambda _e, a=action: a())
 
         # Recently used (Home only): the last few programs launched on this PC,
@@ -5990,14 +6848,75 @@ class PICALauncherV2:
             self.log(f"ERROR: Failed to load logo. {e}")
             return None
 
+    def _circle_backdrop_photo(self, diameter, bg_hex, fill_hex='#FFFFFF',
+                               border_hex='#C4B2A0', border_px=1.0):
+        """Cached anti-aliased circular badge tk.PhotoImage (no Pillow import).
+
+        Supersamples 4x4 only along the 2 px perimeter band (~1-2 ms at 40 px)
+        so white circular badges around logos look crisp on high-DPI Windows
+        without paying Pillow's startup cost.
+        """
+        key = (int(diameter), bg_hex, fill_hex, border_hex, float(border_px))
+        cache = self.__dict__.setdefault('_badge_cache', {})
+        if key in cache:
+            return cache[key]
+        d = int(diameter)
+
+        def _rgb(h):
+            h = h.lstrip('#')
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+        bg_c = _rgb(bg_hex)
+        fill_c = _rgb(fill_hex)
+        bdr_c = _rgb(border_hex)
+        cx = cy = (d - 1) * 0.5
+        r_out = d * 0.5 - 0.5
+        r_in = max(0.0, r_out - border_px)
+        r_in_fast = max(0.0, r_in - 1.0)
+        r_out_fast = r_out + 1.0
+        subs = (-0.375, -0.125, 0.125, 0.375)
+        rows = []
+        for y in range(d):
+            dy = y - cy
+            row = []
+            for x in range(d):
+                dx = x - cx
+                dist = math.hypot(dx, dy)
+                if dist <= r_in_fast:
+                    row.append(fill_hex)
+                elif dist >= r_out_fast:
+                    row.append(bg_hex)
+                else:
+                    rr = gg = bb = 0.0
+                    for sy in subs:
+                        ddy = dy + sy
+                        for sx in subs:
+                            dd = math.hypot(dx + sx, ddy)
+                            c = fill_c if dd <= r_in else (bdr_c if dd <= r_out else bg_c)
+                            rr += c[0]
+                            gg += c[1]
+                            bb += c[2]
+                    row.append(f"#{int(rr / 16 + 0.5):02x}{int(gg / 16 + 0.5):02x}{int(bb / 16 + 0.5):02x}")
+            rows.append("{" + " ".join(row) + "}")
+        img = tk.PhotoImage(width=d, height=d, master=self.root)
+        img.put(" ".join(rows))
+        cache[key] = img
+        return img
+
     def _load_logo(self):
-        """Load the institute logo into the rail canvas (deferred, like v1)."""
+        """Load the institute logo into the rail canvas inside a slim white ring."""
         logo_sz = self.RAIL_LOGO_SIZE
+        badge_d = logo_sz + 6
         photo = self._logo_photo(logo_sz)
         if photo is None:
             return
+        self.logo_ring_image = self._circle_backdrop_photo(
+            badge_d, self.CLR_PANEL, fill_hex='#FFFFFF',
+            border_hex=self.CLR_BORDER, border_px=1.0)
         self.logo_image = photo  # keep a reference
-        self.logo_canvas.create_image(logo_sz / 2, logo_sz / 2,
+        self.logo_canvas.create_image(0, 0, anchor='nw',
+                                      image=self.logo_ring_image)
+        self.logo_canvas.create_image(badge_d // 2, badge_d // 2,
                                       image=self.logo_image)
 
     # ---------------------------------------------------- Browse (all modules)
@@ -6071,20 +6990,17 @@ class PICALauncherV2:
         """Filter and view state of the browser; kept for the session, so
         Advanced Options reopens the way it was left.
 
-        Defaults to Category-First (first category in wide List view) so the
-        window renders ~100 widgets instead of 600+; clicking 'All modules' in
-        the sidebar or 'All cards' opens the full multi-column card grid.
+        Defaults to Category-First (first category in wide List view) with
+        All Systems (unfiltered, rig=None) so every module is visible at full
+        contrast on open while still rendering ~100 widgets instead of 500+.
         """
         st = self.__dict__.get('_adv')
         if st is None:
-            # The rig starts on the System Under Use chosen in Quick Select,
-            # with its controller, and follows it while the session lasts.
-            system = getattr(self, '_system_id', 'all')
-            st = {'view': 'list', 'cat': 0, 'query': "",
+            st = {'view': 'list', 'cat': 0, 'last_cat': 0, 'query': "",
                   'controllers': set(), 'modes': set(), 'kinds': set(),
                   'no_controller': False, 'hide_exp': False,
-                  'rig': system if system in SYSTEM_IDS else None,
-                  'rig_ctrl': getattr(self, '_controller', None)}
+                  'rig': None,
+                  'rig_ctrl': None}
             self._adv = st
         return st
 
@@ -6164,6 +7080,15 @@ class PICALauncherV2:
         canvas.pack(side='left', fill='both', expand=True)
         scrollbar.pack(side='right', fill='y', padx=(4, 0))
 
+        wheel_state = {'steps': 0, 'after': None}
+
+        def _flush_wheel():
+            wheel_state['after'] = None
+            steps = wheel_state['steps']
+            wheel_state['steps'] = 0
+            if steps and self._alive(canvas):
+                canvas.yview_scroll(steps, "units")
+
         def _wheel(event):
             if not self._alive(canvas):
                 return
@@ -6184,7 +7109,21 @@ class PICALauncherV2:
                     return
                 steps = (-int(delta / 40) if abs(delta) >= 40
                          else (-1 if delta > 0 else 1))
-            canvas.yview_scroll(steps, "units")
+            # Dismiss hover cards / tooltips so scrolling never fights popups.
+            self._cancel_hover()
+            self._hide_hover()
+            self._hide_tooltips()
+            # Coalesce rapid wheel ticks within one frame (~10 ms) so Windows
+            # Tk never queues redundant MoveWindow storms across hundreds of
+            # child HWNDs.
+            wheel_state['steps'] += steps
+            if wheel_state['after'] is None:
+                try:
+                    wheel_state['after'] = self.root.after(10, _flush_wheel)
+                except tk.TclError:
+                    wheel_state['steps'] = 0
+            self._adv_wheel_after = wheel_state['after']
+        self._adv_wheel_state = wheel_state
         parent.bind("<MouseWheel>", _wheel, add='+')
         parent.bind("<Button-4>", _wheel, add='+')
         parent.bind("<Button-5>", _wheel, add='+')
@@ -6436,8 +7375,12 @@ class PICALauncherV2:
         self._apply_adv_filter()
 
     def _adv_follow_system(self):
-        """Quick Select's System Under Use changed: the rig picker follows."""
-        st = self._adv_state()
+        """Quick Select's System Under Use changed: keep Advanced Options on
+        All Systems by default unless the user already filtered Advanced to a
+        specific rig."""
+        st = self.__dict__.get('_adv')
+        if st is None or st['rig'] is None:
+            return
         st['rig'] = self._system_id if self._system_id in SYSTEM_IDS else None
         st['rig_ctrl'] = self._controller
         self._paint_rig_chips()
@@ -6639,13 +7582,20 @@ class PICALauncherV2:
         st = self._adv_state()
         if st['view'] == view:
             return
+        if st['cat'] is not None:
+            st['last_cat'] = st['cat']
         st['view'] = view
         if view == 'all':
             st['cat'] = None
-            self._paint_adv_sidebar()
+        elif st['cat'] is None:
+            # Returning from All cards to List / Matrix focuses the last
+            # category (~30 widgets, instant) instead of stacking all 15
+            # categories (~900 widgets).
+            st['cat'] = st.get('last_cat', 0)
+        self._paint_adv_sidebar()
         self._paint_adv_view_chips()
         self._render_cards()
-        self._adv_scroll_to(st['cat'] if view == 'all' else None)
+        self._adv_scroll_to(None)
 
     # --------------------------------------------------------------- sidebar
     ADV_SIDEBAR_GROUPS = (
@@ -6721,6 +7671,8 @@ class PICALauncherV2:
     def _adv_pick_category(self, key):
         st = self._adv_state()
         st['cat'] = key
+        if key is not None:
+            st['last_cat'] = key
         # Clicking 'All modules' opens the multi-column card overview (unless
         # already in Matrix); clicking a single category focuses it in List
         # (or keeps Matrix if already in Matrix).
@@ -6795,9 +7747,11 @@ class PICALauncherV2:
         if self._rendering or not self._browse_alive():
             return
         self._rendering = True
+        canvas = getattr(self, '_browse_canvas', None)
         try:
-            self._render_cards_inner()
-            self._apply_adv_filter()
+            with _freeze_redraw(canvas):
+                self._render_cards_inner()
+                self._apply_adv_filter()
         finally:
             self._rendering = False
         sync = getattr(self, '_sync_browse_scrollregion', None)
@@ -6932,29 +7886,28 @@ class PICALauncherV2:
         wrap = self._adv_wide_wrap
         built_any = False
         want = range(len(CATALOG)) if target_cat is None else (target_cat,)
-        for ci in want:
-            if ci not in self._adv_cards:
-                self._build_wide_panel(col, ci, CATALOG[ci], view, wrap)
-                built_any = True
-        for panel in self._adv_cards.values():
-            panel.pack_forget()
-        for ci in want:
-            panel = self._adv_cards.get(ci)
-            if panel is not None:
-                panel.pack(fill='x', pady=(0, 12))
-        self._adv_layout_dirty = True
-        if built_any:
-            self._apply_adv_filter()
+        canvas = getattr(self, '_browse_canvas', None)
+        with _freeze_redraw(canvas):
+            for ci in want:
+                if ci not in self._adv_cards:
+                    self._build_wide_panel(col, ci, CATALOG[ci], view, wrap)
+                    built_any = True
+            for panel in self._adv_cards.values():
+                panel.pack_forget()
+            for ci in want:
+                panel = self._adv_cards.get(ci)
+                if panel is not None:
+                    panel.pack(fill='x', pady=(0, 12))
+            self._adv_layout_dirty = True
+            if built_any:
+                self._apply_adv_filter()
         sync = getattr(self, '_sync_browse_scrollregion', None)
         if sync is not None:
             sync()
 
     def _card_header(self, card, cat, wrap, ci, wide=False):
-        head = tk.Frame(card, bg=self.CLR_PANEL)
-        head.pack(fill='x', padx=14, pady=(12 if wide else 10, 6))
-
-        top = tk.Frame(head, bg=self.CLR_PANEL)
-        top.pack(fill='x')
+        top = tk.Frame(card, bg=self.CLR_PANEL)
+        top.pack(fill='x', padx=14, pady=(12 if wide else 10, 0))
         title = tk.Label(top, text=cat['category'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
                          font=self.FONT_ADV_CARD_TITLE if wide else self.FONT_CARD,
                          anchor='w', justify='left', wraplength=wrap)
@@ -6976,12 +7929,12 @@ class PICALauncherV2:
         card._pica_ci = ci
 
         meta_text = f"{cat['type']}  ·  {cat['instruments']}" if cat.get('type') else cat['instruments']
-        tk.Label(head, text=meta_text, bg=self.CLR_PANEL,
+        tk.Label(card, text=meta_text, bg=self.CLR_PANEL,
                  fg=self.CLR_TEXT_DIM, font=self.FONT_ADV_META,
                  anchor='w', justify='left', wraplength=wrap
-                 ).pack(fill='x', pady=(3, 0))
+                 ).pack(fill='x', padx=14, pady=(3, 6))
 
-        tk.Frame(card, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=0, pady=(6, 0))
+        tk.Frame(card, bg=self.CLR_BORDER, height=1).pack(fill='x', padx=0, pady=(0, 0))
 
     def _make_card(self, parent, cat, wrap=320, ci=None):
         card = tk.Frame(parent, bg=self.CLR_PANEL, highlightthickness=1,
@@ -7025,19 +7978,17 @@ class PICALauncherV2:
 
         In a card a row with one edition is one line (name left, tag and
         button right); a row with several puts each role on its own line
-        under the name. In the wide view everything sits on one line.
+        under the name without extra wrapper Frames (fewer Win32 HWNDs).
+        In the wide List view, role groups stack cleanly in column 1 so
+        multi-role rows (Reads T only / Controls T / CCR) never overflow
+        horizontally or clip the CCR controls on standard screens.
         """
         eds = row['editions']
         groups = edition_groups(eds)
-        line = tk.Frame(parent, bg=self.CLR_PANEL)
-        line.pack(fill='x', pady=(4 if wide else 2, 3 if wide else 1))
-        line.columnconfigure(0, weight=1 if not wide else 0,
-                             minsize=440 if wide else 0)
-        line.columnconfigure(1, weight=1 if wide else 0)
         single = len(eds) == 1
         beside = False
         if wide:
-            name_wrap = 420
+            name_wrap = 330
         elif single:
             # Tag and button beside the name when the three fit on one line,
             # otherwise under it like a row with several editions.
@@ -7055,9 +8006,17 @@ class PICALauncherV2:
         else:
             name_wrap = wrap
         name_font = self.FONT_ADV_ROW if wide else self.FONT_ADV_ROW_COMPACT
+        first_item = len(self._adv_items)
+        tags = []
+        many_roles = len(groups) > 1
+
         if wide:
+            line = tk.Frame(parent, bg=self.CLR_PANEL)
+            line.pack(fill='x', pady=(4, 3))
+            line.columnconfigure(0, weight=0, minsize=350)
+            line.columnconfigure(1, weight=1)
             name_box = tk.Frame(line, bg=self.CLR_PANEL)
-            name_box.grid(row=0, column=0, sticky='w', padx=(8, 14), pady=4)
+            name_box.grid(row=0, column=0, sticky='nw', padx=(8, 14), pady=4)
             name = tk.Label(name_box, text=row['name'], bg=self.CLR_PANEL,
                             fg=self.CLR_TEXT, font=name_font, anchor='w',
                             justify='left', wraplength=name_wrap)
@@ -7071,37 +8030,54 @@ class PICALauncherV2:
                          fg=self.CLR_TEXT_DIM, font=self.FONT_ADV_SUB,
                          anchor='w', justify='left', wraplength=name_wrap
                          ).pack(anchor='w', pady=(2, 0))
+            wide_holder = tk.Frame(line, bg=self.CLR_PANEL)
+            wide_holder.grid(row=0, column=1, sticky='nw', pady=3)
+            for gi, (mode, group) in enumerate(groups):
+                holder = tk.Frame(wide_holder, bg=self.CLR_PANEL)
+                holder.pack(anchor='w', pady=(0, 3) if gi < len(groups) - 1 else (0, 0))
+                if mode is not None or many_roles:
+                    tag = self._mode_tag(holder, mode)
+                    tag.pack(side='left', padx=(0, 6))
+                    tags.append((tag, [e['key'] for e in group]))
+                for ed in group:
+                    self._launch_button(holder, cat, ed, ci=ci).pack(
+                        side='left', padx=(0, 4))
+        elif beside:
+            line = tk.Frame(parent, bg=self.CLR_PANEL)
+            line.pack(fill='x', pady=(2, 1))
+            name = tk.Label(line, text=row['name'], bg=self.CLR_PANEL,
+                            fg=self.CLR_TEXT, font=name_font, anchor='w',
+                            justify='left', wraplength=name_wrap)
+            name.pack(side='left', padx=(6, 8), pady=2)
+            mode, group = groups[0]
+            for ed in reversed(group):
+                self._launch_button(line, cat, ed, ci=ci).pack(
+                    side='right', padx=(0, 4))
+            if mode is not None:
+                tag = self._mode_tag(line, mode)
+                tag.pack(side='right', padx=(0, 4))
+                tags.append((tag, [e['key'] for e in group]))
         else:
-            name = tk.Label(line, text=row['name'], bg=self.CLR_PANEL, fg=self.CLR_TEXT,
-                            font=name_font, anchor='w', justify='left',
-                            wraplength=name_wrap)
-            name.grid(row=0, column=0, sticky='w', padx=(6, 8), pady=2)
+            # Flat card row: name label and role lines sit directly in `body`
+            # (saves ~100 wrapper Frame HWNDs across All cards).
+            name = tk.Label(parent, text=row['name'], bg=self.CLR_PANEL,
+                            fg=self.CLR_TEXT, font=name_font, anchor='w',
+                            justify='left', wraplength=name_wrap)
+            name.pack(fill='x', padx=(6, 8), pady=(4, 1))
+            for mode, group in groups:
+                holder = tk.Frame(parent, bg=self.CLR_PANEL)
+                holder.pack(fill='x', padx=(22, 4), pady=1)
+                if mode is not None or many_roles:
+                    tag = self._mode_tag(holder, mode)
+                    tag.pack(side='left', padx=(0, 4))
+                    tags.append((tag, [e['key'] for e in group]))
+                for ed in group:
+                    self._launch_button(holder, cat, ed, ci=ci).pack(
+                        side='left', padx=(0, 3))
+
         self._add_module_hover(name, eds[0]['key'], eds[0]['label'],
                                cat['category'], eds[0]['family'],
                                bool(cat.get('experimental')))
-        first_item = len(self._adv_items)
-        tags = []
-        many_roles = len(groups) > 1
-        for gi, (mode, group) in enumerate(groups):
-            if beside:
-                holder = tk.Frame(line, bg=self.CLR_PANEL)
-                holder.grid(row=0, column=1, sticky='e', padx=(0, 4))
-            elif wide:
-                if gi == 0:
-                    wide_holder = tk.Frame(line, bg=self.CLR_PANEL)
-                    wide_holder.grid(row=0, column=1, sticky='w')
-                holder = tk.Frame(wide_holder, bg=self.CLR_PANEL)
-                holder.pack(side='left', padx=(0, 18))
-            else:
-                holder = tk.Frame(line, bg=self.CLR_PANEL)
-                holder.grid(row=1 + gi, column=0, columnspan=2, sticky='w',
-                            padx=(22, 4), pady=1)
-            if mode is not None or many_roles:
-                tag = self._mode_tag(holder, mode)
-                tag.pack(side='left', padx=(0, 4))
-                tags.append((tag, [e['key'] for e in group]))
-            for ed in group:
-                self._launch_button(holder, cat, ed, ci=ci).pack(side='left', padx=(0, 3))
         self._adv_rows.append({'name': name, 'tags': tags,
                                'items': self._adv_items[first_item:],
                                'dim': False})
@@ -8247,10 +9223,20 @@ class PICALauncherV2:
         brand.pack(side='left')
         self._adv_logo_image = self._logo_photo(self.ADV_LOGO_SIZE)
         if self._adv_logo_image is not None:
-            logo_lbl = tk.Label(brand, image=self._adv_logo_image, bg=self.CLR_APP)
-            logo_lbl.pack(side='left', padx=(0, 8))
+            badge_d = self.ADV_LOGO_SIZE + 4
+            self._adv_logo_ring = self._circle_backdrop_photo(
+                badge_d, self.CLR_APP, fill_hex='#FFFFFF',
+                border_hex='#9E8A78', border_px=1.0)
+            logo_badge = tk.Canvas(
+                brand, width=badge_d, height=badge_d, bg=self.CLR_APP,
+                highlightthickness=0, bd=0)
+            logo_badge.create_image(badge_d / 2, badge_d / 2,
+                                    image=self._adv_logo_ring)
+            logo_badge.create_image(badge_d / 2, badge_d / 2,
+                                    image=self._adv_logo_image)
+            logo_badge.pack(side='left', padx=(0, 8))
             self._add_tooltip(
-                logo_lbl,
+                logo_badge,
                 "UGC-DAE Consortium for Scientific Research, Mumbai Centre\n"
                 "PICA — Python Instrument Control & Automation")
         title_lbl = tk.Label(brand, text="PICA · ", bg=self.CLR_APP,
@@ -8311,11 +9297,10 @@ class PICALauncherV2:
         self._build_browse(win)
         self._show_advanced(win)
         self.log("Advanced Options opened.")
-        # The standalone scanner comes up with this window by default: this is
-        # the window for someone who came to look at the rack, and the
-        # scanner's address guide is what they reach for. Starting a second
-        # program loads the machine, so it waits until this window is on
-        # screen and settled rather than competing with it for the CPU.
+        # Open the live Instrument Status panel with Advanced Options (instead
+        # of spawning the legacy v2.1 GPIB/VISA Scanner process, which stays
+        # available on the toolbar and in Tools). Delayed slightly so Advanced
+        # Options lands on screen first.
         self.root.after(1500, self._auto_launch_gpib_scanner)
 
     # Restore size of Advanced Options; it opens maximised where the platform
@@ -8395,7 +9380,7 @@ class PICALauncherV2:
             self._adv_wide_col = None
             self._adv_items_by_key = {}
             self._adv_best_item = None
-            for attr in ('_adv_filter_after', '_adv_reflow_after'):
+            for attr in ('_adv_filter_after', '_adv_reflow_after', '_adv_wheel_after'):
                 pending = getattr(self, attr, None)
                 setattr(self, attr, None)
                 if pending is not None:
@@ -8403,6 +9388,10 @@ class PICALauncherV2:
                         self.root.after_cancel(pending)
                     except (tk.TclError, ValueError):
                         pass
+            ws = getattr(self, '_adv_wheel_state', None)
+            if isinstance(ws, dict):
+                ws['steps'] = 0
+                ws['after'] = None
         except Exception as e:      # noqa: BLE001 - closing must not fail
             self.log(f"WARNING: Advanced Options clean-up: {e}")
         finally:
@@ -8689,6 +9678,21 @@ class PICALauncherV2:
         self._paint_reload_buttons()
         self._tplog_paint_status()
 
+    def _active_measurement_processes(self):
+        """Prune exited child processes and return live non-utility measurements."""
+        self.launched_processes = [
+            p for p in getattr(self, 'launched_processes', [])
+            if _is_proc_alive(p)]
+        return [
+            p for p in self.launched_processes
+            if not getattr(p, 'pica_is_utility', False)]
+
+    def _is_pressure_logger_running(self):
+        """True if the standalone TPG361 Pressure Log module is currently alive."""
+        return any(
+            getattr(p, 'pica_script_key', None) == "TPG361 Pressure Log"
+            for p in self._active_measurement_processes())
+
     def _tplog_tick(self):
         lg = self._tplog
         if lg is None:
@@ -8699,27 +9703,45 @@ class PICALauncherV2:
         if lg['busy'] or self._scanning:
             return
         lg['busy'] = True
-        self.launched_processes = [
-            p for p in self.launched_processes if _is_proc_alive(p)]
-        active_measurements = [
-            p for p in self.launched_processes
-            if not getattr(p, 'pica_is_utility', False)]
+        active_measurements = self._active_measurement_processes()
         read_t = not active_measurements
+        read_p = not self._is_pressure_logger_running()
         detected = dict((self._last_scan or {}).get('detected') or {})
         gauge = load_pressure_gauge()
         threading.Thread(target=self._tplog_worker,
-                         args=(lg, detected, gauge, read_t), daemon=True).start()
+                         args=(lg, detected, gauge, read_t, read_p),
+                         daemon=True).start()
 
-    def _tplog_worker(self, lg, detected, gauge, read_t):
+    def _has_active_measurement_readonly(self):
+        """Thread-safe read-only check for live non-utility measurements."""
+        return any(
+            _is_proc_alive(p) and not getattr(p, 'pica_is_utility', False)
+            for p in list(getattr(self, 'launched_processes', [])))
+
+    def _has_active_pressure_logger_readonly(self):
+        """Thread-safe read-only check for a live TPG361 Pressure Log."""
+        return any(
+            _is_proc_alive(p)
+            and not getattr(p, 'pica_is_utility', False)
+            and getattr(p, 'pica_script_key', None) == "TPG361 Pressure Log"
+            for p in list(getattr(self, 'launched_processes', [])))
+
+    def _tplog_worker(self, lg, detected, gauge, read_t, read_p=True):
         snap = read_logging_snapshot(
             detected, gauge, read_temperature=read_t,
-            temp_skip_reason="skipped: a measurement is running")
+            temp_skip_reason="skipped: a measurement is running",
+            read_pressure=read_p,
+            pressure_skip_reason="skipped: pressure logger is running",
+            should_abort_temp=self._has_active_measurement_readonly,
+            should_abort_pressure=self._has_active_pressure_logger_readonly)
         try:
-            self.root.after(0, lambda: self._tplog_apply(lg, snap))
+            self.root.after(0, lambda: self._tplog_apply(lg, snap, req_gauge=gauge))
         except (tk.TclError, RuntimeError):
             pass            # launcher closed while the reading was in flight
 
-    def _tplog_apply(self, lg, snap):
+    _UNSET_GAUGE = object()
+
+    def _tplog_apply(self, lg, snap, req_gauge=_UNSET_GAUGE):
         lg['busy'] = False
         if self._tplog is not lg:
             return          # stopped (or restarted) while this was in flight
@@ -8750,18 +9772,246 @@ class PICALauncherV2:
 
         if self._last_scan is not None:
             r = dict(self._last_scan)
+            ts = snap['time'].strftime("%H:%M:%S")
             r.update(temperature=snap['temperature'],
                      temp_units=snap['temp_units'] or 'K',
                      temp_source=snap['temp_source'],
                      temp_note=snap['temp_note'],
-                     pressure=snap['pressure'],
-                     pressure_units=snap['pressure_units'],
-                     pressure_source=snap['pressure_source'],
-                     pressure_error=snap['pressure_error'],
-                     readings_at=snap['time'].strftime("%H:%M:%S"))
+                     temp_at=ts,
+                     sensors_pending=False)
+            # Only apply pressure if the configured gauge was not cleared or
+            # changed while this tick was in flight.
+            if req_gauge is self._UNSET_GAUGE or load_pressure_gauge() == req_gauge:
+                r.update(pressure=snap['pressure'],
+                         pressure_units=snap['pressure_units'],
+                         pressure_source=snap['pressure_source'],
+                         pressure_error=snap['pressure_error'],
+                         pressure_not_connected=bool(snap.get('pressure_not_connected')),
+                         pressure_busy=bool(snap.get('pressure_busy')),
+                         pressure_configured=bool(snap.get('pressure_configured')),
+                         pressure_at=ts)
             self._last_scan = r
             self._refresh_strips()
         self._tplog_paint_status()
+
+    # ------------------------------------ deferred optional T & P snapshot
+    # Startup ordering: the Instrument Status bus scan completes FIRST so the
+    # rack view is never slowed down or held up by optional sensor queries.
+    # Shortly afterwards (while the user is choosing a system/module), a
+    # single one-shot background read tries both Lake Shore temperature
+    # controllers (350 & 340, plus Cryocon 34 if detected) and the opt-in
+    # Pfeiffer TPG 361 pressure gauge.
+    #
+    # Everything in this pass is OPTIONAL and read-only: most of the time the
+    # pressure gauge is not hooked up to the system (and a temperature
+    # controller may be off). Failing to reach either is completely fine,
+    # never triggers an error dialog, and is logged clearly as an optional
+    # convenience reading -- never required for measurements. Before touching
+    # any instrument, we verify no launched measurement is running so an
+    # active experiment is never disturbed.
+    OPTIONAL_TP_STARTUP_DELAY_MS = 1200
+
+    def _cancel_tp_refresh(self):
+        pending = getattr(self, '_tp_refresh_after', None)
+        self._tp_refresh_after = None
+        if pending is not None and getattr(self, 'root', None) is not None:
+            try:
+                self.root.after_cancel(pending)
+            except (tk.TclError, ValueError):
+                pass
+        self._tp_refresh_gen = getattr(self, '_tp_refresh_gen', 0) + 1
+
+    def _schedule_optional_tp_refresh(self, delay_ms=None,
+                                      include_temperature=True,
+                                      include_pressure=True):
+        """Schedule one deferred, read-only optional T/P snapshot."""
+        self._cancel_tp_refresh()
+        gen = self._tp_refresh_gen
+        root = getattr(self, 'root', None)
+        if root is None:
+            return
+        wait = (self.OPTIONAL_TP_STARTUP_DELAY_MS
+                if delay_ms is None else max(0, int(delay_ms)))
+        try:
+            self._tp_refresh_after = root.after(
+                wait,
+                lambda g=gen, t=include_temperature, p=include_pressure:
+                    self._start_optional_tp_refresh(g, t, p))
+        except (tk.TclError, RuntimeError):
+            self._tp_refresh_after = None
+
+    def refresh_optional_tp_now(self):
+        """User-triggered one-shot T & P refresh (no full GPIB bus rescan)."""
+        if self._scanning:
+            self.log("Instrument scan is already running — T & P will refresh "
+                     "right after it finishes.")
+            return
+        if self._last_scan is None:
+            self.start_scan()
+            return
+        self._schedule_optional_tp_refresh(
+            delay_ms=0, include_temperature=True, include_pressure=True)
+
+    def _start_optional_tp_refresh(self, gen, include_temperature=True,
+                                   include_pressure=True):
+        self._tp_refresh_after = None
+        if gen != getattr(self, '_tp_refresh_gen', 0):
+            return
+        if getattr(self, '_scanning', False) or self._last_scan is None:
+            return
+        if getattr(self, '_tp_refresh_busy', False):
+            # A previous T/P worker is still winding down; wait briefly
+            # instead of dropping this newer generation or running two
+            # workers concurrently on the bus/COM port.
+            root = getattr(self, 'root', None)
+            if root is not None:
+                try:
+                    self._tp_refresh_after = root.after(
+                        250,
+                        lambda g=gen, t=include_temperature, p=include_pressure:
+                            self._start_optional_tp_refresh(g, t, p))
+                except (tk.TclError, RuntimeError):
+                    pass
+            return
+
+        active_measurements = self._active_measurement_processes()
+        pressure_logger_alive = self._is_pressure_logger_running()
+        read_t = bool(include_temperature) and not active_measurements
+        read_p = bool(include_pressure) and not pressure_logger_alive
+
+        detected = dict((self._last_scan or {}).get('detected') or {})
+        gauge = load_pressure_gauge()
+
+        if active_measurements and include_temperature:
+            self.log("Optional T/P status: skipped GPIB temperature read "
+                     "because a measurement is already running (active "
+                     "measurements are never disturbed).")
+        if pressure_logger_alive and include_pressure and gauge:
+            self.log("Optional T/P status: skipped pressure gauge read "
+                     "because TPG361 Pressure Log is currently running.")
+
+        # Fast-path when nothing needs I/O (e.g. no temp controller detected,
+        # no gauge configured, or both paused due to running measurements).
+        has_temp_ctrl = any(
+            detected.get(n) for n in ("Lakeshore 350", "Lakeshore 340", "Cryocon 34"))
+        if (not read_t or not has_temp_ctrl) and (not read_p or not gauge):
+            snap = {
+                'time': datetime.now(),
+                'temperature': None,
+                'temp_units': 'K',
+                'temp_source': None,
+                'temp_note': ("paused: measurement running"
+                              if (include_temperature and not read_t)
+                              else "no Lakeshore / Cryocon (optional)"),
+                'temperatures': {},
+                'temp_errors': {},
+                'pressure': None,
+                'pressure_units': None,
+                'pressure_source': None,
+                'pressure_error': ("paused: pressure logger running"
+                                   if (include_pressure and not read_p)
+                                   else None),
+                'pressure_not_connected': False,
+                'pressure_busy': False,
+                'pressure_configured': bool(gauge),
+            }
+            self._apply_tp_refresh(
+                gen, snap, include_temperature, include_pressure, req_gauge=gauge)
+            return
+
+        self._tp_refresh_busy = True
+        threading.Thread(
+            target=self._tp_refresh_worker,
+            args=(gen, detected, gauge, read_t, read_p,
+                  include_temperature, include_pressure),
+            daemon=True).start()
+
+    def _tp_refresh_worker(self, gen, detected, gauge, read_t, read_p,
+                           include_temperature, include_pressure):
+        snap = read_optional_tp_snapshot(
+            detected, gauge,
+            read_temperature=read_t,
+            read_pressure=read_p,
+            temp_skip_reason="paused: measurement running",
+            pressure_skip_reason="paused: pressure logger running",
+            should_abort_temp=self._has_active_measurement_readonly,
+            should_abort_pressure=self._has_active_pressure_logger_readonly)
+        try:
+            self.root.after(
+                0,
+                lambda: self._apply_tp_refresh(
+                    gen, snap, include_temperature, include_pressure,
+                    req_gauge=gauge))
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _apply_tp_refresh(self, gen, snap, include_temperature=True,
+                          include_pressure=True, req_gauge=_UNSET_GAUGE):
+        self._tp_refresh_busy = False
+        if gen != getattr(self, '_tp_refresh_gen', 0) or self._last_scan is None:
+            return
+        r = dict(self._last_scan)
+        r['sensors_pending'] = False
+        ts = snap['time'].strftime("%H:%M:%S")
+        if include_temperature:
+            r['temperature'] = snap['temperature']
+            r['temp_units'] = snap['temp_units'] or 'K'
+            r['temp_source'] = snap['temp_source']
+            r['temp_note'] = snap['temp_note']
+            r['temperatures'] = snap.get('temperatures') or {}
+            r['temp_at'] = ts
+        gauge_still_matches = (
+            req_gauge is self._UNSET_GAUGE or load_pressure_gauge() == req_gauge)
+        if include_pressure and gauge_still_matches:
+            r['pressure'] = snap['pressure']
+            r['pressure_units'] = snap['pressure_units']
+            r['pressure_source'] = snap['pressure_source']
+            r['pressure_error'] = snap['pressure_error']
+            r['pressure_not_connected'] = bool(snap.get('pressure_not_connected'))
+            r['pressure_busy'] = bool(snap.get('pressure_busy'))
+            r['pressure_configured'] = bool(snap.get('pressure_configured'))
+            r['pressure_at'] = ts
+        self._last_scan = r
+        self._refresh_strips()
+
+        # Calm, informational log -- explicitly noting optional status so a
+        # missing gauge or off controller never looks like a launcher fault.
+        parts = []
+        if include_temperature:
+            temps = snap.get('temperatures') or {}
+            if temps:
+                t_list = ", ".join(
+                    f"{n} = {info['value']:.2f} {info['units']}"
+                    for n, info in temps.items())
+                parts.append(f"T: {t_list}")
+            elif snap.get('temp_errors'):
+                err_txt = "; ".join(
+                    f"{n} ({e})" for n, e in snap['temp_errors'].items())
+                parts.append(
+                    f"T: not read ({err_txt} — optional, not required for measurements)")
+            else:
+                parts.append(f"T: {snap.get('temp_note') or 'not detected (optional)'}")
+        if include_pressure and gauge_still_matches:
+            if snap['pressure'] is not None:
+                parts.append(
+                    f"P: {snap['pressure']:.2E} {snap['pressure_units']} "
+                    f"({snap['pressure_source']})")
+            elif snap.get('pressure_busy'):
+                parts.append(
+                    "P: pressure gauge port is currently in use — optional, "
+                    "not required for measurements")
+            elif snap.get('pressure_not_connected'):
+                parts.append(
+                    "P: pressure gauge not connected — this is optional and "
+                    "not required (most runs do not have the TPG 361 hooked up)")
+            elif snap.get('pressure_error'):
+                parts.append(f"P: {snap['pressure_error']} (optional)")
+            else:
+                parts.append(
+                    "P: no pressure gauge configured (optional; click PRESSURE "
+                    "to configure if attached)")
+        if parts:
+            self.log("Optional T/P snapshot complete — " + " | ".join(parts) + ".")
 
     # ------------------------------------------------------- scan lifecycle
     def start_scan(self):
@@ -8770,11 +10020,7 @@ class PICALauncherV2:
             return
         # Guard: never scan the bus while a launched measurement is still running.
         # Utility/diagnostic windows (e.g. Plotter Utility) do not block Reload.
-        self.launched_processes = [
-            p for p in self.launched_processes if _is_proc_alive(p)]
-        active_measurements = [
-            p for p in self.launched_processes
-            if not getattr(p, 'pica_is_utility', False)]
+        active_measurements = self._active_measurement_processes()
         if active_measurements:
             proceed = messagebox.askyesno(
                 "Measurement in progress",
@@ -8787,6 +10033,7 @@ class PICALauncherV2:
                 self.log("Reload cancelled — measurement still running.")
                 return
 
+        self._cancel_tp_refresh()
         self._scanning = True
         for strip in self._strips:
             if strip.get('reload_btn'):
@@ -8817,9 +10064,13 @@ class PICALauncherV2:
                 self.root.after(0, lambda: self._stream_scan_row(line, chip, done, total))
             except (tk.TclError, RuntimeError):
                 pass
+        # Bus scan runs FIRST without rushing/blocking on optional T/P reads;
+        # _apply_scan() schedules the deferred optional T/P snapshot once the
+        # Instrument Status scan has finished.
         results = scan_instruments(skip_addresses=self._session_protected,
                                    progress=progress,
-                                   skip_secondary=skip_secondary)
+                                   skip_secondary=skip_secondary,
+                                   read_sensors=False)
         # Marshal back to the Tk thread -- unless the launcher was closed
         # while the scan ran, in which case there is nothing left to tell.
         try:
@@ -8867,7 +10118,7 @@ class PICALauncherV2:
         elif done < total:
             where = f"{done} of {total} addresses checked"
         else:
-            where = f"all {total} addresses checked, reading temperature / pressure…"
+            where = f"all {total} addresses checked, finishing bus scan…"
         try:
             for name, (dot, lbl, mode) in strip['chips'].items():
                 if mode == 'protected':
@@ -8968,6 +10219,18 @@ class PICALauncherV2:
         self.log(f"Scan complete — {n_found}/{n_known} instruments detected "
                  f"across {len(r['resources'])} VISA resource(s)"
                  f"{self._scan_timing_tail(r)}.")
+
+        # Now that the Instrument Status bus scan has finished cleanly,
+        # schedule the deferred one-shot optional T & P snapshot (both
+        # Lakeshore controllers / Cryocon 34 + opt-in TPG 361 gauge). On
+        # initial startup we wait OPTIONAL_TP_STARTUP_DELAY_MS while the user
+        # starts selecting a module; on manual Reload we run right away.
+        was_initial = getattr(self, '_is_initial_scan', False)
+        self._is_initial_scan = False
+        if r.get('sensors_pending'):
+            delay = self.OPTIONAL_TP_STARTUP_DELAY_MS if was_initial else 150
+            self._schedule_optional_tp_refresh(
+                delay_ms=delay, include_temperature=True, include_pressure=True)
 
         # The standalone scanner runs its own pass over the bus, so it is
         # never started from here: Advanced Options, the Tools menu and the
@@ -9282,62 +10545,147 @@ class PICALauncherV2:
         one read-only UNI + PR1 exchange on the address as typed, in a
         worker thread.
         """
+        existing = getattr(self, '_pressure_win', None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                pass
+
         current = load_pressure_gauge() or {}
         cur_res = current.get('resource', "")
         on_lan = is_network_gauge(cur_res)
 
         win = tk.Toplevel(self.root)
-        win.title("PICA — Pressure Gauge")
+        self._pressure_win = win
+        win.title("PICA — Pressure Gauge Setup")
         win.configure(bg=self.CLR_APP)
         win.transient(self._dialog_master())
         win.resizable(False, False)
+        win.bind("<Destroy>", lambda e: (
+            setattr(self, '_pressure_win', None)
+            if e.widget is win and getattr(self, '_pressure_win', None) is win
+            else None), add='+')
 
         pad = tk.Frame(win, bg=self.CLR_APP)
         pad.pack(fill='both', expand=True, padx=18, pady=16)
 
-        ttk.Label(pad, text="Pfeiffer TPG 361 SingleGauge",
-                  style='CardTitle.TLabel').pack(anchor='w')
-        ttk.Label(pad, style='Dim.TLabel', justify='left',
-                  text="The gauge is never on GPIB, so a bus scan cannot find it.\n"
-                       "Say how it is connected and where; once saved, the status\n"
-                       "strip reads the pressure on every scan. Clear it and PICA\n"
-                       "never touches a serial port at all.").pack(
-            anchor='w', pady=(2, 12))
+        # ---- Top header + current status pill ------------------------------
+        head = tk.Frame(pad, bg=self.CLR_APP)
+        head.pack(fill='x', pady=(0, 10))
+        head_left = tk.Frame(head, bg=self.CLR_APP)
+        head_left.pack(side='left', fill='x', expand=True)
+        tk.Label(head_left, text="Pfeiffer TPG 361 SingleGauge",
+                 bg=self.CLR_APP, fg=self.CLR_TEXT,
+                 font=self.FONT_ADV_CARD_TITLE, anchor='w').pack(anchor='w')
+        tk.Label(head_left,
+                 text="Optional status-strip link · never auto-probed until saved (lab default COM3 @ 9600)",
+                 bg=self.CLR_APP, fg='#4E4239', font=self.FONT_ADV_STATUS,
+                 anchor='w').pack(anchor='w', pady=(1, 0))
 
-        # ---- connection type ----------------------------------------------
-        ttk.Label(pad, text="HOW IS THE GAUGE CONNECTED?",
-                  style='Faint.TLabel').pack(anchor='w')
-        link_var = tk.StringVar(value='lan' if on_lan else 'usb')
-        link_row = tk.Frame(pad, bg=self.CLR_APP)
-        link_row.pack(anchor='w', pady=(2, 10))
-        ttk.Radiobutton(link_row, text="USB cable (FTDI COM port)",
-                        value='usb', variable=link_var).pack(side='left')
-        ttk.Radiobutton(link_row, text="Ethernet (LAN, TCP port 8000)",
-                        value='lan', variable=link_var).pack(side='left',
-                                                              padx=(16, 0))
+        status_pill = tk.Frame(head, bg=self.CLR_PANEL2, highlightthickness=1,
+                               highlightbackground=self.CLR_BORDER,
+                               highlightcolor=self.CLR_BORDER, takefocus=0)
+        status_pill.pack(side='right', anchor='n', padx=(14, 0), pady=(2, 0))
+        pill_dot_fg = self.CLR_ACCENT if cur_res else self.CLR_TEXT_FAINT
+        if cur_res:
+            short_res = cur_res.replace("::INSTR", "").replace("::SOCKET", "")
+            pill_txt = f"Saved · {short_res}"
+        else:
+            pill_txt = "Not configured (optional)"
+        pill_dot_lbl = tk.Label(status_pill, text="●", bg=self.CLR_PANEL2,
+                                fg=pill_dot_fg, font=self.FONT_STRIP)
+        pill_dot_lbl.pack(side='left', padx=(8, 4), pady=3)
+        pill_txt_lbl = tk.Label(status_pill, text=pill_txt, bg=self.CLR_PANEL2,
+                                fg=self.CLR_TEXT, font=self.FONT_ADV_STATUS)
+        pill_txt_lbl.pack(side='left', padx=(0, 9), pady=3)
 
-        body = tk.Frame(pad, bg=self.CLR_APP)
+        # ---- Main cream card (Prototype P1) --------------------------------
+        card = tk.Frame(pad, bg=self.CLR_PANEL, highlightthickness=1,
+                        highlightbackground=self.CLR_BORDER,
+                        highlightcolor=self.CLR_BORDER, takefocus=0)
+        card.pack(fill='x')
+        card_in = tk.Frame(card, bg=self.CLR_PANEL)
+        card_in.pack(fill='x', padx=14, pady=12)
+
+        def _open_logger():
+            win.destroy()
+            self.launch_script("TPG361 Pressure Log")
+
+        # Row 1: Segmented USB / Ethernet switcher + Open Pressure Logger
+        top_ctrl = tk.Frame(card_in, bg=self.CLR_PANEL)
+        top_ctrl.pack(fill='x', pady=(0, 12))
+        iface_col = tk.Frame(top_ctrl, bg=self.CLR_PANEL)
+        iface_col.pack(side='left')
+        tk.Label(iface_col, text="CONNECTION INTERFACE", bg=self.CLR_PANEL,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_STRIP_CAP).pack(
+            anchor='w', pady=(0, 4))
+
+        link_var = tk.StringVar(value='lan' if on_lan else GAUGE_DEFAULT_LINK)
+        seg_box = tk.Frame(iface_col, bg=self.CLR_PANEL2, highlightthickness=1,
+                           highlightbackground=self.CLR_BORDER_STRONG,
+                           highlightcolor=self.CLR_BORDER_STRONG, padx=2, pady=2)
+        seg_box.pack(anchor='w')
+        seg_btns = {}
+        for val, text in (('usb', "USB cable · FTDI COM"),
+                          ('lan', "Ethernet · LAN (Port 8000)")):
+            seg = tk.Label(seg_box, text=text, font=self.FONT_ADV_NAV_BOLD,
+                           padx=12, pady=4, cursor='hand2', takefocus=1,
+                           highlightthickness=1,
+                           highlightbackground=self.CLR_PANEL2,
+                           highlightcolor=self.CLR_HOVER)
+            seg.pack(side='left', padx=(0 if val == 'usb' else 2, 0))
+            seg_btns[val] = seg
+
+        ttk.Button(top_ctrl, text="Open Pressure Logger ↗",
+                   style='Var.TButton', command=_open_logger).pack(
+            side='right', anchor='s')
+
+        body = tk.Frame(card_in, bg=self.CLR_PANEL)
         body.pack(fill='x')
 
         # ---- USB / serial --------------------------------------------------
-        usb = tk.Frame(body, bg=self.CLR_APP)
-        ttk.Label(usb, text="COM PORT", style='Faint.TLabel').pack(anchor='w')
+        usb = tk.Frame(body, bg=self.CLR_PANEL)
+        usb_row = tk.Frame(usb, bg=self.CLR_PANEL)
+        usb_row.pack(fill='x')
+
+        port_col = tk.Frame(usb_row, bg=self.CLR_PANEL)
+        port_col.pack(side='left', fill='x', expand=True)
+        tk.Label(port_col, text="SERIAL PORT (FTDI HIGHLIGHTED AUTOMATICALLY)",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_STRIP_CAP).pack(anchor='w', pady=(0, 3))
         port_var = tk.StringVar(
             value=cur_res if (cur_res and not on_lan) else GAUGE_DEFAULT_PORT)
-        port_cb = ttk.Combobox(usb, textvariable=port_var, height=8,
-                               font=self.FONT_COMBO, width=44)
-        port_cb.pack(anchor='w', fill='x', ipady=3, pady=(2, 4))
-        usb_note = ttk.Label(usb, style='Dim.TLabel', justify='left', text="")
+        port_cb = ttk.Combobox(port_col, textvariable=port_var, height=8,
+                               font=self.FONT_ADV_BAR, width=40)
+        port_cb.pack(fill='x', ipady=3)
+
+        baud_col = tk.Frame(usb_row, bg=self.CLR_PANEL)
+        baud_col.pack(side='left', padx=(10, 0))
+        tk.Label(baud_col, text="BAUD RATE", bg=self.CLR_PANEL,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_STRIP_CAP).pack(
+            anchor='w', pady=(0, 3))
+        baud_var = tk.StringVar(value=str(current.get('baud', GAUGE_DEFAULT_BAUD)))
+        ttk.Combobox(baud_col, textvariable=baud_var, state='readonly',
+                     values=("9600", "19200", "38400", "57600", "115200"),
+                     font=self.FONT_ADV_BAR, width=8).pack(ipady=3)
+
+        usb_actions = tk.Frame(usb, bg=self.CLR_PANEL)
+        usb_actions.pack(fill='x', pady=(8, 0))
+        usb_note = tk.Label(usb, bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                            font=self.FONT_ADV_STATUS, justify='left',
+                            anchor='w', wraplength=540, text="")
 
         def _scan_serial():
-            """List the ASRL resources (opens none of them)."""
+            """List ASRL serial resources only (opens none and never probes GPIB)."""
             try:
                 rm = _visa().ResourceManager()
-                try:
-                    found = [r for r in rm.list_resources()
-                             if r.upper().startswith("ASRL")]
-                finally:
-                    rm.close()
+                found = [r for r in rm.list_resources("ASRL?*::INSTR")
+                         if r.upper().startswith("ASRL")]
             except Exception as e:
                 self.log(f"Could not list serial resources: {e}")
                 return
@@ -9345,16 +10693,13 @@ class PICALauncherV2:
             port_cb['values'] = choices
             if not found:
                 usb_note.config(
-                    text="No serial ports on this computer. Plug the TPG 361\n"
-                         "in; if Device Manager shows code 28 on 'FT232R USB\n"
-                         "UART', install the FTDI VCP driver.")
-                usb_note.pack(anchor='w', pady=(0, 6))
+                    text="No serial ports found. Plug the TPG 361 in; if Device Manager "
+                         "shows Code 28 on 'FT232R USB UART', install FTDI VCP driver 2.12.36.20.")
+                usb_note.pack(fill='x', pady=(6, 0))
                 self.log("No serial ports found — plug in the USB cable or "
                          "install the FTDI VCP driver.")
                 return
             usb_note.pack_forget()
-            # Swap a bare entry for its labelled choice, so the user sees
-            # "ASRL3::INSTR — USB Serial Port (COM3)  [FTDI...]".
             typed = normalise_gauge_resource(
                 gauge_resource_from_choice(port_var.get())).upper()
             match = [c for c in choices
@@ -9365,28 +10710,30 @@ class PICALauncherV2:
                 port_var.set(choices[0])
             self.log("Serial ports: " + "; ".join(choices))
 
-        ttk.Button(usb, text="Scan for USB / Serial Ports", style='Aux.TButton',
-                   command=_scan_serial).pack(anchor='w', pady=(0, 8))
-        ttk.Label(usb, text="BAUD RATE (TPG 36x factory default 9600)",
-                  style='Faint.TLabel').pack(anchor='w')
-        baud_var = tk.StringVar(value=str(current.get('baud', 9600)))
-        ttk.Combobox(usb, textvariable=baud_var, state='readonly',
-                     values=("9600", "19200", "38400", "57600", "115200"),
-                     font=self.FONT_COMBO, width=44).pack(
-            anchor='w', fill='x', ipady=3, pady=(2, 4))
+        ttk.Button(usb_actions, text="⟳ Scan for USB / Serial Ports",
+                   style='Var.TButton', command=_scan_serial).pack(side='left')
+        tk.Label(usb_actions, text="Lists ports without opening or disturbing any device",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
+                 font=self.FONT_ADV_STATUS).pack(side='left', padx=(10, 0))
 
         # ---- Ethernet ------------------------------------------------------
-        lan = tk.Frame(body, bg=self.CLR_APP)
-        ttk.Label(lan, text="IP ADDRESS (TCP port 8000 is implied)",
-                  style='Faint.TLabel').pack(anchor='w')
+        lan = tk.Frame(body, bg=self.CLR_PANEL)
+        lan_row = tk.Frame(lan, bg=self.CLR_PANEL)
+        lan_row.pack(fill='x')
+
+        ip_col = tk.Frame(lan_row, bg=self.CLR_PANEL)
+        ip_col.pack(side='left', fill='x', expand=True)
+        tk.Label(ip_col, text="IP ADDRESS (TCP PORT 8000 IMPLIED)",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_STRIP_CAP).pack(anchor='w', pady=(0, 3))
         ip_default = ""
         if on_lan:
             m = re.match(r'TCPIP\d*::([^:]+)::', cur_res, re.I)
             ip_default = m.group(1) if m else cur_res
         ip_var = tk.StringVar(value=ip_default)
-        ip_cb = ttk.Combobox(lan, textvariable=ip_var, height=8,
-                             font=self.FONT_COMBO, width=44)
-        ip_cb.pack(anchor='w', fill='x', ipady=3, pady=(2, 4))
+        ip_cb = ttk.Combobox(ip_col, textvariable=ip_var, height=8,
+                             font=self.FONT_ADV_BAR, width=40)
+        ip_cb.pack(fill='x', ipady=3)
 
         def _find_on_lan():
             try:
@@ -9397,6 +10744,9 @@ class PICALauncherV2:
                 return
             hosts = pfeiffer_hosts_from_arp(out)
             if not hosts:
+                test_lbl.config(
+                    text="No Pfeiffer MAC (00-A0-41) found in ARP table — type IP directly.",
+                    fg=self.CLR_TEXT_DIM)
                 self.log("No Pfeiffer MAC (00-A0-41) in the ARP table. Ping "
                          "the gauge once, read the IP off its front panel, or "
                          "use Find on LAN in the pressure-log module, which "
@@ -9404,18 +10754,43 @@ class PICALauncherV2:
                 return
             ip_cb['values'] = hosts
             ip_var.set(hosts[0])
+            test_lbl.config(text=f"Found on LAN: {', '.join(hosts)}", fg=self.CLR_OK)
             self.log(f"Pfeiffer device(s) on the LAN: {', '.join(hosts)}. "
                      "Test or Save.")
 
-        ttk.Button(lan, text="Find on LAN (ARP table, sends nothing)",
-                   style='Aux.TButton', command=_find_on_lan).pack(
-            anchor='w', pady=(0, 4))
+        lan_actions = tk.Frame(lan, bg=self.CLR_PANEL)
+        lan_actions.pack(fill='x', pady=(8, 0))
+        ttk.Button(lan_actions, text="Find on LAN (ARP table)",
+                   style='Var.TButton', command=_find_on_lan).pack(side='left')
+        tk.Label(lan_actions, text="Reads PC ARP cache for Pfeiffer MAC 00-A0-41 (sends nothing)",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
+                 font=self.FONT_ADV_STATUS).pack(side='left', padx=(10, 0))
 
         def _show_link(*_):
+            mode = link_var.get()
+            for val, seg in seg_btns.items():
+                on = (val == mode)
+                bg_c = self.CLR_ACCENT if on else self.CLR_PANEL2
+                seg.configure(
+                    bg=bg_c,
+                    fg=self.CLR_TEXT_LIGHT if on else self.CLR_TEXT_DIM,
+                    highlightbackground=bg_c)
             usb.pack_forget()
             lan.pack_forget()
-            (lan if link_var.get() == 'lan' else usb).pack(fill='x')
-        link_var.trace_add('write', _show_link)
+            (lan if mode == 'lan' else usb).pack(fill='x')
+
+        def _pick_link(val):
+            link_var.set(val)
+            _show_link()
+            return "break"
+
+        for val, seg in seg_btns.items():
+            other = 'lan' if val == 'usb' else 'usb'
+            seg.bind("<Button-1>", lambda _e, v=val: _pick_link(v))
+            seg.bind("<space>", lambda _e, v=val: _pick_link(v))
+            seg.bind("<Return>", lambda _e, v=val: _pick_link(v))
+            seg.bind("<Left>", lambda _e, v=other: (seg_btns[v].focus_set(), _pick_link(v))[1])
+            seg.bind("<Right>", lambda _e, v=other: (seg_btns[v].focus_set(), _pick_link(v))[1])
         _show_link()
 
         def _resource():
@@ -9425,33 +10800,47 @@ class PICALauncherV2:
             return normalise_gauge_resource(
                 gauge_resource_from_choice(port_var.get()))
 
-        # ---- test ------------------------------------------------------------
-        test_row = tk.Frame(pad, bg=self.CLR_APP)
-        test_row.pack(fill='x', pady=(10, 14))
-        test_lbl = ttk.Label(test_row, style='Dim.TLabel', text="")
+        # ---- Live gauge check bar (Prototype P1) ---------------------------
+        test_box = tk.Frame(card_in, bg=self.CLR_PANEL2, highlightthickness=1,
+                            highlightbackground=self.CLR_BORDER,
+                            highlightcolor=self.CLR_BORDER, takefocus=0)
+        test_box.pack(fill='x', pady=(12, 0))
+        test_in = tk.Frame(test_box, bg=self.CLR_PANEL2)
+        test_in.pack(fill='x', padx=10, pady=8)
 
         def _test():
+            if self._is_pressure_logger_running():
+                msg = "TPG361 Pressure Log is currently running — test skipped."
+                test_lbl.config(text=msg, fg=self.CLR_TEXT_DIM)
+                self.log(f"Gauge test: {msg}")
+                return
             resource = _resource()
             if not resource:
-                test_lbl.config(text="Enter an address first.")
+                test_lbl.config(text="Enter a COM port or IP address first.",
+                                fg=self.CLR_WARN)
+                return
+            if not is_valid_gauge_resource(resource):
+                test_lbl.config(
+                    text="Enter a COM / ASRL port or an IP / TCP SOCKET address.",
+                    fg=self.CLR_WARN)
                 return
             if not PYVISA_AVAILABLE:
-                test_lbl.config(text="PyVISA not installed.")
+                test_lbl.config(text="PyVISA not installed.", fg=self.CLR_WARN)
                 return
             gauge = {'resource': resource, 'baud': int(baud_var.get())}
             test_btn.config(state='disabled')
-            test_lbl.config(text=f"Reading {resource}…")
+            test_lbl.config(text=f"Reading {resource}…", fg=self.CLR_TEXT_DIM)
 
             def work():
                 try:
                     rm = _visa().ResourceManager()
-                    try:
-                        r = read_pressure_gauge(rm, gauge)
-                    finally:
-                        rm.close()
+                    r = read_pressure_gauge(rm, gauge)
                 except Exception as e:
+                    err_txt = str(e) or e.__class__.__name__
                     r = {'pressure': None, 'units': None,
-                         'error': str(e) or e.__class__.__name__}
+                         'error': err_txt,
+                         'busy': _is_gauge_busy_error(err_txt),
+                         'not_connected': not _is_gauge_busy_error(err_txt)}
 
                 def done():
                     try:
@@ -9459,9 +10848,22 @@ class PICALauncherV2:
                         if r['pressure'] is not None:
                             msg = (f"OK — {r['pressure']:.2E} {r['units']} "
                                    f"on {resource}")
+                            fg = self.CLR_OK
+                            pill_dot_lbl.config(fg=self.CLR_LIVE)
+                            pill_txt_lbl.config(
+                                text=f"Live · {r['pressure']:.1E} {r['units']}")
+                        elif r.get('busy'):
+                            msg = (f"Port in use on {resource} (optional — "
+                                   f"{r['error']})")
+                            fg = self.CLR_TEXT_DIM
+                        elif r.get('not_connected'):
+                            msg = (f"Not connected on {resource} (optional — "
+                                   f"{r['error']})")
+                            fg = self.CLR_TEXT_DIM
                         else:
                             msg = f"No reading on {resource}: {r['error']}"
-                        test_lbl.config(text=msg)
+                            fg = self.CLR_WARN
+                        test_lbl.config(text=msg, fg=fg)
                         self.log(f"Gauge test: {msg}")
                     except tk.TclError:
                         pass        # dialog closed while the test ran
@@ -9471,42 +10873,100 @@ class PICALauncherV2:
                     pass
             threading.Thread(target=work, daemon=True).start()
 
-        test_btn = ttk.Button(test_row, text="Test connection (one read)",
-                              style='Aux.TButton', command=_test)
-        test_btn.pack(side='left')
-        test_lbl.pack(side='left', padx=(10, 0))
+        test_btn = ttk.Button(test_in, text="⚡ Test connection",
+                              style='Var.TButton', command=_test)
+        test_btn.pack(side='left', anchor='center')
+        test_text_col = tk.Frame(test_in, bg=self.CLR_PANEL2)
+        test_text_col.pack(side='left', fill='x', expand=True, padx=(12, 6))
+        tk.Label(test_text_col, text="LIVE GAUGE CHECK (READ-ONLY · UNI + PR1)",
+                 bg=self.CLR_PANEL2, fg=self.CLR_TEXT_FAINT,
+                 font=self.FONT_STRIP_CAP).pack(anchor='w')
+        test_lbl = tk.Label(
+            test_text_col,
+            text="Press Test connection for a single read-only check",
+            bg=self.CLR_PANEL2, fg=self.CLR_TEXT_DIM,
+            font=self.FONT_MONO, anchor='w', justify='left', wraplength=390)
+        test_lbl.pack(anchor='w', fill='x')
 
+        # ---- Footer actions ------------------------------------------------
         row = tk.Frame(pad, bg=self.CLR_APP)
-        row.pack(fill='x')
+        row.pack(fill='x', pady=(12, 0))
 
         def _save():
             resource = _resource()
             if not resource:
-                self.log("No address given — pressure gauge left unset.")
+                if load_pressure_gauge() is not None:
+                    self.log("No address given — existing pressure gauge setting "
+                             "kept (use Forget Gauge to disable it).")
+                else:
+                    self.log("No address given — pressure gauge left unset (optional).")
                 win.destroy()
                 return
+            if not is_valid_gauge_resource(resource):
+                test_lbl.config(
+                    text="Enter a COM / ASRL port or an IP / TCP SOCKET address.",
+                    fg=self.CLR_WARN)
+                return
             if not save_pressure_gauge(resource, baud_var.get()):
-                self.log("WARNING: could not save the gauge setting to disk. "
-                         "It holds for this session only.")
+                self.log("WARNING: could not save the gauge setting to disk "
+                         "(read-only folder?); setting was not persisted.")
+                test_lbl.config(text="Could not write gauge config to disk.",
+                                fg=self.CLR_WARN)
+                return
             how = ("over Ethernet" if is_network_gauge(resource)
                    else f"over USB @ {baud_var.get()} baud")
-            self.log(f"Pressure gauge set to {resource} {how}. "
-                     "It is read on the next scan.")
+            self.log(f"Pressure gauge set to {resource} {how} (optional). "
+                     "Refreshing pressure reading without disturbing GPIB…")
             win.destroy()
-            self.start_scan()
+            if self._last_scan is not None:
+                # Preserve any pending startup temperature snapshot if Save
+                # happened before the initial deferred T/P refresh ran.
+                need_temp = bool(self._last_scan.get('sensors_pending'))
+                self._schedule_optional_tp_refresh(
+                    delay_ms=0,
+                    include_temperature=need_temp,
+                    include_pressure=True)
+            else:
+                self.start_scan()
 
         def _clear():
-            save_pressure_gauge(None)
-            self.log("Pressure gauge cleared. No serial port or socket will be read.")
+            if not save_pressure_gauge(None):
+                self.log("WARNING: could not remove the gauge config file from disk.")
+                test_lbl.config(text="Could not clear gauge config on disk.",
+                                fg=self.CLR_WARN)
+                return
+            self.log("Pressure gauge cleared (optional). No serial port or "
+                     "socket will be read.")
             win.destroy()
-            self.start_scan()
+            if self._last_scan is not None:
+                had_pending_temp = bool(self._last_scan.get('sensors_pending'))
+                # Cancel any in-flight refresh so it cannot write stale
+                # pressure data back onto the cleared tile.
+                self._cancel_tp_refresh()
+                r = dict(self._last_scan)
+                r.update(pressure=None, pressure_units=None,
+                         pressure_source=None, pressure_error=None,
+                         pressure_not_connected=False,
+                         pressure_busy=False,
+                         pressure_configured=False,
+                         pressure_at=None,
+                         sensors_pending=had_pending_temp)
+                self._last_scan = r
+                self._refresh_strips()
+                if had_pending_temp:
+                    self._schedule_optional_tp_refresh(
+                        delay_ms=0,
+                        include_temperature=True,
+                        include_pressure=False)
+            else:
+                self.start_scan()
 
-        ttk.Button(row, text="Save", style='Launch.TButton',
-                   command=_save).pack(side='left')
-        ttk.Button(row, text="Clear", style='Aux.TButton',
-                   command=_clear).pack(side='left', padx=(8, 0))
+        ttk.Button(row, text="Forget Gauge", style='Aux.TButton',
+                   command=_clear).pack(side='left')
+        ttk.Button(row, text="Save & Refresh", style='Launch.TButton',
+                   command=_save).pack(side='right')
         ttk.Button(row, text="Cancel", style='Aux.TButton',
-                   command=win.destroy).pack(side='right')
+                   command=win.destroy).pack(side='right', padx=(0, 8))
 
         # Fill the COM list straight away: listing opens nothing.
         if not on_lan:
@@ -9573,7 +11033,7 @@ class PICALauncherV2:
                       + " ".join(shlex.quote(a) for a in cli))
             escaped = script.replace("\\", "\\\\").replace('"', '\\"')
             return ["osascript", "-e",
-                    f'tell application "Terminal" to do script "{script}"'], root_dir
+                    f'tell application "Terminal" to do script "{escaped}"'], root_dir
         for term, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"),
                            ("konsole", "-e"), ("xfce4-terminal", "-x"), ("xterm", "-e")):
             if shutil.which(term):
@@ -9713,35 +11173,31 @@ class PICALauncherV2:
         self._address_book_win = show_address_book(self._status_win or self.root)
 
     def _auto_launch_gpib_scanner(self):
-        """Open the standalone VISA/GPIB scanner with Advanced Options.
+        """Open the live Instrument Status panel with Advanced Options.
 
-        Opening a window must never be blocked by a missing dependency or a
-        spawn failure, so this reports to the console and gives up rather than
-        raising a dialog the way the menu command does.
+        Replaces auto-launching the legacy v2.1 GPIB/VISA Scanner process
+        (which remains one click away on the toolbar and in Tools). Uses the
+        launcher's existing read-only bus scan without spawning a second
+        process or disturbing running measurements. Never raises.
         """
         if self._adv_win is None:
             return      # Advanced Options was closed before it was due
         if getattr(self, '_advanced_start', False):
-            return      # pica-gui / run_pica.py: Instrument Status covers it
-        if getattr(self, '_scanning', False):
-            # The launcher's own bus pass is still running -- at startup
-            # through run_pica.py, which opens Advanced Options straight
-            # away. Never put a second process on the bus at the same time.
-            self.root.after(1000, self._auto_launch_gpib_scanner)
-            return
-        if not PYVISA_AVAILABLE:
-            self.log("VISA/GPIB scanner not auto-opened: pyvisa is not "
-                     "installed.")
-            return
-        self.log("Auto-launching the VISA/GPIB scanner…")
+            return      # pica-gui / run_pica.py: Instrument Status already opened at startup
+        # If Instrument Status is already open, do not steal keyboard focus
+        # away from Advanced Options 1.5 s after opening.
+        status_win = getattr(self, '_status_win', None)
+        if status_win is not None:
+            try:
+                if status_win.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+        self.log("Opening Instrument Status panel…")
         try:
-            proc = launch_gpib_scanner()
-            if proc is not None and hasattr(self, 'launched_processes'):
-                self._track_process(proc, "GPIB / VISA Scanner",
-                                    is_utility=True,
-                                    script_key="GPIB Scanner")
+            self.open_instrument_status()
         except Exception as e:
-            self.log(f"ERROR: could not auto-open the VISA/GPIB scanner. {e}")
+            self.log(f"ERROR: could not open Instrument Status. {e}")
 
     # -------------------------------------------------------- tools popup
     # Every standalone utility PICA ships, grouped by what it is used for.

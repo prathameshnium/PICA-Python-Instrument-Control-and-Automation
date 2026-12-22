@@ -427,37 +427,57 @@ def test_v1_also_auto_launches_so_the_behaviour_matches():
     assert "self.root.after(500, self._auto_launch_gpib)" in V1_SOURCE
 
 
-def test_auto_launch_never_raises_when_pyvisa_is_missing():
-    """Startup must not be blocked by a missing dependency."""
+def test_auto_launch_opens_instrument_status_not_legacy_scanner():
+    """Advanced Options opens the live Instrument Status panel instead of
+    auto-spawning the legacy v2.1 GPIB/VISA Scanner process."""
     app = StubLauncher()
+    opened = []
+    app.open_instrument_status = lambda: opened.append("status")
     app._auto_launch_gpib_scanner = \
         launcher.PICALauncherV2._auto_launch_gpib_scanner.__get__(app)
-    old = launcher.PYVISA_AVAILABLE
-    launcher.PYVISA_AVAILABLE = False
+    legacy = []
+    old_fn = launcher.launch_gpib_scanner
+    launcher.launch_gpib_scanner = lambda: legacy.append("legacy")
     try:
         app._auto_launch_gpib_scanner()
     finally:
-        launcher.PYVISA_AVAILABLE = old
-    assert any("pyvisa" in m for m in app.messages)
+        launcher.launch_gpib_scanner = old_fn
+    assert opened == ["status"]
+    assert legacy == []
 
 
-def test_auto_launch_reports_a_spawn_failure_instead_of_raising():
+def test_auto_launch_reports_a_status_failure_instead_of_raising():
     app = StubLauncher()
-    app._auto_launch_gpib_scanner = \
-        launcher.PICALauncherV2._auto_launch_gpib_scanner.__get__(app)
 
     def boom():
-        raise OSError("cannot spawn")
+        raise RuntimeError("status unavailable")
 
-    old_flag, old_fn = launcher.PYVISA_AVAILABLE, launcher.launch_gpib_scanner
-    launcher.PYVISA_AVAILABLE = True
-    launcher.launch_gpib_scanner = boom
-    try:
-        app._auto_launch_gpib_scanner()
-    finally:
-        launcher.PYVISA_AVAILABLE = old_flag
-        launcher.launch_gpib_scanner = old_fn
-    assert any("cannot spawn" in m for m in app.messages)
+    app.open_instrument_status = boom
+    app._auto_launch_gpib_scanner = \
+        launcher.PICALauncherV2._auto_launch_gpib_scanner.__get__(app)
+    app._auto_launch_gpib_scanner()
+    assert any("status unavailable" in m for m in app.messages)
+
+
+def test_v22_advanced_defaults_and_clickable_tp_wiring():
+    assert launcher.PICALauncherV2.PROGRAM_VERSION == "2.2.0"
+    app = StubLauncher()
+    app._system_id = "ccr"
+    app._controller = "ls350_340"
+    # Quick Select system changes before Advanced opens must not overwrite All Systems default.
+    launcher.PICALauncherV2._adv_follow_system(app)
+    st = launcher.PICALauncherV2._adv_state(app)
+    assert st["rig"] is None
+    assert st["rig_ctrl"] is None
+    assert st["view"] == "list"
+    assert hasattr(launcher.PICALauncherV2, "_open_temperature_menu")
+    assert hasattr(launcher.PICALauncherV2, "_open_temperature_utilities")
+    assert hasattr(launcher.PICALauncherV2, "_open_pressure_from_tile")
+    assert hasattr(launcher.PICALauncherV2, "_wire_clickable_tile")
+    assert hasattr(launcher.PICALauncherV2, "_circle_backdrop_photo")
+    strip_src = V2_SOURCE.split("def _build_status_strip", 1)[1].split("\n    def ", 1)[0]
+    assert "_open_temperature_menu" in strip_src
+    assert "_open_pressure_from_tile" in strip_src
 
 
 # --------------------------------------------------------------- structure
@@ -542,19 +562,15 @@ def test_run_scripts_import_the_launcher_only_under_main_guard():
 
 
 def test_advanced_start_does_not_auto_open_the_scanner():
-    """pica-gui / run_pica.py open Advanced Options alone, without the
-    standalone scanner (Instrument Status already shows the bus)."""
+    """pica-gui / run_pica.py open Advanced Options alone; startup already
+    opens Instrument Status, so the delayed hook stays quiet."""
     app = StubLauncher()
     app._adv_win = object()
     app._advanced_start = True
-    started = []
-    old = launcher.launch_gpib_scanner
-    launcher.launch_gpib_scanner = lambda: started.append(1)
-    try:
-        launcher.PICALauncherV2._auto_launch_gpib_scanner(app)
-    finally:
-        launcher.launch_gpib_scanner = old
-    assert started == []
+    opened = []
+    app.open_instrument_status = lambda: opened.append(1)
+    launcher.PICALauncherV2._auto_launch_gpib_scanner(app)
+    assert opened == []
 
 
 def test_the_home_button_is_wired_to_the_main_window():

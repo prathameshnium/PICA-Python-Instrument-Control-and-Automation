@@ -636,8 +636,171 @@ def test_the_launcher_reports_an_underrange_in_words():
         r = v2.read_pressure_gauge(pyvisa.ResourceManager(),
                                    {"resource": fake.resource, "baud": 9600})
         assert r["pressure"] is None and r["error"] == "Underrange"
+        assert r["not_connected"] is False
     finally:
         fake.stop()
+
+
+def test_lab_defaults_match_usb_com3_9600_baud():
+    assert tpg.PressureMonitorGUI.DEFAULT_COMM_TYPE == "usb"
+    assert tpg.PressureMonitorGUI.DEFAULT_PORT == "COM3"
+    assert tpg.PressureMonitorGUI.DEFAULT_BAUD == "9600"
+    assert "USB (FTDI COM port)" in TPG_SOURCE
+    assert "Ethernet (LAN, TCP 8000)" in TPG_SOURCE
+    assert "def _on_comm_type_change" in TPG_SOURCE
+    assert "2.12.36.20" in TPG_SOURCE
+
+
+def test_gauge_resource_from_choice_handles_both_dashes():
+    v2 = _v2()
+    assert v2.gauge_resource_from_choice(
+        "ASRL3::INSTR — USB Serial Port (COM3)  [FTDI: likely the TPG]") == "ASRL3::INSTR"
+    assert v2.gauge_resource_from_choice(
+        "ASRL3::INSTR -- USB Serial Port (COM3)  [FTDI: likely the TPG]") == "ASRL3::INSTR"
+
+
+def test_unreachable_pressure_gauge_sets_not_connected_flag():
+    v2 = _v2()
+
+    class _MissingRM:
+        def open_resource(self, _res):
+            raise OSError("VI_ERROR_RSRC_NFOUND (-1073807343): resource not found")
+
+    r = v2.read_pressure_gauge(_MissingRM(), {"resource": "ASRL3::INSTR", "baud": 9600})
+    assert r["pressure"] is None
+    assert r["not_connected"] is True
+    assert r["busy"] is False
+    assert "VI_ERROR_RSRC_NFOUND" in r["error"]
+
+
+def test_busy_pressure_gauge_port_is_classified_as_busy_not_disconnected():
+    v2 = _v2()
+
+    class _BusyRM:
+        def open_resource(self, _res):
+            raise OSError("VI_ERROR_RSRC_BUSY (-1073807246): resource is locked")
+
+    r = v2.read_pressure_gauge(_BusyRM(), {"resource": "ASRL3::INSTR", "baud": 9600})
+    assert r["pressure"] is None
+    assert r["busy"] is True
+    assert r["not_connected"] is False
+
+
+def test_gauge_resource_rejects_gpib_addresses():
+    v2 = _v2()
+    assert v2.is_valid_gauge_resource("ASRL3::INSTR") is True
+    assert v2.is_valid_gauge_resource("TCPIP0::192.168.1.50::8000::SOCKET") is True
+    assert v2.is_valid_gauge_resource("GPIB0::12::INSTR") is False
+    assert v2.is_valid_gauge_resource("USB0::0x1234::0x5678::INSTR") is False
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "gauge.json")
+        assert v2.save_pressure_gauge("GPIB0::12::INSTR", 9600, path) is False
+        assert not os.path.exists(path)
+
+
+def test_typed_ip_survives_start_and_stop_without_resetting_to_com3():
+    """B1 regression: typing an IP while radio is on USB, then Start + Stop,
+    must sync comm_type_var to 'lan' and NEVER overwrite the IP with COM3."""
+    class _Combo:
+        def __init__(self, val):
+            self.val = val
+            self.state = "normal"
+
+        def get(self):
+            return self.val
+
+        def set(self, v):
+            self.val = v
+
+        def config(self, **kw):
+            if "state" in kw:
+                self.state = kw["state"]
+
+    class _Entry:
+        def __init__(self, val):
+            self.val = val
+
+        def get(self):
+            return self.val
+
+    class _Btn:
+        def __init__(self):
+            self.state = "normal"
+
+        def config(self, **kw):
+            if "state" in kw:
+                self.state = kw["state"]
+
+    class _StrVar:
+        def __init__(self, v):
+            self.val = v
+
+        def get(self):
+            return self.val
+
+        def set(self, v):
+            self.val = v
+
+    class _StubBackend:
+        def __init__(self, port, baud):
+            self.port = port
+            self.baud = baud
+            self.identity = "TPG361,PTG28040,44877780"
+            self.unit = "mbar"
+
+        def read_pressure(self):
+            _time.sleep(0.02)
+            return (0, 1.0e-3, "mbar")
+
+        def close(self):
+            pass
+
+    with tempfile.TemporaryDirectory() as d:
+        gui = _bare_gui(d)
+        gui.is_running = False
+        gui.measurement_thread = None
+        gui.backend = None
+        gui.file_location_path = d
+        gui.entries = {"Sample Name": _Entry("pump"), "Delay": _Entry("0.05")}
+        gui.comm_type_var = _StrVar("usb")
+        gui.port_cb = _Combo("192.168.1.50")
+        gui.baud_cb = _Combo("9600")
+        gui.address_hint_lbl = _Btn()
+        gui.start_button = _Btn()
+        gui.stop_button = _Btn()
+        gui.scan_button = _Btn()
+        gui.lan_button = _Btn()
+        gui.lan_sweep_chk = _Btn()
+        gui.usb_radio = _Btn()
+        gui.lan_radio = _Btn()
+        gui._set_keep_awake = lambda _on: None
+
+        old_cls = tpg.TPG361_Backend
+        tpg.TPG361_Backend = _StubBackend
+        try:
+            gui.start_measurement()
+            assert gui.is_running is True
+            assert gui.comm_type_var.get() == "lan"
+            assert gui.port_cb.get() == "192.168.1.50"
+            assert gui.baud_cb.state == "disabled"
+            gui.stop_measurement()
+            if gui.measurement_thread is not None:
+                gui.measurement_thread.join(2)
+            assert gui.port_cb.get() == "192.168.1.50"
+            assert gui.comm_type_var.get() == "lan"
+            assert gui.baud_cb.state == "disabled"
+        finally:
+            tpg.TPG361_Backend = old_cls
+
+
+def test_serial_port_scans_request_asrl_only():
+    """B5 regression: serial port scans must query ASRL?*::INSTR so NI-VISA
+    never runs a GPIB find-listeners pass during an active measurement."""
+    assert 'list_resources("ASRL?*::INSTR")' in TPG_SOURCE
+    v2_source = open(V2_PATH, encoding="utf-8").read()
+    dialog = v2_source.split("def open_pressure_gauge_dialog", 1)[1].split("\n    def ", 1)[0]
+    assert 'list_resources("ASRL?*::INSTR")' in dialog
+    assert "list_resources()" not in dialog
 
 
 if __name__ == "__main__":

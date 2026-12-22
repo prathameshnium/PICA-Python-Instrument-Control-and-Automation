@@ -10,7 +10,7 @@ Legacy tag: v4 (old file-series number; current version is PROGRAM_VERSION)
 #               and display their identification strings. (Updated to match PICA Launcher)
 # Author:       Prathamesh Deshmukh
 # Created:      17/09/2025
-# Version:      V: 2.1
+# Version:      V: 2.2
 # -------------------------------------------------------------------------------
 
 import tkinter as tk
@@ -319,19 +319,34 @@ def _auto_probe_skip_reason(address):
 
 class GPIB_Instrument_Scanner_GUI:
     """The main GUI application class for scanning VISA instruments."""
-    PROGRAM_VERSION = "2.1"
-    # --- Styling constants from PICA Launcher ---
+    PROGRAM_VERSION = "2.2"
+    # --- Styling constants matching PICA Launcher v2.2 ---
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
+    CLR_PANEL2 = '#F1EBE4'
+    CLR_BORDER = '#C4B2A0'
+    CLR_BORDER_STRONG = '#9E8A78'
     CLR_FG_LIGHT = '#2C2825'
+    CLR_FG_DIM = '#6B5F54'
     CLR_ACCENT_GOLD = '#BA6B5E'
-    CLR_ACCENT_GREEN = '#B68B6E'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_ACCENT_GREEN = '#BA6B5E'
+    CLR_HOVER = '#8B3A2F'
+    CLR_CONSOLE_BG = '#F1EBE4'
     CLR_TEXT_DARK = '#1A1A1A'
+    CLR_OK_BG = '#E6F4E8'
+    CLR_OK_FG = '#1F6B2C'
+    CLR_OK_DOT = '#12D64B'
+    CLR_OK_LINE_BG = '#EAF6EC'
+    CLR_ERR_BG = '#FBECEB'
+    CLR_ERR_FG = '#9B2C2C'
     FONT_SIZE_BASE = 11
     FONT_BASE = ('Segoe UI', FONT_SIZE_BASE)
-    FONT_TITLE = ('Segoe UI', FONT_SIZE_BASE + 2, 'bold')
+    FONT_BOLD = ('Segoe UI', FONT_SIZE_BASE, 'bold')
+    FONT_SMALL = ('Segoe UI', FONT_SIZE_BASE - 2)
+    FONT_SMALL_BOLD = ('Segoe UI', FONT_SIZE_BASE - 2, 'bold')
+    FONT_TITLE = ('Segoe UI', FONT_SIZE_BASE + 3, 'bold')
     FONT_CONSOLE = ('Consolas', 10)
+    FONT_CONSOLE_BOLD = ('Consolas', 10, 'bold')
 
     def __init__(self, root):
         self.root = root
@@ -340,17 +355,22 @@ class GPIB_Instrument_Scanner_GUI:
         self.root.configure(bg=self.CLR_BG_DARK)
 
         # --- Position the window to the top-right of the screen ---
-        win_width, win_height = 500, 400
+        win_width, win_height = 580, 460
         self.root.update_idletasks()
         screen_width = self.root.winfo_screenwidth()
-        x_pos = screen_width - win_width - 50
+        x_pos = max(20, screen_width - win_width - 50)
         y_pos = 50
         self.root.geometry(f"{win_width}x{win_height}+{x_pos}+{y_pos}")
-        self.root.minsize(500, 350)
+        self.root.minsize(520, 380)
 
         # Queue for thread-safe communication from backend to GUI
         self.result_queue = queue.Queue()
         self.address_book_win = None
+        self._scan_active = False
+        self._scan_found_count = 0
+        self._scan_error_count = 0
+        self._scan_critical_error = False
+        self._scan_pyvisa_missing = False
 
         self.setup_styles()
         self.create_widgets()
@@ -361,7 +381,7 @@ class GPIB_Instrument_Scanner_GUI:
         self.root.after(100, self.start_scan)
 
     def setup_styles(self):
-        """Configures ttk styles for a modern look."""
+        """Configures ttk styles matching PICA Launcher v2.2."""
         style = ttk.Style(self.root)
         style.theme_use('clam')
         style.configure('TFrame', background=self.CLR_BG_DARK)
@@ -373,102 +393,261 @@ class GPIB_Instrument_Scanner_GUI:
         style.configure(
             'App.TButton',
             font=self.FONT_BASE,
-            padding=(
-                10,
-                8),
-            foreground=self.CLR_ACCENT_GOLD,
-            background=self.CLR_HEADER,
-            borderwidth=0,
+            padding=(12, 7),
+            foreground=self.CLR_FG_LIGHT,
+            background='#FFFFFF',
+            bordercolor=self.CLR_BORDER_STRONG,
+            lightcolor='#FFFFFF',
+            darkcolor='#FFFFFF',
+            borderwidth=1,
             focusthickness=0,
-            focuscolor='none')
+            focuscolor='#FFFFFF')
         style.map(
-            'App.TButton', background=[
-                ('active', self.CLR_ACCENT_GOLD), ('hover', self.CLR_ACCENT_GOLD)], foreground=[
-                ('active', self.CLR_TEXT_DARK), ('hover', self.CLR_TEXT_DARK)])
+            'App.TButton',
+            background=[('active', self.CLR_HOVER), ('hover', self.CLR_HOVER)],
+            foreground=[('active', '#FFFFFF'), ('hover', '#FFFFFF')],
+            lightcolor=[('active', self.CLR_HOVER), ('hover', self.CLR_HOVER)],
+            darkcolor=[('active', self.CLR_HOVER), ('hover', self.CLR_HOVER)])
         style.configure(
             'Scan.TButton',
-            font=self.FONT_BASE,
-            padding=(
-                10,
-                9),
-            foreground=self.CLR_TEXT_DARK,
-            background=self.CLR_ACCENT_GREEN)
+            font=self.FONT_BOLD,
+            padding=(14, 7),
+            foreground='#FFFFFF',
+            background=self.CLR_ACCENT_GOLD,
+            bordercolor=self.CLR_HOVER,
+            lightcolor=self.CLR_ACCENT_GOLD,
+            darkcolor=self.CLR_ACCENT_GOLD,
+            borderwidth=1,
+            focusthickness=0,
+            focuscolor=self.CLR_ACCENT_GOLD)
         style.map(
-            'Scan.TButton', background=[
-                ('active', '#8AB845'), ('hover', '#8AB845')])
+            'Scan.TButton',
+            background=[('disabled', self.CLR_BORDER_STRONG),
+                        ('active', self.CLR_HOVER),
+                        ('hover', self.CLR_HOVER)],
+            foreground=[('disabled', '#EFE8E1'),
+                        ('active', '#FFFFFF'),
+                        ('hover', '#FFFFFF')])
+        style.configure(
+            'Close.TButton',
+            font=self.FONT_BASE,
+            padding=(12, 6),
+            foreground=self.CLR_FG_DIM,
+            background=self.CLR_HEADER,
+            bordercolor=self.CLR_BORDER_STRONG,
+            borderwidth=1,
+            focusthickness=0,
+            focuscolor=self.CLR_HEADER)
+        style.map(
+            'Close.TButton',
+            background=[('active', self.CLR_HOVER), ('hover', self.CLR_HOVER)],
+            foreground=[('active', '#FFFFFF'), ('hover', '#FFFFFF')])
+        style.configure(
+            'Vertical.TScrollbar',
+            troughcolor=self.CLR_PANEL2,
+            background=self.CLR_BORDER,
+            arrowcolor=self.CLR_FG_DIM,
+            borderwidth=0)
 
     def create_widgets(self):
         """Lays out the main frames and populates them with widgets."""
-        main_frame = ttk.Frame(self.root, padding=15)
-        main_frame.pack(fill='both', expand=True)
-        main_frame.rowconfigure(1, weight=1)
+        main_frame = tk.Frame(self.root, bg=self.CLR_BG_DARK)
+        main_frame.pack(fill='both', expand=True, padx=14, pady=12)
+        main_frame.rowconfigure(2, weight=1)
         main_frame.columnconfigure(0, weight=1)
 
-        # --- Controls Frame ---
-        controls_frame = ttk.Frame(main_frame)
-        controls_frame.grid(row=0, column=0, sticky='ew', pady=(0, 15))
-        controls_frame.columnconfigure((0, 1, 2), weight=1)
+        # --- Header + Live Status Pill ---
+        header = tk.Frame(main_frame, bg=self.CLR_BG_DARK)
+        header.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+
+        title_col = tk.Frame(header, bg=self.CLR_BG_DARK)
+        title_col.pack(side='left', fill='x', expand=True)
+        tk.Label(
+            title_col,
+            text="GPIB / VISA Instrument Scanner",
+            bg=self.CLR_BG_DARK,
+            fg=self.CLR_FG_LIGHT,
+            font=self.FONT_TITLE,
+            anchor='w').pack(anchor='w')
+        tk.Label(
+            title_col,
+            text=f"Fallback read-only *IDN? bus scanner · v{self.PROGRAM_VERSION}",
+            bg=self.CLR_BG_DARK,
+            fg='#4E4239',
+            font=self.FONT_SMALL,
+            anchor='w').pack(anchor='w')
+
+        self._status_pill = tk.Frame(
+            header,
+            bg=self.CLR_PANEL2,
+            highlightthickness=1,
+            highlightbackground=self.CLR_BORDER_STRONG,
+            highlightcolor=self.CLR_BORDER_STRONG)
+        self._status_pill.pack(side='right', anchor='center')
+        self._status_pill_dot = tk.Label(
+            self._status_pill, text="●", bg=self.CLR_PANEL2,
+            fg=self.CLR_FG_DIM, font=self.FONT_SMALL)
+        self._status_pill_dot.pack(side='left', padx=(8, 4), pady=4)
+        self._status_pill_lbl = tk.Label(
+            self._status_pill, text="Ready", bg=self.CLR_PANEL2,
+            fg=self.CLR_FG_LIGHT, font=self.FONT_SMALL_BOLD)
+        self._status_pill_lbl.pack(side='left', padx=(0, 10), pady=4)
+
+        # --- Controls Card ---
+        controls_card = tk.Frame(
+            main_frame, bg=self.CLR_HEADER, highlightthickness=1,
+            highlightbackground=self.CLR_BORDER,
+            highlightcolor=self.CLR_BORDER)
+        controls_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        controls_frame = tk.Frame(controls_card, bg=self.CLR_HEADER)
+        controls_frame.pack(fill='x', padx=10, pady=8)
+        controls_frame.columnconfigure(0, weight=2)
+        controls_frame.columnconfigure((1, 2), weight=1)
 
         self.scan_button = ttk.Button(
             controls_frame,
-            text="Scan for Instruments",
+            text="⟳ Scan for Instruments",
             command=self.start_scan,
             style='Scan.TButton')
-        self.scan_button.grid(row=0, column=0, padx=(0, 5), sticky='ew')
+        self.scan_button.grid(row=0, column=0, padx=(0, 6), sticky='ew')
 
         guide_button = ttk.Button(
             controls_frame,
             text="Address Book",
             command=self.show_address_guide,
             style='App.TButton')
-        guide_button.grid(row=0, column=1, padx=5, sticky='ew')
+        guide_button.grid(row=0, column=1, padx=4, sticky='ew')
 
         clear_button = ttk.Button(
             controls_frame,
             text="Clear Log",
             command=self.clear_log,
             style='App.TButton')
-        clear_button.grid(row=0, column=2, padx=(5, 0), sticky='ew')
+        clear_button.grid(row=0, column=2, padx=(6, 0), sticky='ew')
 
-        # --- Console/Results Frame ---
+        # --- Console/Results Card ---
+        console_card = tk.Frame(
+            main_frame, bg=self.CLR_CONSOLE_BG, highlightthickness=1,
+            highlightbackground=self.CLR_BORDER,
+            highlightcolor=self.CLR_BORDER)
+        console_card.grid(row=2, column=0, sticky='nsew')
+        console_card.rowconfigure(0, weight=1)
+        console_card.columnconfigure(0, weight=1)
+
         self.console_widget = scrolledtext.ScrolledText(
-            main_frame,
+            console_card,
             state='disabled',
             bg=self.CLR_CONSOLE_BG,
             fg=self.CLR_FG_LIGHT,
             font=self.FONT_CONSOLE,
             wrap='word',
-            bd=0)
-        self.console_widget.grid(row=1, column=0, sticky='nsew')
+            bd=0,
+            padx=10,
+            pady=8,
+            relief='flat')
+        self.console_widget.grid(row=0, column=0, sticky='nsew')
+        self.console_widget.tag_configure(
+            'ok', foreground=self.CLR_OK_FG,
+            background=self.CLR_OK_LINE_BG, font=self.FONT_CONSOLE_BOLD)
+        self.console_widget.tag_configure(
+            'done_ok', foreground=self.CLR_OK_FG, font=self.FONT_CONSOLE_BOLD)
+        self.console_widget.tag_configure(
+            'addr', foreground=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE_BOLD)
+        self.console_widget.tag_configure(
+            'err', foreground=self.CLR_ERR_FG, font=self.FONT_CONSOLE)
+        self.console_widget.tag_configure(
+            'note', foreground=self.CLR_FG_DIM, font=self.FONT_CONSOLE)
+        self.console_widget.tag_configure(
+            'ts', foreground='#7A6C5F', font=self.FONT_CONSOLE)
 
+        # --- Footer ---
+        footer = tk.Frame(main_frame, bg=self.CLR_BG_DARK)
+        footer.grid(row=3, column=0, sticky='ew', pady=(10, 0))
         ttk.Button(
-            main_frame,
+            footer,
             text="Close",
-            style='App.TButton',
-            command=self.root.destroy).grid(
-            row=2,
-            column=0,
-            sticky='ew',
-            pady=(
-                15,
-                0))
+            style='Close.TButton',
+            command=self.root.destroy).pack(side='right')
 
         self.log("Welcome to the GPIB/VISA Instrument Scanner.")
         if not PYVISA_AVAILABLE:
             self.log(
                 "CRITICAL: PyVISA library not found. Please run 'pip install pyvisa'.")
             self.scan_button.config(state='disabled')
+            self._set_status("PyVISA missing", bg=self.CLR_ERR_BG,
+                             fg=self.CLR_ERR_FG, dot=self.CLR_ERR_FG,
+                             border=self.CLR_ERR_FG)
         else:
             self.log("Auto-scanning for instruments...")
 
+    def _set_status(self, text, *, bg=None, fg=None, dot=None, border=None):
+        """Update the top-right status pill safely (no-op on bare test stubs)."""
+        pill = getattr(self, '_status_pill', None)
+        dot_w = getattr(self, '_status_pill_dot', None)
+        lbl_w = getattr(self, '_status_pill_lbl', None)
+        if pill is None or dot_w is None or lbl_w is None:
+            return
+        bg = bg or self.CLR_PANEL2
+        fg = fg or self.CLR_FG_LIGHT
+        dot = dot or self.CLR_FG_DIM
+        border = border or self.CLR_BORDER_STRONG
+        try:
+            pill.configure(bg=bg, highlightbackground=border,
+                           highlightcolor=border)
+            dot_w.configure(bg=bg, fg=dot)
+            lbl_w.configure(bg=bg, fg=fg, text=text)
+        except tk.TclError:
+            pass
+
+    def _classify_line_tag(self, line):
+        """Return a Text tag name for colour-coding one console line."""
+        stripped = line.strip()
+        if not stripped:
+            return None
+        if stripped.startswith("ID:"):
+            return 'ok'
+        if stripped.startswith("Address:"):
+            return 'addr'
+        if (stripped.startswith("Error:") or stripped.startswith("ERROR:")
+                or stripped.startswith("CRITICAL:")
+                or "critical VISA error" in stripped):
+            return 'err'
+        if stripped.startswith("Note:") or stripped.startswith("-> No instruments"):
+            return 'note'
+        if stripped.startswith("-> Found "):
+            return 'addr'
+        return None
+
     def log(self, message, add_timestamp=True):
-        """Adds a message to the console widget with a timestamp."""
+        """Adds a message to the console widget with optional timestamp and colour tags."""
         self.console_widget.config(state='normal')
+        is_real_text = isinstance(self.console_widget, tk.Text)
         if add_timestamp:
             timestamp = datetime.now().strftime("%H:%M:%S")
-            self.console_widget.insert('end', f"[{timestamp}] {message}\n")
+            if is_real_text:
+                self.console_widget.insert('end', f"[{timestamp}] ", ('ts',))
+                tag = None
+                if (message == "Scan complete."
+                        and getattr(self, '_scan_found_count', 0) > 0):
+                    tag = 'done_ok'
+                else:
+                    tag = self._classify_line_tag(message)
+                if tag:
+                    self.console_widget.insert('end', f"{message}\n", (tag,))
+                else:
+                    self.console_widget.insert('end', f"{message}\n")
+            else:
+                self.console_widget.insert('end', f"[{timestamp}] {message}\n")
         else:
-            self.console_widget.insert('end', message)
+            if is_real_text:
+                for line in str(message).splitlines(keepends=True):
+                    tag = self._classify_line_tag(line)
+                    if tag:
+                        self.console_widget.insert('end', line, (tag,))
+                    else:
+                        self.console_widget.insert('end', line)
+            else:
+                self.console_widget.insert('end', message)
         self.console_widget.see('end')
         self.console_widget.config(state='disabled')
 
@@ -477,11 +656,36 @@ class GPIB_Instrument_Scanner_GUI:
         self.console_widget.config(state='normal')
         self.console_widget.delete('1.0', 'end')
         self.console_widget.config(state='disabled')
+        if not getattr(self, '_scan_active', False):
+            if not PYVISA_AVAILABLE:
+                self._set_status("PyVISA missing", bg=self.CLR_ERR_BG,
+                                 fg=self.CLR_ERR_FG, dot=self.CLR_ERR_FG,
+                                 border=self.CLR_ERR_FG)
+            else:
+                self._set_status("Ready")
         self.log("Log cleared.")
 
     def start_scan(self):
         """Disables the scan button and starts the backend scan in a new thread."""
+        if not PYVISA_AVAILABLE:
+            self._set_status("PyVISA missing", bg=self.CLR_ERR_BG,
+                             fg=self.CLR_ERR_FG, dot=self.CLR_ERR_FG,
+                             border=self.CLR_ERR_FG)
+            try:
+                self.scan_button.config(state='disabled')
+            except tk.TclError:
+                pass
+            return
+        if getattr(self, '_scan_active', False):
+            return
+        self._scan_active = True
+        self._scan_found_count = 0
+        self._scan_error_count = 0
+        self._scan_critical_error = False
+        self._scan_pyvisa_missing = False
         self.scan_button.config(state='disabled')
+        self._set_status("Scanning…", bg='#F5E7E1', fg=self.CLR_HOVER,
+                         dot=self.CLR_ACCENT_GOLD, border=self.CLR_ACCENT_GOLD)
         self.log("Starting scan...")
 
         # Run the actual scanning logic in a separate thread to prevent GUI
@@ -496,15 +700,61 @@ class GPIB_Instrument_Scanner_GUI:
             while True:
                 message = self.result_queue.get_nowait()
                 if message == "SCAN_COMPLETE":
+                    self._scan_active = False
+                    found = getattr(self, '_scan_found_count', 0)
+                    crit = getattr(self, '_scan_critical_error', False)
+                    missing = getattr(self, '_scan_pyvisa_missing', False)
+                    errs = getattr(self, '_scan_error_count', 0)
                     self.scan_button.config(state='normal')
+                    if missing:
+                        self._set_status("PyVISA missing", bg=self.CLR_ERR_BG,
+                                         fg=self.CLR_ERR_FG, dot=self.CLR_ERR_FG,
+                                         border=self.CLR_ERR_FG)
+                    elif crit:
+                        self._set_status("VISA Error", bg=self.CLR_ERR_BG,
+                                         fg=self.CLR_ERR_FG, dot=self.CLR_ERR_FG,
+                                         border=self.CLR_ERR_FG)
+                    elif found > 0:
+                        noun = "instrument" if found == 1 else "instruments"
+                        suffix = f" · {errs} err" if errs > 0 else ""
+                        self._set_status(
+                            f"{found} {noun} found{suffix}",
+                            bg=self.CLR_OK_BG, fg=self.CLR_OK_FG,
+                            dot=self.CLR_OK_DOT, border=self.CLR_OK_FG)
+                    elif errs > 0:
+                        self._set_status(f"Scan errors ({errs})",
+                                         bg=self.CLR_ERR_BG,
+                                         fg=self.CLR_ERR_FG, dot=self.CLR_ERR_FG,
+                                         border=self.CLR_ERR_FG)
+                    else:
+                        self._set_status("No instruments answered",
+                                         bg=self.CLR_PANEL2, fg=self.CLR_FG_DIM,
+                                         dot=self.CLR_FG_DIM,
+                                         border=self.CLR_BORDER_STRONG)
                     self.log("Scan complete.")
                 else:
+                    text = str(message)
+                    if "    ID: " in text:
+                        self._scan_found_count = getattr(
+                            self, '_scan_found_count', 0) + 1
+                    elif "    Error: " in text:
+                        self._scan_error_count = getattr(
+                            self, '_scan_error_count', 0) + 1
+                    elif "PyVISA is not available" in text:
+                        self._scan_pyvisa_missing = True
+                    elif ("A critical VISA error" in text
+                          or text.startswith("ERROR:")):
+                        self._scan_critical_error = True
                     self.log(message, add_timestamp=False)
         except queue.Empty:
             pass
         finally:
-            # Schedule the next check
-            self.root.after(100, self.process_queue)
+            # Schedule the next check (skip cleanly if the window was closed).
+            try:
+                if not isinstance(self.root, tk.Misc) or self.root.winfo_exists():
+                    self.root.after(100, self.process_queue)
+            except tk.TclError:
+                pass
 
     def show_address_guide(self):
         """Opens the Address Book popup, or raises it if it is already open."""
