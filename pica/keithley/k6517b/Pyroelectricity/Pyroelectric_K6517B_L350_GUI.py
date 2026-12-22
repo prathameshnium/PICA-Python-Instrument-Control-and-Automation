@@ -178,9 +178,12 @@ class PyroelectricBackend:
                     f"    Connected to: "
                     f"{self.lakeshore.query('*IDN?').strip()}")
 
-                self.lakeshore.write('*RST')
-                time.sleep(0.5)
+                # No *RST: it would reset all four outputs of a live controller. Heater
+                # and ramp off by name, then this module's own settings.
                 self.lakeshore.write('*CLS')
+                self.lakeshore.write('RANGE 1,0')
+                self.lakeshore.write('RAMP 1,0,0')
+                self.lakeshore.write('MOUT 1,0')
                 time.sleep(0.5)
 
                 # HTRSET <output>,<resistance>,<max current>,

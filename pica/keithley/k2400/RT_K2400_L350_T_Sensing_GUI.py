@@ -265,9 +265,7 @@ class RT_Backend_Passive:
 
     def configure_instruments(self, current_ma, compliance_v,
                               terminals=TERMINAL_REAR, wires=4):
-        # Lakeshore setup for passive monitoring
-        self.lakeshore.write('*RST')
-        time.sleep(0.5)
+        # Lakeshore setup for passive monitoring (never *RST a live controller)
         self.lakeshore.write('*CLS')
         self.lakeshore.write('RANGE 1,0')  # Ensure heater is OFF
 

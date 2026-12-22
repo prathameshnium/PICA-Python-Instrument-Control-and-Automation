@@ -558,12 +558,24 @@ def validate_k2182_idn(idn):
 
 def open_visa_checked(rm, address, check, timeout_ms):
     """Open a VISA session and run check(idn) before any write. Returns
-    (session, idn); a wrong instrument is closed untouched."""
+    (session, idn); a wrong instrument is closed untouched. A silent *IDN? is
+    asked once more after a device clear."""
     dev = rm.open_resource(address)
     try:
-        dev.timeout = timeout_ms
-        idn = str(dev.query('*IDN?')).strip()
+        dev.timeout = min(timeout_ms, 5000)       # two tries must not take 2 x 15 s
+        try:
+            idn = str(dev.query('*IDN?')).strip()
+        except Exception:
+            # Silent: one device clear (to this address only), then ask again.
+            if hasattr(dev, "clear"):
+                try:
+                    dev.clear()
+                except Exception:
+                    pass
+            time.sleep(0.2)
+            idn = str(dev.query('*IDN?')).strip()
         check(idn)
+        dev.timeout = timeout_ms
     except Exception:
         try:
             dev.close()
@@ -571,6 +583,10 @@ def open_visa_checked(rm, address, check, timeout_ms):
             pass
         raise
     return dev, idn
+
+
+class K2182ReadError(RuntimeError):
+    """One 2182/2182A :READ? failed; the run goes on until MAX_K2182_MISSES."""
 
 
 class VT_Backend_Passive:
@@ -734,39 +750,56 @@ class VT_Backend_Passive:
         except Exception:
             return False
 
-    def get_measurement(self):
-        # K2182/2182A polled :READ? measurement (mean of 2 samples, no SRQ)
+    def read_k2182(self):
+        """Polled :READ? (mean of 2 samples, no SRQ); K2182ReadError if it fails."""
         try:
             self.k2182.write(":TRAC:CLE")
             voltages = self.k2182.query_ascii_values(":READ?")
         except Exception as exc:
-            if hasattr(self.k2182, "clear"):
-                try:
-                    self.k2182.clear()
-                except Exception:
-                    pass
-            try:
-                self.k2182.write(":ABOR")
-            except Exception:
-                pass
+            # 2 s per step: on a dead bus each one would otherwise wait out the
+            # 15 s read timeout before the 2400 output goes off.
             err_detail = ""
             prev_timeout = getattr(self.k2182, "timeout", None)
             try:
-                self.k2182.timeout = 2000
-                err_detail = f" (K2182 :SYST:ERR?: {self.k2182.query(':SYST:ERR?').strip()})"
-            except Exception:
-                pass
+                try:
+                    self.k2182.timeout = 2000
+                except Exception:
+                    pass
+                if hasattr(self.k2182, "clear"):
+                    try:
+                        self.k2182.clear()
+                    except Exception:
+                        try:
+                            self.k2182.timeout = 1000
+                        except Exception:
+                            pass
+                abor_ok = False
+                try:
+                    self.k2182.write(":ABOR")
+                    abor_ok = True
+                except Exception:
+                    pass
+                if abor_ok:
+                    try:
+                        err_detail = f" (K2182 :SYST:ERR?: {self.k2182.query(':SYST:ERR?').strip()})"
+                    except Exception:
+                        pass
             finally:
                 if prev_timeout is not None:
                     try:
                         self.k2182.timeout = prev_timeout
                     except Exception:
                         pass
-            raise RuntimeError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
+            raise K2182ReadError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
         if not voltages or any((not math.isfinite(v) or abs(v) >= 9.9e37) for v in voltages):
-            voltage = float('nan')
-        else:
-            voltage = sum(voltages) / len(voltages)
+            return float('nan')
+        return sum(voltages) / len(voltages)
+
+    def get_measurement(self, voltage=None):
+        # A voltage given by the caller (NaN after a missed 2182 read) is used
+        # as it is, so that temperature and status are still read.
+        if voltage is None:
+            voltage = self.read_k2182()
 
         # Cryocon temperature reading
         temperature = self.read_temperature()
@@ -817,6 +850,10 @@ class VT_Backend_Passive:
                     pass
         if self.k2182:
             try:
+                self.k2182.timeout = 2000      # a dead bus must not hold up the rest
+            except Exception:
+                pass
+            try:
                 self.k2182.write("*rst")
             except Exception:
                 pass
@@ -844,6 +881,7 @@ class VT_GUI_Passive:
     # 1.1: 25 Sep 2026, unattended-run hardening (see module docstring).
     # 1.2: K2400 Rear/Front terminals and safety fixes.
     PROGRAM_VERSION = "1.2"
+    MAX_K2182_MISSES = 3          # consecutive missed 2182 reads that start a reconnect
     RECONNECT_BACKOFF_S = (5, 10, 30, 60)  # wait before each reconnect try; last one repeats
     # SetThreadExecutionState flags (Windows keep-awake during a run)
     ES_CONTINUOUS = 0x80000000
@@ -1359,11 +1397,12 @@ class VT_GUI_Passive:
             self.log("Write path recovered; buffered rows flushed.")
 
     def start_experiment(self):
-        self._compliance_active = False
         # Idempotent: a second Start while a run is live must not open a
         # second after() chain on the same sessions.
         if self.is_running:
             return
+        self._compliance_active = False
+        self._k2182_misses = 0
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -1431,12 +1470,26 @@ class VT_GUI_Passive:
             self.log(f"Experiment finished. Reason: {reason}")
             self._beep()
 
+    def _measure(self, *args):
+        """get_measurement(); a missed 2182 read gives NaN volts, and only the
+        third one in a row is an error (as in the 6221 + 2182 modules)."""
+        try:
+            result = self.backend.get_measurement(*args)
+            self._k2182_misses = 0
+            return result
+        except K2182ReadError as miss:
+            self._k2182_misses = getattr(self, '_k2182_misses', 0) + 1
+            self.log(f"WARN: K2182 read miss {self._k2182_misses}/{self.MAX_K2182_MISSES}: {miss}")
+            if self._k2182_misses >= self.MAX_K2182_MISSES:
+                raise
+        return self.backend.get_measurement(*args, voltage=float('nan'))
+
     def _experiment_loop(self):
         self._after_id = None           # this tick has fired
         if not self.is_running:
             return
         try:
-            temp, voltage = self.backend.get_measurement()
+            temp, voltage = self._measure()
         except Exception:
             # Comm glitch (GPIB/VISA/instrument power blip): never give
             # up -- log, back off, reconnect, resume. A sensor fault is
@@ -1515,6 +1568,7 @@ class VT_GUI_Passive:
             return
         # The elapsed-time origin (self.start_time) is left alone, so the
         # file's time column runs on straight across the outage.
+        self._k2182_misses = 0
         self.log("Reconnected. Resuming measurement.")
         self._set_banner("")
         self._schedule(100, self._experiment_loop)

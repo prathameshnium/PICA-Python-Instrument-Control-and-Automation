@@ -141,12 +141,23 @@ def validate_k2182_idn(idn):
 
 def open_visa_checked(rm, address, check, timeout_ms):
     """Open a VISA session and run check(idn) before any write. Returns
-    (session, idn); a wrong instrument is closed untouched."""
+    (session, idn); a wrong instrument is closed untouched. A silent *IDN? is
+    asked once more after a device clear."""
     dev = rm.open_resource(address)
     try:
-        dev.timeout = timeout_ms
-        idn = str(dev.query('*IDN?')).strip()
+        dev.timeout = min(timeout_ms, 5000)       # two tries must not take 2 x 15 s
+        try:
+            idn = str(dev.query('*IDN?')).strip()
+        except Exception:
+            if hasattr(dev, "clear"):
+                try:
+                    dev.clear()
+                except Exception:
+                    pass
+            time.sleep(0.2)
+            idn = str(dev.query('*IDN?')).strip()
         check(idn)
+        dev.timeout = timeout_ms
     except Exception:
         try:
             dev.close()
@@ -276,25 +287,35 @@ class IV_Combined_Backend:
             self.k2182.write(":TRAC:CLE")
             voltages = self.k2182.query_ascii_values(":READ?")
         except Exception as exc:
-            if hasattr(self.k2182, "clear"):
-                try:
-                    self.k2182.clear()
-                except Exception:
-                    pass
-            try:
-                self.k2182.write(":ABOR")
-            except Exception:
-                pass
             err_detail = ""
             prev_timeout = getattr(self.k2182, "timeout", None)
             try:
-                self.k2182.timeout = 2000
-                err_detail = (
-                    f" (K2182 :SYST:ERR?: "
-                    f"{str(self.k2182.query(':SYST:ERR?')).strip()})"
-                )
-            except Exception:
-                pass
+                try:
+                    self.k2182.timeout = 2000
+                except Exception:
+                    pass
+                if hasattr(self.k2182, "clear"):
+                    try:
+                        self.k2182.clear()
+                    except Exception:
+                        try:
+                            self.k2182.timeout = 1000
+                        except Exception:
+                            pass
+                abor_ok = False
+                try:
+                    self.k2182.write(":ABOR")
+                    abor_ok = True
+                except Exception:
+                    pass
+                if abor_ok:
+                    try:
+                        err_detail = (
+                            f" (K2182 :SYST:ERR?: "
+                            f"{str(self.k2182.query(':SYST:ERR?')).strip()})"
+                        )
+                    except Exception:
+                        pass
             finally:
                 if prev_timeout is not None:
                     try:
@@ -383,6 +404,10 @@ class IV_Combined_Backend:
                 except Exception:
                     print("CRITICAL: K2400 output OFF failed. Check its front panel.")
         if self.k2182:
+            try:
+                self.k2182.timeout = 2000
+            except Exception:
+                pass
             try:
                 self.k2182.write("*rst")
             except Exception:

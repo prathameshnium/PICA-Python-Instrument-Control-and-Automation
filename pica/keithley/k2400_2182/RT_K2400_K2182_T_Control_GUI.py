@@ -251,12 +251,24 @@ def validate_ls350_idn(idn):
 
 def open_visa_checked(rm, address, check, timeout_ms):
     """Open a VISA session and run check(idn) before any write. Returns
-    (session, idn); a wrong instrument is closed untouched."""
+    (session, idn); a wrong instrument is closed untouched. A silent *IDN? is
+    asked once more after a device clear."""
     dev = rm.open_resource(address)
     try:
-        dev.timeout = timeout_ms
-        idn = str(dev.query('*IDN?')).strip()
+        dev.timeout = min(timeout_ms, 5000)       # two tries must not take 2 x 15 s
+        try:
+            idn = str(dev.query('*IDN?')).strip()
+        except Exception:
+            # Silent: one device clear (to this address only), then ask again.
+            if hasattr(dev, "clear"):
+                try:
+                    dev.clear()
+                except Exception:
+                    pass
+            time.sleep(0.2)
+            idn = str(dev.query('*IDN?')).strip()
         check(idn)
+        dev.timeout = timeout_ms
     except Exception:
         try:
             dev.close()
@@ -286,6 +298,10 @@ def describe_reading_status(status):
         return ""
     names = [name for bit, name in RDGST_BITS if status & bit]
     return ", ".join(names or [f"unknown bit(s) {status}"])
+
+
+class K2182ReadError(RuntimeError):
+    """One 2182/2182A :READ? failed; the run goes on until MAX_K2182_MISSES."""
 
 
 class VT_Backend:
@@ -328,9 +344,12 @@ class VT_Backend:
     def configure_instruments(self, current_ma, compliance_v,
                               terminals=TERMINAL_REAR):
         # Lakeshore setup
-        self.lakeshore.write('*RST')
-        time.sleep(0.5)
+        # No *RST: it would reset all four outputs of a live controller. Heater
+        # and ramp off by name, then this module's own settings.
         self.lakeshore.write('*CLS')
+        self.lakeshore.write('RANGE 1,0')
+        self.lakeshore.write('RAMP 1,0,0')
+        self.lakeshore.write('MOUT 1,0')
         self.lakeshore.write('HTRSET 1,1,2,0,1')  # 25Ω heater, 1A max
         self.lakeshore.write('OUTMODE 1,1,1,0')  # closed-loop PID on input A
 
@@ -447,39 +466,56 @@ class VT_Backend:
         except Exception:
             return False
 
-    def get_measurement(self):
-        # K2182/2182A polled :READ? measurement (mean of 2 samples, no SRQ)
+    def read_k2182(self):
+        """Polled :READ? (mean of 2 samples, no SRQ); K2182ReadError if it fails."""
         try:
             self.k2182.write(":TRAC:CLE")
             voltages = self.k2182.query_ascii_values(":READ?")
         except Exception as exc:
-            if hasattr(self.k2182, "clear"):
-                try:
-                    self.k2182.clear()
-                except Exception:
-                    pass
-            try:
-                self.k2182.write(":ABOR")
-            except Exception:
-                pass
+            # 2 s per step: on a dead bus each one would otherwise wait out the
+            # 15 s read timeout before the 2400 output goes off.
             err_detail = ""
             prev_timeout = getattr(self.k2182, "timeout", None)
             try:
-                self.k2182.timeout = 2000
-                err_detail = f" (K2182 :SYST:ERR?: {self.k2182.query(':SYST:ERR?').strip()})"
-            except Exception:
-                pass
+                try:
+                    self.k2182.timeout = 2000
+                except Exception:
+                    pass
+                if hasattr(self.k2182, "clear"):
+                    try:
+                        self.k2182.clear()
+                    except Exception:
+                        try:
+                            self.k2182.timeout = 1000
+                        except Exception:
+                            pass
+                abor_ok = False
+                try:
+                    self.k2182.write(":ABOR")
+                    abor_ok = True
+                except Exception:
+                    pass
+                if abor_ok:
+                    try:
+                        err_detail = f" (K2182 :SYST:ERR?: {self.k2182.query(':SYST:ERR?').strip()})"
+                    except Exception:
+                        pass
             finally:
                 if prev_timeout is not None:
                     try:
                         self.k2182.timeout = prev_timeout
                     except Exception:
                         pass
-            raise RuntimeError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
+            raise K2182ReadError(f"K2182/2182A :READ? failed: {exc}{err_detail}") from exc
         if not voltages or any((not math.isfinite(v) or abs(v) >= 9.9e37) for v in voltages):
-            voltage = float('nan')
-        else:
-            voltage = sum(voltages) / len(voltages)
+            return float('nan')
+        return sum(voltages) / len(voltages)
+
+    def get_measurement(self, voltage=None):
+        # A voltage given by the caller (NaN after a missed 2182 read) is used
+        # as it is, so that temperature and status are still read.
+        if voltage is None:
+            voltage = self.read_k2182()
 
         # Lakeshore temperature reading
         temperature = float(self.lakeshore.query('KRDG? A').strip())
@@ -529,6 +565,10 @@ class VT_Backend:
                     pass
         if self.k2182:
             try:
+                self.k2182.timeout = 2000      # a dead bus must not hold up the rest
+            except Exception:
+                pass
+            try:
                 self.k2182.write("*rst")
             except Exception:
                 pass
@@ -550,6 +590,7 @@ class VT_Backend:
 # -------------------------------------------------------------------------------
 class VT_GUI_Active:
     PROGRAM_VERSION = "2.3"
+    MAX_K2182_MISSES = 3          # consecutive missed 2182 reads that end the run
     MAX_INVALID_READINGS = 10   # consecutive bad RDGST? replies before a stop
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -944,6 +985,7 @@ class VT_GUI_Active:
 
     def start_experiment(self):
         self._compliance_active = False
+        self._k2182_misses = 0
         self._invalid_readings = 0
         try:
             self.params = self._validate_and_get_params()
@@ -1048,8 +1090,8 @@ class VT_GUI_Active:
             else:
                 self.log(
                     f"Heating... Current: {current_temp:.4f} K <= Target: {start_temp} K")
-                self.backend.set_heater_range(1, 'high')
                 self.backend.set_setpoint(1, start_temp)
+                self.backend.set_heater_range(1, 'high')
 
             if abs(current_temp - start_temp) < 5:
                 self.log(
@@ -1063,6 +1105,20 @@ class VT_GUI_Active:
         except Exception as e:
             self.log(f"ERROR during stabilization: {e}")
             self.stop_experiment("Stabilization Error")
+
+    def _measure(self, *args):
+        """get_measurement(); a missed 2182 read gives NaN volts, and only the
+        third one in a row is an error (as in the 6221 + 2182 modules)."""
+        try:
+            result = self.backend.get_measurement(*args)
+            self._k2182_misses = 0
+            return result
+        except K2182ReadError as miss:
+            self._k2182_misses = getattr(self, '_k2182_misses', 0) + 1
+            self.log(f"WARN: K2182 read miss {self._k2182_misses}/{self.MAX_K2182_MISSES}: {miss}")
+            if self._k2182_misses >= self.MAX_K2182_MISSES:
+                raise
+        return self.backend.get_measurement(*args, voltage=float('nan'))
 
     def _experiment_loop(self):
         if self.experiment_state == 'idle':
@@ -1090,7 +1146,7 @@ class VT_GUI_Active:
                 return
 
             elif self.experiment_state == 'ramping':
-                temp, voltage = self.backend.get_measurement()
+                temp, voltage = self._measure()
                 rd_status = getattr(self.backend, 'last_reading_status', 0)
                 rd_text = describe_reading_status(rd_status)
                 tripped = bool(getattr(self.backend, 'last_compliance_tripped', False))

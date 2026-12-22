@@ -315,9 +315,12 @@ class RT_Backend_Active:
     def configure_instruments(self, current_ma, compliance_v,
                               terminals=TERMINAL_REAR, wires=4):
         # Lakeshore setup
-        self.lakeshore.write('*RST')
-        time.sleep(0.5)
+        # No *RST: it would reset all four outputs of a live controller. Heater
+        # and ramp off by name, then this module's own settings.
         self.lakeshore.write('*CLS')
+        self.lakeshore.write('RANGE 1,0')
+        self.lakeshore.write('RAMP 1,0,0')
+        self.lakeshore.write('MOUT 1,0')
         self.lakeshore.write('HTRSET 1,1,2,0,1')  # 25Ω heater, 1A max
         self.lakeshore.write('OUTMODE 1,1,1,0')  # closed-loop PID on input A
 
@@ -1007,8 +1010,8 @@ class RT_GUI_Active:
             else:
                 self.log(
                     f"Heating... Current: {current_temp:.4f} K <= Target: {start_temp} K")
-                self.backend.set_heater_range(1, 'high')
                 self.backend.set_setpoint(1, start_temp)
+                self.backend.set_heater_range(1, 'high')
 
             if abs(current_temp - start_temp) < 5.0:
                 self.log(
