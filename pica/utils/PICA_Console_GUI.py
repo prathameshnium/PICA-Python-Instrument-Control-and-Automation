@@ -85,7 +85,7 @@ def _default_logs_folder():
 # the PARAMETER API BLOCK.
 CCR_MODULES = {
     "T_Control_L350_L340_CCR_GUI": ("lakeshore/T_Control_L350_L340_CCR_GUI.py",
-                                    "CCR T control (LS350 + LS340)"),
+                                    "CCR T control (LS350 + LS340, or either alone)"),
     "T_Sensing_CCR_GUI": ("lakeshore/T_Sensing_CCR_GUI.py", "CCR passive T log"),
     "Delta_RT_K6221_K2182_CCR_T_Control_GUI": (
         "keithley/delta_mode/Delta_RT_K6221_K2182_CCR_T_Control_GUI.py", "Delta R-T, CCR heating"),

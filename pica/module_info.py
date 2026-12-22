@@ -508,10 +508,12 @@ _add("Lakeshore 340 Temp Control",
      "range; PID zones or manual PID; Lakeshore VISA address")
 
 _add("Lakeshore CCR Temp Control",
-     "Ramp the CCR to a target temperature with both Lakeshore 350 heater "
-     "outputs and log the Lakeshore 340 sensors A and B alongside. " +
+     "Ramp the CCR to a target temperature with one or both Lakeshore 350 heater "
+     "outputs and log the Lakeshore 340 sensors A and B alongside, or heat with "
+     "the Lakeshore 340 alone. " +
      _CCR_HANDOVER,
      _CCR_PAIR,
+     "controllers (L350 + L340, L350 only, L340 only); heater output(s); "
      "target temperature (K); ramp rate (K/min); safety maximum (K); done "
      "tolerance and hold time; zone preset or fixed PID; " + _VISA +
      "; Lakeshore 340 channel labels")

@@ -5,6 +5,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
+- **Lakeshore CCR Temp Control v2.4, controller and heater selectors**: runs with LS350 + LS340, LS350 only, or LS340 only (Loop 1 heats, sensors A and B logged). The heater selector picks Out 1, Out 2 or both on the LS350. If the heating LS340 stops answering, PICA keeps retrying at longer intervals until Stop. The Parameter API sets the new lists like any other field; the zone/fixed choice is now the field `PID mode`. LS340 heating is tested against a simulated instrument only, not yet on the CCR.
 - **Full System Diagnostics** (`pica/utils/Diagnostics_Full_System_GUI.py`): guided all-in-one diagnostic wizard that runs Python Environment, System and Drivers, Communication Interfaces, Connected Devices and Drivers, and the read-only VISA Instrument Scanner sequentially step by step (or all remaining in order), merging every finding into a copyable and saveable `.txt` or `.json` complete context report. Wired into Tools → Diagnostic Tools, Advanced Options, PICA Utils (`Ctrl+U`), and `Ctrl+F` search; honours `--measurement-active` to keep active runs safe.
 - **Keithley 6221 + 2182 (non-Delta, separate GPIB)**: 9 new modules in `pica/keithley/k6221_2182/` (I-V, R vs. Time, L350/L340/CCR T-Control and T-Sensing, and CC34 T-Sensing).
 - **VISA Instrument Scanner** (`pica/utils/VISA_Instrument_Scanner_GUI.py`): standalone live-streaming VISA/GPIB scanner kept alongside the classic GPIB scanner.

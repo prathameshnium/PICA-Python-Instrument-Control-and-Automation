@@ -1624,7 +1624,8 @@ def test_primary_sensor_nan_or_absent_ls340_shows_dashes():
 def test_primary_sensor_never_reaches_logging_or_control():
     names = ("_temp_disp", "primary_sensor_var", "_primary_key", "_render_temp_display")
     display_methods = ("_build_primary_selector", "_primary_key", "_show_temp",
-                       "_render_temp_display", "_refresh_channel_titles")
+                       "_render_temp_display", "_refresh_channel_titles",
+                           "_name_primary_choices")
     for rel in CCR_FILES:
         gui = _read(rel).split(END, 1)[1]
         assert "lbl_current_temp.cget('text')" not in gui, rel
