@@ -252,15 +252,24 @@ class Lakeshore340_Backend:
     def __init__(self, visa_address):
         self.instrument = None
         rm = pyvisa.ResourceManager()
-        self.instrument = rm.open_resource(visa_address)
-        self.instrument.timeout = 10000
-        # The 340 answers with <CR><LF> and EOI by default (IEEE command,
-        # printed 9-33); '\n' as read terminator is what the lab's 340
-        # modules use and it works.
-        self.instrument.read_termination = '\n'
-        self.instrument.write_termination = '\n'
-        self.idn = self.instrument.query('*IDN?').strip()
-        print(f"Lakeshore Connected: {self.idn}")
+        inst = rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            # The 340 answers with <CR><LF> and EOI by default (IEEE command,
+            # printed 9-33); '\n' as read terminator is what the lab's 340
+            # modules use and it works.
+            inst.read_termination = '\n'
+            inst.write_termination = '\n'
+            self.idn = inst.query('*IDN?').strip()
+            self.instrument = inst
+            print(f"Lakeshore Connected: {self.idn}")
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            self.instrument = None
+            raise
 
     def is_model_340(self):
         idn = self.idn.upper().replace(' ', '')
@@ -372,91 +381,107 @@ class LCR_Backend:
             raise ConnectionError("VISA Resource Manager unavailable.")
 
         inst = self.rm.open_resource(p["lcr_visa"])
-        # 15 s: LONG-aperture point time is < 1 s, so this is generous
-        # while letting the retry-forever loop detect a hung bus quickly.
-        inst.timeout = 15000
-        inst.read_termination = "\n"
-        inst.write_termination = "\n"
-        self.instrument = inst
+        idn_verified = False
+        try:
+            # 15 s: LONG-aperture point time is < 1 s, so this is generous
+            # while letting the retry-forever loop detect a hung bus quickly.
+            inst.timeout = 15000
+            inst.read_termination = "\n"
+            inst.write_termination = "\n"
+            self.instrument = inst
 
-        idn = inst.query("*IDN?").strip()
-        if "E4980" not in idn:
-            inst.close()
-            raise ConnectionError(f"Not an E4980A: {idn}")
+            idn = inst.query("*IDN?").strip()
+            if "E4980" not in idn:
+                raise ConnectionError(f"Not an E4980A: {idn}")
+            idn_verified = True
 
-        self.has_opt001 = "001" in inst.query("*OPT?")
+            self.has_opt001 = "001" in inst.query("*OPT?")
 
-        # Strict Safety Ceilings: Hard cap at 2.0 V regardless of options
-        v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
-        v_ac_max   = min(2.0, 20.0 if self.has_opt001 else 2.0)
+            # Strict Safety Ceilings: Hard cap at 2.0 V regardless of options
+            v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
+            v_ac_max   = min(2.0, 20.0 if self.has_opt001 else 2.0)
 
-        if abs(p["dc_bias"]) > v_bias_max:
-            raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
-        if not (0 < p["ac_bias"] <= v_ac_max):
-            raise ValueError(
-                f"AC level outside 0-{v_ac_max} Vrms safety limit.")
+            if abs(p["dc_bias"]) > v_bias_max:
+                raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
+            if not (0 < p["ac_bias"] <= v_ac_max):
+                raise ValueError(
+                    f"AC level outside 0-{v_ac_max} Vrms safety limit.")
 
-        # --- Instrument configuration ---
-        inst.write("*RST; *CLS")
-        time.sleep(1.0)
-        inst.write(":DISP:ENAB ON")
-        time.sleep(0.2)
+            # --- Instrument configuration ---
+            inst.write("*RST; *CLS")
+            time.sleep(1.0)
+            inst.write(":DISP:ENAB ON")
+            time.sleep(0.2)
 
-        inst.write(":FUNC:IMP RX")
-        inst.write(f":APER {p['aper']}")
-        inst.write(":FUNC:IMP:RANG:AUTO ON")
-        time.sleep(0.2)
+            inst.write(":FUNC:IMP RX")
+            inst.write(f":APER {p['aper']}")
+            inst.write(":FUNC:IMP:RANG:AUTO ON")
+            time.sleep(0.2)
 
-        inst.write(":FORM ASC")
+            inst.write(":FORM ASC")
 
-        inst.write(":FUNC:SMON:VAC ON")
-        inst.write(":FUNC:SMON:IAC ON")
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF")
-        time.sleep(0.2)
-
-        if p["alc_enabled"]:
-            inst.write(":AMPL:ALC ON")
-        else:
-            inst.write(":AMPL:ALC OFF")
-        time.sleep(0.2)
-
-        inst.write(f":CORR:LENG {p['cable_len']}")
-        if p["corr_enabled"]:
-            inst.write(":CORR:OPEN:STAT ON")
-            inst.write(":CORR:SHOR:STAT ON")
-        else:
-            inst.write(":CORR:OPEN:STAT OFF")
-            inst.write(":CORR:SHOR:STAT OFF")
-        time.sleep(0.2)
-
-        inst.write(f":VOLT {p['ac_bias']}")
-        time.sleep(0.5)
-
-        inst.write(":TRIG:SOUR BUS")
-        inst.write(":INIT:CONT ON")
-        time.sleep(0.2)
-
-        # --- Conditional DC Bias Handling ---
-        if abs(p["dc_bias"]) < 1e-9:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT OFF")
-        else:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT ON")
-            time.sleep(0.5)
+            inst.write(":FUNC:SMON:VAC ON")
+            inst.write(":FUNC:SMON:IAC ON")
             if self.has_opt001:
-                print(f"  Ramping DC Bias to {p['dc_bias']} V...")
-                self.safe_ramp_dc_bias(p["dc_bias"])
-            else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V.")
-                inst.write(f":BIAS:VOLT {p['dc_bias']}")
-                time.sleep(1.0)
+                inst.write(":FUNC:SMON:VDC OFF")
+                inst.write(":FUNC:SMON:IDC OFF")
+            time.sleep(0.2)
 
-        self._check_errors("configuration")
-        print(f"  Connected & configured (RX mode): {idn}")
+            if p["alc_enabled"]:
+                inst.write(":AMPL:ALC ON")
+            else:
+                inst.write(":AMPL:ALC OFF")
+            time.sleep(0.2)
+
+            inst.write(f":CORR:LENG {p['cable_len']}")
+            if p["corr_enabled"]:
+                inst.write(":CORR:OPEN:STAT ON")
+                inst.write(":CORR:SHOR:STAT ON")
+            else:
+                inst.write(":CORR:OPEN:STAT OFF")
+                inst.write(":CORR:SHOR:STAT OFF")
+            time.sleep(0.2)
+
+            inst.write(f":VOLT {p['ac_bias']}")
+            time.sleep(0.5)
+
+            inst.write(":TRIG:SOUR BUS")
+            inst.write(":INIT:CONT ON")
+            time.sleep(0.2)
+
+            # --- Conditional DC Bias Handling ---
+            if abs(p["dc_bias"]) < 1e-9:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT OFF")
+            else:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT ON")
+                time.sleep(0.5)
+                if self.has_opt001:
+                    print(f"  Ramping DC Bias to {p['dc_bias']} V...")
+                    self.safe_ramp_dc_bias(p["dc_bias"])
+                else:
+                    if p["dc_bias"] not in (1.5, 2.0):
+                        raise ValueError(
+                            "Without Option 001, DC bias must be 0, 1.5 or 2 V.")
+                    inst.write(f":BIAS:VOLT {p['dc_bias']}")
+                    time.sleep(1.0)
+
+            self._check_errors("configuration")
+            print(f"  Connected & configured (RX mode): {idn}")
+        except Exception:
+            if idn_verified:
+                try:
+                    inst.write(":BIAS:VOLT 0")
+                    inst.write(":BIAS:STAT OFF")
+                except Exception:
+                    pass
+            try:
+                inst.close()
+            except Exception:
+                pass
+            self.instrument = None
+            raise
 
     def perform_measurement(self, freq, delay):
         """Set frequency, settle, trigger one measurement, fetch R, X, status."""
@@ -543,22 +568,30 @@ class Combined_Backend:
         # NOTE: *CLS only. No *RST (on a 340 it resets loop, setpoint and
         # ramp), no CSET/CMODE, no RAMP, no SETP: a passive module never
         # configures the control loop.
-        rng = self.lakeshore.configure_for_monitoring(
-            heater_off=parameters['zero_range'])
-        if parameters['zero_range']:
-            # RANGE 0 => Loop 1 heater OFF, verified with RANGE? (340 manual
-            # printed 9-40/9-41). Fully passive from here on.
-            print("  Heater turned OFF (RANGE 0 sent, RANGE? = 0). Fully passive.")
-        else:
-            print(f"  Heater left as found: RANGE? = {rng} "
-                  f"({'off' if rng == 0 else 'ON'}).")
+        try:
+            rng = self.lakeshore.configure_for_monitoring(
+                heater_off=parameters['zero_range'])
+            if parameters['zero_range']:
+                # RANGE 0 => Loop 1 heater OFF, verified with RANGE? (340 manual
+                # printed 9-40/9-41). Fully passive from here on.
+                print("  Heater turned OFF (RANGE 0 sent, RANGE? = 0). Fully passive.")
+            else:
+                print(f"  Heater left as found: RANGE? = {rng} "
+                      f"({'off' if rng == 0 else 'ON'}).")
 
-        self.lcr.initialize_instrument(parameters)
+            self.lcr.initialize_instrument(parameters)
+        except Exception:
+            try:
+                self.lakeshore.close()
+            except Exception:
+                pass
+            self.lakeshore = None
+            raise
 
     def check_safety_kill(self, temperature_k):
         """Hardcoded kill switch: force heater OFF at/above 400 K.
         Always fires, regardless of the zero-range checkbox."""
-        if temperature_k >= self.SAFETY_KILL_TEMP_K:
+        if math.isfinite(temperature_k) and temperature_k >= self.SAFETY_KILL_TEMP_K:
             killed = False
             for attempt in range(3):
                 try:
@@ -602,7 +635,7 @@ class Combined_Backend:
             last_status = self.lakeshore.get_reading_status(sensor)
             if last_status:
                 reading_status.append((temp, f, last_status))
-            if temp >= self.SAFETY_KILL_TEMP_K:
+            if math.isfinite(temp) and temp >= self.SAFETY_KILL_TEMP_K:
                 self.check_safety_kill(temp)
                 points.append((temp, f, float('nan'), float('nan'), -1))
                 break
@@ -628,8 +661,6 @@ class Combined_Backend:
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
         try:
-            self.lcr.close_instrument()
-        finally:
             if self.lakeshore:
                 if self.kill_heater_confirmed is False:
                     try:
@@ -641,6 +672,8 @@ class Combined_Backend:
                         print(f"  CRITICAL: Safety kill retry at close "
                               f"FAILED: {e} — TURN OFF HEATER MANUALLY!")
                 self.lakeshore.close()
+        finally:
+            self.lcr.close_instrument()
 
 
 # ===============================================================================
@@ -1298,6 +1331,15 @@ class Integrated_CT_GUI:
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
 
+        if (not math.isfinite(R) or not math.isfinite(X)
+                or abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                or abs(X) >= E4980A_OVERLOAD_THRESHOLD):
+            nan = float('nan')
+            return [
+                nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
+                X, R, nan, nan, nan, omega, nan, nan,
+            ]
+
         scale = max(abs(R), abs(X))
         if math.isfinite(scale) and scale > 1e150:
             r_s = R / scale
@@ -1453,6 +1495,14 @@ class Integrated_CT_GUI:
     # START / STOP
     # ==================================================================
     def start_measurement(self):
+        if (getattr(self, 'is_running', False)
+                or getattr(self, 'is_stabilizing', False)
+                or getattr(self, '_stopping', False)
+                or (getattr(self, 'measurement_thread', None) is not None
+                    and self.measurement_thread.is_alive())):
+            self.log("Measurement is already active or stopping.")
+            return
+        initialized = False
         try:
             # --- Parse frequencies ---
             self.frequencies = self._parse_frequencies()
@@ -1482,6 +1532,14 @@ class Integrated_CT_GUI:
                 raise ValueError(
                     "Sample Name, both VISA addresses, and a destination "
                     "folder are required.")
+            if not all(math.isfinite(params[k])
+                       for k in ('ac_bias', 'dc_bias', 'delay')):
+                raise ValueError(
+                    "AC Bias, DC Bias, and Delay must be finite numbers.")
+            if params['ac_bias'] <= 0:
+                raise ValueError("AC Bias must be positive.")
+            if params['delay'] < 0:
+                raise ValueError("Delay must be >= 0 s.")
 
             if params['corr_enabled']:
                 self.log(
@@ -1491,6 +1549,7 @@ class Integrated_CT_GUI:
 
             # --- Initialize hardware ---
             self.backend.initialize_instruments(params)
+            initialized = True
             self.log(f"Connected: {self.backend.lakeshore.idn}")
             if params['zero_range']:
                 self.log("Heater turned OFF (RANGE 0 sent, RANGE? = 0).")
@@ -1546,6 +1605,11 @@ class Integrated_CT_GUI:
             self.root.after(100, self._process_data_queue)
 
         except Exception as e:
+            if initialized:
+                try:
+                    self.backend.close_instruments()
+                except Exception:
+                    pass
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             messagebox.showerror(
                 "Initialization Error",
@@ -1668,22 +1732,24 @@ class Integrated_CT_GUI:
         if from_user:
             self.log("Stop requested; waiting for worker to finish...")
 
-        self._stop_deadline = time.time() + 15.0
+        self._stop_requested_at = time.time()
+        self._stop_next_notice = self._stop_requested_at + 15.0
         self._poll_worker_stopped(from_user)
 
     def _poll_worker_stopped(self, from_user):
+        """Wait (without blocking Tk) for the worker to exit. Never touch
+        VISA handles on the Tk thread while the worker is still alive."""
         t = self.measurement_thread
-        if (
-            t is not None
-            and t.is_alive()
-            and time.time() < self._stop_deadline
-        ):
+        if t is not None and t.is_alive():
+            now = time.time()
+            if now >= getattr(self, '_stop_next_notice', 0.0):
+                self._stop_next_notice = now + 15.0
+                elapsed = now - getattr(self, '_stop_requested_at', now)
+                self.log(f"Still waiting for worker to exit before closing "
+                         f"instruments ({elapsed:.0f} s)...")
             self.root.after(
                 200, lambda: self._poll_worker_stopped(from_user))
             return
-        if t is not None and t.is_alive():
-            self.log("WARNING: worker did not exit in 15 s; "
-                     "closing sessions anyway.")
         self._finalize_stop(from_user)
 
     def _finalize_stop(self, from_user):
@@ -1742,9 +1808,11 @@ class Integrated_CT_GUI:
                 else:
                     break   # stop_event aborted the sweep pre-first-point
 
-                # Hardcoded 400 K kill switch (checks max T in cycle)
-                max_temp = max(pt[0] for pt in cycle['points'])
-                if self.backend.check_safety_kill(max_temp):
+                # Hardcoded 400 K kill switch (checks max finite T in cycle)
+                finite_temps = [pt[0] for pt in cycle['points']
+                                if math.isfinite(pt[0])]
+                if finite_temps and self.backend.check_safety_kill(
+                        max(finite_temps)):
                     self.data_queue.put("KILL")
                     break
         except Exception as e:
@@ -2148,7 +2216,11 @@ class Integrated_CT_GUI:
             return
 
         self.log("Scanning for VISA instruments (querying *IDN?)...")
-        resources = rm.list_resources()
+        try:
+            resources = rm.list_resources()
+        except Exception as e:
+            self.log(f"ERROR: Failed to list VISA resources: {e}")
+            return
         if not resources:
             self.log("No VISA instruments found.")
             return

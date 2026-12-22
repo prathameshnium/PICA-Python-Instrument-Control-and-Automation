@@ -203,19 +203,92 @@ class Lakeshore350_Backend:
     def get_temperature(self, sensor):
         return float(self.instrument.query(f'KRDG? {sensor}').strip())
 
+    def get_reading_status(self, sensor='A'):
+        """RDGST? <input> -> (code, text); 0 = good reading."""
+        code = int(float(self.instrument.query(f'RDGST? {sensor}').strip()))
+        bits = (
+            (1, "invalid reading"),
+            (16, "temp underrange"),
+            (32, "temp overrange"),
+            (64, "sensor units zero"),
+            (128, "sensor units overrange"),
+        )
+        names = [name for bit, name in bits if code & bit]
+        if code and not names:
+            names = [f"status {code}"]
+        return code, ", ".join(names)
+
     def get_heater_output(self, output):
         return float(self.instrument.query(f'HTR? {output}').strip())
 
+    def get_heater_status(self, output=1):
+        """HTRST? <output> -> (code, text); 0 = no error."""
+        code = int(float(self.instrument.query(f'HTRST? {output}').strip()))
+        msgs = {0: "No error", 1: "Heater open load", 2: "Heater short"}
+        return code, msgs.get(code, f"heater status {code}")
+
+    def start_ramp(self, output, target, rate, current_temperature):
+        """Pin setpoint to current_temperature with ramp off, then arm ramp
+        and target BEFORE energizing the heater (SETP-before-RANGE contract)."""
+        if not (math.isfinite(current_temperature) and math.isfinite(target)
+                and math.isfinite(rate) and rate > 0):
+            raise ValueError(
+                f"Invalid ramp parameters: T_now={current_temperature}, "
+                f"target={target}, rate={rate}")
+        self.instrument.write(f'RAMP {output},0,0')
+        self.instrument.write(f'SETP {output},{current_temperature:.3f}')
+        time.sleep(0.2)
+        self.instrument.write(f'RAMP {output},1,{rate}')
+        time.sleep(0.2)
+        self.instrument.write(f'SETP {output},{target}')
+
+    def heater_off(self, output=1, retries=3):
+        """Send RANGE <output>,0 (verified by RANGE? <output> == 0) and
+        disarm RAMP <output>,0,0, retrying up to `retries` times."""
+        confirmed = False
+        last_err = None
+        for attempt in range(retries):
+            try:
+                self.set_heater_range(output, 'off')
+                raw = self.instrument.query(f'RANGE? {output}')
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    ok = math.isfinite(raw) and int(raw) == 0
+                elif isinstance(raw, str) and raw.strip():
+                    val = float(raw.strip())
+                    ok = math.isfinite(val) and int(val) == 0
+                else:
+                    ok = False
+                try:
+                    self.instrument.write(f'RAMP {output},0,0')
+                except Exception as ramp_err:
+                    print(f"Warning: RAMP {output},0,0 failed: {ramp_err}")
+                if ok:
+                    confirmed = True
+                    break
+                print(f"Heater-off attempt {attempt + 1} unconfirmed: "
+                      f"RANGE? {output} returned {raw!r}.")
+            except Exception as e:
+                last_err = e
+                print(f"Heater-off attempt {attempt + 1} failed: {e}")
+            time.sleep(0.5)
+        if not confirmed:
+            print(f"CRITICAL: Lake Shore 350 heater OFF UNCONFIRMED after "
+                  f"{retries} attempts ({last_err}) — TURN OFF HEATER MANUALLY!")
+        return confirmed
+
     def close(self):
+        confirmed = True
         if self.instrument:
             try:
-                self.set_heater_range(1, 'off')
-                time.sleep(0.5)
+                confirmed = self.heater_off(1)
+                time.sleep(0.2)
                 self.instrument.close()
             except Exception as e:
+                confirmed = False
                 print(f"Warning: Issue during Lakeshore shutdown: {e}")
             finally:
                 self.instrument = None
+        return confirmed
 
 
 # ===============================================================================
@@ -270,89 +343,105 @@ class LCR_Backend:
             raise ConnectionError("VISA Resource Manager unavailable.")
 
         inst = self.rm.open_resource(p["lcr_visa"])
-        inst.timeout = 60000
-        inst.read_termination = "\n"
-        inst.write_termination = "\n"
-        self.instrument = inst
+        idn_verified = False
+        try:
+            inst.timeout = 60000
+            inst.read_termination = "\n"
+            inst.write_termination = "\n"
+            self.instrument = inst
 
-        idn = inst.query("*IDN?").strip()
-        if "E4980" not in idn:
-            inst.close()
-            raise ConnectionError(f"Not an E4980A: {idn}")
+            idn = inst.query("*IDN?").strip()
+            if "E4980" not in idn:
+                raise ConnectionError(f"Not an E4980A: {idn}")
+            idn_verified = True
 
-        self.has_opt001 = "001" in inst.query("*OPT?")
+            self.has_opt001 = "001" in inst.query("*OPT?")
 
-        # Strict Safety Ceilings: Hard cap at 2.0 V regardless of options
-        v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
-        v_ac_max   = min(2.0, 20.0 if self.has_opt001 else 2.0)
+            # Strict Safety Ceilings: Hard cap at 2.0 V regardless of options
+            v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
+            v_ac_max   = min(2.0, 20.0 if self.has_opt001 else 2.0)
 
-        if abs(p["dc_bias"]) > v_bias_max:
-            raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
-        if not (0 < p["ac_bias"] <= v_ac_max):
-            raise ValueError(
-                f"AC level outside 0-{v_ac_max} Vrms safety limit.")
+            if abs(p["dc_bias"]) > v_bias_max:
+                raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
+            if not (0 < p["ac_bias"] <= v_ac_max):
+                raise ValueError(
+                    f"AC level outside 0-{v_ac_max} Vrms safety limit.")
 
-        # --- Instrument configuration ---
-        inst.write("*RST; *CLS")
-        time.sleep(1.0)
-        inst.write(":DISP:ENAB ON")
-        time.sleep(0.2)
+            # --- Instrument configuration ---
+            inst.write("*RST; *CLS")
+            time.sleep(1.0)
+            inst.write(":DISP:ENAB ON")
+            time.sleep(0.2)
 
-        inst.write(":FUNC:IMP RX")
-        inst.write(f":APER {p['aper']}")
-        inst.write(":FUNC:IMP:RANG:AUTO ON")
-        time.sleep(0.2)
+            inst.write(":FUNC:IMP RX")
+            inst.write(f":APER {p['aper']}")
+            inst.write(":FUNC:IMP:RANG:AUTO ON")
+            time.sleep(0.2)
 
-        inst.write(":FORM ASC")
+            inst.write(":FORM ASC")
 
-        inst.write(":FUNC:SMON:VAC ON")
-        inst.write(":FUNC:SMON:IAC ON")
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF")
-        time.sleep(0.2)
-
-        if p["alc_enabled"]:
-            inst.write(":AMPL:ALC ON")
-        else:
-            inst.write(":AMPL:ALC OFF")
-        time.sleep(0.2)
-
-        inst.write(f":CORR:LENG {p['cable_len']}")
-        if p["corr_enabled"]:
-            inst.write(":CORR:OPEN:STAT ON")
-            inst.write(":CORR:SHOR:STAT ON")
-        else:
-            inst.write(":CORR:OPEN:STAT OFF")
-            inst.write(":CORR:SHOR:STAT OFF")
-        time.sleep(0.2)
-
-        inst.write(f":VOLT {p['ac_bias']}")
-        time.sleep(0.5)
-
-        inst.write(":TRIG:SOUR BUS")
-        inst.write(":INIT:CONT ON")
-        time.sleep(0.2)
-
-        # --- Conditional DC Bias Handling ---
-        if abs(p["dc_bias"]) < 1e-9:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT OFF")
-        else:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT ON")
-            time.sleep(0.5)
+            inst.write(":FUNC:SMON:VAC ON")
+            inst.write(":FUNC:SMON:IAC ON")
             if self.has_opt001:
-                print(f"  Ramping DC Bias to {p['dc_bias']} V...")
-                self.safe_ramp_dc_bias(p["dc_bias"])
-            else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V.")
-                inst.write(f":BIAS:VOLT {p['dc_bias']}")
-                time.sleep(1.0)
+                inst.write(":FUNC:SMON:VDC OFF")
+                inst.write(":FUNC:SMON:IDC OFF")
+            time.sleep(0.2)
 
-        self._check_errors("configuration")
-        print(f"  Connected & configured (RX mode): {idn}")
+            if p["alc_enabled"]:
+                inst.write(":AMPL:ALC ON")
+            else:
+                inst.write(":AMPL:ALC OFF")
+            time.sleep(0.2)
+
+            inst.write(f":CORR:LENG {p['cable_len']}")
+            if p["corr_enabled"]:
+                inst.write(":CORR:OPEN:STAT ON")
+                inst.write(":CORR:SHOR:STAT ON")
+            else:
+                inst.write(":CORR:OPEN:STAT OFF")
+                inst.write(":CORR:SHOR:STAT OFF")
+            time.sleep(0.2)
+
+            inst.write(f":VOLT {p['ac_bias']}")
+            time.sleep(0.5)
+
+            inst.write(":TRIG:SOUR BUS")
+            inst.write(":INIT:CONT ON")
+            time.sleep(0.2)
+
+            # --- Conditional DC Bias Handling ---
+            if abs(p["dc_bias"]) < 1e-9:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT OFF")
+            else:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT ON")
+                time.sleep(0.5)
+                if self.has_opt001:
+                    print(f"  Ramping DC Bias to {p['dc_bias']} V...")
+                    self.safe_ramp_dc_bias(p["dc_bias"])
+                else:
+                    if p["dc_bias"] not in (1.5, 2.0):
+                        raise ValueError(
+                            "Without Option 001, DC bias must be 0, 1.5 or 2 V.")
+                    inst.write(f":BIAS:VOLT {p['dc_bias']}")
+                    time.sleep(1.0)
+
+            self._check_errors("configuration")
+            print(f"  Connected & configured (RX mode): {idn}")
+        except Exception:
+            if idn_verified:
+                try:
+                    inst.write(":BIAS:VOLT 0")
+                    inst.write(":BIAS:STAT OFF")
+                except Exception:
+                    pass
+            try:
+                inst.close()
+            except Exception:
+                pass
+            self.instrument = None
+            raise
 
     def perform_measurement(self, freq, delay):
         """Set frequency, settle, trigger one measurement, fetch R, X, status."""
@@ -425,34 +514,52 @@ class Combined_Backend:
         self.kill_heater_confirmed = None
         print("\n--- [Backend] Initializing Instruments ---")
         self.lakeshore = Lakeshore350_Backend(parameters['lakeshore_visa'])
-        self.lakeshore.reset_and_clear()
-        self.lakeshore.setup_heater(1, 1, 2)
-        # LCR_Backend.initialize_instrument expects keys:
-        #   lcr_visa, ac_bias, dc_bias, aper, alc_enabled,
-        #   corr_enabled, cable_len
-        self.lcr.initialize_instrument(parameters)
+        try:
+            self.lakeshore.reset_and_clear()
+            self.lakeshore.setup_heater(1, 1, 2)
+            # LCR_Backend.initialize_instrument expects keys:
+            #   lcr_visa, ac_bias, dc_bias, aper, alc_enabled,
+            #   corr_enabled, cable_len
+            self.lcr.initialize_instrument(parameters)
+        except Exception:
+            try:
+                self.lakeshore.close()
+            except Exception:
+                pass
+            self.lakeshore = None
+            raise
 
     def _verify_heater_range_off(self):
-        """Read back RANGE? 1 when an underlying VISA instrument is present."""
+        """Read back RANGE? 1 and confirm it reports 0 (fail-closed)."""
         inst = getattr(self.lakeshore, 'instrument', None)
         if inst is None or not callable(getattr(inst, 'query', None)):
-            return True
-        raw = inst.query('RANGE? 1')
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            return int(raw) == 0
-        if not isinstance(raw, str):
-            return True
-        text = raw.strip()
-        if not text:
-            return True
-        return int(float(text)) == 0
+            return False
+        try:
+            raw = inst.query('RANGE? 1')
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return math.isfinite(raw) and int(raw) == 0
+            if not isinstance(raw, str):
+                return False
+            text = raw.strip()
+            if not text:
+                return False
+            val = float(text)
+            return math.isfinite(val) and int(val) == 0
+        except Exception:
+            return False
 
     def check_safety_kill(self, temperature_k):
-        if temperature_k >= self.SAFETY_KILL_TEMP_K:
+        if math.isfinite(temperature_k) and temperature_k >= self.SAFETY_KILL_TEMP_K:
             killed = False
             for attempt in range(3):
                 try:
                     self.lakeshore.set_heater_range(1, 'off')
+                    inst = getattr(self.lakeshore, 'instrument', None)
+                    if inst is not None and callable(getattr(inst, 'write', None)):
+                        try:
+                            inst.write('RAMP 1,0,0')
+                        except Exception:
+                            pass
                     if self._verify_heater_range_off():
                         killed = True
                         break
@@ -479,30 +586,59 @@ class Combined_Backend:
         was measured.  No cycle-average temperature is computed.
         """
         htr = self.lakeshore.get_heater_output(1)
+        htr_status = (0, "No error")
+        if hasattr(self.lakeshore, 'get_heater_status'):
+            try:
+                htr_status = self.lakeshore.get_heater_status(1)
+            except Exception as e:
+                print(f"Warning: HTRST? 1 failed: {e}")
         points = []
+        tstatus = []
+        last_valid_temp = None
         killed = False
         for f in frequencies:
             if stop_event is not None and stop_event.is_set():
                 break                     # abort mid-sweep, cleanly
             temp = self.lakeshore.get_temperature('A')   # T for THIS point
-            
+            rdg_code, rdg_text = (0, "")
+            if hasattr(self.lakeshore, 'get_reading_status'):
+                try:
+                    rdg_code, rdg_text = self.lakeshore.get_reading_status('A')
+                except Exception:
+                    rdg_code, rdg_text = (0, "")
+            if not math.isfinite(temp):
+                rdg_code = rdg_code or 1
+                rdg_text = rdg_text or "non-finite temperature"
+
             # Issue #2: per-point safety kill check
-            if temp >= self.SAFETY_KILL_TEMP_K:
+            if math.isfinite(temp) and temp >= self.SAFETY_KILL_TEMP_K:
                 killed = self.check_safety_kill(temp)
                 points.append((temp, f, float('nan'), float('nan'), -1))
+                tstatus.append((rdg_code, rdg_text))
                 break
 
             R, X, status = self.lcr.perform_measurement(f, delay)
             points.append((temp, f, R, X, status))
-        return {'heater': htr, 'points': points, 'killed': killed}
+            tstatus.append((rdg_code, rdg_text))
+            if rdg_code == 0 and math.isfinite(temp):
+                last_valid_temp = temp
+        return {'heater': htr, 'heater_status': htr_status, 'points': points,
+                'tstatus': tstatus, 'last_valid_temp': last_valid_temp,
+                'killed': killed}
 
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
+        confirmed = True
         try:
-            self.lcr.close_instrument()
-        finally:
             if self.lakeshore:
-                self.lakeshore.close()
+                confirmed = (self.lakeshore.close() is not False)
+        except Exception as e:
+            confirmed = False
+            print(f"Warning: Issue during Lakeshore close: {e}")
+        finally:
+            self.last_heater_off_confirmed = confirmed
+            self.lcr.close_instrument()
+        return confirmed
 
 
 # ===============================================================================
@@ -518,6 +654,7 @@ class Integrated_CT_GUI:
 
     PROGRAM_VERSION = "1.1"
     LOGO_SIZE = 110
+    MAX_CONSECUTIVE_INVALID_READINGS = 10
 
     # --- Default frequency list (Section 4 of original instructions) ---
     DEFAULT_FREQS = (
@@ -1131,6 +1268,15 @@ class Integrated_CT_GUI:
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
 
+        if (not math.isfinite(R) or not math.isfinite(X)
+                or abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                or abs(X) >= E4980A_OVERLOAD_THRESHOLD):
+            nan = float('nan')
+            return [
+                nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
+                X, R, nan, nan, nan, omega, nan, nan,
+            ]
+
         scale = max(abs(R), abs(X))
         if math.isfinite(scale) and scale > 1e150:
             r_s = R / scale
@@ -1248,6 +1394,14 @@ class Integrated_CT_GUI:
     # START / STOP
     # ==================================================================
     def start_measurement(self):
+        if (getattr(self, 'is_running', False)
+                or getattr(self, 'is_stabilizing', False)
+                or getattr(self, '_stopping', False)
+                or (getattr(self, 'measurement_thread', None) is not None
+                    and self.measurement_thread.is_alive())):
+            self.log("Measurement is already active or stopping.")
+            return
+        initialized = False
         try:
             # --- Parse frequencies ---
             self.frequencies = self._parse_frequencies()
@@ -1281,15 +1435,23 @@ class Integrated_CT_GUI:
                     "folder are required.")
             kill_limit = self.backend.SAFETY_KILL_TEMP_K
             if not all(math.isfinite(params[k])
-                       for k in ('start_temp', 'end_temp', 'cutoff')):
+                       for k in ('start_temp', 'end_temp', 'cutoff',
+                                 'rate', 'ac_bias', 'dc_bias', 'delay')):
                 raise ValueError(
-                    "Start, End, and Cutoff temperatures must be finite "
-                    "numbers.")
+                    "All numeric parameters (temperatures, rate, biases, "
+                    "delay) must be finite numbers.")
             if not (0 < params['start_temp'] < params['end_temp']
                     < params['cutoff'] <= kill_limit):
                 raise ValueError(
                     f"Temperatures must satisfy 0 < start < end < cutoff "
                     f"<= {kill_limit:g} K (hard safety ceiling).")
+            if not (0.001 <= params['rate'] <= 100.0):
+                raise ValueError(
+                    "Ramp rate must be between 0.001 and 100 K/min.")
+            if params['delay'] < 0:
+                raise ValueError("Delay must be >= 0 s.")
+            if params['ac_bias'] <= 0:
+                raise ValueError("AC bias must be positive.")
 
             if params['corr_enabled']:
                 self.log(
@@ -1299,6 +1461,8 @@ class Integrated_CT_GUI:
 
             # --- Initialize hardware ---
             self.backend.initialize_instruments(params)
+            initialized = True
+            self._last_htr_error = 0
             self.log(f"Backend initialized for sample: "
                      f"{params['sample_name']}")
 
@@ -1342,6 +1506,11 @@ class Integrated_CT_GUI:
             self.root.after(100, self._process_data_queue)
 
         except Exception as e:
+            if initialized:
+                try:
+                    self.backend.close_instruments()
+                except Exception:
+                    pass
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             messagebox.showerror(
                 "Initialization Error",
@@ -1395,12 +1564,16 @@ class Integrated_CT_GUI:
         for f, path in self.freq_filepaths.items():
             with open(path, 'w', encoding='utf-8') as fh:
                 fh.write(self.DATA_HEADER + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
 
         self.status_log_path = status_path
         with open(self.status_log_path, 'w', encoding='utf-8') as fh:
             fh.write(
                 "Temperature(K)\tFrequency(Hz)\tR(Ohm)\tX(Ohm)\t"
                 "E4980A_Status\tOverload_Flag\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     # ------------------------------------------------------------------
     def _populate_plot_freq_dropdown(self):
@@ -1449,67 +1622,156 @@ class Integrated_CT_GUI:
         if from_user:
             self.log("Stop requested; waiting for worker to finish...")
 
-        self._stop_deadline = time.time() + 15.0
+        self._stop_requested_at = time.time()
+        self._stop_next_notice = self._stop_requested_at + 15.0
         self._poll_worker_stopped(from_user)
 
     def _poll_worker_stopped(self, from_user):
+        """Wait (without blocking Tk) for the worker to exit. Never touch
+        VISA handles on the Tk thread while the worker is still alive."""
         t = self.measurement_thread
-        if (
-            t is not None
-            and t.is_alive()
-            and time.time() < self._stop_deadline
-        ):
+        if t is not None and t.is_alive():
+            now = time.time()
+            if now >= getattr(self, '_stop_next_notice', 0.0):
+                self._stop_next_notice = now + 15.0
+                elapsed = now - getattr(self, '_stop_requested_at', now)
+                self.log(f"Still waiting for worker to exit before closing "
+                         f"instruments ({elapsed:.0f} s)...")
             self.root.after(
                 200, lambda: self._poll_worker_stopped(from_user))
             return
-        if t is not None and t.is_alive():
-            self.log("WARNING: worker did not exit in 15 s; "
-                     "closing sessions anyway.")
         self._finalize_stop(from_user)
 
     def _finalize_stop(self, from_user):
         self.start_button.config(state='normal')
         self.scan_button.config(state='normal')
+        heater_confirmed = True
         try:
-            self.backend.close_instruments()
+            if self.backend.close_instruments() is False:
+                heater_confirmed = False
         except Exception as e:
+            heater_confirmed = False
             self.log(f"WARNING: error closing instruments: {e}")
+        if getattr(getattr(self, 'backend', None), 'kill_heater_confirmed', None) is False:
+            heater_confirmed = False
         self._stopping = False
 
+        if not heater_confirmed:
+            self.log(
+                "!!! CRITICAL: HEATER OFF NOT CONFIRMED — "
+                "CHECK LAKE SHORE 350 FRONT PANEL IMMEDIATELY! !!!")
+            self._alert_bell()
+
         if self._close_after_stop:
+            if not heater_confirmed:
+                messagebox.showwarning(
+                    "HEATER OFF NOT CONFIRMED",
+                    "Lake Shore 350 heater OFF could NOT be confirmed!\n"
+                    "Turn off the heater manually at the front panel.")
             self.root.destroy()
             return
 
         if from_user:
-            self.log("Measurement stopped and instruments disconnected.")
-            messagebox.showinfo(
-                "Info", "Measurement stopped and instruments disconnected.")
+            if heater_confirmed:
+                self.log("Measurement stopped and instruments disconnected.")
+                messagebox.showinfo(
+                    "Info", "Measurement stopped and instruments disconnected.")
+            else:
+                messagebox.showwarning(
+                    "HEATER OFF NOT CONFIRMED",
+                    "Measurement stopped, but Lake Shore 350 heater OFF "
+                    "could NOT be confirmed!\n"
+                    "Turn off the heater manually at the front panel.")
 
     # ==================================================================
     # WORKER THREAD  (Section 7, amended by Appendix A.1)
     # ==================================================================
+    def _check_heater_status(self, code_text=None):
+        if code_text is None:
+            if not hasattr(self.backend.lakeshore, 'get_heater_status'):
+                return
+            try:
+                code_text = self.backend.lakeshore.get_heater_status(1)
+            except Exception:
+                return
+        code, text = code_text
+        last = getattr(self, '_last_htr_error', 0)
+        if code == last:
+            return
+        self._last_htr_error = code
+        if code:
+            self.data_queue.put(
+                f"LOG:!!! Lakeshore 350 HEATER ERROR: HTRST? 1 = {code} "
+                f"({text}). Check heater circuit! !!!")
+        else:
+            self.data_queue.put(
+                "LOG:Lakeshore 350 heater error cleared (HTRST? 1 = 0).")
+
     def _measurement_worker(self):
         params = self.backend.params
+        lakeshore = self.backend.lakeshore
         try:
-            # --- Stabilization Phase (verbatim from R-T template) ---
+            # --- Stabilization Phase ---
+            consec_invalid = 0
             while self.is_stabilizing and not self.stop_event.is_set():
-                current_temp = self.backend.lakeshore.get_temperature('A')
-                if current_temp >= self.backend.SAFETY_KILL_TEMP_K:
+                current_temp = lakeshore.get_temperature('A')
+                rdg_code, rdg_text = (0, "")
+                if hasattr(lakeshore, 'get_reading_status'):
+                    try:
+                        rdg_code, rdg_text = lakeshore.get_reading_status('A')
+                    except Exception:
+                        rdg_code, rdg_text = (0, "")
+                self._check_heater_status()
+                if (math.isfinite(current_temp)
+                        and current_temp >= self.backend.SAFETY_KILL_TEMP_K):
                     self.backend.check_safety_kill(current_temp)
                     self.data_queue.put("CUTOFF")
                     self.is_stabilizing = False
                     self.is_running = False
                     return
+                if rdg_code or not math.isfinite(current_temp):
+                    consec_invalid += 1
+                    self.data_queue.put(
+                        f"LOG:Lakeshore 350 invalid reading (RDGST? A = "
+                        f"{rdg_code} {rdg_text}, T={current_temp}) "
+                        f"({consec_invalid}/{self.MAX_CONSECUTIVE_INVALID_READINGS}).")
+                    if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
+                        htr_ok = False
+                        try:
+                            if hasattr(lakeshore, 'heater_off'):
+                                htr_ok = bool(lakeshore.heater_off(1))
+                            else:
+                                lakeshore.set_heater_range(1, 'off')
+                                htr_ok = self.backend._verify_heater_range_off()
+                        except Exception:
+                            htr_ok = False
+                        self.is_stabilizing = False
+                        self.is_running = False
+                        if not htr_ok:
+                            self.data_queue.put(
+                                "LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
+                                "CHECK INSTRUMENT!")
+                            htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
+                        else:
+                            htr_msg = "heater turned OFF."
+                        raise RuntimeError(
+                            f"Lakeshore 350 reported {consec_invalid} "
+                            f"consecutive invalid readings during stabilization; "
+                            f"{htr_msg}")
+                    self.stop_event.wait(2)
+                    continue
+                consec_invalid = 0
                 self.data_queue.put(
                     f"LOG:Stabilizing... Current: {current_temp:.4f} K "
                     f"(Target: {params['start_temp']} K)")
 
                 if current_temp > params['start_temp'] + 5.0:
-                    self.backend.lakeshore.set_heater_range(1, 'off')
+                    lakeshore.set_heater_range(1, 'off')
                 else:
-                    self.backend.lakeshore.set_heater_range(1, 'high')
-                    self.backend.lakeshore.set_setpoint(
-                        1, params['start_temp'])
+                    # SETP before RANGE so heater never energizes toward a stale setpoint
+                    lakeshore.setup_ramp(1, 0, ramp_on=False)
+                    lakeshore.set_setpoint(1, params['start_temp'])
+                    lakeshore.set_heater_range(1, 'high')
 
                 if abs(current_temp - params['start_temp']) < 5.0:
                     self.data_queue.put(
@@ -1523,19 +1785,29 @@ class Integrated_CT_GUI:
 
             # --- Ramp Phase ---
             if self.is_running and not self.stop_event.is_set():
-                # Enable ramp FIRST: a SETP sent while ramping is off is
-                # applied instantly and would bypass the ramp rate entirely.
-                self.backend.lakeshore.setup_ramp(1, params['rate'])
-                self.backend.lakeshore.set_setpoint(1, params['end_temp'])
-                self.backend.lakeshore.set_heater_range(1, 'high')
+                # Enforce RAMP 1,0,0 -> SETP T_now -> RAMP 1,1,rate -> SETP target -> RANGE
+                current_temp = lakeshore.get_temperature('A')
+                if not math.isfinite(current_temp):
+                    raise RuntimeError(
+                        f"Cannot start ramp: non-finite temperature {current_temp}.")
+                if hasattr(lakeshore, 'start_ramp'):
+                    lakeshore.start_ramp(
+                        1, params['end_temp'], params['rate'], current_temp)
+                else:
+                    lakeshore.setup_ramp(1, 0, ramp_on=False)
+                    lakeshore.set_setpoint(1, current_temp)
+                    lakeshore.setup_ramp(1, params['rate'])
+                    lakeshore.set_setpoint(1, params['end_temp'])
+                lakeshore.set_heater_range(1, 'high')
                 self.data_queue.put(
-                    f"LOG:Hardware ramp started towards "
-                    f"{params['end_temp']} K at {params['rate']} K/min.")
+                    f"LOG:Hardware ramp started from {current_temp:.4f} K "
+                    f"towards {params['end_temp']} K at {params['rate']} K/min.")
                 self.start_time = time.time()
 
             # --- Measurement Loop ---
             # Appendix A.1: measure_frequency_sweep reads T inside the
             # frequency loop so every data point is bound to its own T.
+            consec_invalid = 0
             while self.is_running and not self.stop_event.is_set():
                 cycle = self.backend.measure_frequency_sweep(
                     self.frequencies, params['delay'], self.stop_event)
@@ -1545,15 +1817,46 @@ class Integrated_CT_GUI:
                 
                 elapsed = time.time() - self.start_time
                 self.data_queue.put(('CYCLE', cycle, elapsed))
+                if 'heater_status' in cycle:
+                    self._check_heater_status(cycle['heater_status'])
 
                 # Check if the safety kill was triggered
                 if cycle.get('killed', False):
                     self.data_queue.put("CUTOFF")
                     break
 
+                for rdg_code, _rdg_text in cycle.get('tstatus', []):
+                    if rdg_code:
+                        consec_invalid += 1
+                    else:
+                        consec_invalid = 0
+                if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
+                    htr_ok = False
+                    try:
+                        if hasattr(lakeshore, 'heater_off'):
+                            htr_ok = bool(lakeshore.heater_off(1))
+                        else:
+                            lakeshore.set_heater_range(1, 'off')
+                            htr_ok = self.backend._verify_heater_range_off()
+                    except Exception:
+                        htr_ok = False
+                    if not htr_ok:
+                        self.data_queue.put(
+                            "LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
+                            "CHECK INSTRUMENT!")
+                        htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
+                    else:
+                        htr_msg = "heater turned OFF."
+                    raise RuntimeError(
+                        f"Lakeshore 350 reported {consec_invalid} consecutive "
+                        f"invalid readings while heater was ON; {htr_msg}")
+
                 # Termination check uses the temperature of the LAST
-                # point measured in this cycle.
-                last_temp = cycle['points'][-1][0]
+                # valid finite point measured in this cycle.
+                last_temp = cycle.get('last_valid_temp',
+                                      cycle['points'][-1][0])
+                if last_temp is None or not math.isfinite(last_temp):
+                    continue
                 if last_temp >= params['cutoff']:
                     self.data_queue.put("CUTOFF")
                     break
@@ -1562,7 +1865,7 @@ class Integrated_CT_GUI:
                     break
 
         except Exception as e:
-            self.data_queue.put(e)
+            self.data_queue.put(('ERROR', e, traceback.format_exc()))
 
     # ==================================================================
     # QUEUE PROCESSING (main thread)
@@ -1570,6 +1873,7 @@ class Integrated_CT_GUI:
     def _process_data_queue(self):
         # Issue #4 Fix: Fully drain the queue before acting on terminal events
         terminal = None
+        terminal_tb = None
         try:
             while not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
@@ -1580,6 +1884,8 @@ class Integrated_CT_GUI:
                     terminal = "CUTOFF"          # defer; keep draining
                 elif isinstance(data, str) and data == "COMPLETE":
                     terminal = "COMPLETE"        # defer; keep draining
+                elif isinstance(data, tuple) and data[0] == 'ERROR':
+                    _, terminal, terminal_tb = data
                 elif isinstance(data, Exception):
                     terminal = data
                 elif isinstance(data, tuple) and data[0] == 'CYCLE':
@@ -1595,7 +1901,7 @@ class Integrated_CT_GUI:
             self._handle_complete_event()
             return
         if isinstance(terminal, Exception):
-            self._handle_runtime_error(terminal)
+            self._handle_runtime_error(terminal, terminal_tb)
             return
         if self.is_running or self.is_stabilizing:
             self.root.after(200, self._process_data_queue)
@@ -1648,6 +1954,8 @@ class Integrated_CT_GUI:
             with open(self.freq_filepaths[f], 'a',
                       encoding='utf-8') as fh:
                 fh.write(row_str + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
 
             status_path = getattr(self, 'status_log_path', None)
             if status_path:
@@ -1657,6 +1965,8 @@ class Integrated_CT_GUI:
                     sfh.write(
                         f"{temp:.6E}\t{f:.6E}\t{R:.6E}\t{X:.6E}\t"
                         f"{int(status):d}\t{overload:d}\n")
+                    sfh.flush()
+                    os.fsync(sfh.fileno())
 
     # ==================================================================
     # DATA STORAGE UPDATE (Appendix A.4: per-frequency keyed)
@@ -1781,37 +2091,44 @@ class Integrated_CT_GUI:
                 self.ax_main.set_xlim(xlo - pad, xhi + pad)
 
     # ==================================================================
-    # EVENT HANDLERS  (identical logic to R-T template)
+    # EVENT HANDLERS  (unattended-run safe: log + bell, no modal dialogs)
     # ==================================================================
+    def _alert_bell(self):
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+
     def _handle_cutoff_event(self):
         confirmed = getattr(self.backend, 'kill_heater_confirmed', None)
         if confirmed is False:
             self.log(
-                "!!! CRITICAL: SAFETY KILL UNCONFIRMED — "
-                "TURN OFF HEATER MANUALLY! !!!")
-            msg = ("Safety cutoff temperature reached, but heater-off was "
-                   "UNCONFIRMED. TURN OFF HEATER MANUALLY!")
+                "!!! CRITICAL: HEATER OFF NOT CONFIRMED — "
+                "CHECK INSTRUMENT (SAFETY KILL UNCONFIRMED)! !!!")
+        elif confirmed is True:
+            self.log("!!! SAFETY CUTOFF REACHED — Heater turned OFF. !!!")
         else:
-            self.log("!!! SAFETY CUTOFF REACHED !!!")
-            msg = "Safety cutoff temperature reached."
+            self.log("!!! SAFETY CUTOFF REACHED — Stopping measurement and "
+                     "shutting down heater. !!!")
         self._update_live_plots(force=True)
         self.stop_measurement(False)
-        messagebox.showwarning("Cutoff", msg)
+        self._alert_bell()
 
     # ------------------------------------------------------------------
     def _handle_complete_event(self):
-        self.log("Target temperature reached.")
+        self.log("Target temperature reached. Measurement complete.")
         self._update_live_plots(force=True)
         self.stop_measurement(False)
-        messagebox.showinfo("Finished", "Measurement complete.")
+        self._alert_bell()
 
     # ------------------------------------------------------------------
-    def _handle_runtime_error(self, exception):
-        self.log(f"RUNTIME ERROR: {traceback.format_exc()}")
+    def _handle_runtime_error(self, exception, tb_text=None):
+        if tb_text:
+            self.log(f"RUNTIME ERROR: {exception}\n{tb_text}")
+        else:
+            self.log(f"RUNTIME ERROR: {exception}")
         self.stop_measurement(False)
-        messagebox.showerror(
-            "Runtime Error",
-            f"A critical error occurred: {exception}")
+        self._alert_bell()
 
     # ==================================================================
     # VISA SCAN (identity-aware, for BOTH instruments)
@@ -1836,7 +2153,11 @@ class Integrated_CT_GUI:
             return
 
         self.log("Scanning for VISA instruments (querying *IDN?)...")
-        resources = rm.list_resources()
+        try:
+            resources = rm.list_resources()
+        except Exception as e:
+            self.log(f"ERROR: Failed to list VISA resources: {e}")
+            return
         if not resources:
             self.log("No VISA instruments found.")
             return

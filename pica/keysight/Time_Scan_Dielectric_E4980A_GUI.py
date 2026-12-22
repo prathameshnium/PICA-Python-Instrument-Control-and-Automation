@@ -736,8 +736,9 @@ class LCR_Backend:
 
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF")
+        if self.has_opt001:
+            inst.write(":FUNC:SMON:VDC OFF")
+            inst.write(":FUNC:SMON:IDC OFF")
         time.sleep(0.2)
 
         if p["alc_enabled"]:

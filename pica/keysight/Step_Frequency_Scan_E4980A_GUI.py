@@ -428,10 +428,17 @@ def is_model_350_idn(idn):
 
 class Lakeshore_Backend:
     HARD_TEMP_LIMIT_K = 340.0  # hardcoded kill switch (§3a) — not in GUI
+    RDGST_BITS = (
+        (1, "invalid reading"), (16, "temp underrange"),
+        (32, "temp overrange"), (64, "units zero"), (128, "units overrange"),
+    )
+    HEATER_ERRORS = {0: "No error", 1: "Heater open load", 2: "Heater short"}
 
     def __init__(self):
         self.lakeshore = None
         self.last_visa = None    # HARD-2: remembered for reconnect()
+        self.last_reading_status = (0, "")
+        self.last_heater_status = (0, "No error")
         self.rm = None
         if pyvisa:
             try:
@@ -486,12 +493,27 @@ class Lakeshore_Backend:
             raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
         self.lakeshore.write(f"RANGE {output},{range_code}")
 
-    def configure_ramp(self, setpoint, rate, heater_range):
-        # Fix #2: caller already passes a clean range string; no .split() here
-        self.set_heater_range(1, heater_range)
+    def configure_ramp(self, setpoint, rate, heater_range,
+                       current_temperature=None):
+        """Enforce RAMP 1,0,0 -> SETP T_now -> RAMP 1,1,rate -> SETP target -> RANGE."""
+        if not (math.isfinite(setpoint) and math.isfinite(rate) and rate > 0):
+            raise ValueError(
+                f"Invalid ramp parameters: setpoint={setpoint}, rate={rate}")
+        if current_temperature is None:
+            current_temperature = float(
+                self.lakeshore.query("KRDG? A").strip())
+        if not math.isfinite(current_temperature):
+            raise ValueError(
+                f"Cannot pin setpoint to non-finite temperature "
+                f"{current_temperature}")
+        self.lakeshore.write("RAMP 1,0,0")
+        self.lakeshore.write(f"SETP 1,{current_temperature:.3f}")
+        time.sleep(0.1)
         self.lakeshore.write(f"RAMP 1,1,{rate}")
         time.sleep(0.1)
         self.lakeshore.write(f"SETP 1,{setpoint}")
+        time.sleep(0.1)
+        self.set_heater_range(1, heater_range)
 
     def set_ramp_rate(self, rate):
         """Change ramp rate without touching heater range or setpoint."""
@@ -511,6 +533,15 @@ class Lakeshore_Backend:
                 temp = float(self.lakeshore.query("KRDG? A").strip())
                 resistance = float(self.lakeshore.query("SRDG? A").strip())
                 htr_output = float(self.lakeshore.query("HTR? 1").strip())
+                rd_code = int(float(self.lakeshore.query("RDGST? A").strip()))
+                ht_code = int(float(self.lakeshore.query("HTRST? 1").strip()))
+                names = [n for bit, n in self.RDGST_BITS if rd_code & bit]
+                if rd_code and not names:
+                    names = [f"unknown bit(s) {rd_code}"]
+                self.last_reading_status = (rd_code, ", ".join(names))
+                self.last_heater_status = (
+                    ht_code,
+                    self.HEATER_ERRORS.get(ht_code, f"unknown code {ht_code}"))
                 return temp, resistance, htr_output
             except Exception as e:
                 last_err = e
@@ -535,34 +566,66 @@ class Lakeshore_Backend:
         parts = self.lakeshore.query(f"PID? {output}").split(",")
         return float(parts[0]), float(parts[1]), float(parts[2])
 
-    def check_overtemp(self, temp):
-        """Returns True and kills heater if temp >= HARD_TEMP_LIMIT_K."""
-        if temp >= self.HARD_TEMP_LIMIT_K:
+    def _heater_off_verified(self, retries=3):
+        """Send RANGE 1,0 (verified via RANGE? 1 == 0) + RAMP 1,0,0 up to
+        `retries` times. Returns True iff RANGE? 1 confirmed 0."""
+        if not self.lakeshore:
+            return True
+        confirmed = False
+        for attempt in range(retries):
             try:
                 self.lakeshore.write("RANGE 1,0")
-                self.lakeshore.write("RAMP 1,0,0")
+                raw = self.lakeshore.query("RANGE? 1")
+                ok = False
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    ok = math.isfinite(raw) and int(raw) == 0
+                elif isinstance(raw, str) and raw.strip():
+                    val = float(raw.strip())
+                    ok = math.isfinite(val) and int(val) == 0
+                try:
+                    self.lakeshore.write("RAMP 1,0,0")
+                except Exception as ramp_err:
+                    print(f"RAMP 1,0,0 warning: {ramp_err}")
+                if ok:
+                    confirmed = True
+                    break
+                print(f"Heater-off attempt {attempt + 1} unconfirmed: "
+                      f"RANGE? 1 = {raw!r}")
             except Exception as e:
-                print(f"KILL SWITCH: heater-off command failed: {e}")
+                print(f"Heater-off attempt {attempt + 1} failed: {e}")
+            time.sleep(0.5)
+        if not confirmed:
+            print("CRITICAL: Lake Shore 350 heater OFF UNCONFIRMED — "
+                  "TURN OFF HEATER MANUALLY!")
+        return confirmed
+
+    def check_overtemp(self, temp):
+        """Returns True and kills heater (3x verified) if temp >= HARD_TEMP_LIMIT_K."""
+        if math.isfinite(temp) and temp >= self.HARD_TEMP_LIMIT_K:
+            self.last_heater_off_confirmed = self._heater_off_verified(retries=3)
             return True
         return False
 
     def stop_ramp(self):
-        if self.lakeshore:
-            try:
-                self.lakeshore.write("RAMP 1,0,0")
-                self.set_heater_range(1, "off")
-            except Exception as e:
-                print(f"stop_ramp warning: {e}")
+        if not self.lakeshore:
+            self.last_heater_off_confirmed = True
+            return True
+        ok = self._heater_off_verified(retries=3)
+        self.last_heater_off_confirmed = ok
+        return ok
 
     def shutdown(self):
-        if self.lakeshore:
-            try:
-                self.stop_ramp()
-                self.lakeshore.close()
-            except Exception as e:
-                print(f"Lakeshore shutdown warning: {e}")
-            finally:
-                self.lakeshore = None
+        if not self.lakeshore:
+            return True
+        confirmed = False
+        try:
+            confirmed = self.stop_ramp()
+            self.lakeshore.close()
+        except Exception as e:
+            print(f"Lakeshore shutdown warning: {e}")
+        finally:
+            self.lakeshore = None
+        return confirmed
 
 
 # ============================================================
@@ -615,66 +678,83 @@ class LCR_Backend:
         if not self.rm:
             raise ConnectionError("VISA Resource Manager unavailable.")
         inst = self.rm.open_resource(p["lcr_visa"])
-        inst.timeout = 60000
-        inst.read_termination = "\n"
-        inst.write_termination = "\n"
-        self.instrument = inst
+        idn_verified = False
+        try:
+            inst.timeout = 60000
+            inst.read_termination = "\n"
+            inst.write_termination = "\n"
+            self.instrument = inst
 
-        idn = inst.query("*IDN?").strip()
-        if "E4980" not in idn:
-            inst.close()
-            raise ConnectionError(f"Not an E4980A: {idn}")
-        self.has_opt001 = "001" in inst.query("*OPT?")
+            idn = inst.query("*IDN?").strip()
+            if "E4980" not in idn:
+                raise ConnectionError(f"Not an E4980A: {idn}")
+            idn_verified = True
+            self.has_opt001 = "001" in inst.query("*OPT?")
 
-        v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
-        v_ac_max = min(2.0, 20.0 if self.has_opt001 else 2.0)
-        if abs(p["dc_bias"]) > v_bias_max:
-            raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
-        if not (0 < p["ac_bias"] <= v_ac_max):
-            raise ValueError(f"AC level outside 0-{v_ac_max} Vrms limit.")
+            v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
+            v_ac_max = min(2.0, 20.0 if self.has_opt001 else 2.0)
+            if abs(p["dc_bias"]) > v_bias_max:
+                raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
+            if not (0 < p["ac_bias"] <= v_ac_max):
+                raise ValueError(f"AC level outside 0-{v_ac_max} Vrms limit.")
 
-        inst.write("*RST; *CLS"); time.sleep(1.0)
-        inst.write(":DISP:ENAB ON"); time.sleep(0.2)
-        inst.write(":FUNC:IMP RX")
-        inst.write(f":APER {p['aper']}")
-        inst.write(":FUNC:IMP:RANG:AUTO ON"); time.sleep(0.2)
-        inst.write(":FORM ASC")
-        inst.write(":FUNC:SMON:VAC ON")
-        inst.write(":FUNC:SMON:IAC ON")
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF"); time.sleep(0.2)
-        inst.write(":AMPL:ALC ON" if p["alc_enabled"] else ":AMPL:ALC OFF")
-        time.sleep(0.2)
-        inst.write(f":CORR:LENG {p['cable_len']}")
-        if p["corr_enabled"]:
-            inst.write(":CORR:OPEN:STAT ON")
-            inst.write(":CORR:SHOR:STAT ON")
-        else:
-            inst.write(":CORR:OPEN:STAT OFF")
-            inst.write(":CORR:SHOR:STAT OFF")
-        time.sleep(0.2)
-        inst.write(f":VOLT {p['ac_bias']}"); time.sleep(0.5)
-        inst.write(":TRIG:SOUR BUS")
-        inst.write(":INIT:CONT ON"); time.sleep(0.2)
-
-        if abs(p["dc_bias"]) < 1e-9:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT OFF")
-        else:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT ON"); time.sleep(0.5)
+            inst.write("*RST; *CLS"); time.sleep(1.0)
+            inst.write(":DISP:ENAB ON"); time.sleep(0.2)
+            inst.write(":FUNC:IMP RX")
+            inst.write(f":APER {p['aper']}")
+            inst.write(":FUNC:IMP:RANG:AUTO ON"); time.sleep(0.2)
+            inst.write(":FORM ASC")
+            inst.write(":FUNC:SMON:VAC ON")
+            inst.write(":FUNC:SMON:IAC ON")
             if self.has_opt001:
-                self.safe_ramp_dc_bias(p["dc_bias"])
+                inst.write(":FUNC:SMON:VDC OFF")
+                inst.write(":FUNC:SMON:IDC OFF")
+            time.sleep(0.2)
+            inst.write(":AMPL:ALC ON" if p["alc_enabled"] else ":AMPL:ALC OFF")
+            time.sleep(0.2)
+            inst.write(f":CORR:LENG {p['cable_len']}")
+            if p["corr_enabled"]:
+                inst.write(":CORR:OPEN:STAT ON")
+                inst.write(":CORR:SHOR:STAT ON")
             else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V."
-                    )
-                inst.write(f":BIAS:VOLT {p['dc_bias']}")
-                time.sleep(1.0)
+                inst.write(":CORR:OPEN:STAT OFF")
+                inst.write(":CORR:SHOR:STAT OFF")
+            time.sleep(0.2)
+            inst.write(f":VOLT {p['ac_bias']}"); time.sleep(0.5)
+            inst.write(":TRIG:SOUR BUS")
+            inst.write(":INIT:CONT ON"); time.sleep(0.2)
 
-        self._check_errors("configuration")
-        print(f"  E4980A configured: {idn}")
+            if abs(p["dc_bias"]) < 1e-9:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT OFF")
+            else:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT ON"); time.sleep(0.5)
+                if self.has_opt001:
+                    self.safe_ramp_dc_bias(p["dc_bias"])
+                else:
+                    if p["dc_bias"] not in (1.5, 2.0):
+                        raise ValueError(
+                            "Without Option 001, DC bias must be 0, 1.5 or 2 V."
+                        )
+                    inst.write(f":BIAS:VOLT {p['dc_bias']}")
+                    time.sleep(1.0)
+
+            self._check_errors("configuration")
+            print(f"  E4980A configured: {idn}")
+        except Exception:
+            if idn_verified:
+                try:
+                    inst.write(":BIAS:VOLT 0")
+                    inst.write(":BIAS:STAT OFF")
+                except Exception:
+                    pass
+            try:
+                inst.close()
+            except Exception:
+                pass
+            self.instrument = None
+            raise
 
     def reconnect(self):
         """HARD-2: close and fully re-initialize from the stored params
@@ -1599,8 +1679,12 @@ class CombinedGUI:
             start = float(self.entry_start.get())
             end = float(self.entry_end.get())
             step = float(self.entry_step.get())
-            if step <= 0:
-                raise ValueError("Step must be positive")
+            if not all(math.isfinite(v) for v in (start, end, step)) or step <= 0:
+                raise ValueError("Start, End, and Step must be finite and Step > 0.")
+            n_est = int(abs(end - start) / step) + 1
+            if n_est > 5000:
+                raise ValueError(
+                    f"Too many setpoints ({n_est} > 5000). Increase Step.")
             # Fix #9: np.arange with drift-free endpoint
             if start < end:
                 pts = np.arange(start, end + step/2, step)
@@ -1609,12 +1693,14 @@ class CombinedGUI:
             for v in pts:
                 self.listbox.insert(tk.END, f"{v:.2f}")
             self._sort_listbox()
-        except ValueError:
-            messagebox.showerror("Input Error", "Invalid Start/End/Step.")
+        except ValueError as e:
+            messagebox.showerror("Input Error", str(e))
 
     def _add_manual_step(self):
         try:
             v = float(self.entry_manual.get())
+            if not math.isfinite(v):
+                raise ValueError("Temperature must be finite.")
             self.listbox.insert(tk.END, f"{v:.2f}")
             self.entry_manual.delete(0, tk.END)
             self._sort_listbox()
@@ -1673,9 +1759,12 @@ class CombinedGUI:
         try:
             for k, w in self.entries.items():
                 if w["lock"] is not None and not w["locked"]:
-                    updates[k] = float(w["entry"].get())
-        except ValueError:
-            messagebox.showerror("Invalid Input", "Unlocked params must be numeric.")
+                    val = float(w["entry"].get())
+                    if not math.isfinite(val):
+                        raise ValueError(f"{k} must be a finite number.")
+                    updates[k] = val
+        except ValueError as e:
+            messagebox.showerror("Invalid Input", f"Unlocked params invalid: {e}")
             return
         try:
             caps, default_cap = parse_ramp_table(self.ramp_table_var.get())
@@ -1683,6 +1772,13 @@ class CombinedGUI:
             updates["ramp_default_cap"] = default_cap
         except ValueError as e:
             messagebox.showerror("Ramp Table Error", str(e))
+            return
+        try:
+            merged = dict(self.params)
+            merged.update(updates)
+            self._check_ls_params(merged)
+        except ValueError as e:
+            messagebox.showerror("Invalid Live Update", str(e))
             return
         self.cmd_queue.put(("params", updates))
         shown = {k: v for k, v in updates.items() if k != "ramp_caps"}
@@ -1768,6 +1864,12 @@ class CombinedGUI:
     # Start / Stop (fix #4: stop only signals worker; MAJ-5: no direct flag write)
     # ------------------------------------------------------------
     def start_sequence(self):
+        if self.is_running or (
+            getattr(self, "worker_thread", None) is not None
+            and self.worker_thread.is_alive()
+        ):
+            self.log("Sequence is already running.")
+            return
         setpoints = list(self.listbox.get(0, tk.END))
         if not setpoints:
             messagebox.showwarning("Empty Sequence", "Add at least one setpoint."); return
@@ -1777,6 +1879,8 @@ class CombinedGUI:
             self.params = self._validate_ls_params()
             self.lcr_params = self._validate_lcr_params()
             self.setpoint_floats = [float(x) for x in setpoints]
+            if not all(math.isfinite(t) and t > 0 for t in self.setpoint_floats):
+                raise ValueError("All setpoints must be positive finite numbers.")
             # ADV-4: every setpoint must respect the soft limit
             too_hot = [t for t in self.setpoint_floats
                        if t > self.params["max_temp"]]
@@ -1842,6 +1946,10 @@ class CombinedGUI:
         self._decade_ylims.clear()
         self._temp_plot_dirty = False
         self._freq_plot_dirty = False
+        self._consec_invalid_rdgst = 0
+        self._last_rdgst = 0
+        self._last_htr_error = 0
+        self._final_status = False
         self.progress["value"] = 0
         self._pending_progress = None
         self.progress["maximum"] = len(self.setpoint_floats) * len(self.sweep_frequencies)
@@ -1896,13 +2004,28 @@ class CombinedGUI:
         }
         p["ramp_caps"], p["ramp_default_cap"] = \
             parse_ramp_table(self.ramp_table_var.get())
+        self._check_ls_params(p)
+        return p
+
+    def _check_ls_params(self, p):
+        """Range & finiteness checks on temperature parameters (Start + Live)."""
+        numeric_keys = (
+            "tol", "soak", "rate", "delay", "app_band", "app_rate", "drift",
+            "stab_timeout", "max_temp", "step_factor", "first_factor",
+            "min_rate", "max_rate", "ramp_default_cap",
+        )
+        for k in numeric_keys:
+            if k in p and not math.isfinite(p[k]):
+                raise ValueError(f"Parameter '{k}' must be a finite number.")
         if not p["ls_visa"]: raise ValueError("Select Lakeshore VISA.")
-        if p["rate"] <= 0: raise ValueError("Fixed rate must be positive.")
+        if p["rate"] <= 0 or p["rate"] > 100.0:
+            raise ValueError("Fixed rate must be in (0, 100] K/min.")
         if p["tol"] <= 0: raise ValueError("Tolerance must be positive.")
         if p["soak"] <= 0: raise ValueError("Stabilization window must be positive.")
         if p["delay"] <= 0: raise ValueError("Poll delay must be positive.")
         if p["app_band"] <= 0: raise ValueError("Approach band must be positive.")
-        if p["app_rate"] <= 0: raise ValueError("Approach rate must be positive.")
+        if p["app_rate"] <= 0 or p["app_rate"] > 100.0:
+            raise ValueError("Approach rate must be in (0, 100] K/min.")
         if p["drift"] <= 0: raise ValueError("Drift limit must be positive.")
         if p["stab_timeout"] < 0: raise ValueError("Timeout must be >= 0 (0 disables).")
         if p["app_band"] <= p["tol"]:
@@ -1911,15 +2034,14 @@ class CombinedGUI:
             raise ValueError("Step factor must be positive.")
         if not (0 < p["first_factor"] <= 1):
             raise ValueError("First-step factor must be in (0, 1].")
-        if p["min_rate"] <= 0 or p["max_rate"] < p["min_rate"]:
-            raise ValueError("Need 0 < Min Rate <= Max Rate.")
+        if p["min_rate"] <= 0 or p["max_rate"] < p["min_rate"] or p["max_rate"] > 100.0:
+            raise ValueError("Need 0 < Min Rate <= Max Rate <= 100 K/min.")
         if p["heater_range"] == "0":
             raise ValueError("Heater range 0 (off) cannot start a sequence.")
         if not (0 < p["max_temp"] <= Lakeshore_Backend.HARD_TEMP_LIMIT_K):
             raise ValueError(
                 f"Max Temp must be in (0, "
                 f"{Lakeshore_Backend.HARD_TEMP_LIMIT_K:g}] K.")
-        return p
 
     def _validate_lcr_params(self):
         lcr_visa = self.lcr_cb.get()
@@ -1937,6 +2059,13 @@ class CombinedGUI:
             "lcr_visa": lcr_visa,
         }
         if not p["lcr_visa"]: raise ValueError("Select LCR VISA.")
+        for k in ("ac_bias", "dc_bias", "delay"):
+            if not math.isfinite(p[k]):
+                raise ValueError(f"LCR parameter '{k}' must be finite.")
+        if p["ac_bias"] <= 0:
+            raise ValueError("AC bias must be positive.")
+        if p["delay"] < 0:
+            raise ValueError("LCR frequency delay must be >= 0 s.")
         return p
 
     def set_ui_state(self, running: bool):
@@ -1990,6 +2119,8 @@ class CombinedGUI:
                     self.log(m["text"])
                 elif t == "status":
                     self._update_status_ui(m["text"], m["color"])
+                    if m.get("final"):
+                        self._final_status = True
                 elif t == "beep":
                     # FRZ-3: beep executes on the Tk thread. HARD-4: the
                     # worker may ask for several (alarm-grade events).
@@ -2046,7 +2177,8 @@ class CombinedGUI:
                 elif t == "worker_done":
                     self.set_ui_state(running=False)
                     self._set_keep_awake(False)  # HARD-1: sleep allowed again
-                    self._update_status_ui("IDLE", self.CLR_HEADER)
+                    if not getattr(self, "_final_status", False):
+                        self._update_status_ui("IDLE", self.CLR_HEADER)
                     return  # worker is gone; stop polling
         except queue.Empty:
             pass
@@ -2063,6 +2195,12 @@ class CombinedGUI:
     def calculate_impedance_parameters(self, f, R, X):
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
+        if (not math.isfinite(R) or not math.isfinite(X)
+                or abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                or abs(X) >= E4980A_OVERLOAD_THRESHOLD):
+            nan = float("nan")
+            return [nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
+                    X, R, nan, nan, nan, omega, nan, nan]
         scale = max(abs(R), abs(X))
         if math.isfinite(scale) and scale > 1e150:
             r_s = R / scale
@@ -2269,31 +2407,38 @@ class CombinedGUI:
 
             if self.is_running:
                 self._put_gui_msg("log", text="Sequence complete.")
-                self._put_gui_msg("status", text="COMPLETE", color=self.CLR_ACCENT_GREEN)
+                self._put_gui_msg("status", text="COMPLETE", color=self.CLR_ACCENT_GREEN, final=True)
                 self._put_gui_msg("sequence_complete")
 
         except SoftLimitAbort as e:
             # ADV-4: graceful safety abort (ramp/heater stopped in finally)
             self._put_gui_msg("log",
-                text=f"SAFETY ABORT: {e} Ramp stopped, heater off.")
+                text=f"SAFETY ABORT: {e} Soft limit reached; stopping ramp and turning heater off...")
             self._put_gui_msg("status", text="SAFETY ABORT (MAX TEMP)",
-                              color=self.CLR_ACCENT_RED)
+                              color=self.CLR_ACCENT_RED, final=True)
             self._put_gui_msg("beep", times=5)   # HARD-4: alarm, no modal
         except Exception as e:
             self._put_gui_msg("log",
                 text=f"CRITICAL: {e}\n{traceback.format_exc()}")
-            self._put_gui_msg("status", text="ERROR", color=self.CLR_ACCENT_RED)
+            self._put_gui_msg("status", text="ERROR", color=self.CLR_ACCENT_RED, final=True)
             self._put_gui_msg("beep", times=3)   # HARD-4: alarm, no modal
         finally:
-            # §3f: crash-safe shutdown
+            # §3f: crash-safe shutdown — turn heater OFF BEFORE closing LCR
+            try:
+                if self.ls_backend.shutdown() is False:
+                    self._put_gui_msg("log",
+                        text="CRITICAL: HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT "
+                             "(Lake Shore 350 RANGE? 1 did not confirm 0).")
+                    self._put_gui_msg("status",
+                        text="HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
+                        color=self.CLR_ACCENT_RED, final=True)
+                    self._put_gui_msg("beep", times=5)
+            except Exception as e:
+                print(f"Lakeshore shutdown warning: {e}")
             try:
                 self.lcr_backend.close_instrument()
             except Exception as e:
                 print(f"LCR shutdown warning: {e}")
-            try:
-                self.ls_backend.shutdown()
-            except Exception as e:
-                print(f"Lakeshore shutdown warning: {e}")
             self._close_data_file()
             self.is_running = False
             self._worker_phase = None
@@ -2390,7 +2535,7 @@ class CombinedGUI:
         if pre_target is not None:
             self._worker_phase = "PRE_RAMP"
             self.ls_backend.configure_ramp(pre_target, ramp_rate,
-                                           p["heater_range"])
+                                           p["heater_range"], temp)
             self._put_gui_msg("log",
                 text=f"Stage 1: ramp ({ramp_rate:g} K/min) to pre-target "
                      f"{pre_target:.2f} K ({p['app_band']} K short of {target} K).")
@@ -2401,7 +2546,7 @@ class CombinedGUI:
             self._worker_phase = "FINAL_APPROACH"
             self._current_rate = app_rate
             self.ls_backend.configure_ramp(target, app_rate,
-                                           p["heater_range"])
+                                           p["heater_range"], temp)
             self._put_gui_msg("log",
                 text=f"Already within approach band — slow approach "
                      f"({app_rate:g} K/min) to {target} K.")
@@ -2536,6 +2681,14 @@ class CombinedGUI:
                         self._put_gui_msg("log", text=f"PID read failed: {e}")
                 elif kind == "params":
                     updates = cmd[1]
+                    try:
+                        merged = dict(self.params)
+                        merged.update(updates)
+                        self._check_ls_params(merged)
+                    except ValueError as e:
+                        self._put_gui_msg("log",
+                            text=f"Rejected invalid live param update: {e}")
+                        continue
                     self.params.update(updates)
                     shown = {k: v for k, v in updates.items()
                              if k != "ramp_caps"}
@@ -2592,13 +2745,67 @@ class CombinedGUI:
         Raises RuntimeError if the kill switch trips.
         """
         temp, _, htr = self._get_status_hardened()  # HARD-2
+        rd_code, rd_text = getattr(self.ls_backend, "last_reading_status", (0, ""))
+        ht_code, ht_text = getattr(self.ls_backend, "last_heater_status", (0, "No error"))
+        if not math.isfinite(temp):
+            rd_code = rd_code or 1
+            rd_text = rd_text or "non-finite temperature"
+        if rd_code != getattr(self, "_last_rdgst", 0):
+            self._last_rdgst = rd_code
+            if rd_code:
+                self._put_gui_msg("log",
+                    text=f"RDGST? A = {rd_code} ({rd_text}) with reading {temp}")
+            else:
+                self._put_gui_msg("log", text="Reading status cleared (RDGST? 0).")
+        if ht_code != getattr(self, "_last_htr_error", 0):
+            self._last_htr_error = ht_code
+            if ht_code:
+                self._put_gui_msg("log",
+                    text=f"HEATER ERROR HTRST? 1 = {ht_code:02d}: {ht_text}")
+                self._put_gui_msg("status",
+                    text=f"HEATER ERROR {ht_code:02d}: {ht_text}",
+                    color=self.CLR_ACCENT_RED)
+                self._put_gui_msg("beep", times=2)
+            else:
+                self._put_gui_msg("log", text="Heater error cleared (HTRST? 1 = 00).")
+        if rd_code:
+            self._consec_invalid_rdgst = getattr(self, "_consec_invalid_rdgst", 0) + 1
+            if self._consec_invalid_rdgst >= 10:
+                htr_ok = self.ls_backend.stop_ramp()
+                self.is_running = False
+                if htr_ok is False:
+                    self._put_gui_msg("log",
+                        text="CRITICAL: HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT")
+                    self._put_gui_msg("status",
+                        text="HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
+                        color=self.CLR_ACCENT_RED)
+                    self._put_gui_msg("beep", times=5)
+                    htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
+                else:
+                    htr_msg = "heater turned OFF."
+                raise RuntimeError(
+                    f"Lakeshore 350 reported {self._consec_invalid_rdgst} "
+                    f"consecutive invalid readings (RDGST? {rd_code}: "
+                    f"{rd_text}); {htr_msg}")
+        else:
+            self._consec_invalid_rdgst = 0
         if self.ls_backend.check_overtemp(temp):
-            self._put_gui_msg("log",
-                text=f"!!! KILL SWITCH: {temp:.2f} K >= 340 K. Heater OFF. Aborting.")
-            self._put_gui_msg("status", text="OVERTEMP ABORT", color=self.CLR_ACCENT_RED)
+            htr_ok = getattr(self.ls_backend, "last_heater_off_confirmed", True)
+            if htr_ok is False:
+                self._put_gui_msg("log",
+                    text=f"CRITICAL: KILL SWITCH ({temp:.2f} K >= 340 K) — "
+                         "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!")
+                self._put_gui_msg("status",
+                    text="HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
+                    color=self.CLR_ACCENT_RED)
+                self._put_gui_msg("beep", times=5)
+            else:
+                self._put_gui_msg("log",
+                    text=f"!!! KILL SWITCH: {temp:.2f} K >= 340 K. Heater OFF. Aborting.")
+                self._put_gui_msg("status", text="OVERTEMP ABORT", color=self.CLR_ACCENT_RED)
             self.is_running = False
             raise RuntimeError("Hard overtemperature limit reached.")
-        if temp >= self.params["max_temp"]:
+        if math.isfinite(temp) and temp >= self.params["max_temp"]:
             # ADV-4: graceful abort well before the hard kill switch
             raise SoftLimitAbort(
                 f"Soft Max Temp limit reached: {temp:.2f} K >= "
@@ -2717,11 +2924,11 @@ class CombinedGUI:
     # ------------------------------------------------------------
     def _atexit_shutdown(self):
         try:
-            self.lcr_backend.close_instrument()
+            self.ls_backend.shutdown()
         except Exception:
             pass
         try:
-            self.ls_backend.shutdown()
+            self.lcr_backend.close_instrument()
         except Exception:
             pass
 

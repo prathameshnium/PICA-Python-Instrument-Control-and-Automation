@@ -161,6 +161,8 @@ class FakeCryocon:
         cmd = command.strip()
         if cmd == "*IDN?":
             return self.idn
+        if cmd == "*OPC?":
+            return "1"
         if cmd.startswith("INPUT") and cmd.endswith(":UNITS?"):
             return self.units
         if cmd.startswith("INPUT?"):

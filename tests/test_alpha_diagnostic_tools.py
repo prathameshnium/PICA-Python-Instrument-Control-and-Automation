@@ -69,6 +69,7 @@ class FakeAlpha:
 
     def __init__(self, writes=(), reads=(), idn="ALPHA Analyzer, Novocontrol"):
         self.pad, self.ud = 10, 1
+        self.g = types.SimpleNamespace(ibclr=None)
         self.writes = list(writes)
         self.reads = list(reads)
         self.idn = idn

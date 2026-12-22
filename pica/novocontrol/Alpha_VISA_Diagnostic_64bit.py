@@ -162,7 +162,7 @@ def reset_test(inst, wait_s, poll_s, use_clear):
     section("4. *RST RECOVERY TIMING")
     log(f"Per-try timeout {poll_s:.1f} s, give up after {wait_s:.0f} s, "
         f"device clear after a timeout: {'yes' if use_clear else 'no'}")
-    inst.timeout = int(poll_s * 1000)
+    inst.timeout = max(1, int(poll_s * 1000))
     try:
         inst.write("*RST")
     except Exception as e:

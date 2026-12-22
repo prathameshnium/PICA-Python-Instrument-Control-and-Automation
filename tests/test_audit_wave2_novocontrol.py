@@ -184,6 +184,7 @@ def test_final_c01_l340_start_rejects_out_of_range_temperatures(bad_temps):
 def test_final_c01_l350_stabilization_triggers_safety_kill_at_350k():
     mod, _ = load_port("Temprature_Scan_AlphaAN_GUI.py")
     ls = FakeLakeshore(temps=(352.0,))
+    ls.instrument = types.SimpleNamespace(query=lambda _cmd: "0")
     ls.setup_ramp = lambda *a: (_ for _ in ()).throw(
         AssertionError("ramp must never arm after stabilization kill"))
     backend = mod.Combined_Backend()

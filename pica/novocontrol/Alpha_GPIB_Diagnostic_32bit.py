@@ -341,6 +341,9 @@ def reset_test(alpha, timeout_s=60):
                 log(f"RESULT: Alpha answered {time.monotonic() - t:.1f} s "
                     f"after *RST ({tries} attempts)")
                 return True
+            if alpha.g.ibclr is not None:
+                clr_sta = alpha.g.ibclr(alpha.ud)
+                log(f"  ibclr after read timeout -> {alpha.g.why(clr_sta)}")
             continue                    # listening, still booting
         # ENOL = not listening yet; EABO = addressed but not taking data.
         if err not in (2, 6):
@@ -384,6 +387,7 @@ def measure(alpha, a):
     if answer != "YES":
         log("Skipped.")
         return False
+    task_running = False
     try:
         if not reset_test(alpha):
             return True
@@ -397,12 +401,18 @@ def measure(alpha, a):
                 log(f"STOP: {cmd} answered {r!r}")
                 return True
         alpha.poll()
-        alpha.write("MST")
+        ok, err = alpha.write("MST")
+        if not ok:
+            log(f"STOP: MST write failed iberr={err}")
+            return True
+        task_running = True
         if not alpha.wait_srq(T300S):
             log("No SRQ: aborting with MBK, then ZTSTAT?")
             alpha.query("MBK")
+            task_running = False
             alpha.query("ZTSTAT?")
             return True
+        task_running = False
         alpha.poll()
         z = alpha.query("ZRE?")
         try:
@@ -415,6 +425,8 @@ def measure(alpha, a):
         return True
     finally:
         log("Safe state:")
+        if task_running:
+            alpha.query("MBK")
         alpha.query("ACV=0")
         alpha.query("ZCONSPL=0")
 

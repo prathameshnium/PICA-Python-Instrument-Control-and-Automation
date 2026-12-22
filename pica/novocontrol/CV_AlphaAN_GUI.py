@@ -1616,14 +1616,25 @@ class AlphaANLink:
         current_v = self.bias_voltage()
         if abs(target_v - current_v) < RAMP_SKIP_V:
             return
+        check_stop = (self.stop_event is not None and abs(target_v) > 1e-9)
         if step <= 0:
+            if check_stop and self.stop_event.is_set():
+                raise StopRequested()
             self.backend.set_dc_bias(target_v)
             return
         direction = 1 if target_v > current_v else -1
-        pts = list(np.arange(current_v, target_v, direction * step)) + [target_v]
+        pts = list(np.arange(current_v + direction * step, target_v, direction * step))
+        if not pts or abs(pts[-1] - target_v) > 1e-9:
+            pts.append(target_v)
         for v in pts:
+            if check_stop and self.stop_event.is_set():
+                raise StopRequested()
             self.backend.set_dc_bias(v)
-            self.sleep(dwell)
+            if check_stop:
+                if wait_with_stop(dwell, self.stop_event, sleep=self.sleep):
+                    raise StopRequested()
+            else:
+                self.sleep(dwell)
 
     def force_zero_bias(self):
         """Emergency: drive the bias to 0 V and switch it off. Swallows

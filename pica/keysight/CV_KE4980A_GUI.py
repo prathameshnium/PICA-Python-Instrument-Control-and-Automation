@@ -627,10 +627,19 @@ class E4980ALink:
         try:
             if self.rm is None:
                 self.rm = pyvisa.ResourceManager()
+            if self.inst is not None:
+                self.close()
             inst = self.rm.open_resource(self.address)
-            inst.timeout = int(self.timeout_s * 1000)
-            inst.read_termination = "\n"
-            inst.write_termination = "\n"
+            try:
+                inst.timeout = int(self.timeout_s * 1000)
+                inst.read_termination = "\n"
+                inst.write_termination = "\n"
+            except Exception:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                raise
             self.inst = inst
         except Exception as exc:
             self.inst = None
@@ -671,6 +680,12 @@ class E4980ALink:
     def identify(self):
         self.idn = self.query("*IDN?")
         if "E4980" not in self.idn:
+            try:
+                if self.inst is not None:
+                    self.inst.close()
+            except Exception:
+                pass
+            self.inst = None
             raise RuntimeError(f"Not an E4980A: {self.idn}")  # not a bus fault: no retry
         self.opt = self.query("*OPT?")
         self.has_opt001 = "001" in self.opt
@@ -2026,37 +2041,28 @@ class LCR_Freq_GUI:
             self.log("Sweep stopped by user.")
         self.log("Waiting for worker thread to finish...")
 
-        self._stop_deadline = time.time() + 15.0
+        self._stop_requested_at = time.time()
+        self._stop_next_notice = self._stop_requested_at + 15.0
         self._poll_worker_stopped(reason)
 
     def _poll_worker_stopped(self, reason):
+        """Wait (without blocking Tk) for the worker to exit. Never touch
+        the VISA handle on the Tk thread while the worker is still alive."""
         self._drain_queue()
         t = self.worker_thread
-        if (
-            t is not None
-            and t.is_alive()
-            and time.time() < self._stop_deadline
-        ):
+        if t is not None and t.is_alive():
+            now = time.time()
+            if now >= getattr(self, "_stop_next_notice", 0.0):
+                self._stop_next_notice = now + 15.0
+                elapsed = now - getattr(self, "_stop_requested_at", now)
+                self.log(
+                    f"Still waiting for worker to finish safe discharge "
+                    f"before touching instrument ({elapsed:.0f} s)..."
+                )
             self.root.after(200, lambda: self._poll_worker_stopped(reason))
             return
-        if t is not None and t.is_alive():
-            if not getattr(self, "_forced_zero", False):
-                self._forced_zero = True
-                self.log(
-                    "WARNING: worker did not exit within timeout; "
-                    "forcing bias to 0 V and closing the instrument anyway. "
-                    "Start stays disabled until the worker has exited."
-                )
-                try:
-                    self.link.force_zero_bias()
-                    self.link.close()
-                except Exception as e:
-                    self.log(f"WARNING: error closing instrument: {e}")
-            self.root.after(1000, lambda: self._poll_worker_stopped(reason))
-            return
-        self._forced_zero = False
         if self.link is not None and self.link.inst is not None:
-            # the worker died without its own cleanup: zero the bias here
+            # the worker exited without its own cleanup: zero the bias here
             try:
                 self.link.force_zero_bias()
                 self.link.close()

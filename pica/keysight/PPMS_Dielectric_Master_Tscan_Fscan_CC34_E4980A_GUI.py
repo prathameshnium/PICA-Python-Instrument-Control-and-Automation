@@ -1594,8 +1594,10 @@ class LCR_Backend:
         inst.write(":FUNC:SMON:IAC ON")
         # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units
         # (lab unit has Option 001).
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF"); time.sleep(0.2)
+        if self.has_opt001:
+            inst.write(":FUNC:SMON:VDC OFF")
+            inst.write(":FUNC:SMON:IDC OFF")
+        time.sleep(0.2)
         inst.write(":AMPL:ALC ON" if p["alc_enabled"] else ":AMPL:ALC OFF")
         time.sleep(0.2)
         inst.write(f":CORR:LENG {p['cable_len']}")

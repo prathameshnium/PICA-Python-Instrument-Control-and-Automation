@@ -489,10 +489,17 @@ def is_model_350_idn(idn):
 
 class Lakeshore_Backend:
     HARD_TEMP_LIMIT_K = 340.0  # hardcoded kill switch (§3a) — not in GUI
+    RDGST_BITS = (
+        (1, "invalid reading"), (16, "temp underrange"),
+        (32, "temp overrange"), (64, "units zero"), (128, "units overrange"),
+    )
+    HEATER_ERRORS = {0: "No error", 1: "Heater open load", 2: "Heater short"}
 
     def __init__(self):
         self.lakeshore = None
         self.last_visa = None    # HARD-2: remembered for reconnect()
+        self.last_reading_status = (0, "")
+        self.last_heater_status = (0, "No error")
         # True once a session has been confirmed as a 350: shutdown() then
         # knows a missing session means heater-off could not be sent.
         self.was_connected = False
@@ -576,12 +583,27 @@ class Lakeshore_Backend:
             raise ValueError(f"Heater range must be 0-5. Got: {heater_range}")
         self.lakeshore.write(f"RANGE {output},{range_code}")
 
-    def configure_ramp(self, setpoint, rate, heater_range):
-        # Fix #2: caller already passes a clean range string; no .split() here
-        self.set_heater_range(1, heater_range)
+    def configure_ramp(self, setpoint, rate, heater_range,
+                       current_temperature=None):
+        """Enforce RAMP 1,0,0 -> SETP T_now -> RAMP 1,1,rate -> SETP target -> RANGE."""
+        if not (math.isfinite(setpoint) and math.isfinite(rate) and rate > 0):
+            raise ValueError(
+                f"Invalid ramp parameters: setpoint={setpoint}, rate={rate}")
+        if current_temperature is None:
+            current_temperature = float(
+                self.lakeshore.query("KRDG? A").strip())
+        if not math.isfinite(current_temperature):
+            raise ValueError(
+                f"Cannot pin setpoint to non-finite temperature "
+                f"{current_temperature}")
+        self.lakeshore.write("RAMP 1,0,0")
+        self.lakeshore.write(f"SETP 1,{current_temperature:.3f}")
+        time.sleep(0.1)
         self.lakeshore.write(f"RAMP 1,1,{rate}")
         time.sleep(0.1)
         self.lakeshore.write(f"SETP 1,{setpoint}")
+        time.sleep(0.1)
+        self.set_heater_range(1, heater_range)
 
     def set_ramp_rate(self, rate):
         """Change ramp rate without touching heater range or setpoint."""
@@ -600,6 +622,15 @@ class Lakeshore_Backend:
                 temp = float(self.lakeshore.query("KRDG? A").strip())
                 resistance = float(self.lakeshore.query("SRDG? A").strip())
                 htr_output = float(self.lakeshore.query("HTR? 1").strip())
+                rd_code = int(float(self.lakeshore.query("RDGST? A").strip()))
+                ht_code = int(float(self.lakeshore.query("HTRST? 1").strip()))
+                names = [n for bit, n in self.RDGST_BITS if rd_code & bit]
+                if rd_code and not names:
+                    names = [f"unknown bit(s) {rd_code}"]
+                self.last_reading_status = (rd_code, ", ".join(names))
+                self.last_heater_status = (
+                    ht_code,
+                    self.HEATER_ERRORS.get(ht_code, f"unknown code {ht_code}"))
                 return temp, resistance, htr_output
             except Exception as e:
                 last_err = e
@@ -624,30 +655,58 @@ class Lakeshore_Backend:
         parts = self.lakeshore.query(f"PID? {output}").split(",")
         return float(parts[0]), float(parts[1]), float(parts[2])
 
-    def check_overtemp(self, temp):
-        """Returns True and kills heater if temp >= HARD_TEMP_LIMIT_K."""
-        if temp >= self.HARD_TEMP_LIMIT_K:
+    def _heater_off_verified(self, retries=3):
+        """Send RANGE 1,0 (verified via RANGE? 1 == 0) + RAMP 1,0,0 up to
+        `retries` times. Returns True iff RANGE? 1 confirmed 0."""
+        if not self.lakeshore:
+            return True
+        confirmed = False
+        for attempt in range(retries):
             try:
                 self.lakeshore.write("RANGE 1,0")
-                self.lakeshore.write("RAMP 1,0,0")
+                raw = self.lakeshore.query("RANGE? 1")
+                ok = False
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    ok = math.isfinite(raw) and int(raw) == 0
+                elif isinstance(raw, str) and raw.strip():
+                    val = float(raw.strip())
+                    ok = math.isfinite(val) and int(val) == 0
+                try:
+                    self.lakeshore.write("RAMP 1,0,0")
+                except Exception as ramp_err:
+                    print(f"RAMP 1,0,0 warning: {ramp_err}")
+                if ok:
+                    confirmed = True
+                    break
+                print(f"Heater-off attempt {attempt + 1} unconfirmed: "
+                      f"RANGE? 1 = {raw!r}")
             except Exception as e:
-                print(f"KILL SWITCH: heater-off command failed: {e}")
+                print(f"Heater-off attempt {attempt + 1} failed: {e}")
+            time.sleep(0.5)
+        if not confirmed:
+            print("CRITICAL: Lake Shore 350 heater OFF UNCONFIRMED — "
+                  "TURN OFF HEATER MANUALLY!")
+        return confirmed
+
+    def check_overtemp(self, temp):
+        """Returns True and kills heater (3x verified) if temp >= HARD_TEMP_LIMIT_K."""
+        if math.isfinite(temp) and temp >= self.HARD_TEMP_LIMIT_K:
+            self.last_heater_off_confirmed = self._heater_off_verified(retries=3)
             return True
         return False
 
     def stop_ramp(self):
-        if self.lakeshore:
-            try:
-                self.lakeshore.write("RAMP 1,0,0")
-                self.set_heater_range(1, "off")
-            except Exception as e:
-                print(f"stop_ramp warning: {e}")
+        if not self.lakeshore:
+            self.last_heater_off_confirmed = True
+            return True
+        ok = self._heater_off_verified(retries=3)
+        self.last_heater_off_confirmed = ok
+        return ok
 
     def shutdown(self):
-        """Ramp off, heater off, close. Never raises. Returns False when a
-        confirmed 350 was connected earlier but its session is gone (lost
-        in a comm recovery), so heater-off could NOT be sent - nothing is
-        sent to an unconfirmed device to make up for it."""
+        """Ramp off, heater off (verified), close. Never raises. Returns False
+        when a confirmed 350 was connected earlier but its session is gone OR
+        when heater-off verification failed."""
         if not self.lakeshore:
             if getattr(self, "was_connected", False):
                 print("WARNING: no Lakeshore session (lost during comm "
@@ -655,14 +714,15 @@ class Lakeshore_Backend:
                       "Turn the heater off at the controller.")
                 return False
             return True
+        confirmed = False
         try:
-            self.stop_ramp()
+            confirmed = self.stop_ramp()
             self.lakeshore.close()
         except Exception as e:
             print(f"Lakeshore shutdown warning: {e}")
         finally:
             self.lakeshore = None
-        return True
+        return confirmed
 
 
 # ===============================================================================
@@ -1343,16 +1403,24 @@ class AlphaAN_Backend:
         # True between MST/ZRUNCAL and the corresponding SRQ. Tells the
         # shutdown path whether an MBK abort is actually needed.
         self._task_may_be_running = False
+        self._alpha_rebooting = False
         if pyvisa:
             try:
                 self.rm = pyvisa.ResourceManager()
             except Exception as e:
                 print(f"VISA init failed: {e}")
 
+    def _still_resetting(self):
+        return bool(getattr(self, "_alpha_rebooting", False))
+
     # --- connection ---------------------------------------------------
 
-    def connect(self, visa_addr):
-        """Open the session and confirm we are talking to an Alpha with ZG4."""
+    def connect(self, visa_addr, allow_ifc=False):
+        """Open the session and confirm we are talking to an Alpha with ZG4.
+
+        allow_ifc defaults to False on multi-instrument buses so IFC is never
+        asserted unexpectedly while Lake Shore shares the GPIB bus.
+        """
         if not self.rm:
             raise ConnectionError("VISA Resource Manager unavailable.")
 
@@ -1371,17 +1439,21 @@ class AlphaAN_Backend:
                 idn = self._query_idn_until_answered(
                     CONNECT_READY_TIMEOUT_S, "while connecting").strip()
             except Exception as exc:
-                # A board left not-CIC by another program (WinALPHA /
-                # WinDETA) fails every transfer. Reclaim it ONCE with
-                # Interface Clear and retry; any other error is raised.
                 if visa_error_code(exc) != VI_ERROR_NCIC:
                     raise
                 board = gpib_board_of(visa_addr)
+                if not allow_ifc:
+                    raise ConnectionError(
+                        f"GPIB board {board} is not Controller-In-Charge "
+                        f"(VI_ERROR_NCIC); Interface Clear (IFC) suppressed "
+                        f"(allow_ifc=False) to protect other instruments on "
+                        f"the shared GPIB bus. Close WinALPHA / WinDETA and "
+                        f"retry.") from exc
                 print(f"  GPIB board {board} is not Controller-In-Charge "
                       f"(another GPIB program such as WinALPHA may have "
                       f"taken the bus). Reclaiming it with Interface "
                       f"Clear...")
-                self.send_interface_clear(board)
+                self.send_interface_clear(board, allow_ifc=True)
                 try:
                     idn = self._query_idn_until_answered(
                         CONNECT_READY_TIMEOUT_S, "while connecting").strip()
@@ -1393,6 +1465,7 @@ class AlphaAN_Backend:
                             f"Close WinALPHA / WinDETA and any other GPIB "
                             f"program, then try again.") from exc2
                     raise
+            self._alpha_rebooting = False
             # A wrong address must not get the Alpha shutdown sequence
             # (ACV=0, ZCONSPL=0, *RST) sent to another instrument.
             if not any(k in idn.upper() for k in ("ALPHA", "NOVOCONTROL")):
@@ -1427,14 +1500,16 @@ class AlphaAN_Backend:
         print(f"  Connected: {idn} | ZG4 interface code {code}")
         return idn, code
 
-    def send_interface_clear(self, board):
+    def send_interface_clear(self, board, allow_ifc=False):
         """Assert IFC on a GPIB board and make it Controller-In-Charge.
 
-        IFC resets the GPIB interface of every device on the bus (they are
-        unaddressed); it is not a device clear and sends no command bytes,
-        so instrument settings and measurements are not touched. Only ever
-        sent after the board reported 'not CIC', never on a healthy board.
+        Suppressed by default (allow_ifc=False) on multi-instrument buses.
         """
+        if not allow_ifc:
+            raise ConnectionError(
+                f"Interface Clear (IFC) on GPIB{board} is suppressed "
+                f"(allow_ifc=False) to protect other instruments on the "
+                f"shared GPIB bus.")
         if board is None:
             raise ConnectionError(
                 "Interface Clear needs a GPIB address (GPIBn::...).")
@@ -1511,19 +1586,18 @@ class AlphaAN_Backend:
 
     def _reset_and_set_impedance_mode(self,
                                       timeout_s=RESET_READY_TIMEOUT_S):
-        """*RST, wait until the Alpha answers again, then MODE=IMP.
-
-        *RST leaves no Novocontrol ack. The first *IDN? goes out after
-        RESET_SETTLE_S and is repeated until it is answered - the same
-        handshake JUMP uses after *RST (github.com/JMoVS/JUMP,
-        MeasurementHardware.py, ALPHA.initialize_instrument), including its
-        extra 1 s settle before MODE=IMP.
-        """
+        """*RST, wait until the Alpha answers again, then MODE=IMP."""
         inst = self.instrument
-        inst.write("*RST")
+        self._alpha_rebooting = True
+        try:
+            inst.write("*RST")
+        except Exception:
+            self._alpha_rebooting = False
+            raise
         start = time.monotonic()
         time.sleep(RESET_SETTLE_S)
         self._query_idn_until_answered(timeout_s, "after *RST")
+        self._alpha_rebooting = False
         print(f"  *RST complete; Alpha answering after "
               f"{time.monotonic() - start:.1f} s.")
         time.sleep(1.0)
@@ -1546,16 +1620,22 @@ class AlphaAN_Backend:
     def _wait_for_srq(self, timeout_s, context):
         """Block until the analyzer asserts SRQ, then clear the request.
 
-        Completion is SRQ-driven precisely so we never poll ZTSTAT?/ZRE?
-        during a measurement - the manual warns that the extra bus traffic
-        degrades point accuracy. On timeout we abort first, and only THEN
-        query ZTSTAT? (legitimate once the measurement is stopped).
+        When self.stop_event is set, slices the wait so Stop responds
+        promptly instead of hanging for the full low-frequency timeout.
         """
         inst = self.instrument
+        stop = getattr(self, "stop_event", None)
         try:
-            inst.wait_for_srq(int(timeout_s * 1000))
+            if stop is None:
+                inst.wait_for_srq(int(timeout_s * 1000))
+            else:
+                self._wait_for_srq_sliced(timeout_s, stop)
         except Exception as exc:
             state = self.abort_and_diagnose()
+            if stop is not None and stop.is_set():
+                raise InterruptedError(
+                    f"Stop during {context}: aborted (MBK). "
+                    f"ZTSTAT? reports: {state}.") from exc
             raise TimeoutError(
                 f"No SRQ within {timeout_s:.0f} s during {context}. "
                 f"Aborted (MBK). ZTSTAT? reports: {state}. "
@@ -1568,6 +1648,25 @@ class AlphaAN_Backend:
             print(f"  WARNING: SRQ during {context} with STB=0x{stb:02X} "
                   f"(bit 0 not set).")
         return stb
+
+    def _wait_for_srq_sliced(self, timeout_s, stop, slice_s=1.0):
+        """Wait for SRQ in short slices, checking stop between them."""
+        inst = self.instrument
+        left = float(timeout_s)
+        while True:
+            if stop.is_set():
+                raise InterruptedError("Stop pressed during SRQ wait.")
+            if left <= 0:
+                raise TimeoutError("no SRQ")
+            step = min(slice_s, left)
+            try:
+                inst.wait_for_srq(max(1, int(step * 1000)))
+                return
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError)
+                        or visa_error_code(exc) == VI_ERROR_TMO):
+                    raise
+            left -= step
 
     def abort_and_diagnose(self):
         """Abort any running task, then read the task state ONCE.
@@ -1701,6 +1800,8 @@ class AlphaAN_Backend:
         inst = self.instrument
         if inst is None:
             return
+        if self._still_resetting():
+            return
         if self._task_may_be_running:
             if self._exec_tolerant("MBK"):
                 self._task_may_be_running = False
@@ -1732,6 +1833,19 @@ class AlphaAN_Backend:
         """Safe-state, reset, release the session. Never leaves output live."""
         print("--- [Backend] Closing Alpha-AN connection. ---")
         if not self.instrument:
+            return
+        if self._still_resetting():
+            print("  Alpha still resetting after *RST - closing the session "
+                  "without shutdown commands (a fresh *RST leaves the "
+                  "generator off)")
+            try:
+                self.instrument.close()
+                print("  Alpha-AN connection closed.")
+            except Exception as e:
+                print(f"  Warning closing VISA session: {e}")
+            finally:
+                self.instrument = None
+                self._alpha_rebooting = False
             return
         try:
             self.safe_state()
@@ -1832,6 +1946,8 @@ class CombinedGUI:
 
         self.is_running = False
         self.worker_thread = None
+        self.stop_event = threading.Event()
+        self.lcr_backend.stop_event = self.stop_event
 
         # Two-way queues (fix #1, #3)
         self.cmd_queue = queue.Queue()   # GUI -> worker
@@ -3058,12 +3174,8 @@ class CombinedGUI:
                         cleared_boards.add(board)
                         self.log(f"  GPIB{board} is not Controller-In-Charge "
                                  f"(WinALPHA/WinDETA may have taken the bus). "
-                                 f"Sending one Interface Clear…")
-                        try:
-                            self.lcr_backend.send_interface_clear(board)
-                            idn = _identify(res)
-                        except Exception:
-                            pass
+                                 f"Interface Clear (IFC) is suppressed on shared "
+                                 f"buses; close WinALPHA/WinDETA and re-scan.")
                 label = f"{res}  ->  {idn}"
                 found.append(label)
                 upper = idn.upper()
@@ -3203,6 +3315,9 @@ class CombinedGUI:
         self._decade_ylims.clear()
         self._temp_plot_dirty = False
         self._freq_plot_dirty = False
+        self._consec_invalid_rdgst = 0
+        self._last_rdgst = 0
+        self._last_htr_error = 0
         self.progress["value"] = 0
         self._pending_progress = None
         self.progress["maximum"] = len(self.setpoint_floats) * len(self.sweep_frequencies)
@@ -3214,6 +3329,11 @@ class CombinedGUI:
         while not self.gui_queue.empty():
             try: self.gui_queue.get_nowait()
             except queue.Empty: break
+
+        if not hasattr(self, "stop_event") or self.stop_event is None:
+            self.stop_event = threading.Event()
+        self.stop_event.clear()
+        self.lcr_backend.stop_event = self.stop_event
 
         self.worker_thread = threading.Thread(target=self._hardware_worker_loop, daemon=True)
         self.worker_thread.start()
@@ -3227,6 +3347,9 @@ class CombinedGUI:
         # MAJ-5: do NOT mutate is_running here. The worker is the only
         # writer; it flips it False inside its ("stop",) handler and again
         # in its finally block. This eliminates the second stop path.
+        ev = getattr(self, "stop_event", None)
+        if ev is not None:
+            ev.set()
         self.cmd_queue.put(("stop",))
         self._update_status_ui("STOPPING…", self.CLR_ACCENT_RED)
 
@@ -3761,7 +3884,7 @@ class CombinedGUI:
         except SoftLimitAbort as e:
             # ADV-4: graceful safety abort (ramp/heater stopped in finally)
             self._put_gui_msg("log",
-                text=f"SAFETY ABORT: {e} Ramp stopped, heater off.")
+                text=f"SAFETY ABORT: {e} Soft limit reached; stopping ramp and turning heater off...")
             self._put_gui_msg("status", text="SAFETY ABORT (MAX TEMP)",
                               color=self.CLR_ACCENT_RED, final=True)
             self._put_gui_msg("beep", times=5)   # HARD-4: alarm, no modal
@@ -3772,18 +3895,14 @@ class CombinedGUI:
                               final=True)
             self._put_gui_msg("beep", times=3)   # HARD-4: alarm, no modal
         finally:
-            # §3f: crash-safe shutdown
-            try:
-                self.lcr_backend.close_instrument()
-            except Exception as e:
-                print(f"Alpha-AN shutdown warning: {e}")
+            # §3f: crash-safe shutdown — turn Lakeshore heater OFF BEFORE closing Alpha-AN
             try:
                 if self.ls_backend.shutdown() is False:
-                    # Session lost in a comm recovery: heater-off was NOT
-                    # sent. Log + status + beep only (unattended run).
+                    # Session lost in a comm recovery or heater-off unconfirmed:
+                    # log + status + beep only (unattended run).
                     self._put_gui_msg("log",
-                        text="WARNING: the Lakeshore session was lost, so "
-                             "RAMP off / heater RANGE 0 could NOT be sent. "
+                        text="WARNING: Lakeshore heater-off could NOT be sent or confirmed "
+                             "(RAMP off / RANGE 1,0 failed or session lost). "
                              "The controller may still be ramping - turn "
                              "its heater off at the front panel.")
                     self._put_gui_msg("status",
@@ -3792,6 +3911,10 @@ class CombinedGUI:
                     self._put_gui_msg("beep", times=5)
             except Exception as e:
                 print(f"Lakeshore shutdown warning: {e}")
+            try:
+                self.lcr_backend.close_instrument()
+            except Exception as e:
+                print(f"Alpha-AN shutdown warning: {e}")
             self._close_data_file()
             self.is_running = False
             self._worker_phase = None
@@ -3888,7 +4011,7 @@ class CombinedGUI:
         if pre_target is not None:
             self._worker_phase = "PRE_RAMP"
             self.ls_backend.configure_ramp(pre_target, ramp_rate,
-                                           p["heater_range"])
+                                           p["heater_range"], temp)
             self._put_gui_msg("log",
                 text=f"Stage 1: ramp ({ramp_rate:g} K/min) to pre-target "
                      f"{pre_target:.2f} K ({p['app_band']} K short of {target} K).")
@@ -3900,7 +4023,7 @@ class CombinedGUI:
             self._worker_phase = "FINAL_APPROACH"
             self._current_rate = app_rate
             self.ls_backend.configure_ramp(target, app_rate,
-                                           p["heater_range"])
+                                           p["heater_range"], temp)
             self._put_gui_msg("log",
                 text=f"Already within approach band — slow approach "
                      f"({app_rate:g} K/min) to {target} K.")
@@ -4116,14 +4239,68 @@ class CombinedGUI:
         Raises RuntimeError if the kill switch trips.
         """
         temp, _, htr = self._get_status_hardened()  # HARD-2
+        rd_code, rd_text = getattr(self.ls_backend, "last_reading_status", (0, ""))
+        ht_code, ht_text = getattr(self.ls_backend, "last_heater_status", (0, "No error"))
+        if not math.isfinite(temp):
+            rd_code = rd_code or 1
+            rd_text = rd_text or "non-finite temperature"
+        if rd_code != getattr(self, "_last_rdgst", 0):
+            self._last_rdgst = rd_code
+            if rd_code:
+                self._put_gui_msg("log",
+                    text=f"RDGST? A = {rd_code} ({rd_text}) with reading {temp}")
+            else:
+                self._put_gui_msg("log", text="Reading status cleared (RDGST? 0).")
+        if ht_code != getattr(self, "_last_htr_error", 0):
+            self._last_htr_error = ht_code
+            if ht_code:
+                self._put_gui_msg("log",
+                    text=f"HEATER ERROR HTRST? 1 = {ht_code:02d}: {ht_text}")
+                self._put_gui_msg("status",
+                    text=f"HEATER ERROR {ht_code:02d}: {ht_text}",
+                    color=self.CLR_ACCENT_RED)
+                self._put_gui_msg("beep", times=2)
+            else:
+                self._put_gui_msg("log", text="Heater error cleared (HTRST? 1 = 00).")
+        if rd_code:
+            self._consec_invalid_rdgst = getattr(self, "_consec_invalid_rdgst", 0) + 1
+            if self._consec_invalid_rdgst >= 10:
+                htr_ok = self.ls_backend.stop_ramp()
+                self.is_running = False
+                if htr_ok is False:
+                    self._put_gui_msg("log",
+                        text="CRITICAL: HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT")
+                    self._put_gui_msg("status",
+                        text="HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
+                        color=self.CLR_ACCENT_RED, final=True)
+                    self._put_gui_msg("beep", times=5)
+                    htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
+                else:
+                    htr_msg = "heater turned OFF."
+                raise RuntimeError(
+                    f"Lakeshore 350 reported {self._consec_invalid_rdgst} "
+                    f"consecutive invalid readings (RDGST? {rd_code}: "
+                    f"{rd_text}); {htr_msg}")
+        else:
+            self._consec_invalid_rdgst = 0
         if self.ls_backend.check_overtemp(temp):
-            self._put_gui_msg("log",
-                text=f"!!! KILL SWITCH: {temp:.2f} K >= 340 K. Heater OFF. Aborting.")
-            self._put_gui_msg("status", text="OVERTEMP ABORT",
-                              color=self.CLR_ACCENT_RED, final=True)
+            htr_ok = getattr(self.ls_backend, "last_heater_off_confirmed", True)
+            if htr_ok is False:
+                self._put_gui_msg("log",
+                    text=f"CRITICAL: KILL SWITCH ({temp:.2f} K >= 340 K) — "
+                         "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!")
+                self._put_gui_msg("status",
+                    text="HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
+                    color=self.CLR_ACCENT_RED, final=True)
+                self._put_gui_msg("beep", times=5)
+            else:
+                self._put_gui_msg("log",
+                    text=f"!!! KILL SWITCH: {temp:.2f} K >= 340 K. Heater OFF. Aborting.")
+                self._put_gui_msg("status", text="OVERTEMP ABORT",
+                                  color=self.CLR_ACCENT_RED, final=True)
             self.is_running = False
             raise RuntimeError("Hard overtemperature limit reached.")
-        if temp >= self.params["max_temp"]:
+        if math.isfinite(temp) and temp >= self.params["max_temp"]:
             # ADV-4: graceful abort well before the hard kill switch
             raise SoftLimitAbort(
                 f"Soft Max Temp limit reached: {temp:.2f} K >= "
@@ -4220,6 +4397,10 @@ class CombinedGUI:
             try:
                 R, X, f_act, status, _ref = self.lcr_backend.measure_point(
                     float(freq))
+            except InterruptedError:
+                self._put_gui_msg("log", text="Stop received during Alpha-AN SRQ wait.")
+                self.is_running = False
+                break
             except RuntimeError:
                 # The Alpha REFUSED a command (non-OK ack) or answered
                 # 'CR' (load-short cal missing). Not a link fault: a
@@ -4313,11 +4494,11 @@ class CombinedGUI:
     # ------------------------------------------------------------
     def _atexit_shutdown(self):
         try:
-            self.lcr_backend.close_instrument()
+            self.ls_backend.shutdown()
         except Exception:
             pass
         try:
-            self.ls_backend.shutdown()
+            self.lcr_backend.close_instrument()
         except Exception:
             pass
 

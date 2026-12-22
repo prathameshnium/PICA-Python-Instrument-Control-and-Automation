@@ -70,6 +70,23 @@ STATUS_MEANINGS = {
 }
 ZG4_INTERFACE_CODE = 5          # INTTYP? reports a numeric code, not "ZG4"
 SRQ_TIMEOUT_MEASURE_S = 120.0
+_REBOOTING_INSTS = set()
+
+
+def point_timeout_s(freq_hz, mtm_s):
+    """SRQ budget for one point.
+
+    A point integrates the sample and (reference mode 'Always') the
+    reference, each for at least MTM and at least one signal period. Scale
+    above SRQ_TIMEOUT_MEASURE_S for slow low-frequency points or long MTM.
+    """
+    return max(SRQ_TIMEOUT_MEASURE_S,
+               4.0 * max(float(mtm_s), 1.0 / float(freq_hz)) + 60.0)
+
+
+def _still_resetting(inst):
+    """True if *RST was sent on inst and it has not yet rejoined the bus."""
+    return inst is not None and id(inst) in _REBOOTING_INSTS
 
 # Every Novocontrol executable command (ACV=, MTM=, GFR=, FRS=, ...) writes
 # 'OK' or one of these error codes into the result buffer; the response MUST
@@ -246,8 +263,9 @@ assert all(FREQ_HW_MIN <= f <= FREQ_HW_MAX for f in FREQUENCIES_HZ)
 
 def compute_c0(diameter_mm, thickness_mm):
     """Geometric (empty-cell) capacitance of a round-plate electrode, in F."""
-    if diameter_mm <= 0 or thickness_mm <= 0:
-        raise ValueError("Diameter and thickness must both be positive.")
+    if not (math.isfinite(diameter_mm) and diameter_mm > 0
+            and math.isfinite(thickness_mm) and thickness_mm > 0):
+        raise ValueError("Diameter and thickness must both be finite and positive.")
     area = math.pi * ((diameter_mm * 1e-3) / 2.0) ** 2
     return EPS0_SI * area / (thickness_mm * 1e-3)
 
@@ -389,7 +407,7 @@ def safe_state(inst):
     MBK (abort) -> ACV=0 (park generator) -> ZCONSPL=0 (current input to
     high impedance).
     """
-    if inst is None:
+    if inst is None or _still_resetting(inst):
         return
     for cmd in ("MBK", "ACV=0", "ZCONSPL=0"):
         exec_tolerant(inst, cmd)
@@ -400,20 +418,22 @@ def shutdown(inst):
     if inst is None:
         return
     try:
-        safe_state(inst)
-        try:
-            # *RST parks the generator (ACV=0, DCE=0) and PRESERVES the
-            # stored calibration tables.
-            inst.write("*RST")
-            time.sleep(0.2)
-        except Exception as e:
-            print(f"  Warning: *RST failed ({e}); escalating to RSTH.")
+        if not _still_resetting(inst):
+            safe_state(inst)
             try:
-                inst.write("RSTH")
-                time.sleep(0.5)
-            except Exception as e2:
-                print(f"  Warning: RSTH also failed: {e2}")
+                # *RST parks the generator (ACV=0, DCE=0) and PRESERVES the
+                # stored calibration tables.
+                inst.write("*RST")
+                time.sleep(0.2)
+            except Exception as e:
+                print(f"  Warning: *RST failed ({e}); escalating to RSTH.")
+                try:
+                    inst.write("RSTH")
+                    time.sleep(0.5)
+                except Exception as e2:
+                    print(f"  Warning: RSTH also failed: {e2}")
     finally:
+        _REBOOTING_INSTS.discard(id(inst))
         try:
             inst.close()
             print("  Alpha-AN connection closed.")
@@ -520,10 +540,16 @@ def reset_and_set_impedance_mode(inst, timeout_s=RESET_READY_TIMEOUT_S):
     MODE=IMP. Copied from Frequency_Scan_AlphaAN_GUI.py
     (_reset_and_set_impedance_mode).
     """
-    inst.write("*RST")
+    _REBOOTING_INSTS.add(id(inst))
+    try:
+        inst.write("*RST")
+    except Exception:
+        _REBOOTING_INSTS.discard(id(inst))
+        raise
     start = time.monotonic()
     time.sleep(RESET_SETTLE_S)
     query_idn_until_answered(inst, timeout_s, "after *RST")
+    _REBOOTING_INSTS.discard(id(inst))
     print(f"*RST complete; Alpha answering after "
           f"{time.monotonic() - start:.1f} s.")
     time.sleep(1.0)
@@ -535,23 +561,24 @@ def validate(acv, mtm, wire_mode, diameter, thickness,
     """Reject anything unsafe BEFORE a byte reaches the instrument."""
     if not frequencies:
         raise ValueError("Frequency list is empty.")
+    for f in frequencies:
+        if not (math.isfinite(f) and FREQ_HW_MIN <= f <= FREQ_HW_MAX):
+            raise ValueError(f"Frequency {f} Hz outside the Alpha-AN range.")
     max_acv = min(acv_ceiling(f) for f in frequencies)
-    if not (0.0 < acv <= max_acv):
+    if not (math.isfinite(acv) and 0.0 < acv <= max_acv):
         raise ValueError(
             f"AC voltage {acv} Vrms outside 0 < V <= {max_acv} Vrms "
             f"(frequency-dependent ZG4 ceiling)."
         )
-    if not (MTM_MIN_S <= mtm <= MTM_MAX_S):
+    if not (math.isfinite(mtm) and MTM_MIN_S <= mtm <= MTM_MAX_S):
         raise ValueError(
             f"Integration time {mtm} s outside {MTM_MIN_S}-{MTM_MAX_S} s."
         )
     if str(wire_mode) not in ("2", "3", "4"):
         raise ValueError("Wire mode must be 2, 3 or 4.")
-    if diameter <= 0 or thickness <= 0:
-        raise ValueError("Diameter and thickness must both be positive.")
-    for f in frequencies:
-        if not (FREQ_HW_MIN <= f <= FREQ_HW_MAX):
-            raise ValueError(f"Frequency {f} Hz outside the Alpha-AN range.")
+    if not (math.isfinite(diameter) and diameter > 0
+            and math.isfinite(thickness) and thickness > 0):
+        raise ValueError("Diameter and thickness must both be finite and positive.")
 
 
 def main():
@@ -588,6 +615,8 @@ def main():
     freqs = build_log_frequency_list(args.start, args.end, args.factor)
     validate(args.acv, args.mtm, args.wire_mode, args.diameter,
              args.thickness, freqs)
+    if not (math.isfinite(args.delay) and args.delay >= 0):
+        raise ValueError(f"Delay must be finite and non-negative (got {args.delay}).")
     print(f"{len(freqs)} points, {freqs[0]:g} Hz - {freqs[-1]:g} Hz "
           f"(x{args.factor:g})")
     c0 = compute_c0(args.diameter, args.thickness)
@@ -651,7 +680,7 @@ def main():
             inst.read_stb()   # clear stale status before triggering
             # MST leaves NO buffered ack: completion is SRQ + ZRE?.
             inst.write("MST")
-            wait_for_srq(inst, SRQ_TIMEOUT_MEASURE_S,
+            wait_for_srq(inst, point_timeout_s(freq, args.mtm),
                          f"measurement at {freq:.6g} Hz")
             zr, zi, f_actual, status, ref = parse_zre(inst.query("ZRE?"))
 
@@ -673,6 +702,7 @@ def main():
             with open(out_path, "a", encoding="utf-8", newline="\r\n") as fh:
                 fh.write("\t".join(f"{v:.5e}" for v in row) + "\n")
                 fh.flush()
+                os.fsync(fh.fileno())
 
             print(f"[{i:3d}/{len(freqs)}] {f_actual:12.4g} Hz "
                   f"| eps' {row[1]:.4e} | eps'' {row[2]:.4e} "
@@ -682,10 +712,9 @@ def main():
         print(f"Data written to: {out_path}")
 
     except Exception as e:
-        # Fail safe on any comms loss or measurement fault: never silently
-        # retry into hardware.
+        # Fail safe on any comms loss or measurement fault: shutdown() in
+        # finally drives safe_state(inst), resets, and closes once.
         print(f"\nERROR: {e}", file=sys.stderr)
-        safe_state(inst)
         raise
     finally:
         shutdown(inst)

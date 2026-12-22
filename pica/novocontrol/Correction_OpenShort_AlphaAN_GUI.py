@@ -800,6 +800,7 @@ class AlphaAN_Backend:
         # True between MST/ZRUNCAL and the corresponding SRQ. Tells the
         # shutdown path whether an MBK abort is actually needed.
         self._task_may_be_running = False
+        self._alpha_rebooting = False
         if pyvisa:
             try:
                 self.rm = pyvisa.ResourceManager()
@@ -821,6 +822,7 @@ class AlphaAN_Backend:
         inst.write_termination = ""
         inst.send_end = True
         self.instrument = inst
+        self._alpha_rebooting = False
         is_alpha = False
 
         try:
@@ -977,14 +979,24 @@ class AlphaAN_Backend:
         extra 1 s settle before MODE=IMP.
         """
         inst = self.instrument
-        inst.write("*RST")
+        self._alpha_rebooting = True
+        try:
+            inst.write("*RST")
+        except Exception:
+            self._alpha_rebooting = False
+            raise
         start = time.monotonic()
         time.sleep(RESET_SETTLE_S)
         self._query_idn_until_answered(timeout_s, "after *RST")
+        self._alpha_rebooting = False
         print(f"  *RST complete; Alpha answering after "
               f"{time.monotonic() - start:.1f} s.")
         time.sleep(1.0)
         self._exec("MODE=IMP")
+
+    def _still_resetting(self):
+        """True if *RST was sent and the Alpha has not yet rejoined the bus."""
+        return bool(getattr(self, "_alpha_rebooting", False))
 
     def _exec_tolerant(self, cmd):
         """_exec for shutdown paths: never raises, reports success."""
@@ -1371,6 +1383,10 @@ class AlphaAN_Backend:
         inst = self.instrument
         if inst is None:
             return
+        if self._still_resetting():
+            # Off the bus mid-*RST: each write can hang until the 60 s
+            # session timeout. *RST already parks the generator.
+            return
         if self._task_may_be_running:
             if self._exec_tolerant("MBK"):
                 self._task_may_be_running = False
@@ -1383,19 +1399,20 @@ class AlphaAN_Backend:
         if not self.instrument:
             return
         try:
-            self.safe_state()
-            try:
-                # *RST parks the generator (ACV=0, DCE=0) and preserves the
-                # stored calibration tables.
-                self.instrument.write("*RST")
-                time.sleep(0.2)
-            except Exception as e:
-                print(f"  Warning: *RST failed ({e}); escalating to RSTH.")
+            if not self._still_resetting():
+                self.safe_state()
                 try:
-                    self.instrument.write("RSTH")
-                    time.sleep(0.5)
-                except Exception as e2:
-                    print(f"  Warning: RSTH also failed: {e2}")
+                    # *RST parks the generator (ACV=0, DCE=0) and preserves the
+                    # stored calibration tables.
+                    self.instrument.write("*RST")
+                    time.sleep(0.2)
+                except Exception as e:
+                    print(f"  Warning: *RST failed ({e}); escalating to RSTH.")
+                    try:
+                        self.instrument.write("RSTH")
+                        time.sleep(0.5)
+                    except Exception as e2:
+                        print(f"  Warning: RSTH also failed: {e2}")
         except Exception as e:
             print(f"  Warning during shutdown: {e}")
         finally:
@@ -1406,6 +1423,7 @@ class AlphaAN_Backend:
                 print(f"  Warning closing VISA session: {e}")
             finally:
                 self.instrument = None
+                self._alpha_rebooting = False
 
 
 # ===============================================================================

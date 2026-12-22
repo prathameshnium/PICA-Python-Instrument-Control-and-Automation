@@ -55,6 +55,7 @@ Files written (one timestamp tag, chosen folder):
 # ===============================================================================
 import os
 import sys
+import math
 import time
 import queue
 import threading
@@ -374,12 +375,24 @@ def judge_residuals(rows, thresh):
     short_ls_on (None when not measured). Returns (all_pass, worst_text)."""
     all_pass, worst, worst_ratio = True, "", 0.0
     for r in rows:
+        for st_key, label in (("open_status_on", "open"), ("short_status_on", "short")):
+            st = r.get(st_key)
+            if st is not None and int(st) != 0:
+                all_pass = False
+                if worst_ratio < float("inf"):
+                    worst_ratio = float("inf")
+                    worst = f"{label} status={int(st)} at {r['f']:g} Hz (non-zero :FETC? status)"
         checks = [("open Cp", r.get("open_cp_on"), thresh["open_cp_F"], "F"),
                   ("open G", r.get("open_g_on"), thresh["open_g_S"], "S"),
                   ("short Rs", r.get("short_rs_on"), thresh["short_rs_Ohm"], "Ohm"),
                   ("short Ls", r.get("short_ls_on"), thresh["short_ls_H"], "H")]
         for name, val, lim, unit in checks:
             if val is None:
+                continue
+            if not math.isfinite(val) or abs(val) >= 9.0e37:
+                all_pass = False
+                worst_ratio = float("inf")
+                worst = f"{name} at {r['f']:g} Hz = {val!r} (overload/non-finite)"
                 continue
             ratio = abs(val) / lim if lim > 0 else float("inf")
             if ratio > 1.0:
@@ -434,6 +447,9 @@ class CorrectionGUI:
         self._console_buffer = []          # records before the file exists
         self.worker = None
         self.busy = False
+        self._bus_lock = threading.RLock()
+        self._live_thread = None
+        self._live_in_flight = False
         self._force_close_armed = False
         self.queue = queue.Queue()
         self._poll_id = None
@@ -973,6 +989,20 @@ class CorrectionGUI:
             self.btn_adv.config(text="Advanced ▸")
 
     # ------------------------------------------------------------ worker plumbing
+    def _get_bus_lock(self):
+        lock = getattr(self, "_bus_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._bus_lock = lock
+        return lock
+
+    def _join_live_thread(self, timeout_s=5.0):
+        """Stop live polling and wait for any in-flight live read to finish."""
+        self._stop_live()
+        lt = getattr(self, "_live_thread", None)
+        if lt is not None and lt.is_alive() and lt is not threading.current_thread():
+            lt.join(timeout_s)
+
     def _run_worker(self, fn, *args):
         if self.busy:
             self.log("Busy: wait for the current step to finish.")
@@ -983,7 +1013,9 @@ class CorrectionGUI:
 
         def target():
             try:
-                fn(*args)
+                self._join_live_thread(5.0)
+                with self._get_bus_lock():
+                    fn(*args)
             except Exception as e:
                 self.queue.put(("error", f"{e}\n{traceback.format_exc()}"))
             finally:
@@ -1053,16 +1085,38 @@ class CorrectionGUI:
         self._live_id = None
         if not self.connected or self.busy or self.step not in (2, 3):
             return
-        try:
-            f = 100000.0
-            a, b, _ = self.backend.measure(self.live_func, f)
-            if self.live_func == "CPG":
-                txt = f"Live at 100 kHz, correction as currently set:  Cp = {a*1e12:.3f} pF    G = {b*1e6:.3f} µS"
-            else:
-                txt = f"Live at 100 kHz, correction as currently set:  Rs = {b*1e3:.3f} mΩ    Ls = {a*1e9:.2f} nH"
-            self._live_widget.config(text=txt)
-        except Exception as e:
-            self._live_widget.config(text=f"Live reading failed: {e}")
+        if getattr(self, "_live_in_flight", False):
+            self._live_id = self.root.after(900, self._live_tick)
+            return
+        self._live_in_flight = True
+        func = self.live_func
+        widget = self._live_widget
+
+        def _measure_live():
+            try:
+                if self.busy or not self.connected:
+                    return
+                with self._get_bus_lock():
+                    if self.busy or not self.connected:
+                        return
+                    f = 100000.0
+                    a, b, status = self.backend.measure(func, f)
+                st_note = f"  [status={status}]" if status else ""
+                if func == "CPG":
+                    txt = (f"Live at 100 kHz, correction as currently set:  "
+                           f"Cp = {a*1e12:.3f} pF    G = {b*1e6:.3f} µS{st_note}")
+                else:
+                    txt = (f"Live at 100 kHz, correction as currently set:  "
+                           f"Rs = {b*1e3:.3f} mΩ    Ls = {a*1e9:.2f} nH{st_note}")
+                self.queue.put(("live", (widget, txt)))
+            except Exception as e:
+                self.queue.put(("live", (widget, f"Live reading failed: {e}")))
+            finally:
+                self._live_in_flight = False
+
+        t = threading.Thread(target=_measure_live, daemon=True)
+        self._live_thread = t
+        t.start()
         self._live_id = self.root.after(900, self._live_tick)
 
     # ------------------------------------------------------------ step 1
@@ -1071,7 +1125,9 @@ class CorrectionGUI:
             self.log("Choose a folder first: every step writes a file.")
             return
         if self.connected:
-            self.backend.close()
+            self._join_live_thread(5.0)
+            with self._get_bus_lock():
+                self.backend.close()
             self.connected = False
         self.tag = "E4980A_Correction_" + datetime.now().strftime("%Y%m%d_%H%M%S")
         base = os.path.join(self.dest_folder, self.tag)
@@ -1141,32 +1197,46 @@ class CorrectionGUI:
     def _go_open(self):
         try:
             self.level = float(self.level_var.get())
-            if not 0 < self.level <= 2.0:
-                raise ValueError("level must be 0 < V <= 2")
+            if not (math.isfinite(self.level) and 0 < self.level <= 2.0):
+                raise ValueError("level must be finite and 0 < V <= 2")
             self.length = int(self.length_var.get())
             self.spot_freqs = self._parse_freqs(self.spot_freq_entry) if self.spots_var.get() else []
             if len(self.spot_freqs) > N_SPOTS:
                 raise ValueError(f"at most {N_SPOTS} spot frequencies")
             self.verify_freqs = self._parse_freqs(self.verify_freq_entry)
             for k, var in self.th_vars.items():
-                self.thresh[k] = float(var.get())
-            float(self.temp_var.get())
+                val = float(var.get())
+                if not math.isfinite(val) or val <= 0:
+                    raise ValueError(f"threshold {k} must be positive and finite")
+                self.thresh[k] = val
+            temp_val = float(self.temp_var.get())
+            if not math.isfinite(temp_val):
+                raise ValueError("temperature must be finite")
+            # Snapshot Tk variables on the main thread before spawning worker
+            self._alc_snapshot = bool(self.alc_var.get())
+            self._clear_snapshot = bool(self.clear_var.get())
+            self._where_snapshot = str(self.where_var.get())
+            self._temp_snapshot = str(self.temp_var.get())
         except ValueError as e:
             self.log(f"Check the inputs: {e}")
             return
-        self._run_worker(self._worker_prepare)
+        self._run_worker(self._worker_prepare, self._alc_snapshot, self._clear_snapshot)
 
-    def _worker_prepare(self):
+    def _worker_prepare(self, alc_enabled=None, clear_spots=None):
+        if alc_enabled is None:
+            alc_enabled = getattr(self, "_alc_snapshot", False)
+        if clear_spots is None:
+            clear_spots = getattr(self, "_clear_snapshot", False)
         q = self.queue
         q.put(("log", f"Applying settings: cable {self.length} m, {self.level} Vrms, "
-                      f"ALC {'on' if self.alc_var.get() else 'off'}, aperture LONG. "
+                      f"ALC {'on' if alc_enabled else 'off'}, aperture LONG. "
                       "Settings only, no correction data changed."))
-        self.backend.apply_settings(self.length, self.level, self.alc_var.get())
+        self.backend.apply_settings(self.length, self.level, alc_enabled)
         if self.state_before and self.state_before["length_m"] != self.length:
             q.put(("log", f"NOTE: cable length changed from {self.state_before['length_m']} m "
                           f"to {self.length} m. The stored correction is now for the wrong "
                           "plane until the new one is measured (manual p. 117)."))
-        if self.clear_var.get():
+        if clear_spots:
             q.put(("log", "Clearing spot data (writing 1206 zeros)…"))
             errs = self.backend.write_spot_data([0.0] * N_SPOT_VALUES)
             for n in sorted(self.state_before["spots"]):
@@ -1225,6 +1295,10 @@ class CorrectionGUI:
 
     # ------------------------------------------------------------ step 5
     def _do_verify_step(self):
+        # Snapshot Tk vars on the main thread before spawning worker
+        self._alc_snapshot = bool(self.alc_var.get())
+        self._where_snapshot = str(self.where_var.get())
+        self._temp_snapshot = str(self.temp_var.get())
         if self.verify_phase == "short":
             self._run_worker(self._worker_verify, "short")
         else:
@@ -1248,6 +1322,10 @@ class CorrectionGUI:
                 row[ka + suffix] = a
                 row[kb + suffix] = b
                 row[phase + "_status" + suffix] = status
+                if status != 0 or abs(a) >= 9.0e37 or abs(b) >= 9.0e37:
+                    q.put(("log", f"WARNING: {phase} residual ({'ON' if sw else 'OFF'}) "
+                                  f"at {row['f']:g} Hz returned :FETC? status={status} "
+                                  f"(a={a:.3g}, b={b:.3g})"))
                 q.put(("progress", (self.progress_verify,
                                     f"{phase} residuals, correction {'ON' if sw else 'OFF'}: "
                                     f"{i}/{len(fs)}  {row['f']:g} Hz")))
@@ -1267,9 +1345,12 @@ class CorrectionGUI:
             q.put(("done", (ok, worst)))
 
     def _save_results(self, ok, worst):
+        where_val = getattr(self, "_where_snapshot", "")
+        temp_val = getattr(self, "_temp_snapshot", "")
+        alc_val = getattr(self, "_alc_snapshot", False)
         meta = {"file": "spotdata_after",
                 "written": datetime.now().isoformat(timespec='seconds'),
-                "where": self.where_var.get(), "temperature_K": self.temp_var.get(),
+                "where": where_val, "temperature_K": temp_val,
                 "spot_frequencies_Hz": ",".join(f"{f:g}" for f in self.spot_freqs) or "none",
                 "verdict": "PASS" if ok else "ATTENTION", "worst": worst}
         st_after = self.backend.read_state(all_spots=False)
@@ -1278,9 +1359,9 @@ class CorrectionGUI:
         lines = [f"# E4980A open/short correction residuals  (PICA Correction_OpenShort v{PROGRAM_VERSION})",
                  f"# Tag: {self.tag}",
                  f"# IDN: {self.backend.idn}",
-                 f"# Cable: {self.length} m | Level: {self.level} Vrms | ALC: {self.alc_var.get()} | Aperture: LONG",
+                 f"# Cable: {self.length} m | Level: {self.level} Vrms | ALC: {alc_val} | Aperture: LONG",
                  f"# Method: all-points{' + spot points' if self.spot_freqs else ''} | Mode: {st_after['method']}",
-                 f"# Where: {self.where_var.get()} | Temperature_K: {self.temp_var.get()}",
+                 f"# Where: {where_val} | Temperature_K: {temp_val}",
                  f"# Thresholds: open |Cp|<{self.thresh['open_cp_F']:g} F, |G|<{self.thresh['open_g_S']:g} S; "
                  f"short |Rs|<{self.thresh['short_rs_Ohm']:g} Ohm, |Ls|<{self.thresh['short_ls_H']:g} H",
                  f"# Verdict: {'PASS' if ok else 'ATTENTION'} | Worst: {worst}",
@@ -1359,7 +1440,8 @@ class CorrectionGUI:
         if not p:
             return
         try:
-            meta, values, spots = parse_spot_file(open(p, encoding='utf-8').read())
+            with open(p, encoding='utf-8') as fh:
+                meta, values, spots = parse_spot_file(fh.read())
         except Exception as e:
             self.log(f"Cannot read {os.path.basename(p)}: {e}")
             return
@@ -1453,7 +1535,7 @@ class CorrectionGUI:
             self.log("A step is still running on the meter; closing anyway after it "
                      "finishes would be safer. Close again to force.")
             return
-        self._stop_live()
+        self._join_live_thread(5.0)
         if self._poll_id is not None:
             try:
                 self.root.after_cancel(self._poll_id)
@@ -1461,7 +1543,8 @@ class CorrectionGUI:
                 pass
             self._poll_id = None
         try:
-            self.backend.close()
+            with self._get_bus_lock():
+                self.backend.close()
         finally:
             self.root.destroy()
 

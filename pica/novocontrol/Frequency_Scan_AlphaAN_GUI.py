@@ -887,17 +887,24 @@ def validate_parameters(params):
         raise ValueError("Frequency list is empty.")
 
     acv = params["acv"]
+    for f in frequencies:
+        if not (math.isfinite(f) and FREQ_HW_MIN <= f <= FREQ_HW_MAX):
+            raise ValueError(
+                f"Frequency {f} Hz is outside the Alpha-AN range "
+                f"{FREQ_HW_MIN}-{FREQ_HW_MAX} Hz."
+            )
+
     # The ZG4 ceiling is frequency-dependent (3/2/1 Vrms, see acv_ceiling),
     # so the binding limit is the lowest ceiling over the whole sweep.
     max_acv = min(acv_ceiling(f) for f in frequencies)
-    if not (0.0 < acv <= max_acv):
+    if not (math.isfinite(acv) and 0.0 < acv <= max_acv):
         raise ValueError(
             f"AC voltage {acv} Vrms outside the 0 < V <= {max_acv} Vrms "
             f"safety limit (frequency-dependent ZG4 ceiling)."
         )
 
     mtm = params["mtm"]
-    if not (MTM_MIN_S <= mtm <= MTM_MAX_S):
+    if not (math.isfinite(mtm) and MTM_MIN_S <= mtm <= MTM_MAX_S):
         raise ValueError(
             f"Integration time {mtm} s outside {MTM_MIN_S}-{MTM_MAX_S} s."
         )
@@ -906,21 +913,16 @@ def validate_parameters(params):
         raise ValueError(f"Wire mode must be one of {WIRE_MODES}.")
 
     if params["geometry_mode"] == "area":
-        if params["area_mm2"] <= 0 or params["thickness_mm"] <= 0:
-            raise ValueError("Area and thickness must both be positive.")
+        if not (math.isfinite(params["area_mm2"]) and params["area_mm2"] > 0
+                and math.isfinite(params["thickness_mm"]) and params["thickness_mm"] > 0):
+            raise ValueError("Area and thickness must both be finite and positive.")
     else:
-        if params["diameter_mm"] <= 0 or params["thickness_mm"] <= 0:
-            raise ValueError("Diameter and thickness must both be positive.")
+        if not (math.isfinite(params["diameter_mm"]) and params["diameter_mm"] > 0
+                and math.isfinite(params["thickness_mm"]) and params["thickness_mm"] > 0):
+            raise ValueError("Diameter and thickness must both be finite and positive.")
 
-    if params["delay"] < 0:
-        raise ValueError("Initial delay cannot be negative.")
-
-    for f in frequencies:
-        if not (FREQ_HW_MIN <= f <= FREQ_HW_MAX):
-            raise ValueError(
-                f"Frequency {f} Hz is outside the Alpha-AN range "
-                f"{FREQ_HW_MIN}-{FREQ_HW_MAX} Hz."
-            )
+    if not (math.isfinite(params["delay"]) and params["delay"] >= 0):
+        raise ValueError("Initial delay must be finite and non-negative.")
 
 
 # --- Calibration-age bookkeeping -------------------------------------------
@@ -976,6 +978,10 @@ def format_cal_age(iso_stamp, now=None):
 # BACKEND CLASS - Instrument Control Logic
 # ===============================================================================
 
+class StopRequested(Exception):
+    """Raised internally when the operator presses Stop during an SRQ wait."""
+
+
 class AlphaAN_Backend:
     """All GPIB traffic with the Novocontrol Alpha-AN mainframe.
 
@@ -990,6 +996,8 @@ class AlphaAN_Backend:
         # True between MST/ZRUNCAL and the corresponding SRQ. Tells the
         # shutdown path whether an MBK abort is actually needed.
         self._task_may_be_running = False
+        self.stop_event = None
+        self._alpha_rebooting = False
         if pyvisa:
             try:
                 self.rm = pyvisa.ResourceManager()
@@ -1011,6 +1019,7 @@ class AlphaAN_Backend:
         inst.write_termination = ""
         inst.send_end = True
         self.instrument = inst
+        self._alpha_rebooting = False
         is_alpha = False
 
         try:
@@ -1169,14 +1178,24 @@ class AlphaAN_Backend:
         extra 1 s settle before MODE=IMP.
         """
         inst = self.instrument
-        inst.write("*RST")
+        self._alpha_rebooting = True
+        try:
+            inst.write("*RST")
+        except Exception:
+            self._alpha_rebooting = False
+            raise
         start = time.monotonic()
         time.sleep(RESET_SETTLE_S)
         self._query_idn_until_answered(timeout_s, "after *RST")
+        self._alpha_rebooting = False
         print(f"  *RST complete; Alpha answering after "
               f"{time.monotonic() - start:.1f} s.")
         time.sleep(1.0)
         self._exec("MODE=IMP")
+
+    def _still_resetting(self):
+        """True if *RST was sent and the Alpha has not yet rejoined the bus."""
+        return bool(getattr(self, "_alpha_rebooting", False))
 
     def _exec_tolerant(self, cmd):
         """_exec for shutdown paths: never raises, reports success."""
@@ -1197,12 +1216,22 @@ class AlphaAN_Backend:
 
         Completion is SRQ-driven precisely so we never poll ZTSTAT?/ZRE?
         during a measurement - the manual warns that the extra bus traffic
-        degrades point accuracy. On timeout we abort first, and only THEN
-        query ZTSTAT? (legitimate once the measurement is stopped).
+        degrades point accuracy. When self.stop_event is set, slices the
+        wait so Stop responds promptly instead of blocking for the full
+        low-frequency budget.
         """
         inst = self.instrument
+        stop = getattr(self, "stop_event", None)
         try:
-            inst.wait_for_srq(int(timeout_s * 1000))
+            if stop is None:
+                inst.wait_for_srq(int(timeout_s * 1000))
+            else:
+                self._wait_for_srq_sliced(timeout_s, stop)
+        except StopRequested:
+            state = self.abort_and_diagnose()
+            print(f"  Stop during {context}: aborted (MBK). "
+                  f"ZTSTAT? reports: {state}.")
+            raise
         except Exception as exc:
             state = self.abort_and_diagnose()
             raise TimeoutError(
@@ -1217,6 +1246,25 @@ class AlphaAN_Backend:
             print(f"  WARNING: SRQ during {context} with STB=0x{stb:02X} "
                   f"(bit 0 not set).")
         return stb
+
+    def _wait_for_srq_sliced(self, timeout_s, stop, slice_s=1.0):
+        """Wait for SRQ in short slices, checking stop between them."""
+        inst = self.instrument
+        left = float(timeout_s)
+        while True:
+            if stop.is_set():
+                raise StopRequested("Stop pressed during SRQ wait.")
+            if left <= 0:
+                raise TimeoutError("no SRQ")
+            step = min(slice_s, left)
+            try:
+                inst.wait_for_srq(max(1, int(step * 1000)))
+                return
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError)
+                        or visa_error_code(exc) == VI_ERROR_TMO):
+                    raise
+            left -= step
 
     def abort_and_diagnose(self):
         """Abort any running task, then read the task state ONCE.
@@ -1379,6 +1427,10 @@ class AlphaAN_Backend:
         inst = self.instrument
         if inst is None:
             return
+        if self._still_resetting():
+            # Off the bus mid-*RST: each write can hang until the 60 s
+            # session timeout. *RST already parks the generator.
+            return
         if self._task_may_be_running:
             if self._exec_tolerant("MBK"):
                 self._task_may_be_running = False
@@ -1391,19 +1443,20 @@ class AlphaAN_Backend:
         if not self.instrument:
             return
         try:
-            self.safe_state()
-            try:
-                # *RST parks the generator (ACV=0, DCE=0) and preserves the
-                # stored calibration tables.
-                self.instrument.write("*RST")
-                time.sleep(0.2)
-            except Exception as e:
-                print(f"  Warning: *RST failed ({e}); escalating to RSTH.")
+            if not self._still_resetting():
+                self.safe_state()
                 try:
-                    self.instrument.write("RSTH")
-                    time.sleep(0.5)
-                except Exception as e2:
-                    print(f"  Warning: RSTH also failed: {e2}")
+                    # *RST parks the generator (ACV=0, DCE=0) and preserves the
+                    # stored calibration tables.
+                    self.instrument.write("*RST")
+                    time.sleep(0.2)
+                except Exception as e:
+                    print(f"  Warning: *RST failed ({e}); escalating to RSTH.")
+                    try:
+                        self.instrument.write("RSTH")
+                        time.sleep(0.5)
+                    except Exception as e2:
+                        print(f"  Warning: RSTH also failed: {e2}")
         except Exception as e:
             print(f"  Warning during shutdown: {e}")
         finally:
@@ -1414,6 +1467,7 @@ class AlphaAN_Backend:
                 print(f"  Warning closing VISA session: {e}")
             finally:
                 self.instrument = None
+                self._alpha_rebooting = False
 
 
 # ===============================================================================
@@ -2882,6 +2936,7 @@ class AlphaAN_FreqScan_GUI:
         degrades point accuracy. On any failure the generator is driven to a
         safe state HERE, before the error reaches the GUI.
         """
+        self.backend.stop_event = self.stop_event
         try:
             # Interruptible: Stop during the initial delay ends the run now.
             if self.sweep_delay > 0 and self.stop_event.wait(self.sweep_delay):
@@ -2919,12 +2974,16 @@ class AlphaAN_FreqScan_GUI:
             if not self.stop_event.is_set():
                 self.data_queue.put(("DONE", None))
 
+        except StopRequested:
+            pass
         except Exception as e:
             # CRITICAL SAFETY: park the generator before surfacing the error.
             self.backend.safe_state()
             # Traceback must be captured HERE (worker thread) - the main
             # thread's format_exc() would just print "NoneType: None".
             self.data_queue.put(("ERROR", (e, traceback.format_exc())))
+        finally:
+            self.backend.stop_event = None
 
     def _poll_queue(self):
         """Main thread: drain the worker's queue."""
@@ -2994,6 +3053,7 @@ class AlphaAN_FreqScan_GUI:
             with open(path, "a", encoding="utf-8", newline="\r\n") as fh:
                 fh.write(line + "\n")
                 fh.flush()
+                os.fsync(fh.fileno())
 
     def _update_sweep_plot(self):
         store = self._plot_storage()
@@ -3064,18 +3124,21 @@ class AlphaAN_FreqScan_GUI:
         worst = max((point_timeout_s(f, mtm) for f in self.sweep_frequencies),
                     default=SRQ_TIMEOUT_MEASURE_S)
         self._stop_deadline = time.time() + worst + 15.0
+        self._stop_overdue_logged = False
         self._poll_worker_stopped(reason)
 
     def _poll_worker_stopped(self, reason):
         t = self.worker_thread
-        if t is not None and t.is_alive() and time.time() < self._stop_deadline:
+        if t is not None and t.is_alive():
+            if time.time() >= self._stop_deadline and not getattr(self, "_stop_overdue_logged", False):
+                self._stop_overdue_logged = True
+                self.log(
+                    "WARNING: worker is taking longer than expected to exit; "
+                    "continuing to wait rather than closing VISA concurrently."
+                )
+                self._set_status("Measuring: STOPPING (waiting on VISA)…")
             self.root.after(200, lambda: self._poll_worker_stopped(reason))
             return
-        if t is not None and t.is_alive():
-            self.log(
-                "WARNING: worker did not exit within timeout; "
-                "forcing instrument to safe state and closing anyway."
-            )
         self._finalize_stop(reason)
 
     def _finalize_stop(self, reason):

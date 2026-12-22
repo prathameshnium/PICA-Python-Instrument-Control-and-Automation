@@ -3295,12 +3295,22 @@ class AlphaAN_Backend:
 
         Completion is SRQ-driven precisely so we never poll ZTSTAT?/ZRE?
         during a measurement - the manual warns that the extra bus traffic
-        degrades point accuracy. On timeout we abort first, and only THEN
-        query ZTSTAT? (legitimate once the measurement is stopped).
+        degrades point accuracy. When self.stop_event is set, slices the
+        wait so Stop responds promptly instead of blocking for the full
+        low-frequency timeout.
         """
         inst = self.instrument
+        stop = getattr(self, "stop_event", None)
         try:
-            inst.wait_for_srq(int(timeout_s * 1000))
+            if stop is None:
+                inst.wait_for_srq(int(timeout_s * 1000))
+            else:
+                self._wait_for_srq_sliced(timeout_s, stop)
+        except StopRequested:
+            state = self.abort_and_diagnose()
+            print(f"  Stop during {context}: aborted (MBK). "
+                  f"ZTSTAT? reports: {state}.")
+            raise
         except Exception as exc:
             state = self.abort_and_diagnose()
             raise TimeoutError(
@@ -3315,6 +3325,25 @@ class AlphaAN_Backend:
             print(f"  WARNING: SRQ during {context} with STB=0x{stb:02X} "
                   f"(bit 0 not set).")
         return stb
+
+    def _wait_for_srq_sliced(self, timeout_s, stop, slice_s=1.0):
+        """Wait for SRQ in short slices, checking stop between them."""
+        inst = self.instrument
+        left = float(timeout_s)
+        while True:
+            if stop.is_set():
+                raise StopRequested("Stop pressed during SRQ wait.")
+            if left <= 0:
+                raise TimeoutError("no SRQ")
+            step = min(slice_s, left)
+            try:
+                inst.wait_for_srq(max(1, int(step * 1000)))
+                return
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError)
+                        or visa_error_code(exc) == VI_ERROR_TMO):
+                    raise
+            left -= step
 
     def abort_and_diagnose(self):
         """Abort any running task, then read the task state ONCE.

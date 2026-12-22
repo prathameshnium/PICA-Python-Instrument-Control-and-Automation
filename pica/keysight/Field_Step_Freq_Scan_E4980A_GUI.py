@@ -256,21 +256,27 @@ def generate_field_list(start, end, step=None, points=None):
     """
     start = float(start)
     end = float(end)
+    if not (math.isfinite(start) and math.isfinite(end)):
+        raise ValueError("Start and end fields must be finite numbers.")
     if points is not None:
         n = int(points)
         if n < 1:
             raise ValueError("Number of fields must be at least 1.")
+        if n > 5000:
+            raise ValueError(f"Too many field points ({n} > 5000).")
         if n == 1 or start == end:
             return [round(start, 6)]
         vals = [start + (end - start) * i / (n - 1) for i in range(n)]
     elif step is not None:
         step = abs(float(step))
-        if step <= 0:
-            raise ValueError("Step must be a non-zero number.")
+        if not math.isfinite(step) or step <= 0:
+            raise ValueError("Step must be a positive finite number.")
         if start == end:
             return [round(start, 6)]
         direction = 1.0 if end > start else -1.0
         n = int(math.floor(abs(end - start) / step + 1e-9)) + 1
+        if n > 5000:
+            raise ValueError(f"Too many field points ({n} > 5000). Increase step.")
         vals = [start + direction * step * i for i in range(n)]
     else:
         raise ValueError("Give a step or a number of fields.")
@@ -805,9 +811,9 @@ class LCR_Backend:
         inst.write(":FORM ASC")
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
-        # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units (lab unit has Option 001).
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF")
+        if self.has_opt001:
+            inst.write(":FUNC:SMON:VDC OFF")
+            inst.write(":FUNC:SMON:IDC OFF")
         time.sleep(0.2)
 
         if p["alc_enabled"]:
@@ -1680,7 +1686,8 @@ class FieldStepFreqScanGUI:
 
     def _nominal_T(self):
         try:
-            return float(self.ent_tnom.get())
+            v = float(self.ent_tnom.get())
+            return v if math.isfinite(v) else None
         except ValueError:
             return None
 

@@ -160,6 +160,7 @@ def test_final_c01_stabilization_enforces_safety_kill_at_350k(filename, monkeypa
     ls.get_temperature.return_value = 355.0
     ls.get_reading_status.return_value = (0, "")
     ls.get_heater_status.return_value = (0, "No error")
+    ls.instrument.query.return_value = "0"
 
     be = mod.Combined_Backend()
     be.lakeshore = ls
@@ -329,7 +330,13 @@ def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeyp
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    errs = [x for x in items if isinstance(x, RuntimeError)]
+    errs = [
+        x[1] if (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
+        else x
+        for x in items
+        if isinstance(x, RuntimeError)
+        or (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
+    ]
     assert errs and "consecutive invalid readings" in str(errs[0])
 
     # 2) Measurement loop tolerates a single flagged reading, aborts after 10
@@ -371,7 +378,13 @@ def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeyp
     items2 = []
     while not gui2.data_queue.empty():
         items2.append(gui2.data_queue.get_nowait())
-    errs2 = [x for x in items2 if isinstance(x, RuntimeError)]
+    errs2 = [
+        x[1] if (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
+        else x
+        for x in items2
+        if isinstance(x, RuntimeError)
+        or (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
+    ]
     assert errs2 and "consecutive invalid readings" in str(errs2[0])
 
 
@@ -648,11 +661,13 @@ def test_final_c04_kill_confirmation_and_unconfirmed_warning(filename, monkeypat
         be = mod.Combined_Backend()
         if "CC34" in filename:
             dev = MagicMock()
+            dev.link.query.return_value = "1"
             if fail_kill:
                 dev.stop_control_loops.side_effect = OSError("GPIB TMO")
             be.cryocon = dev
         else:
             dev = MagicMock()
+            dev.instrument.query.return_value = "0"
             if fail_kill:
                 dev.set_heater_range.side_effect = OSError("GPIB TMO")
                 dev.heater_off.side_effect = OSError("GPIB TMO")
@@ -709,8 +724,10 @@ def test_final_c04_passive_close_retries_only_when_kill_unconfirmed(filename, mo
     be_retry.lcr = MagicMock()
     dev_retry = MagicMock()
     if "CC34" in filename:
+        dev_retry.link.query.return_value = "1"
         be_retry.cryocon = dev_retry
     else:
+        dev_retry.instrument.query.return_value = "0"
         be_retry.lakeshore = dev_retry
     be_retry.kill_heater_confirmed = False
     be_retry.close_instruments()

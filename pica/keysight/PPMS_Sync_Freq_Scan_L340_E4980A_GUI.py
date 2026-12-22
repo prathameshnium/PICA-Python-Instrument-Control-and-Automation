@@ -1081,30 +1081,36 @@ class Probe_Thermometer_Backend:
         if not self.rm:
             raise ConnectionError("VISA Resource Manager unavailable.")
         self.visa_address = visa_address   # HARD-2: kept for reconnect()
-        self.lakeshore = self.rm.open_resource(visa_address)
-        self.lakeshore.timeout = 10000
-        # The 340 answers with <CR><LF> and EOI by default (IEEE command,
-        # printed 9-33); '\n' as read terminator is what the curve loader
-        # uses on the lab's 340 and it works.
-        self.lakeshore.read_termination = "\n"
-        self.lakeshore.write_termination = "\n"
-        self.lakeshore.write("*CLS")
-        idn = self.lakeshore.query("*IDN?").strip()
-        self.idn = idn
-        if not is_lakeshore340_idn(idn):
-            # L340-1: refuse, do not warn. Every measured point is indexed
-            # by the temperature read here.
+        inst = self.rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            # The 340 answers with <CR><LF> and EOI by default (IEEE command,
+            # printed 9-33); '\n' as read terminator is what the curve loader
+            # uses on the lab's 340 and it works.
+            inst.read_termination = "\n"
+            inst.write_termination = "\n"
+            # Verify *IDN? BEFORE sending *CLS so we never write to the wrong device.
+            idn = inst.query("*IDN?").strip()
+            self.idn = idn
+            if not is_lakeshore340_idn(idn):
+                # L340-1: refuse, do not warn. Every measured point is indexed
+                # by the temperature read here.
+                raise ConnectionError(
+                    f"'{visa_address}' answered '{idn}', which is not a Lake "
+                    "Shore Model 340. Refusing to log its readings as the sample "
+                    "temperature (and refusing to send RANGE 0 to it). Scan the "
+                    "bus and pick the address that answers as MODEL340 "
+                    f"(the lab's 340 is at {LAKESHORE340_ADDRESS_HINT}).")
+            inst.write("*CLS")
+            self.lakeshore = inst
+            return idn
+        except Exception:
             try:
-                self.lakeshore.close()
-            finally:
-                self.lakeshore = None
-            raise ConnectionError(
-                f"'{visa_address}' answered '{idn}', which is not a Lake "
-                "Shore Model 340. Refusing to log its readings as the sample "
-                "temperature (and refusing to send RANGE 0 to it). Scan the "
-                "bus and pick the address that answers as MODEL340 "
-                f"(the lab's 340 is at {LAKESHORE340_ADDRESS_HINT}).")
-        return idn
+                inst.close()
+            except Exception:
+                pass
+            self.lakeshore = None
+            raise
 
     def reconnect(self):
         """HARD-2: close and re-open the session from the stored address.
@@ -1272,8 +1278,10 @@ class LCR_Backend:
         inst.write(":FUNC:SMON:IAC ON")
         # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units
         # (lab unit has Option 001).
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF"); time.sleep(0.2)
+        if self.has_opt001:
+            inst.write(":FUNC:SMON:VDC OFF")
+            inst.write(":FUNC:SMON:IDC OFF")
+        time.sleep(0.2)
         inst.write(":AMPL:ALC ON" if p["alc_enabled"] else ":AMPL:ALC OFF")
         time.sleep(0.2)
         inst.write(f":CORR:LENG {p['cable_len']}")

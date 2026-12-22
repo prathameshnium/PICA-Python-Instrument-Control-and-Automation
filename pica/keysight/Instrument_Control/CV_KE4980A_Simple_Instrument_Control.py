@@ -500,10 +500,19 @@ class E4980ALink:
         try:
             if self.rm is None:
                 self.rm = pyvisa.ResourceManager()
+            if self.inst is not None:
+                self.close()
             inst = self.rm.open_resource(self.address)
-            inst.timeout = int(self.timeout_s * 1000)
-            inst.read_termination = "\n"
-            inst.write_termination = "\n"
+            try:
+                inst.timeout = int(self.timeout_s * 1000)
+                inst.read_termination = "\n"
+                inst.write_termination = "\n"
+            except Exception:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                raise
             self.inst = inst
         except Exception as exc:
             self.inst = None
@@ -544,6 +553,12 @@ class E4980ALink:
     def identify(self):
         self.idn = self.query("*IDN?")
         if "E4980" not in self.idn:
+            try:
+                if self.inst is not None:
+                    self.inst.close()
+            except Exception:
+                pass
+            self.inst = None
             raise RuntimeError(f"Not an E4980A: {self.idn}")  # not a bus fault: no retry
         self.opt = self.query("*OPT?")
         self.has_opt001 = "001" in self.opt
@@ -1064,6 +1079,26 @@ def main():
     link = E4980ALink(p["lcr_visa"])
     worker = CVWorker(p, link, stop, q)
     t = threading.Thread(target=worker.run, daemon=True)
+
+    def _atexit_zero_bias():
+        stop.set()
+        if t.is_alive():
+            try:
+                t.join(8.0)
+            except Exception:
+                pass
+        if link.inst is not None:
+            try:
+                link.force_zero_bias()
+            except Exception:
+                pass
+            try:
+                link.close()
+            except Exception:
+                pass
+
+    import atexit as _atexit
+    _atexit.register(_atexit_zero_bias)
     t.start()
     done = False
     try:
@@ -1090,6 +1125,10 @@ def main():
         print("Ctrl-C: stopping (bias to 0 V, END lines written)...")
         stop.set()
         t.join(60)
+        if t.is_alive():
+            print("WARNING: worker did not exit within 60 s; forcing E4980A bias to 0 V.")
+        if link.inst is not None:
+            _atexit_zero_bias()
     return 0
 
 

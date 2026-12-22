@@ -197,92 +197,107 @@ class LCR_Backend:
             raise ConnectionError("VISA Resource Manager unavailable.")
 
         inst = self.rm.open_resource(p["lcr_visa"])
-        inst.timeout = 60000  # 60 s; low-freq + LONG + autorange can be slow
-        inst.read_termination = "\n"
-        inst.write_termination = "\n"
-        self.instrument = inst
+        idn_verified = False
+        try:
+            inst.timeout = 60000  # 60 s; low-freq + LONG + autorange can be slow
+            inst.read_termination = "\n"
+            inst.write_termination = "\n"
+            self.instrument = inst
 
-        idn = inst.query("*IDN?").strip()
-        if "E4980" not in idn:
-            inst.close()
-            raise ConnectionError(f"Not an E4980A: {idn}")
+            idn = inst.query("*IDN?").strip()
+            if "E4980" not in idn:
+                raise ConnectionError(f"Not an E4980A: {idn}")
+            idn_verified = True
 
-        self.has_opt001 = "001" in inst.query("*OPT?")
+            self.has_opt001 = "001" in inst.query("*OPT?")
 
-        # Strict Safety Ceilings: Hard cap at 2.0 V regardless of options
-        v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
-        v_ac_max = min(2.0, 20.0 if self.has_opt001 else 2.0)
-        
-        if abs(p["dc_bias"]) > v_bias_max:
-            raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
-        if not (0 < p["ac_bias"] <= v_ac_max):
-            raise ValueError(f"AC level outside 0-{v_ac_max} Vrms safety limit.")
-
-        # Instrument configuration
-        inst.write("*RST; *CLS")
-        time.sleep(1.0)  # Graceful reset
-        inst.write(":DISP:ENAB ON")
-        time.sleep(0.2)
-
-        inst.write(":FUNC:IMP RX")
-        inst.write(f":APER {p['aper']}")
-        inst.write(":FUNC:IMP:RANG:AUTO ON")
-        time.sleep(0.2)
-
-        # Fix: :FORM ASC (ASC is a parameter, not a node)
-        inst.write(":FORM ASC")
-
-        inst.write(":FUNC:SMON:VAC ON")
-        inst.write(":FUNC:SMON:IAC ON")
-        # Fix: V_dc/I_dc monitors are valid for all models, removed Option 001 gate
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF")
-        time.sleep(0.2)
-
-        if p["alc_enabled"]:
-            inst.write(":AMPL:ALC ON")
-        else:
-            inst.write(":AMPL:ALC OFF")
-        time.sleep(0.2)
-
-        inst.write(f":CORR:LENG {p['cable_len']}")
-        if p["corr_enabled"]:
-            inst.write(":CORR:OPEN:STAT ON")
-            inst.write(":CORR:SHOR:STAT ON")
-        else:
-            inst.write(":CORR:OPEN:STAT OFF")
-            inst.write(":CORR:SHOR:STAT OFF")
-        time.sleep(0.2)
-
-        inst.write(f":VOLT {p['ac_bias']}")
-        time.sleep(0.5)  # Let AC level settle
-
-        inst.write(":TRIG:SOUR BUS")
-        inst.write(":INIT:CONT ON")
-        time.sleep(0.2)
-
-        # Conditional DC Bias Handling
-        if abs(p["dc_bias"]) < 1e-9:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT OFF")
-        else:
-            inst.write(":BIAS:VOLT 0")
-            inst.write(":BIAS:STAT ON")
-            time.sleep(0.5)
+            # Strict Safety Ceilings: Hard cap at 2.0 V regardless of options
+            v_bias_max = min(2.0, 40.0 if self.has_opt001 else 2.0)
+            v_ac_max = min(2.0, 20.0 if self.has_opt001 else 2.0)
             
-            if self.has_opt001:
-                print(f"  Ramping DC Bias to {p['dc_bias']} V...")
-                self.safe_ramp_dc_bias(p["dc_bias"])
-            else:
-                if p["dc_bias"] not in (1.5, 2.0):
-                    raise ValueError(
-                        "Without Option 001, DC bias must be 0, 1.5 or 2 V."
-                    )
-                inst.write(f":BIAS:VOLT {p['dc_bias']}")
-                time.sleep(1.0)  # Graceful settle for discrete bias step
+            if abs(p["dc_bias"]) > v_bias_max:
+                raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
+            if not (0 < p["ac_bias"] <= v_ac_max):
+                raise ValueError(f"AC level outside 0-{v_ac_max} Vrms safety limit.")
 
-        self._check_errors("configuration")
-        print(f"  Connected & configured (RX mode): {idn}")
+            # Instrument configuration
+            inst.write("*RST; *CLS")
+            time.sleep(1.0)  # Graceful reset
+            inst.write(":DISP:ENAB ON")
+            time.sleep(0.2)
+
+            inst.write(":FUNC:IMP RX")
+            inst.write(f":APER {p['aper']}")
+            inst.write(":FUNC:IMP:RANG:AUTO ON")
+            time.sleep(0.2)
+
+            # Fix: :FORM ASC (ASC is a parameter, not a node)
+            inst.write(":FORM ASC")
+
+            inst.write(":FUNC:SMON:VAC ON")
+            inst.write(":FUNC:SMON:IAC ON")
+            if self.has_opt001:
+                inst.write(":FUNC:SMON:VDC OFF")
+                inst.write(":FUNC:SMON:IDC OFF")
+            time.sleep(0.2)
+
+            if p["alc_enabled"]:
+                inst.write(":AMPL:ALC ON")
+            else:
+                inst.write(":AMPL:ALC OFF")
+            time.sleep(0.2)
+
+            inst.write(f":CORR:LENG {p['cable_len']}")
+            if p["corr_enabled"]:
+                inst.write(":CORR:OPEN:STAT ON")
+                inst.write(":CORR:SHOR:STAT ON")
+            else:
+                inst.write(":CORR:OPEN:STAT OFF")
+                inst.write(":CORR:SHOR:STAT OFF")
+            time.sleep(0.2)
+
+            inst.write(f":VOLT {p['ac_bias']}")
+            time.sleep(0.5)  # Let AC level settle
+
+            inst.write(":TRIG:SOUR BUS")
+            inst.write(":INIT:CONT ON")
+            time.sleep(0.2)
+
+            # Conditional DC Bias Handling
+            if abs(p["dc_bias"]) < 1e-9:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT OFF")
+            else:
+                inst.write(":BIAS:VOLT 0")
+                inst.write(":BIAS:STAT ON")
+                time.sleep(0.5)
+                
+                if self.has_opt001:
+                    print(f"  Ramping DC Bias to {p['dc_bias']} V...")
+                    self.safe_ramp_dc_bias(p["dc_bias"])
+                else:
+                    if p["dc_bias"] not in (1.5, 2.0):
+                        raise ValueError(
+                            "Without Option 001, DC bias must be 0, 1.5 or 2 V."
+                        )
+                    inst.write(f":BIAS:VOLT {p['dc_bias']}")
+                    time.sleep(1.0)  # Graceful settle for discrete bias step
+
+            self._check_errors("configuration")
+            print(f"  Connected & configured (RX mode): {idn}")
+        except Exception:
+            if idn_verified:
+                try:
+                    inst.write(":BIAS:VOLT 0")
+                    inst.write(":BIAS:STAT OFF")
+                except Exception:
+                    pass
+            try:
+                inst.close()
+            except Exception:
+                pass
+            self.instrument = None
+            raise
 
     def perform_measurement(self, freq, delay):
         """Set frequency, settle, trigger one measurement, fetch R, X, status."""
@@ -1572,6 +1587,15 @@ class LCR_Freq_GUI:
         # Avoid division by zero
         omega_safe = omega if omega != 0 else 1e-20
 
+        if (not math.isfinite(R) or not math.isfinite(X)
+                or abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                or abs(X) >= E4980A_OVERLOAD_THRESHOLD):
+            nan = float("nan")
+            return [
+                nan, nan, nan, nan, nan, nan, nan, nan, nan, nan,
+                X, R, nan, nan, nan, omega, nan, nan,
+            ]
+
         scale = max(abs(R), abs(X))
         if math.isfinite(scale) and scale > 1e150:
             r_s = R / scale
@@ -1653,6 +1677,12 @@ class LCR_Freq_GUI:
         ]
 
     def start_sweep(self):
+        if (getattr(self, "is_running", False)
+                or getattr(self, "_stopping", False)
+                or (getattr(self, "worker_thread", None) is not None
+                    and self.worker_thread.is_alive())):
+            self.log("Sweep is already active or stopping.")
+            return
         try:
             # Extract VISA address from combobox (format: "address  ->  IDN")
             visa_val = self.lcr_combobox.get()
@@ -1683,6 +1713,13 @@ class LCR_Freq_GUI:
                     "Sample Name, VISA address, and Save Location"
                     " are required."
                 )
+            for k in ("ac_bias", "dc_bias", "delay"):
+                if not math.isfinite(params[k]):
+                    raise ValueError(f"Parameter '{k}' must be a finite number.")
+            if params["ac_bias"] <= 0:
+                raise ValueError("AC Bias must be positive.")
+            if params["delay"] < 0:
+                raise ValueError("Delay must be >= 0 s.")
 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             file_name = (
@@ -1704,44 +1741,48 @@ class LCR_Freq_GUI:
 
             self.backend.initialize_instrument(params)
 
-            with open(self.data_filepath, "w", encoding="utf-8") as f:
-                f.write(
-                    f"# Sample: {params['sample_name']} | "
-                    f"AC: {params['ac_bias']}V | "
-                    f"DC: {params['dc_bias']}V | "
-                    f"APER: {params['aper']}\n"
-                )
-                f.write(
-                    f"# ALC: {params['alc_enabled']} | "
-                    f"Corrections: {params['corr_enabled']} | "
-                    f"Cable: {params['cable_len']} m | "
-                    f"Func: RX\n"
-                )
-                f.write(f"# Sweep: {sweep_summary}\n")
-                f.write(self.DATA_HEADER + "\n")
-
-            self.status_filepath = (
-                os.path.splitext(self.data_filepath)[0] + "_StatusFlags.txt"
-            )
-            with open(self.status_filepath, "w", encoding="utf-8") as sf:
-                sf.write(
-                    "Frequency(Hz)\tR(Ohm)\tX(Ohm)\t"
-                    "E4980A_Status\tOverload_Flag\n"
-                )
-
-            self.log(
-                f"Output file created: "
-                f"{os.path.basename(self.data_filepath)}"
-            )
-
-            if params["corr_enabled"]:
-                self.log(
-                    f"WARNING: Ensure physical Open/Short calibration was"
-                    f" performed with {params['cable_len']} m cable before"
-                    f" enabling corrections!"
-                )
-
             try:
+                with open(self.data_filepath, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"# Sample: {params['sample_name']} | "
+                        f"AC: {params['ac_bias']}V | "
+                        f"DC: {params['dc_bias']}V | "
+                        f"APER: {params['aper']}\n"
+                    )
+                    f.write(
+                        f"# ALC: {params['alc_enabled']} | "
+                        f"Corrections: {params['corr_enabled']} | "
+                        f"Cable: {params['cable_len']} m | "
+                        f"Func: RX\n"
+                    )
+                    f.write(f"# Sweep: {sweep_summary}\n")
+                    f.write(self.DATA_HEADER + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+
+                self.status_filepath = (
+                    os.path.splitext(self.data_filepath)[0] + "_StatusFlags.txt"
+                )
+                with open(self.status_filepath, "w", encoding="utf-8") as sf:
+                    sf.write(
+                        "Frequency(Hz)\tR(Ohm)\tX(Ohm)\t"
+                        "E4980A_Status\tOverload_Flag\n"
+                    )
+                    sf.flush()
+                    os.fsync(sf.fileno())
+
+                self.log(
+                    f"Output file created: "
+                    f"{os.path.basename(self.data_filepath)}"
+                )
+
+                if params["corr_enabled"]:
+                    self.log(
+                        f"WARNING: Ensure physical Open/Short calibration was"
+                        f" performed with {params['cable_len']} m cable before"
+                        f" enabling corrections!"
+                    )
+
                 self.is_running = True
                 self.start_button.config(state="disabled")
                 self.stop_button.config(state="normal")
@@ -1827,23 +1868,25 @@ class LCR_Freq_GUI:
             self.log("Sweep stopped by user.")
         self.log("Waiting for worker thread to finish...")
 
-        self._stop_deadline = time.time() + 15.0
+        self._stop_requested_at = time.time()
+        self._stop_next_notice = self._stop_requested_at + 15.0
         self._poll_worker_stopped(reason)
 
     def _poll_worker_stopped(self, reason):
+        """Wait (without blocking Tk) for the worker to exit. Never close
+        the VISA handle on the Tk thread while the worker is still alive."""
         t = self.worker_thread
-        if (
-            t is not None
-            and t.is_alive()
-            and time.time() < self._stop_deadline
-        ):
+        if t is not None and t.is_alive():
+            now = time.time()
+            if now >= getattr(self, "_stop_next_notice", 0.0):
+                self._stop_next_notice = now + 15.0
+                elapsed = now - getattr(self, "_stop_requested_at", now)
+                self.log(
+                    f"Still waiting for worker to exit before closing "
+                    f"instrument ({elapsed:.0f} s)..."
+                )
             self.root.after(200, lambda: self._poll_worker_stopped(reason))
             return
-        if t is not None and t.is_alive():
-            self.log(
-                "WARNING: worker did not exit within timeout; "
-                "closing instrument anyway."
-            )
         self._finalize_stop(reason)
 
     def _finalize_stop(self, reason):
@@ -2282,10 +2325,11 @@ class LCR_Freq_GUI:
         row_vals = [f] + calc_vals
         row_str = "\t".join(f"{v:.6E}" for v in row_vals)
 
-        # Write to disk immediately and flush so a crash never loses the point
+        # Write to disk immediately and flush + fsync so a crash never loses the point
         with open(self.data_filepath, "a", encoding="utf-8") as file:
             file.write(row_str + "\n")
             file.flush()
+            os.fsync(file.fileno())
 
         status_path = getattr(self, "status_filepath", None)
         if status_path:
@@ -2295,6 +2339,7 @@ class LCR_Freq_GUI:
                     f"{int(status):d}\t{int(overload):d}\n"
                 )
                 sf.flush()
+                os.fsync(sf.fileno())
 
         # Store all 18 columns in memory for plotting. The legacy keys
         # ("cp", "g", "rs", "rp") alias these lists, so append once only.

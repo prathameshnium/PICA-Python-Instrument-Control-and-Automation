@@ -289,7 +289,13 @@ def test_minor2_keysight_l340_stabilization_abort_honest_message(
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    errs = [x for x in items if isinstance(x, Exception)]
+    errs = [
+        x[1] if (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], Exception))
+        else x
+        for x in items
+        if isinstance(x, Exception)
+        or (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], Exception))
+    ]
     logs = [x for x in items if isinstance(x, str)]
     assert len(errs) == 1
     assert ls.heater_off_calls == 1
@@ -341,7 +347,13 @@ def test_minor2_keysight_l340_sweep_abort_honest_message(
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    errs = [x for x in items if isinstance(x, Exception)]
+    errs = [
+        x[1] if (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], Exception))
+        else x
+        for x in items
+        if isinstance(x, Exception)
+        or (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], Exception))
+    ]
     logs = [x for x in items if isinstance(x, str)]
     assert len(errs) == 1
     assert ls.heater_off_calls == 1
@@ -579,13 +591,13 @@ def test_minor3_ls350_kill_succeeds_on_retry_and_accepts_empty_mock_response(
     assert be_retry.kill_heater_confirmed is True
     assert ls_retry.queries.count("RANGE? 1") == 2
 
-    # Empty string from a minimal mock -> compatible (confirmed True)
+    # Empty string from a glitching/minimal mock must FAIL CLOSED (N-C-NEW-02)
     ls_empty = _FakeLS350Visa([""])
     be_empty = mod.Combined_Backend()
     be_empty.lakeshore = ls_empty
     with contextlib.redirect_stdout(io.StringIO()):
         assert be_empty.check_safety_kill(be_empty.SAFETY_KILL_TEMP_K) is True
-    assert be_empty.kill_heater_confirmed is True
+    assert be_empty.kill_heater_confirmed is False
 
 
 def test_minor3_passive_e4980a_close_retry_also_verifies_range_readback(monkeypatch):
