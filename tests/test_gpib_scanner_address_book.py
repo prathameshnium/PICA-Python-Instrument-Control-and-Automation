@@ -85,14 +85,25 @@ REPO = os.path.dirname(PICA_DIR)
 
 
 def test_importing_the_scanner_does_not_import_pyvisa():
-    # main_v2 imports show_address_book from here; the book must not pay for pyvisa.
+    # Importing the scanner or standalone Address Book must not pay for pyvisa.
     code = ("import sys; sys.path.insert(0, %r); "
             "import pica.utils.GPIB_Instrument_Scanner_GUI; "
+            "import pica.utils.GPIB_Address_Book_GUI; "
             "print('pyvisa' in sys.modules)" % REPO)
     out = subprocess.run([sys.executable, "-c", code], capture_output=True,
                          text=True, timeout=120, cwd=REPO)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "False"
+
+
+def test_address_book_matches_across_all_three_modules():
+    from pica.utils import GPIB_Address_Book_GUI as ab
+    from pica.utils import GPIB_Instrument_Scanner_GUI as gpib_scan
+    from pica.utils import VISA_Instrument_Scanner_GUI as visa_scan
+    assert ab.ADDRESS_BOOK == gpib_scan.ADDRESS_BOOK
+    assert ab.ADDRESS_BOOK == visa_scan.ADDRESS_BOOK
+    assert ab.FREE_ADDRESSES_SAFEST_FIRST == gpib_scan.FREE_ADDRESSES_SAFEST_FIRST
+    assert ab.FREE_ADDRESSES_SAFEST_FIRST == visa_scan.FREE_ADDRESSES_SAFEST_FIRST
 
 
 def _bare_scanner(scanner):

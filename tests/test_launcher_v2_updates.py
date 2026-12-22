@@ -1,5 +1,5 @@
 """Unit tests for launcher v2 updates:
-1. Separate Delta Mode vs Ultra-Low Resistance · Normal (K6221 + K2182) grouping.
+1. Separate Delta Mode vs Ultra-Low Resistance (~1 µΩ – 100 MΩ) grouping.
 2. Home-only Recently Used rail height compaction and _focus_main zoom restore.
 3. Safe Relaunch PICA button + check_relaunch_blockers() + process tracking.
 4. Ctrl+F search overlay per-row Folder button & clean wording.
@@ -52,7 +52,7 @@ def test_delta_and_normal_k6221_2182_are_separate_in_catalog():
     delta_cat = next(c for c in v2.CATALOG if c["category"] == "Delta Mode (10 nΩ – 100 MΩ)")
     normal_cat = next(
         c for c in v2.CATALOG
-        if c["category"] == "Ultra-Low Resistance · Normal (K6221 + K2182)"
+        if c["category"] == "Ultra-Low Resistance (1 µΩ – 100 MΩ)"
     )
     delta_keys = {k for _l, k, _f in delta_cat["modules"]}
     normal_keys = {k for _l, k, _f in normal_cat["modules"]}
@@ -85,12 +85,12 @@ def test_delta_and_normal_k6221_2182_are_separate_in_quick_catalog():
     assert "Ultra Low Resistance (~10 nΩ – 1 µΩ)" not in names
     assert "Low Resistance (above ~1 µΩ)" not in names
     assert "Delta Mode (10 nΩ – 100 MΩ)" in names
-    assert "Ultra-Low Resistance · Normal (K6221 + K2182)" in names
+    assert "Ultra-Low Resistance (~1 µΩ – 100 MΩ)" in names
 
     delta_mod = next(m for m in dc["modules"] if m["name"] == "Delta Mode (10 nΩ – 100 MΩ)")
     normal_mod = next(
         m for m in dc["modules"]
-        if m["name"] == "Ultra-Low Resistance · Normal (K6221 + K2182)"
+        if m["name"] == "Ultra-Low Resistance (~1 µΩ – 100 MΩ)"
     )
     delta_keys = {p["key"] for p in delta_mod["protocols"]}
     normal_keys = {p["key"] for p in normal_mod["protocols"]}
@@ -437,8 +437,20 @@ def test_start_scan_and_tplog_tick_ignore_utility_windows():
 
 def test_relaunch_buttons_and_menu_wired():
     assert 'label="Relaunch PICA"' in inspect.getsource(v2.PICALauncherV2._build_menubar)
-    assert "relaunch_pica(advanced=False)" in inspect.getsource(v2.PICALauncherV2._build_toolbar)
-    assert "relaunch_pica(advanced=True)" in inspect.getsource(v2.PICALauncherV2.open_advanced)
+    tb_src = inspect.getsource(v2.PICALauncherV2._build_toolbar)
+    adv_src = inspect.getsource(v2.PICALauncherV2.open_advanced)
+    assert "relaunch_pica(advanced=False)" in tb_src
+    assert "self._icon('relaunch')" in tb_src
+    assert "relaunch_pica(advanced=True)" in adv_src
+    assert "self._icon('relaunch')" in adv_src
+    style_src = inspect.getsource(v2.PICALauncherV2._setup_styles)
+    for style_name in ("'Aux.TButton'", "'AuxIcon.TButton'",
+                       "'TButton'", "'TCheckbutton'", "'TRadiobutton'",
+                       "'TNotebook.Tab'"):
+        idx = style_src.index(style_name)
+        block = style_src[idx:idx + 260]
+        assert "focusthickness=0" in block, style_name
+        assert "focuscolor=" in block, style_name
 
 
 # ------------------------------------------- 4. Ctrl+F Folder button & wording
@@ -511,8 +523,8 @@ def test_visa_scanner_wiring_and_icon():
     assert v2.PICALauncherV2.SCRIPT_PATHS["VISA Instrument Scanner"]
     assert "VISA Instrument Scanner" in mi.MODULE_INFO
     assert ("VISA Instrument Scanner (Live Status)", "VISA Instrument Scanner") in v2.DIAGNOSTIC_TOOLS
-    assert "VISA Instrument Scanner (Live Status)" in inspect.getsource(v2.PICALauncherV2._build_toolbar)
-    assert "VISA Instrument Scanner (Live Status)" in inspect.getsource(v2.PICALauncherV2.open_advanced)
+    assert "command=self.open_instrument_status" in inspect.getsource(v2.PICALauncherV2._build_toolbar)
+    assert "command=self.open_instrument_status" in inspect.getsource(v2.PICALauncherV2.open_advanced)
     assert 'label="VISA Instrument Scanner (Live Status)"' in inspect.getsource(v2.PICALauncherV2._build_menubar)
 
     app = object.__new__(v2.PICALauncherV2)

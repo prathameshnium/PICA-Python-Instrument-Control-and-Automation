@@ -1266,7 +1266,7 @@ CATALOG = [
         ],
     },
     {
-        'category': "Ultra-Low Resistance · Normal (K6221 + K2182)",
+        'category': "Ultra-Low Resistance (1 µΩ – 100 MΩ)",
         'type': "Current Driven",
         'instruments': "K6221 (GPIB) · K2182 (GPIB) · Lakeshore 350 / 340 or Cryocon 34",
         'modules': [
@@ -1528,7 +1528,7 @@ CATALOG = [
 # Deliberate differences from CATALOG:
 #   * Under DC Resistance, "Delta Mode (10 nΩ – 100 MΩ)" holds the linked
 #     RS-232 current-reversal protocols (plus linked Sweep Mode I-V), while
-#     "Ultra-Low Resistance · Normal (K6221 + K2182)" is a separate entry
+#     "Ultra-Low Resistance (~1 µΩ – 100 MΩ)" is a separate entry
 #     for the separate-GPIB DC protocols (non-Delta polled readings).
 #   * Every temperature-controller variant of a measurement is listed next to
 #     the Lakeshore 350 one: Lakeshore 340 T Control / T Sensing (CCR and LN2
@@ -1596,42 +1596,6 @@ QUICK_CATALOG = [
                      'desc': "Current sweep at a fixed temperature, recording "
                              "V against I. Run this first to check that the "
                              "contacts are ohmic."},
-                    {'label': "R vs. T (T Control, Lakeshore 350)",
-                     'key': "Delta Mode R-T", 'family': 'control',
-                     'desc': "Resistance against temperature. The module sets "
-                             "each Lakeshore 350 setpoint, waits for it to "
-                             "settle, then takes the reading."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
-                     'key': "Delta Mode R-T (T_Sensing)", 'family': 'sensing',
-                     'desc': "Resistance against temperature while the PPMS, "
-                             "or a manual dewar warm-up, drives the "
-                             "temperature. The Lakeshore 350 is only read."},
-                    {'label': "R vs. T (T Control, Lakeshore 340)",
-                     'key': "Delta Mode R-T (L340)", 'family': 'control',
-                     'systems': ('ccr', 'ln2'),
-                     'desc': "The same setpoint-by-setpoint scan on the CCR "
-                             "or LN2 probe, with the module driving a "
-                             "Lakeshore 340."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
-                     'key': "Delta Mode R-T (T_Sensing, L340)",
-                     'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system or ramp drives T. The Lakeshore "
-                             "340 is only read."},
-                    {'label': "R vs. T (T Sensing, Cryocon 34)",
-                     'key': "Delta Mode R-T (T_Sensing, CC34)",
-                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
-                     'desc': "Resistance against temperature while the PPMS "
-                             "or a manual warm-up drives the temperature, "
-                             "with the Cryo-con 34 as the thermometer."},
-                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "Delta Mode R-T (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
                     {'label': "R vs. T (CCR Passive, Lakeshore 350 + 340)",
                      'key': "Delta Mode R-T (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -1640,6 +1604,42 @@ QUICK_CATALOG = [
                              "heater is used; the Lakeshore 350 reads the "
                              "sample and the Lakeshore 340 logs sensors A "
                              "and B."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "Delta Mode R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
+                     'key': "Delta Mode R-T (T_Sensing)", 'family': 'sensing',
+                     'desc': "Resistance against temperature while the PPMS, "
+                             "or a manual dewar warm-up, drives the "
+                             "temperature. The Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "Delta Mode R-T", 'family': 'control',
+                     'desc': "Resistance against temperature. The module sets "
+                             "each Lakeshore 350 setpoint, waits for it to "
+                             "settle, then takes the reading."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "Delta Mode R-T (T_Sensing, L340)",
+                     'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system or ramp drives T. The Lakeshore "
+                             "340 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "Delta Mode R-T (L340)", 'family': 'control',
+                     'systems': ('ccr', 'ln2'),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR "
+                             "or LN2 probe, with the module driving a "
+                             "Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "Delta Mode R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "or a manual warm-up drives the temperature, "
+                             "with the Cryo-con 34 as the thermometer."},
                     {'label': "R vs. Time (fixed current)",
                      'key': "Delta Mode vs Time", 'family': None,
                      'desc': "Delta-mode resistance against elapsed time at "
@@ -1650,7 +1650,7 @@ QUICK_CATALOG = [
                 ],
             },
             {
-                'name': "Ultra-Low Resistance · Normal (K6221 + K2182)",
+                'name': "Ultra-Low Resistance (~1 µΩ – 100 MΩ)",
                 'desc': "Separate-GPIB Keithley 6221 current source and "
                         "Keithley 2182 nanovoltmeter (non-Delta DC mode). "
                         "Both instruments are addressed directly over GPIB "
@@ -1664,41 +1664,6 @@ QUICK_CATALOG = [
                      'key': "K6221_2182 I-V", 'family': None,
                      'desc': "DC current sweep at a fixed temperature over "
                              "separate GPIB addresses, recording V against I."},
-                    {'label': "R vs. T (T Control, Lakeshore 350)",
-                     'key': "K6221_2182 R-T", 'family': 'control',
-                     'desc': "Resistance against temperature in normal "
-                             "(non-Delta) mode. The module drives the "
-                             "Lakeshore 350."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
-                     'key': "K6221_2182 R-T (T_Sensing)", 'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system drives the temperature. The "
-                             "Lakeshore 350 is only read."},
-                    {'label': "R vs. T (T Control, Lakeshore 340)",
-                     'key': "K6221_2182 R-T (L340)", 'family': 'control',
-                     'systems': ('ccr', 'ln2'),
-                     'desc': "The same setpoint-by-setpoint scan on the CCR "
-                             "or LN2 probe, with the module driving a "
-                             "Lakeshore 340."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
-                     'key': "K6221_2182 R-T (T_Sensing, L340)",
-                     'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system or ramp drives T. The Lakeshore "
-                             "340 is only read."},
-                    {'label': "R vs. T (T Sensing, Cryocon 34)",
-                     'key': "K6221_2182 R-T (T_Sensing, CC34)",
-                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
-                     'desc': "Resistance against temperature while the PPMS "
-                             "or a manual warm-up drives the temperature, "
-                             "with the Cryo-con 34 as the thermometer."},
-                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "K6221_2182 R-T (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Slow warming ramp on the CCR with separate-GPIB "
-                             "Keithley 6221 and 2182. The Lakeshore 350 heats "
-                             "with Output 2 at low temperature and hands over "
-                             "to Output 1; the Lakeshore 340 logs A and B."},
                     {'label': "R vs. T (CCR Passive, Lakeshore 350 + 340)",
                      'key': "K6221_2182 R-T (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -1706,6 +1671,41 @@ QUICK_CATALOG = [
                      'desc': "Resistance during a passive CCR cooldown with "
                              "separate-GPIB Keithley 6221 and 2182. No heater "
                              "is used; Lakeshore 340 logs sensors A and B."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K6221_2182 R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR with separate-GPIB "
+                             "Keithley 6221 and 2182. The Lakeshore 350 heats "
+                             "with Output 2 at low temperature and hands over "
+                             "to Output 1; the Lakeshore 340 logs A and B."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
+                     'key': "K6221_2182 R-T (T_Sensing)", 'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system drives the temperature. The "
+                             "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "K6221_2182 R-T", 'family': 'control',
+                     'desc': "Resistance against temperature in normal "
+                             "(non-Delta) mode. The module drives the "
+                             "Lakeshore 350."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K6221_2182 R-T (T_Sensing, L340)",
+                     'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system or ramp drives T. The Lakeshore "
+                             "340 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K6221_2182 R-T (L340)", 'family': 'control',
+                     'systems': ('ccr', 'ln2'),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR "
+                             "or LN2 probe, with the module driving a "
+                             "Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "K6221_2182 R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "or a manual warm-up drives the temperature, "
+                             "with the Cryo-con 34 as the thermometer."},
                     {'label': "R vs. Time (fixed current)",
                      'key': "K6221_2182 R vs Time", 'family': None,
                      'desc': "Non-Delta resistance against elapsed time at a "
@@ -1730,42 +1730,6 @@ QUICK_CATALOG = [
                      'family': None,
                      'desc': "Current sweep at a fixed temperature, with the "
                              "voltage read by the Keithley 2182."},
-                    {'label': "R vs. T (T Control, Lakeshore 350)",
-                     'key': "K2400_2182 R-T", 'family': 'control',
-                     'desc': "Resistance against temperature, setpoint by "
-                             "setpoint, with the module driving the "
-                             "Lakeshore 350."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
-                     'key': "K2400_2182 R-T (T_Sensing)", 'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system drives the temperature. The "
-                             "Lakeshore 350 is only read."},
-                    {'label': "R vs. T (T Control, Lakeshore 340)",
-                     'key': "K2400_2182 R-T (L340)", 'family': 'control',
-                     'systems': ('ccr', 'ln2'),
-                     'desc': "The same setpoint-by-setpoint scan on the CCR "
-                             "or LN2 probe, with the module driving a "
-                             "Lakeshore 340."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
-                     'key': "K2400_2182 R-T (T_Sensing, L340)",
-                     'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system or ramp drives T. The Lakeshore "
-                             "340 is only read."},
-                    {'label': "R vs. T (T Sensing, Cryocon 34)",
-                     'key': "K2400_2182 R-T (T_Sensing, CC34)",
-                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
-                     'desc': "Resistance against temperature while the PPMS "
-                             "or a manual warm-up drives the temperature, "
-                             "with the Cryo-con 34 as the thermometer."},
-                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "K2400_2182 R-T (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
                     {'label': "R vs. T (CCR Passive, Lakeshore 350 + 340)",
                      'key': "K2400_2182 R-T (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -1774,6 +1738,42 @@ QUICK_CATALOG = [
                              "heater is used; the Lakeshore 350 reads the "
                              "sample and the Lakeshore 340 logs sensors A "
                              "and B."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K2400_2182 R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
+                     'key': "K2400_2182 R-T (T_Sensing)", 'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system drives the temperature. The "
+                             "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "K2400_2182 R-T", 'family': 'control',
+                     'desc': "Resistance against temperature, setpoint by "
+                             "setpoint, with the module driving the "
+                             "Lakeshore 350."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K2400_2182 R-T (T_Sensing, L340)",
+                     'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system or ramp drives T. The Lakeshore "
+                             "340 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K2400_2182 R-T (L340)", 'family': 'control',
+                     'systems': ('ccr', 'ln2'),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR "
+                             "or LN2 probe, with the module driving a "
+                             "Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "K2400_2182 R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "or a manual warm-up drives the temperature, "
+                             "with the Cryo-con 34 as the thermometer."},
                 ],
             },
             {
@@ -1789,48 +1789,6 @@ QUICK_CATALOG = [
                      'desc': "Current sweep at a fixed temperature: linear "
                              "sweeps, hysteresis loops or a custom current "
                              "list."},
-                    {'label': "Direct Control (bench)",
-                     'key': "K2400 Direct Control", 'family': None,
-                     'desc': "Bench workbench: hold one operating point, set "
-                             "compliance and every source and measure "
-                             "setting by hand, and watch a live reading. "
-                             "Writes no data file."},
-                    {'label': "R vs. T (T Control, Lakeshore 350)",
-                     'key': "K2400 R-T", 'family': 'control',
-                     'desc': "Resistance against temperature, setpoint by "
-                             "setpoint, with the module driving the "
-                             "Lakeshore 350."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
-                     'key': "K2400 R-T (T_Sensing)", 'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system drives the temperature. The "
-                             "Lakeshore 350 is only read."},
-                    {'label': "R vs. T (T Control, Lakeshore 340)",
-                     'key': "K2400 R-T (L340)", 'family': 'control',
-                     'systems': ('ccr', 'ln2'),
-                     'desc': "The same setpoint-by-setpoint scan on the CCR "
-                             "or LN2 probe, with the module driving a "
-                             "Lakeshore 340."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
-                     'key': "K2400 R-T (T_Sensing, L340)",
-                     'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system or ramp drives T. The Lakeshore "
-                             "340 is only read."},
-                    {'label': "R vs. T (T Sensing, Cryocon 34)",
-                     'key': "K2400 R-T (T_Sensing, CC34)",
-                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
-                     'desc': "Resistance against temperature while the PPMS "
-                             "or a manual warm-up drives the temperature, "
-                             "with the Cryo-con 34 as the thermometer."},
-                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "K2400 R-T (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
                     {'label': "R vs. T (CCR Passive, Lakeshore 350 + 340)",
                      'key': "K2400 R-T (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -1839,6 +1797,48 @@ QUICK_CATALOG = [
                              "heater is used; the Lakeshore 350 reads the "
                              "sample and the Lakeshore 340 logs sensors A "
                              "and B."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K2400 R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
+                             "heats with its small Output 2 heater at the "
+                             "lowest temperatures and hands over to Output 1 "
+                             "without a power jump; the Lakeshore 340 logs "
+                             "its sensors A and B alongside."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
+                     'key': "K2400 R-T (T_Sensing)", 'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system drives the temperature. The "
+                             "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "K2400 R-T", 'family': 'control',
+                     'desc': "Resistance against temperature, setpoint by "
+                             "setpoint, with the module driving the "
+                             "Lakeshore 350."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K2400 R-T (T_Sensing, L340)",
+                     'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system or ramp drives T. The Lakeshore "
+                             "340 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K2400 R-T (L340)", 'family': 'control',
+                     'systems': ('ccr', 'ln2'),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR "
+                             "or LN2 probe, with the module driving a "
+                             "Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "K2400 R-T (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
+                     'desc': "Resistance against temperature while the PPMS "
+                             "or a manual warm-up drives the temperature, "
+                             "with the Cryo-con 34 as the thermometer."},
+                    {'label': "Direct Control (bench)",
+                     'key': "K2400 Direct Control", 'family': None,
+                     'desc': "Bench workbench: hold one operating point, set "
+                             "compliance and every source and measure "
+                             "setting by hand, and watch a live reading. "
+                             "Writes no data file."},
                 ],
             },
             {
@@ -1856,41 +1856,6 @@ QUICK_CATALOG = [
                     {'label': "I-V Sweep", 'key': "K6517B I-V", 'family': None,
                      'desc': "Voltage sweep at a fixed temperature, with the "
                              "current read by the electrometer."},
-                    {'label': "R vs. T (T Control, Lakeshore 350)",
-                     'key': "K6517B R-T", 'family': 'control',
-                     'desc': "Resistance against temperature. The module sets "
-                             "each Lakeshore 350 setpoint and waits for it to "
-                             "settle before the reading is taken."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
-                     'key': "K6517B R-T (T_Sensing)", 'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system drives the temperature. The "
-                             "Lakeshore 350 is only read."},
-                    {'label': "R vs. T (T Control, Lakeshore 340)",
-                     'key': "K6517B R-T (L340)", 'family': 'control',
-                     'systems': ('ccr', 'ln2'),
-                     'desc': "The same setpoint-by-setpoint scan on the CCR "
-                             "or LN2 probe, with the module driving a "
-                             "Lakeshore 340."},
-                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
-                     'key': "K6517B R-T (T_Sensing, L340)",
-                     'family': 'sensing',
-                     'desc': "Resistance against temperature while an "
-                             "external system or ramp drives T. The Lakeshore "
-                             "340 is only read."},
-                    {'label': "R vs. T (T Sensing, Cryocon 34)",
-                     'key': "K6517B R-T (T_Sensing, CC34)", 'family': 'sensing',
-                     'systems': ('mfp', 'ln2'),
-                     'desc': "The same passive scan, with the Cryo-con 34 as "
-                             "the thermometer."},
-                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "K6517B R-T (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Slow warming ramp on the CCR with a fixed "
-                             "bias voltage. The Lakeshore 350 heats with "
-                             "Output 2 at the lowest temperatures and hands "
-                             "over to Output 1; the Lakeshore 340 logs its "
-                             "sensors A and B alongside."},
                     {'label': "R vs. T (CCR Passive, Lakeshore 350 + 340)",
                      'key': "K6517B R-T (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -1899,6 +1864,41 @@ QUICK_CATALOG = [
                              "heater is used; the Lakeshore 350 reads the "
                              "sample and the Lakeshore 340 logs sensors A "
                              "and B."},
+                    {'label': "R vs. T (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "K6517B R-T (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Slow warming ramp on the CCR with a fixed "
+                             "bias voltage. The Lakeshore 350 heats with "
+                             "Output 2 at the lowest temperatures and hands "
+                             "over to Output 1; the Lakeshore 340 logs its "
+                             "sensors A and B alongside."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 350)",
+                     'key': "K6517B R-T (T_Sensing)", 'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system drives the temperature. The "
+                             "Lakeshore 350 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 350)",
+                     'key': "K6517B R-T", 'family': 'control',
+                     'desc': "Resistance against temperature. The module sets "
+                             "each Lakeshore 350 setpoint and waits for it to "
+                             "settle before the reading is taken."},
+                    {'label': "R vs. T (T Sensing, Lakeshore 340)",
+                     'key': "K6517B R-T (T_Sensing, L340)",
+                     'family': 'sensing',
+                     'desc': "Resistance against temperature while an "
+                             "external system or ramp drives T. The Lakeshore "
+                             "340 is only read."},
+                    {'label': "R vs. T (T Control, Lakeshore 340)",
+                     'key': "K6517B R-T (L340)", 'family': 'control',
+                     'systems': ('ccr', 'ln2'),
+                     'desc': "The same setpoint-by-setpoint scan on the CCR "
+                             "or LN2 probe, with the module driving a "
+                             "Lakeshore 340."},
+                    {'label': "R vs. T (T Sensing, Cryocon 34)",
+                     'key': "K6517B R-T (T_Sensing, CC34)", 'family': 'sensing',
+                     'systems': ('mfp', 'ln2'),
+                     'desc': "The same passive scan, with the Cryo-con 34 as "
+                             "the thermometer."},
                 ],
             },
         ],
@@ -2060,10 +2060,6 @@ QUICK_CATALOG = [
                 'instruments': ["Novocontrol Alpha-AN", "Lakeshore 350",
                                 "Lakeshore 340", "Cryocon 34"],
                 'protocols': [
-                    {'label': "Calibration (REF, load-short, open)",
-                     'key': "Alpha-AN Calibration", 'family': None,
-                     'desc': "Guided calibration of the Alpha before a "
-                             "campaign. Not a sample measurement."},
                     {'label': "Frequency Scan (fixed T)",
                      'key': "Alpha-AN Freq. Scan", 'family': None,
                      'desc': "Frequency sweep at one temperature, recording "
@@ -2074,35 +2070,6 @@ QUICK_CATALOG = [
                      'key': "Alpha-AN Freq. Scan (32-bit)", 'family': None,
                      'desc': "The same scan for the BDS PC, which drives the "
                              "GPIB card through a 32-bit Python and no VISA."},
-                    {'label': "C-V Measurement",
-                     'key': "Alpha-AN C-V Measurement", 'family': None,
-                     'desc': "Capacitance against DC bias at a fixed "
-                             "frequency. Not yet run on the hardware."},
-                    {'label': "Dielectric Temp. Scan (T Control)",
-                     'key': "Alpha-AN Temp. Scan (T_Control)",
-                     'family': 'control',
-                     'desc': "Permittivity against temperature at a few fixed "
-                             "frequencies along a Lakeshore 350 ramp that "
-                             "the module drives."},
-                    {'label': "Dielectric Temp. Scan (T Sensing, L350)",
-                     'key': "Alpha-AN Temp. Scan (T_Sensing)",
-                     'family': 'sensing',
-                     'desc': "Permittivity against temperature while an "
-                             "external ramp warms or cools the sample. The "
-                             "Lakeshore 350 is only read."},
-                    {'label': "Dielectric Temp. Scan (T Sensing, CC34)",
-                     'key': "Alpha-AN Temp. Scan (T_Sensing, CC34)",
-                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
-                     'desc': "The same passive scan with the Cryo-con 34 as "
-                             "the thermometer."},
-                    {'label': "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "Alpha-AN Temp. Scan (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "Alpha frequency sweeps along a slow CCR warming "
-                             "ramp. The Lakeshore 350 heats with Output 2 at "
-                             "the lowest temperatures and hands over to "
-                             "Output 1; the Lakeshore 340 logs its sensors A "
-                             "and B alongside."},
                     {'label': "Dielectric Temp. Scan (CCR Passive, Lakeshore 350 + 340)",
                      'key': "Alpha-AN Temp. Scan (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -2111,28 +2078,42 @@ QUICK_CATALOG = [
                              "cooldown. No heater is used; the Lakeshore 350 "
                              "reads the sample and the Lakeshore 340 logs "
                              "sensors A and B."},
-                    {'label': "Temp. Step Freq. Scan (T Control)",
-                     'key': "Alpha-AN Temp. Step Freq. Scan (T_Control)",
-                     'family': 'control',
-                     'desc': "Each Lakeshore 350 setpoint is held while a "
-                             "full Alpha frequency sweep is run, then the "
-                             "next setpoint is taken."},
-                    {'label': "Dielectric Temp. Scan (T Control, L340)",
-                     'key': "Alpha-AN Temp. Scan (T_Control, L340)",
-                     'family': 'control', 'systems': ('ccr', 'ln2'),
-                     'desc': "Permittivity against temperature along a "
-                             "Lakeshore 340 ramp that the module drives."},
+                    {'label': "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "Alpha-AN Temp. Scan (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "Alpha frequency sweeps along a slow CCR warming "
+                             "ramp. The Lakeshore 350 heats with Output 2 at "
+                             "the lowest temperatures and hands over to "
+                             "Output 1; the Lakeshore 340 logs its sensors A "
+                             "and B alongside."},
+                    {'label': "Dielectric Temp. Scan (T Sensing, L350)",
+                     'key': "Alpha-AN Temp. Scan (T_Sensing)",
+                     'family': 'sensing',
+                     'desc': "Permittivity against temperature while an "
+                             "external ramp warms or cools the sample. The "
+                             "Lakeshore 350 is only read."},
                     {'label': "Dielectric Temp. Scan (T Sensing, L340)",
                      'key': "Alpha-AN Temp. Scan (T_Sensing, L340)",
                      'family': 'sensing',
                      'desc': "Permittivity against temperature while an "
                              "external ramp warms or cools the sample. The "
                              "Lakeshore 340 is only read."},
-                    {'label': "Temp. Step Freq. Scan (T Control, L340)",
-                     'key': "Alpha-AN Temp. Step Freq. Scan (T_Control, L340)",
+                    {'label': "Dielectric Temp. Scan (T Sensing, CC34)",
+                     'key': "Alpha-AN Temp. Scan (T_Sensing, CC34)",
+                     'family': 'sensing', 'systems': ('mfp', 'ln2'),
+                     'desc': "The same passive scan with the Cryo-con 34 as "
+                             "the thermometer."},
+                    {'label': "Dielectric Temp. Scan (T Control)",
+                     'key': "Alpha-AN Temp. Scan (T_Control)",
+                     'family': 'control',
+                     'desc': "Permittivity against temperature at a few fixed "
+                             "frequencies along a Lakeshore 350 ramp that "
+                             "the module drives."},
+                    {'label': "Dielectric Temp. Scan (T Control, L340)",
+                     'key': "Alpha-AN Temp. Scan (T_Control, L340)",
                      'family': 'control', 'systems': ('ccr', 'ln2'),
-                     'desc': "Each Lakeshore 340 setpoint is held while a "
-                             "full Alpha frequency sweep is run."},
+                     'desc': "Permittivity against temperature along a "
+                             "Lakeshore 340 ramp that the module drives."},
                     {'label': "Temp. Step Freq. Scan (CCR, Lakeshore 350 + 340)",
                      'key': "Alpha-AN Temp. Step Freq. Scan (CCR)",
                      'family': 'control',
@@ -2143,6 +2124,25 @@ QUICK_CATALOG = [
                              "temperatures and hands over to Output 1; the "
                              "Lakeshore 340 logs sensors A and B. "
                              "Experimental, not yet run on the hardware."},
+                    {'label': "Temp. Step Freq. Scan (T Control)",
+                     'key': "Alpha-AN Temp. Step Freq. Scan (T_Control)",
+                     'family': 'control',
+                     'desc': "Each Lakeshore 350 setpoint is held while a "
+                             "full Alpha frequency sweep is run, then the "
+                             "next setpoint is taken."},
+                    {'label': "Temp. Step Freq. Scan (T Control, L340)",
+                     'key': "Alpha-AN Temp. Step Freq. Scan (T_Control, L340)",
+                     'family': 'control', 'systems': ('ccr', 'ln2'),
+                     'desc': "Each Lakeshore 340 setpoint is held while a "
+                             "full Alpha frequency sweep is run."},
+                    {'label': "C-V Measurement",
+                     'key': "Alpha-AN C-V Measurement", 'family': None,
+                     'desc': "Capacitance against DC bias at a fixed "
+                             "frequency. Not yet run on the hardware."},
+                    {'label': "Calibration (REF, load-short, open)",
+                     'key': "Alpha-AN Calibration", 'family': None,
+                     'desc': "Guided calibration of the Alpha before a "
+                             "campaign. Not a sample measurement."},
                 ],
             },
             {
@@ -2165,34 +2165,10 @@ QUICK_CATALOG = [
                 'instruments': ["Keysight E4980A", "Lakeshore 350",
                                 "Lakeshore 340", "Cryocon 34"],
                 'protocols': [
-                    {'label': "C-V Measurement", 'key': "LCR C-V Measurement",
-                     'family': None,
-                     'desc': "Capacitance against DC bias at a fixed "
-                             "frequency, for ferroelectric butterfly loops, "
-                             "depletion profiling and tunability."},
                     {'label': "Dielectric Frequency Scan",
                      'key': "LCR Frequency Scan", 'family': None,
                      'desc': "Frequency sweep at one temperature, recording "
                              "capacitance, permittivity and loss."},
-                    {'label': "Dielectric Temp. Scan (T Control)",
-                     'key': "LCR Temp. Scan (T_Control)", 'family': 'control',
-                     'desc': "Setpoint by setpoint: the dielectric response "
-                             "is measured once each Lakeshore 350 setpoint "
-                             "has settled. Every point is stamped with the "
-                             "temperature it was actually taken at."},
-                    {'label': "Dielectric Temp. Scan (T Sensing, L350)",
-                     'key': "LCR Temp. Scan (T_Sensing)", 'family': 'sensing',
-                     'desc': "Permittivity against temperature while the "
-                             "PPMS or another external ramp warms or cools "
-                             "the sample. The Lakeshore 350 is only read."},
-                    {'label': "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
-                     'key': "LCR Temp. Scan (CCR)", 'family': 'control',
-                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
-                     'desc': "E4980A frequency sweeps along a slow CCR "
-                             "warming ramp. The Lakeshore 350 heats with "
-                             "Output 2 at the lowest temperatures and hands "
-                             "over to Output 1; the Lakeshore 340 logs its "
-                             "sensors A and B alongside."},
                     {'label': "Dielectric Temp. Scan (CCR Passive, Lakeshore 350 + 340)",
                      'key': "LCR Temp. Scan (T_Sensing, CCR)",
                      'family': 'sensing',
@@ -2201,6 +2177,25 @@ QUICK_CATALOG = [
                              "cooldown. No heater is used; the Lakeshore 350 "
                              "reads the sample and the Lakeshore 340 logs "
                              "sensors A and B."},
+                    {'label': "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
+                     'key': "LCR Temp. Scan (CCR)", 'family': 'control',
+                     'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
+                     'desc': "E4980A frequency sweeps along a slow CCR "
+                             "warming ramp. The Lakeshore 350 heats with "
+                             "Output 2 at the lowest temperatures and hands "
+                             "over to Output 1; the Lakeshore 340 logs its "
+                             "sensors A and B alongside."},
+                    {'label': "Dielectric Temp. Scan (T Sensing, L350)",
+                     'key': "LCR Temp. Scan (T_Sensing)", 'family': 'sensing',
+                     'desc': "Permittivity against temperature while the "
+                             "PPMS or another external ramp warms or cools "
+                             "the sample. The Lakeshore 350 is only read."},
+                    {'label': "Dielectric Temp. Scan (T Sensing, L340)",
+                     'key': "LCR Temp. Scan (T_Sensing, L340)",
+                     'family': 'sensing',
+                     'desc': "Permittivity against temperature while an "
+                             "external ramp warms or cools the sample. The "
+                             "Lakeshore 340 is only read."},
                     {'label': "Dielectric Temp. Scan (T Sensing, CC34)",
                      'key': "LCR Temp. Scan (T_Sensing, CC34)",
                      'family': 'sensing', 'systems': ('mfp', 'ln2'),
@@ -2208,39 +2203,18 @@ QUICK_CATALOG = [
                              "the thermometer. This is the hardened version: "
                              "it reconnects by itself and writes every point "
                              "to disk as it goes."},
-                    {'label': "Dielectric Time Scan (continuous)",
-                     'key': "LCR Time Scan (Continuous)", 'family': None,
-                     # Fixed-T in form, but temperature comes from the PPMS
-                     # log afterwards: only meaningful on the MFP / PPMS.
-                     'systems': ('mfp',),
-                     'desc': "The frequency list swept over and over from "
-                             "Start to Stop, every point time-stamped. No "
-                             "thermometer: temperature is matched later "
-                             "from the PPMS log."},
-                    {'label': "Temp. Step Freq. Scan (T Control)",
-                     'key': "LCR Temp. Step Freq. Scan (T_Control)",
-                     'family': 'control',
-                     'desc': "Each Lakeshore 350 setpoint is held while a "
-                             "full frequency sweep is run, then the next "
-                             "setpoint is taken. Stand-alone, no PPMS "
-                             "involved."},
+                    {'label': "Dielectric Temp. Scan (T Control)",
+                     'key': "LCR Temp. Scan (T_Control)", 'family': 'control',
+                     'desc': "Setpoint by setpoint: the dielectric response "
+                             "is measured once each Lakeshore 350 setpoint "
+                             "has settled. Every point is stamped with the "
+                             "temperature it was actually taken at."},
                     {'label': "Dielectric Temp. Scan (T Control, L340)",
                      'key': "LCR Temp. Scan (T_Control, L340)",
                      'family': 'control', 'systems': ('ccr', 'ln2'),
                      'desc': "Setpoint by setpoint: the dielectric response "
                              "is measured once each Lakeshore 340 setpoint "
                              "has settled."},
-                    {'label': "Dielectric Temp. Scan (T Sensing, L340)",
-                     'key': "LCR Temp. Scan (T_Sensing, L340)",
-                     'family': 'sensing',
-                     'desc': "Permittivity against temperature while an "
-                             "external ramp warms or cools the sample. The "
-                             "Lakeshore 340 is only read."},
-                    {'label': "Temp. Step Freq. Scan (T Control, L340)",
-                     'key': "LCR Temp. Step Freq. Scan (T_Control, L340)",
-                     'family': 'control', 'systems': ('ccr', 'ln2'),
-                     'desc': "Each Lakeshore 340 setpoint is held while a "
-                             "full frequency sweep is run."},
                     {'label': "Temp. Step Freq. Scan (CCR, Lakeshore 350 + 340)",
                      'key': "LCR Temp. Step Freq. Scan (CCR)",
                      'family': 'control',
@@ -2251,6 +2225,32 @@ QUICK_CATALOG = [
                              "temperatures and hands over to Output 1; the "
                              "Lakeshore 340 logs sensors A and B. "
                              "Experimental, not yet run on the hardware."},
+                    {'label': "Temp. Step Freq. Scan (T Control)",
+                     'key': "LCR Temp. Step Freq. Scan (T_Control)",
+                     'family': 'control',
+                     'desc': "Each Lakeshore 350 setpoint is held while a "
+                             "full frequency sweep is run, then the next "
+                             "setpoint is taken. Stand-alone, no PPMS "
+                             "involved."},
+                    {'label': "Temp. Step Freq. Scan (T Control, L340)",
+                     'key': "LCR Temp. Step Freq. Scan (T_Control, L340)",
+                     'family': 'control', 'systems': ('ccr', 'ln2'),
+                     'desc': "Each Lakeshore 340 setpoint is held while a "
+                             "full frequency sweep is run."},
+                    {'label': "C-V Measurement", 'key': "LCR C-V Measurement",
+                     'family': None,
+                     'desc': "Capacitance against DC bias at a fixed "
+                             "frequency, for ferroelectric butterfly loops, "
+                             "depletion profiling and tunability."},
+                    {'label': "Dielectric Time Scan (continuous)",
+                     'key': "LCR Time Scan (Continuous)", 'family': None,
+                     # Fixed-T in form, but temperature comes from the PPMS
+                     # log afterwards: only meaningful on the MFP / PPMS.
+                     'systems': ('mfp',),
+                     'desc': "The frequency list swept over and over from "
+                             "Start to Stop, every point time-stamped. No "
+                             "thermometer: temperature is matched later "
+                             "from the PPMS log."},
                     {'label': "Field Step Freq. Scan (PPMS, manual H)",
                      'key': "LCR Field Step Freq. Scan (PPMS, manual H)",
                      'family': 'sensing', 'systems': ('mfp',),
@@ -2750,10 +2750,23 @@ def filter_quick_catalog(catalog=None, system_id='ccr', controller=None):
                 continue
             if system_id == 'ccr' and any(
                     protocol_systems(p) == ('ccr',) for p in protos):
-                protos.sort(key=lambda p: (
-                    0 if (p.get('family') is None
-                          and not protocol_controllers(p)) else
-                    1 if protocol_systems(p) == ('ccr',) else 2))
+                def _ccr_order(p):
+                    lbl = (p.get('label') or '').lower()
+                    is_primary_fixed = (
+                        p.get('family') is None
+                        and not protocol_controllers(p)
+                        and ('i-v' in lbl or 'frequency scan' in lbl)
+                    )
+                    if is_primary_fixed:
+                        return 0
+                    if protocol_systems(p) == ('ccr',):
+                        if p.get('family') == 'sensing':
+                            return 1
+                        if p.get('family') == 'control' and 'step freq' not in lbl:
+                            return 2
+                        return 3
+                    return 3
+                protos.sort(key=_ccr_order)
             m = dict(module)
             m['protocols'] = protos
             modules.append(m)
@@ -3337,7 +3350,9 @@ class _SearchRowList(_ScrollViewport):
         self.name_labels = []
         self.folder_buttons = []
         self._sel = -1
+        self._hover_idx = -1
         self._max_req_w = 0
+        self.bind("<Leave>", lambda _e: self._set_hover(-1), add='+')
 
     def _heights(self):
         vh = self.winfo_height()
@@ -3357,6 +3372,7 @@ class _SearchRowList(_ScrollViewport):
         self.name_labels = []
         self.folder_buttons = []
         self._sel = -1
+        self._hover_idx = -1
         self._max_req_w = 0
         self._offset = 0
         try:
@@ -3403,6 +3419,7 @@ class _SearchRowList(_ScrollViewport):
             for w in (row, name_lbl):
                 w.bind("<Button-1>", _click_row)
                 w.bind("<Double-Button-1>", _dbl_row)
+                w.bind("<Enter>", lambda _e, i=idx: self._set_hover(i), add='+')
                 w.bind("<MouseWheel>", _wheel, add='+')
                 w.bind("<Button-4>", _wheel, add='+')
                 w.bind("<Button-5>", _wheel, add='+')
@@ -3414,7 +3431,9 @@ class _SearchRowList(_ScrollViewport):
                 # Outlined Folder pill button (muted cream/border, never terracotta).
                 fbtn = tk.Frame(
                     row, bg=self._row_alt, highlightthickness=1,
-                    highlightbackground=self._border_color, cursor='hand2')
+                    highlightbackground=self._border_color,
+                    highlightcolor=self._border_color, takefocus=0,
+                    cursor='hand2')
                 fbtn.pack(side='right', padx=(6, 6), pady=3)
                 ficon = tk.Label(
                     fbtn, text=self._folder_icon, bg=self._row_alt,
@@ -3433,7 +3452,8 @@ class _SearchRowList(_ScrollViewport):
                     bg = self._hover_bg if on else self._row_alt
                     bd = self._accent_color if on else self._border_color
                     try:
-                        f.configure(bg=bg, highlightbackground=bd)
+                        f.configure(bg=bg, highlightbackground=bd,
+                                    highlightcolor=bd)
                         ic.configure(bg=bg)
                         tx.configure(bg=bg)
                     except tk.TclError:
@@ -3441,7 +3461,7 @@ class _SearchRowList(_ScrollViewport):
 
                 for w in (fbtn, ficon, ftext):
                     w.bind("<Button-1>", _click_folder)
-                    w.bind("<Enter>", lambda _e, fn=_folder_hover: fn(True), add='+')
+                    w.bind("<Enter>", lambda _e, fn=_folder_hover, i=idx: (self._set_hover(i), fn(True)), add='+')
                     w.bind("<Leave>", lambda _e, fn=_folder_hover: fn(False), add='+')
                     w.bind("<MouseWheel>", _wheel, add='+')
                     w.bind("<Button-4>", _wheel, add='+')
@@ -3471,21 +3491,34 @@ class _SearchRowList(_ScrollViewport):
     def max_row_reqwidth(self):
         return self._max_req_w
 
-    def _paint_row(self, index, selected):
+    def _paint_row(self, index, selected=None):
         if not (0 <= index < len(self.row_widgets)):
             return
-        bg = self._select_bg if selected else self._bg
-        fg = self._select_fg if selected else self._fg
+        is_sel = (index == self._sel) if selected is None else bool(selected)
+        is_hov = (not is_sel) and (index == self._hover_idx)
+        bg = self._select_bg if is_sel else (self._hover_bg if is_hov else self._bg)
+        fg = self._select_fg if is_sel else self._fg
         try:
             self.row_widgets[index].configure(bg=bg)
             self.name_labels[index].configure(bg=bg, fg=fg)
         except tk.TclError:
             pass
 
+    def _set_hover(self, index):
+        if index == self._hover_idx:
+            return
+        old = self._hover_idx
+        self._hover_idx = index
+        if 0 <= old < len(self.row_widgets):
+            self._paint_row(old)
+        if 0 <= index < len(self.row_widgets):
+            self._paint_row(index)
+
     def selection_clear(self, *_args):
-        if 0 <= self._sel < len(self.row_widgets):
-            self._paint_row(self._sel, False)
+        old = self._sel
         self._sel = -1
+        if 0 <= old < len(self.row_widgets):
+            self._paint_row(old)
 
     def selection_set(self, index):
         if not self.records:
@@ -3493,10 +3526,11 @@ class _SearchRowList(_ScrollViewport):
         index = max(0, min(len(self.records) - 1, int(index)))
         if self._sel == index:
             return
-        if 0 <= self._sel < len(self.row_widgets):
-            self._paint_row(self._sel, False)
+        old = self._sel
         self._sel = index
-        self._paint_row(index, True)
+        if 0 <= old < len(self.row_widgets):
+            self._paint_row(old)
+        self._paint_row(index)
 
     def activate(self, index):
         return None
@@ -3968,13 +4002,15 @@ class PICALauncherV2:
 
         # Auxiliary / secondary button (outlined)
         style.configure('Aux.TButton', font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2), foreground=self.CLR_TEXT_DIM,
-                        background=self.CLR_PANEL, borderwidth=1, padding=(10, 7))
+                        background=self.CLR_PANEL, borderwidth=1, focusthickness=0,
+                        focuscolor=self.CLR_PANEL, padding=(10, 7))
         style.map('Aux.TButton', foreground=[('active', self.CLR_ACCENT)],
                   background=[('active', self.CLR_ACCENT_SOFT)])
         # Same button showing only an icon
         style.configure('AuxIcon.TButton', font=(self._icon_family, self.FONT_SIZE_BASE - 2),
                         foreground=self.CLR_TEXT_DIM, background=self.CLR_PANEL,
-                        borderwidth=1, padding=(10, 7))
+                        borderwidth=1, focusthickness=0, focuscolor=self.CLR_PANEL,
+                        padding=(10, 7))
         style.map('AuxIcon.TButton', foreground=[('active', self.CLR_ACCENT)],
                   background=[('active', self.CLR_ACCENT_SOFT)])
 
@@ -3985,9 +4021,13 @@ class PICALauncherV2:
                         padding=(4, 2))
         style.map('Icon.TButton', background=[('active', self.CLR_ACCENT_SOFT)])
 
+        style.configure('TButton', focusthickness=0, focuscolor=self.CLR_PANEL)
+        style.configure('TCheckbutton', focusthickness=0, focuscolor=self.CLR_PANEL)
+        style.configure('TRadiobutton', focusthickness=0, focuscolor=self.CLR_PANEL)
         style.configure('TNotebook', background=self.CLR_APP, borderwidth=0)
         style.configure('TNotebook.Tab', font=('Segoe UI', self.FONT_SIZE_BASE - 1, 'bold'),
-                        padding=(16, 8), background=self.CLR_APP, foreground=self.CLR_TEXT)
+                        padding=(16, 8), background=self.CLR_APP, foreground=self.CLR_TEXT,
+                        focusthickness=0, focuscolor=self.CLR_APP)
         style.map('TNotebook.Tab',
                   background=[('selected', self.CLR_APP)],
                   foreground=[('selected', self.CLR_ACCENT)])
@@ -4174,7 +4214,8 @@ class PICALauncherV2:
         clickable latest-log ticker instead of the tall multi-line console box.
         """
         bar = tk.Frame(parent, bg=self.CLR_PANEL, highlightthickness=1,
-                       highlightbackground=self.CLR_BORDER)
+                       highlightbackground=self.CLR_BORDER,
+                       highlightcolor=self.CLR_BORDER, takefocus=0)
         bar.pack(side='bottom', fill='x')
         inner = tk.Frame(bar, bg=self.CLR_PANEL)
         inner.pack(fill='x', padx=12 if compact else 10,
@@ -4313,7 +4354,8 @@ class PICALauncherV2:
                           style='StripCap.TLabel').pack(anchor='w')
                 box = tk.Frame(console_tile, bg=self.CLR_PANEL,
                                highlightthickness=1,
-                               highlightbackground=self.CLR_BORDER)
+                               highlightbackground=self.CLR_BORDER,
+                               highlightcolor=self.CLR_BORDER, takefocus=0)
                 box.pack(fill='both', expand=True)
                 self._make_console(box, height=3).pack(fill='both', expand=True,
                                                        padx=1, pady=1)
@@ -4715,9 +4757,10 @@ class PICALauncherV2:
         toolbar.grid(row=0, column=0, sticky='e', pady=(0, 4))
 
         relaunch_button = ttk.Button(
-            toolbar, text="↻ Relaunch", style='Aux.TButton',
+            toolbar, text=self._icon('relaunch'), width=3,
+            style='Icon.TButton',
             command=lambda: self.relaunch_pica(advanced=False))
-        relaunch_button.pack(side='right', padx=(6, 0))
+        relaunch_button.pack(side='right', padx=(2, 0))
         self._add_tooltip(relaunch_button, "Relaunch PICA (Home)")
 
         plotter_button = ttk.Button(toolbar, text=self._icon('plotter'), width=3,
@@ -4734,9 +4777,9 @@ class PICALauncherV2:
 
         visa_button = ttk.Button(toolbar, text=self._icon('visa_scanner'), width=3,
                                  style='Icon.TButton',
-                                 command=self._launch_visa_scanner)
+                                 command=self.open_instrument_status)
         visa_button.pack(side='right', padx=(0, 2))
-        self._add_tooltip(visa_button, "VISA Instrument Scanner (Live Status)")
+        self._add_tooltip(visa_button, "Instrument Status (VISA / GPIB Live Status)")
 
         cite_button = ttk.Button(toolbar, text=self._icon('cite'), width=3,
                                  style='Icon.TButton',
@@ -4907,7 +4950,8 @@ class PICALauncherV2:
         status.pack(side='right')
 
         box = tk.Frame(frame, bg=self.CLR_PANEL2, highlightthickness=1,
-                       highlightbackground=self.CLR_BORDER)
+                       highlightbackground=self.CLR_BORDER,
+                       highlightcolor=self.CLR_BORDER, takefocus=0)
         box.pack(fill='x', padx=14, pady=(0, 8))
         tk.Label(box, text=self._icon('search'), bg=self.CLR_PANEL2, fg=self.CLR_TEXT_DIM,
                  font=(self._icon_family, self.FONT_SIZE_BASE)).pack(side='left', padx=(8, 4))
@@ -4943,10 +4987,10 @@ class PICALauncherV2:
             fg=self.CLR_TEXT,
             select_bg=self.CLR_ACCENT,
             select_fg=self.CLR_TEXT_LIGHT,
-            row_font=self.FONT_MOD,
+            row_font=self.FONT_BASE,
             folder_icon=self._icon('folder'),
-            icon_font=(self._icon_family, self.FONT_SIZE_BASE - 3),
-            strip_font=self.FONT_STRIP,
+            icon_font=(self._icon_family, self.FONT_SIZE_BASE - 2),
+            strip_font=('Segoe UI', self.FONT_SIZE_BASE - 3),
             border_color=self.CLR_BORDER_STRONG,
             hover_bg=self.CLR_ACCENT_SOFT,
             accent_color=self.CLR_ACCENT,
@@ -4957,6 +5001,7 @@ class PICALauncherV2:
             script_paths=self.SCRIPT_PATHS,
             yscrollcommand=scroll.set,
             max_rows=self.SEARCH_ROWS,
+            row_height=34,
         )
         scroll.configure(command=row_list.yview)
         row_list.pack(side='left', fill='y')
@@ -5060,12 +5105,31 @@ class PICALauncherV2:
                     lb_req = lb.max_row_reqwidth()
                 need = lb_req + 36 + self.INFO_WRAP + 70
             width = min(need, self.SEARCH_WIDTH, max(320, win_w - 40))
+            if panel is not None and lb_req > 0:
+                max_list_w = max(320, width - self.INFO_WRAP - 70)
+                panel['list'].configure(width=min(max(320, lb_req), max_list_w))
             if panel is not None and panel.get('_last_wrap') != width - 40:
                 panel['_last_wrap'] = width - 40
                 for part in ('hint', 'empty'):
                     panel[part].configure(wraplength=width - 40)
             y = max(12, int(win_h * 0.10))
-            frame.place(relx=0.5, y=y, anchor='n', width=width)
+            place_kw = {'relx': 0.5, 'y': y, 'anchor': 'n',
+                        'width': width, 'height': ''}
+            if panel is not None and panel.get('_mode') == 'results':
+                lb = panel['list']
+                want_rows = max(1, min(self.SEARCH_ROWS, lb.size()))
+                avail_list_h = max(lb._row_h, win_h - 170)
+                fit_rows = max(1, min(want_rows, avail_list_h // lb._row_h))
+                lb.configure(height=fit_rows * lb._row_h)
+                lb.sync()
+                frame.update_idletasks()
+                req_h = frame.winfo_reqheight()
+                if y + req_h > win_h - 12:
+                    y = max(12, win_h - req_h - 12)
+                    place_kw['y'] = y
+                if req_h > win_h - 24 and win_h > 120:
+                    place_kw['height'] = win_h - 24
+            frame.place(**place_kw)
             frame.lift()
             if panel is not None:
                 panel['_placed'] = True
@@ -5443,6 +5507,7 @@ class PICALauncherV2:
         win.wm_overrideredirect(True)
         card = tk.Frame(win, bg=self.CLR_PANEL2, highlightthickness=1,
                         highlightbackground=self.CLR_BORDER_STRONG,
+                        highlightcolor=self.CLR_BORDER_STRONG, takefocus=0,
                         padx=12, pady=10)
         card.pack(fill='both', expand=True)
         self._fill_module_info(card, key, label, category, family,
@@ -5519,7 +5584,8 @@ class PICALauncherV2:
         # Compact rail header so "Recently used" shows 3–5 entries cleanly
         # at 1280×720, 1366×768 and 1536×810 (1080p @ 125% DPI).
         rail = tk.Frame(parent, bg=self.CLR_PANEL, width=self.RAIL_WIDTH,
-                        highlightthickness=1, highlightbackground=self.CLR_BORDER)
+                        highlightthickness=1, highlightbackground=self.CLR_BORDER,
+                        highlightcolor=self.CLR_BORDER, takefocus=0)
         rail.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         # The rail's children are packed, so pack_propagate is what pins the
         # width -- grid_propagate does nothing here and the rail was growing to
@@ -6017,7 +6083,8 @@ class PICALauncherV2:
     def _chip(self, parent, text, on, command, small=False):
         chip = tk.Label(parent, text=text, cursor="hand2", padx=9, pady=2,
                         font=self.FONT_SMALL if not small else self.FONT_STRIP,
-                        highlightthickness=1)
+                        highlightthickness=1,
+                        highlightcolor=self.CLR_BORDER_STRONG, takefocus=0)
         chip._pica_command = command
         chip.bind("<Button-1>", lambda _e: command())
         self._paint_chip(chip, on)
@@ -6026,10 +6093,12 @@ class PICALauncherV2:
     def _paint_chip(self, chip, on):
         if on:
             chip.configure(bg=self.CLR_ACCENT, fg=self.CLR_TEXT_LIGHT,
-                           highlightbackground=self.CLR_ACCENT)
+                           highlightbackground=self.CLR_ACCENT,
+                           highlightcolor=self.CLR_ACCENT)
         else:
             chip.configure(bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
-                           highlightbackground=self.CLR_BORDER_STRONG)
+                           highlightbackground=self.CLR_BORDER_STRONG,
+                           highlightcolor=self.CLR_BORDER_STRONG)
         chip._pica_on = on
 
     def _build_adv_filters(self, parent, topbar=None):
@@ -6058,7 +6127,8 @@ class PICALauncherV2:
         # Filters dropdown (Controller, Temperature role, Hide experimental, Clear)
         self._adv_filter_btn = tk.Label(
             host, text="Filters ▾", cursor="hand2", padx=10, pady=4,
-            font=self.FONT_ADV_BAR, highlightthickness=1)
+            font=self.FONT_ADV_BAR, highlightthickness=1,
+            highlightcolor=self.CLR_BORDER_STRONG, takefocus=0)
         self._adv_filter_btn.pack(side='right', padx=(6, 0))
         self._adv_filter_btn.bind("<Button-1>", self._open_adv_filter_menu)
         self._adv_filter_menu = tk.Menu(
@@ -6071,7 +6141,8 @@ class PICALauncherV2:
         # or "All Systems ▾", synced with Quick Select's System Under Use).
         self._adv_rig_btn = tk.Label(
             host, text="", cursor="hand2", padx=10, pady=4,
-            font=self.FONT_ADV_BAR, highlightthickness=1)
+            font=self.FONT_ADV_BAR, highlightthickness=1,
+            highlightcolor=self.CLR_BORDER_STRONG, takefocus=0)
         self._adv_rig_btn.pack(side='right', padx=(6, 0))
         self._adv_rig_btn.bind("<Button-1>", self._open_adv_rig_menu)
         self._add_tooltip(self._adv_rig_btn, "System Under Use — click to switch")
@@ -6132,10 +6203,12 @@ class PICALauncherV2:
                 default_controller_for(rig)
             text = f"{self.RIG_SHORT[rig]} · {self.RIG_CTRL_SHORT.get(ctrl, ctrl)} ▾"
             btn.configure(text=text, bg=self.CLR_ACCENT_SOFT, fg=self.CLR_HOVER,
-                          highlightbackground=self.CLR_ACCENT)
+                          highlightbackground=self.CLR_ACCENT,
+                          highlightcolor=self.CLR_ACCENT)
         else:
             btn.configure(text="All Systems ▾", bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
-                          highlightbackground=self.CLR_BORDER_STRONG)
+                          highlightbackground=self.CLR_BORDER_STRONG,
+                          highlightcolor=self.CLR_BORDER_STRONG)
 
     def _paint_adv_filter_btn(self):
         btn = getattr(self, '_adv_filter_btn', None)
@@ -6147,10 +6220,12 @@ class PICALauncherV2:
         if n:
             btn.configure(text=f"Filters ({n}) ▾", bg=self.CLR_ACCENT,
                           fg=self.CLR_TEXT_LIGHT,
-                          highlightbackground=self.CLR_ACCENT)
+                          highlightbackground=self.CLR_ACCENT,
+                          highlightcolor=self.CLR_ACCENT)
         else:
             btn.configure(text="Filters ▾", bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
-                          highlightbackground=self.CLR_BORDER_STRONG)
+                          highlightbackground=self.CLR_BORDER_STRONG,
+                          highlightcolor=self.CLR_BORDER_STRONG)
 
     def _popup_colours(self):
         return {
@@ -6469,12 +6544,13 @@ class PICALauncherV2:
 
     def _build_adv_sidebar(self, parent):
         side = tk.Frame(parent, bg=self.CLR_PANEL, width=self.ADV_SIDEBAR_WIDTH,
-                        highlightthickness=1, highlightbackground=self.CLR_BORDER)
+                        highlightthickness=1, highlightbackground=self.CLR_BORDER,
+                        highlightcolor=self.CLR_BORDER, takefocus=0)
         side.pack(side='left', fill='y', padx=(12, 0), pady=(6, 6))
         side.pack_propagate(False)
 
         short = {"Delta Mode": "Delta Mode (RS-232)",
-                 "Ultra-Low Resistance · Normal": "Ultra-Low · Normal (GPIB)",
+                 "Ultra-Low Resistance": "Ultra-Low Resistance",
                  "Broadband Dielectric Spectroscopy": "Broadband Dielectric",
                  "AC Transport without a Lock-in": "AC Transport (no lock-in)",
                  "Pyroelectric Measurement": "Pyroelectric",
@@ -6702,7 +6778,8 @@ class PICALauncherV2:
 
     def _build_wide_panel(self, col, ci, cat, view, wrap):
         panel = tk.Frame(col, bg=self.CLR_PANEL, highlightthickness=1,
-                         highlightbackground=self.CLR_BORDER)
+                         highlightbackground=self.CLR_BORDER,
+                         highlightcolor=self.CLR_BORDER, takefocus=0)
         self._card_header(panel, cat, wrap, ci, wide=True)
         body = tk.Frame(panel, bg=self.CLR_PANEL)
         body.pack(fill='x', padx=10, pady=8)
@@ -6796,7 +6873,8 @@ class PICALauncherV2:
 
     def _make_card(self, parent, cat, wrap=320, ci=None):
         card = tk.Frame(parent, bg=self.CLR_PANEL, highlightthickness=1,
-                        highlightbackground=self.CLR_BORDER)
+                        highlightbackground=self.CLR_BORDER,
+                        highlightcolor=self.CLR_BORDER, takefocus=0)
         self._card_header(card, cat, wrap, ci)
         body = tk.Frame(card, bg=self.CLR_PANEL)
         body.pack(fill='x', padx=6, pady=6)
@@ -7221,7 +7299,8 @@ class PICALauncherV2:
         outer.grid(row=1, column=0, sticky='nsew')
 
         card = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
-                        highlightbackground=self.CLR_BORDER)
+                        highlightbackground=self.CLR_BORDER,
+                        highlightcolor=self.CLR_BORDER, takefocus=0)
         card.pack(fill='both', expand=True)
         inner = tk.Frame(card, bg=self.CLR_PANEL)
         inner.pack(fill='both', expand=True, padx=26, pady=14)
@@ -7324,8 +7403,8 @@ class PICALauncherV2:
     FONT_SUB_PICK = ('Segoe UI', FONT_SIZE_BASE - 2, 'bold')
     # Resting look of the selected rig title and controller (#53 Q): accent
     # text on the plain panel, no tinted box. Both fonts are already bold.
-    # Hover still lights a box; the label padding is unchanged, so nothing
-    # moves when the selection or the hover state changes.
+    # Hover highlights only the text colour (no surrounding box); the label
+    # padding is unchanged, so nothing moves on hover or selection change.
     SELECTED_PICK_STYLE = {'bg': CLR_PANEL, 'fg': CLR_ACCENT}
 
     def _quick_categories(self):
@@ -7343,7 +7422,7 @@ class PICALauncherV2:
                  ).pack(anchor='center', pady=(0, 3))
 
         # Borderless hero trigger: sits directly on the cream panel with no
-        # box at rest, lighting gently on hover so it reads as clickable.
+        # box at rest or on hover; only the text colour shifts on hover.
         trigger = tk.Frame(hero, bg=self.CLR_PANEL, cursor='hand2',
                            takefocus=1, highlightthickness=0)
         trigger.pack(anchor='center')
@@ -7367,10 +7446,14 @@ class PICALauncherV2:
             activebackground=self.CLR_ACCENT,
             activeforeground=self.CLR_TEXT_LIGHT, relief='flat', bd=1)
 
+        self._sys_hovered = False
+        self._sys_focused = False
         for w in self._system_trigger_parts:
             w.bind("<Button-1>", self._open_system_menu)
             w.bind("<Enter>", lambda _e: self._hover_system_trigger(True))
             w.bind("<Leave>", lambda _e: self._hover_system_trigger(False))
+        trigger.bind("<FocusIn>", lambda _e: self._focus_system_trigger(True))
+        trigger.bind("<FocusOut>", lambda _e: self._focus_system_trigger(False))
         for key in ("<Return>", "<space>", "<Down>", "<Alt-Down>"):
             trigger.bind(key, self._open_system_menu)
 
@@ -7408,10 +7491,14 @@ class PICALauncherV2:
             activebackground=self.CLR_ACCENT,
             activeforeground=self.CLR_TEXT_LIGHT, relief='flat', bd=1)
 
+        self._ctrl_hovered = False
+        self._ctrl_focused = False
         for w in self._controller_trigger_parts:
             w.bind("<Button-1>", self._open_controller_menu)
             w.bind("<Enter>", lambda _e: self._hover_controller_trigger(True))
             w.bind("<Leave>", lambda _e: self._hover_controller_trigger(False))
+        ctrl_trigger.bind("<FocusIn>", lambda _e: self._focus_controller_trigger(True))
+        ctrl_trigger.bind("<FocusOut>", lambda _e: self._focus_controller_trigger(False))
         for key in ("<Return>", "<space>", "<Down>", "<Alt-Down>"):
             ctrl_trigger.bind(key, self._open_controller_menu)
 
@@ -7422,22 +7509,41 @@ class PICALauncherV2:
 
         self._paint_system_bar()
 
-    def _hover_system_trigger(self, inside):
+    def _paint_system_trigger_state(self):
         trigger, title_lbl, chevron = self._system_trigger_parts
         rest = self.SELECTED_PICK_STYLE
-        bg = self.CLR_ACCENT_SOFT if inside else rest['bg']
+        active = getattr(self, '_sys_hovered', False) or getattr(self, '_sys_focused', False)
+        bg = rest['bg']
+        fg = self.CLR_HOVER if active else rest['fg']
         trigger.config(bg=bg)
-        title_lbl.config(bg=bg, fg=self.CLR_HOVER if inside else rest['fg'])
-        chevron.config(bg=bg, fg=self.CLR_HOVER if inside else self.CLR_ACCENT)
+        title_lbl.config(bg=bg, fg=fg)
+        chevron.config(bg=bg, fg=self.CLR_HOVER if active else self.CLR_ACCENT)
 
-    def _hover_controller_trigger(self, inside):
+    def _hover_system_trigger(self, inside):
+        self._sys_hovered = bool(inside)
+        self._paint_system_trigger_state()
+
+    def _focus_system_trigger(self, focused):
+        self._sys_focused = bool(focused)
+        self._paint_system_trigger_state()
+
+    def _paint_controller_trigger_state(self):
         trigger, lbl, chev = self._controller_trigger_parts
         rest = self.SELECTED_PICK_STYLE
-        bg = self.CLR_ACCENT if inside else rest['bg']
-        fg = self.CLR_TEXT_LIGHT if inside else rest['fg']
+        active = getattr(self, '_ctrl_hovered', False) or getattr(self, '_ctrl_focused', False)
+        bg = rest['bg']
+        fg = self.CLR_HOVER if active else rest['fg']
         trigger.config(bg=bg)
         lbl.config(bg=bg, fg=fg)
-        chev.config(bg=bg, fg=self.CLR_TEXT_LIGHT if inside else self.CLR_ACCENT)
+        chev.config(bg=bg, fg=self.CLR_HOVER if active else self.CLR_ACCENT)
+
+    def _hover_controller_trigger(self, inside):
+        self._ctrl_hovered = bool(inside)
+        self._paint_controller_trigger_state()
+
+    def _focus_controller_trigger(self, focused):
+        self._ctrl_focused = bool(focused)
+        self._paint_controller_trigger_state()
 
     def _populate_system_menu(self):
         """Fill the popup menu with the 4 pure system choices."""
@@ -7849,7 +7955,8 @@ class PICALauncherV2:
 
         # --- known instruments, with their lights -------------------------
         panel = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
-                         highlightbackground=self.CLR_BORDER)
+                         highlightbackground=self.CLR_BORDER,
+                         highlightcolor=self.CLR_BORDER, takefocus=0)
         panel.pack(fill='x', padx=18)
         pad = tk.Frame(panel, bg=self.CLR_PANEL)
         pad.pack(fill='x', padx=14, pady=12)
@@ -7893,7 +8000,8 @@ class PICALauncherV2:
         self._build_secondary_toggle(scan_head).pack(side='right')
 
         table_wrap = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
-                              highlightbackground=self.CLR_BORDER)
+                              highlightbackground=self.CLR_BORDER,
+                              highlightcolor=self.CLR_BORDER, takefocus=0)
         table_wrap.pack(fill='both', expand=True, padx=18, pady=(0, 8))
         table_wrap.rowconfigure(0, weight=1)
         table_wrap.columnconfigure(0, weight=1)
@@ -8046,9 +8154,10 @@ class PICALauncherV2:
         adv_tools = tk.Frame(topbar, bg=self.CLR_APP)
         adv_tools.pack(side='right', padx=(10, 0))
         adv_relaunch = ttk.Button(
-            adv_tools, text="↻ Relaunch", style='Aux.TButton',
+            adv_tools, text=self._icon('relaunch'), width=3,
+            style='Icon.TButton',
             command=lambda: self.relaunch_pica(advanced=True))
-        adv_relaunch.pack(side='right', padx=(6, 0))
+        adv_relaunch.pack(side='right', padx=(2, 0))
         self._add_tooltip(adv_relaunch, "Relaunch PICA (Advanced Options)")
         adv_plotter = ttk.Button(adv_tools, text=self._icon('plotter'), width=3,
                                  style='Icon.TButton',
@@ -8062,9 +8171,9 @@ class PICALauncherV2:
         self._add_tooltip(adv_scanner, "VISA/GPIB Scanner")
         adv_visa = ttk.Button(adv_tools, text=self._icon('visa_scanner'), width=3,
                               style='Icon.TButton',
-                              command=self._launch_visa_scanner)
+                              command=self.open_instrument_status)
         adv_visa.pack(side='right', padx=(0, 2))
-        self._add_tooltip(adv_visa, "VISA Instrument Scanner (Live Status)")
+        self._add_tooltip(adv_visa, "Instrument Status (VISA / GPIB Live Status)")
         adv_home = ttk.Button(adv_tools, text=self._icon('home'), width=3,
                               style='Icon.TButton', command=self._focus_main)
         adv_home.pack(side='right', padx=(0, 6))
@@ -9394,17 +9503,17 @@ class PICALauncherV2:
         return box
 
     def _open_address_book(self):
-        """Open the GPIB Address Book popup, or raise it if already open.
+        """Open the standalone GPIB Address Book popup, or raise it if open.
 
-        The table lives in the scanner module, so the scanner and this window
-        always show the same book. Nothing here touches the bus.
+        Hosted in its own standalone module (GPIB_Address_Book_GUI.py) with
+        zero PyVISA dependency. Nothing here touches the bus.
         """
         win = getattr(self, '_address_book_win', None)
         if win is not None and win.winfo_exists():
             win.deiconify()
             win.lift()
             return
-        from pica.utils.GPIB_Instrument_Scanner_GUI import show_address_book
+        from pica.utils.GPIB_Address_Book_GUI import show_address_book
         self._address_book_win = show_address_book(self._status_win or self.root)
 
     def _auto_launch_gpib_scanner(self):
@@ -9453,6 +9562,7 @@ class PICALauncherV2:
                                 ("PPMS Time Estimator", "PPMS Time Estimator"),
                                 ("MD Ratio Calculator", "MD Ratio Calculator")]),
             ("Communication", [("GPIB / VISA Scanner", self._launch_gpib_scanner),
+                               ("GPIB Address Book", "GPIB Address Book"),
                                ("VISA Instrument Scanner (Live Status)", self._launch_visa_scanner),
                                ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)"),
                                ("SCPI Console", "SCPI Console"),
@@ -9500,7 +9610,8 @@ class PICALauncherV2:
             # A cream card with a thin border and a terracotta rule under
             # its title, instead of a bare LabelFrame.
             card = tk.Frame(body, bg=self.CLR_PANEL, highlightthickness=1,
-                            highlightbackground=self.CLR_BORDER)
+                            highlightbackground=self.CLR_BORDER,
+                            highlightcolor=self.CLR_BORDER, takefocus=0)
             # 'nsew' + a weighted row: paired cards stretch to equal height.
             card.grid(row=i // 2, column=i % 2, sticky='nsew', padx=6, pady=6)
             tk.Label(card, text=title.upper(), bg=self.CLR_PANEL, fg=self.CLR_ACCENT,
@@ -10028,7 +10139,8 @@ class PICALauncherV2:
                  font=self.FONT_SMALL).pack(side='left', padx=(12, 0))
 
         body = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
-                        highlightbackground=self.CLR_BORDER)
+                        highlightbackground=self.CLR_BORDER,
+                        highlightcolor=self.CLR_BORDER, takefocus=0)
         body.pack(fill='both', expand=True, padx=16, pady=(0, 14))
         self._make_console(body, height=18).pack(fill='both', expand=True,
                                                  padx=1, pady=1)

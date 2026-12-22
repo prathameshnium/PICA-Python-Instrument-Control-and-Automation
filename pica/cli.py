@@ -76,6 +76,7 @@ ALL_GUI_MODULES = [
     "pica.cryocon.T_Control_CC34_DirectControl_GUI",
     "pica.cryocon.T_Sensing_CC34_GUI",
     "pica.utils.GPIB_Instrument_Scanner_GUI",
+    "pica.utils.GPIB_Address_Book_GUI",
     "pica.utils.VISA_Instrument_Scanner_GUI",
     "pica.utils.PlotterUtil_GUI",
     "pica.utils.SCPI_Console_GUI",

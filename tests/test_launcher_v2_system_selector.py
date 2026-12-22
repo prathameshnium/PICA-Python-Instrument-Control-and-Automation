@@ -279,36 +279,53 @@ def test_ccr_places_ccr_protocols_right_below_fixed_t_iv():
     delta_labels = [
         p["label"] for p in _module(
             view, "DC Resistance", "Delta Mode (10 nΩ – 100 MΩ)")["protocols"]]
-    # fixed-T measurements (I-V, R vs. time) first, then the CCR protocols
-    assert delta_labels[:4] == [
+    # I-V first, then CCR Passive, then CCR Heating, then the rest
+    assert delta_labels[:3] == [
         "K6221 + 2182A DC Sweep I-V",
-        "R vs. Time (fixed current)",
-        "R vs. T (CCR Heating, Lakeshore 350 + 340)",
         "R vs. T (CCR Passive, Lakeshore 350 + 340)",
+        "R vs. T (CCR Heating, Lakeshore 350 + 340)",
     ], delta_labels
-    assert delta_labels[4:] == [
-        "R vs. T (T Control, Lakeshore 350)",
+    assert delta_labels[3:] == [
         "R vs. T (T Sensing, Lakeshore 350)",
-        "R vs. T (T Control, Lakeshore 340)",
+        "R vs. T (T Control, Lakeshore 350)",
         "R vs. T (T Sensing, Lakeshore 340)",
+        "R vs. T (T Control, Lakeshore 340)",
+        "R vs. Time (fixed current)",
     ], delta_labels
 
     normal_labels = [
         p["label"] for p in _module(
             view, "DC Resistance",
-            "Ultra-Low Resistance · Normal (K6221 + K2182)")["protocols"]]
-    assert normal_labels[:4] == [
+            "Ultra-Low Resistance (~1 µΩ – 100 MΩ)")["protocols"]]
+    assert normal_labels[:3] == [
         "I-V Sweep",
-        "R vs. Time (fixed current)",
-        "R vs. T (CCR Heating, Lakeshore 350 + 340)",
         "R vs. T (CCR Passive, Lakeshore 350 + 340)",
+        "R vs. T (CCR Heating, Lakeshore 350 + 340)",
     ], normal_labels
-    assert normal_labels[4:] == [
-        "R vs. T (T Control, Lakeshore 350)",
+    assert normal_labels[3:] == [
         "R vs. T (T Sensing, Lakeshore 350)",
-        "R vs. T (T Control, Lakeshore 340)",
+        "R vs. T (T Control, Lakeshore 350)",
         "R vs. T (T Sensing, Lakeshore 340)",
+        "R vs. T (T Control, Lakeshore 340)",
+        "R vs. Time (fixed current)",
     ], normal_labels
+
+    # Dielectric: Frequency Scan first, then CCR Passive, then CCR Heating, then rest
+    lcr_labels = [
+        p["label"] for p in _module(view, IMP, LCR)["protocols"]]
+    assert lcr_labels[:3] == [
+        "Dielectric Frequency Scan",
+        "Dielectric Temp. Scan (CCR Passive, Lakeshore 350 + 340)",
+        "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
+    ], lcr_labels
+    bds_labels = [
+        p["label"] for p in _module(view, IMP, BDS)["protocols"]]
+    assert bds_labels[:4] == [
+        "Frequency Scan (fixed T)",
+        "Frequency Scan (fixed T, 32-bit GPIB)",
+        "Dielectric Temp. Scan (CCR Passive, Lakeshore 350 + 340)",
+        "Dielectric Temp. Scan (CCR Heating, Lakeshore 350 + 340)",
+    ], bds_labels
 
 
 def test_mfp_defaults_to_cc34_and_supports_all_three_controllers():
@@ -614,8 +631,10 @@ def test_build_no_longer_paints_a_soft_pill_at_rest():
 def test_controller_hover_out_returns_to_plain_accent_text():
     cls = launcher.PICALauncherV2
     app, (frame, lbl, chev) = _bare_launcher("_controller_trigger_parts")
-    app._hover_controller_trigger(True)            # hover unchanged
-    assert lbl.cfg == {"bg": cls.CLR_ACCENT, "fg": cls.CLR_TEXT_LIGHT}
+    app._hover_controller_trigger(True)            # text-only hover, no box
+    assert frame.cfg["bg"] == cls.CLR_PANEL
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
+    assert chev.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
     app._hover_controller_trigger(False)
     assert frame.cfg["bg"] == cls.CLR_PANEL
     assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
@@ -625,11 +644,35 @@ def test_controller_hover_out_returns_to_plain_accent_text():
 def test_system_hover_out_returns_to_plain_accent_text():
     cls = launcher.PICALauncherV2
     app, (frame, lbl, chev) = _bare_launcher("_system_trigger_parts")
-    app._hover_system_trigger(True)                # hover unchanged
-    assert lbl.cfg == {"bg": cls.CLR_ACCENT_SOFT, "fg": cls.CLR_HOVER}
+    app._hover_system_trigger(True)                # text-only hover, no box
+    assert frame.cfg["bg"] == cls.CLR_PANEL
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
+    assert chev.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
     app._hover_system_trigger(False)
     assert frame.cfg["bg"] == cls.CLR_PANEL
     assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
+
+
+def test_system_and_controller_keyboard_focus_is_text_only():
+    cls = launcher.PICALauncherV2
+    app, (frame, lbl, chev) = _bare_launcher("_system_trigger_parts")
+    app._focus_system_trigger(True)
+    assert frame.cfg["bg"] == cls.CLR_PANEL
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
+    # Mouse hover-out while keyboard focus remains keeps text highlighted
+    app._hover_system_trigger(True)
+    app._hover_system_trigger(False)
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
+    app._focus_system_trigger(False)
+    assert lbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
+
+    app2, (cframe, clbl, cchev) = _bare_launcher("_controller_trigger_parts")
+    app2._focus_controller_trigger(True)
+    assert cframe.cfg["bg"] == cls.CLR_PANEL
+    assert clbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
+    assert cchev.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_HOVER}
+    app2._focus_controller_trigger(False)
+    assert clbl.cfg == {"bg": cls.CLR_PANEL, "fg": cls.CLR_ACCENT}
 
 
 if __name__ == "__main__":

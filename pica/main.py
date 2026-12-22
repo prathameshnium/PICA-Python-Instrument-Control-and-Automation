@@ -400,6 +400,7 @@ class PICALauncherApp:
         "Plotter Utility": resource_path("utils/PlotterUtil_GUI.py"),
         "PPMS Plotter Utility": resource_path("PPMS/PPMS_Plotter_GUI.py"),
         "GPIB Scanner": resource_path("utils/GPIB_Instrument_Scanner_GUI.py"),
+        "GPIB Address Book": resource_path("utils/GPIB_Address_Book_GUI.py"),
         "GPIB Scanner (32-bit)": resource_path("utils/GPIB_Scanner_32bit_GUI.py"),
         "VISA Instrument Scanner": resource_path("utils/VISA_Instrument_Scanner_GUI.py"),
         "SCPI Console": resource_path("utils/SCPI_Console_GUI.py"),

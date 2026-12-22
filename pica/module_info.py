@@ -1063,6 +1063,7 @@ UTILITY_TOOLS = [
     ("PPMS Time Estimator", "PPMS Time Estimator", "PPMS Utilities"),
     ("MD Ratio Calculator", "MD Ratio Calculator", "PPMS Utilities"),
     ("GPIB / VISA Scanner", "GPIB Scanner", "Communication"),
+    ("GPIB Address Book", "GPIB Address Book", "Communication"),
     ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)", "Communication"),
     ("SCPI Console", "SCPI Console", "Communication"),
     ("PICA Console (CCR commands)", "PICA Console", "Communication"),
@@ -1128,6 +1129,11 @@ _add("GPIB Scanner",
      "Scan the VISA / GPIB bus, send *IDN? to every address and list what "
      "answers, with the address guide. Also a place to send SCPI by hand.",
      "every instrument on the bus (read only)", "nothing; press Scan")
+_add("GPIB Address Book",
+     "Standalone GPIB primary address (0–30) reference map and details table "
+     "showing in-use, reserved, free, avoid and never-assign addresses. "
+     "Read-only reference; never touches the GPIB bus.",
+     "no hardware (read-only reference)", "none; click any address tile to jump to its row")
 _add("VISA Instrument Scanner",
      "Standalone read-only VISA / GPIB bus diagnostics scanner with live "
      "row-by-row status, secondary-address filtering, protected-address "

@@ -512,7 +512,7 @@ person naturally thinks about a measurement:
    or *Pyroelectric*.
 2. **Module** — the resistance range or the measurement style. Under DC
    Resistance: *Delta Mode* (10 nΩ – 100 MΩ, RS-232 linked), *Ultra-Low
-   Resistance · Normal (K6221 + K2182)* (separate GPIB), *Resistance, High
+   Resistance* (~1 µΩ – 100 MΩ, separate GPIB), *Resistance, High
    Precision* (1 µΩ – 100 MΩ), *Normal Resistance* (100 µΩ – 200 MΩ) and
    *High Resistance* (1 Ω – 10 PΩ). All of these ranges are approximate.
 3. **Protocol** — the individual measurement, e.g. an I–V sweep, an R vs. T
