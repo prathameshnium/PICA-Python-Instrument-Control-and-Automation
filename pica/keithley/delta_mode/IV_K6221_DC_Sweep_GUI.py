@@ -41,6 +41,36 @@ import queue
 import runpy
 from multiprocessing import Process
 
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
+
 try:
     from PIL import Image, ImageTk
     PIL_AVAILABLE = True
@@ -350,7 +380,7 @@ class Passthrough_IV_GUI:
     PROGRAM_VERSION = "1.7"
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500  # default sash position so the left panel starts fully visible
-    LOGO_FILE_PATH = resource_path("../../assets/LOGO/UGC_DAE_CSR_NBG.png") # Path to your logo image
+    LOGO_FILE_PATH = _pica_logo_path()
     CLR_BG_DARK = '#B8A392'; CLR_HEADER = '#E5DCD3'; CLR_FG_LIGHT = '#2C2825'; CLR_TEXT_DARK = '#1A1A1A' # Base colors
     CLR_ACCENT_GOLD = '#BA6B5E'; CLR_ACCENT_GREEN = '#B68B6E'; CLR_ACCENT_RED = '#BA6B5E' # Accent colors
     CLR_CONSOLE_BG = '#E5DCD3'; CLR_GRAPH_BG = '#F4EFEA' # Specific component colors

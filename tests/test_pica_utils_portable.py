@@ -92,8 +92,15 @@ def test_spec_pins_the_ppms_namespace_modules_and_assets():
                    'pica.PPMS.PPMS_SeqVisualizer_GUI',
                    'pica.PPMS.PPMS_TimeEstimator_GUI'):
         assert module in spec, f"{module} missing from hiddenimports"
-    # The tool scripts look for their logo at <module dir>/../assets/LOGO.
-    assert re.search(r"pica/assets/LOGO'\s*,\s*'pica/assets/LOGO", spec)
+    # Bundle the runtime logo assets into pica/assets/LOGO inside the EXE.
+    assert re.search(
+        r"pica/assets/LOGO/UGC_DAE_CSR_NBG\.png'\s*,\s*'pica/assets/LOGO'",
+        spec,
+    )
+    assert re.search(
+        r"pica/assets/LOGO/PICA_LOGO_ICON\.ico'\s*,\s*'pica/assets/LOGO'",
+        spec,
+    )
     assert 'pyvisa' in spec, "the VISA stack should be excluded explicitly"
 
 

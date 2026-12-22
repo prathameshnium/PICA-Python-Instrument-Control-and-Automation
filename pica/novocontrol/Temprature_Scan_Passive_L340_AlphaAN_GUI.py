@@ -121,6 +121,36 @@ import matplotlib as mpl
 import runpy
 from multiprocessing import Process
 
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
+
 # --- winsound for unattended-run alerts (Windows; optional) ---
 try:
     import winsound
@@ -1613,17 +1643,7 @@ class Integrated_CT_GUI:
     )
 
     # --- Robust logo path finding (fixes missing logo issue) ---
-    try:
-        SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        # Try going up 3 levels first (as in R-T template)
-        LOGO_FILE_PATH = os.path.join(
-            SCRIPT_DIR, "..", "..", "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
-        if not os.path.exists(LOGO_FILE_PATH):
-            # Fallback to 1 level up (as in Freq-scan template)
-            LOGO_FILE_PATH = os.path.join(
-                SCRIPT_DIR, "..", "assets", "LOGO", "UGC_DAE_CSR_NBG.png")
-    except NameError:
-        LOGO_FILE_PATH = "assets/LOGO/UGC_DAE_CSR_NBG.png"
+    LOGO_FILE_PATH = _pica_logo_path()
 
     # --- Theme constants (identical to both source programs) ---
     CLR_BG_DARK     = '#B8A392'

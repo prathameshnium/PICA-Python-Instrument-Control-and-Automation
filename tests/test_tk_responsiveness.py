@@ -992,6 +992,8 @@ def test_packaged_logos_consistent_across_manifest_gitattributes_and_spec():
     expected_runtime = {
         "UGC_DAE_CSR_NBG.png",
         "UGC_DAE_CSR_NBG_140.png",
+        "UGC_DAE_CSR_NBG_110.png",
+        "UGC_DAE_CSR_NBG_104.png",
         "UGC_DAE_CSR_NBG_64.png",
         "PICA_LOGO_ICON.ico",
     }
@@ -1010,5 +1012,10 @@ def test_packaged_logos_consistent_across_manifest_gitattributes_and_spec():
         assert f"/pica/assets/LOGO/{name} export-ignore" not in gitattrs
     assert "UGC_DAE_CSR_NBG_Full_Size.png" in manifest
     assert "UGC_DAE_CSR_NBG_Full_Size.png" in gitattrs
+    assert "UGC_DAE_CSR_New_Original.png" in manifest
+    assert "UGC_DAE_CSR_New_Original.png" in gitattrs
     assert "icon='pica/assets/LOGO/PICA_LOGO_ICON.ico'" in spec
-    assert "('pica/assets/LOGO', 'pica/assets/LOGO')" in spec
+    for name in expected_runtime:
+        assert f"('pica/assets/LOGO/{name}', 'pica/assets/LOGO')" in spec
+    assert "UGC_DAE_CSR_NBG_Full_Size.png" not in spec
+    assert "UGC_DAE_CSR_New_Original.png" not in spec

@@ -780,20 +780,18 @@ class PICALauncherApp:
 
     def _load_logo(self, canvas):
         """Loads the logo image after the main window is drawn."""
-        if not (PIL_AVAILABLE and os.path.exists(self.LOGO_FILE)):
-            self.log("Logo not loaded: PIL not available or file not found.")
+        if not os.path.exists(self.LOGO_FILE):
+            self.log("Logo not loaded: file not found.")
             return
 
         try:
-            from PIL import Image, ImageTk
-            img = Image.open(self.LOGO_FILE)
-            img.thumbnail((self.LOGO_SIZE, self.LOGO_SIZE),
-                          Image.Resampling.LANCZOS)
-            # Keep a reference to the image to prevent garbage collection
-            # Explicit master so the image lives in this window's Tk
-            # interpreter, not Tk's default root (several roots exist
-            # under the test suite).
-            self.logo_image = ImageTk.PhotoImage(img, master=canvas)
+            from pica.logo import load_logo_photo
+            photo = load_logo_photo(canvas, self.LOGO_SIZE, self.LOGO_FILE)
+            if photo is None:
+                self.log("Logo not loaded: PIL not available or unreadable file.")
+                return
+            # Keep a reference to the image to prevent garbage collection.
+            self.logo_image = photo
             canvas.create_image(
                 self.LOGO_SIZE / 2,
                 self.LOGO_SIZE / 2,

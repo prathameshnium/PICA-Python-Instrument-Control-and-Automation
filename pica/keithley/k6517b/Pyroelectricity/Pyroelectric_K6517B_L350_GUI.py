@@ -23,6 +23,36 @@ import queue
 import matplotlib.pyplot as plt
 from multiprocessing import Process
 
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
+
 # --- Pillow for Logo Image ---
 try:
     from PIL import Image, ImageTk
@@ -743,19 +773,7 @@ class PyroelectricAppGUI:
             highlightthickness=0)
         logo_canvas.grid(row=0, column=0, rowspan=2, padx=15, pady=15)
 
-        # Corrected logo path
-        try:
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            logo_path = os.path.join(
-                script_dir,
-                "..",
-                "..",
-                "..",
-                "assets",
-                "LOGO",
-                "UGC_DAE_CSR_NBG.png")
-        except NameError:
-            logo_path = "../../../assets/LOGO/UGC_DAE_CSR_NBG.png"
+        logo_path = _pica_logo_path()
         self.logo_image = self._process_logo_image(
             logo_path, size=LOGO_SIZE)
         if self.logo_image:

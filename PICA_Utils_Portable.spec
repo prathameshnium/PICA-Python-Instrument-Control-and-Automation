@@ -14,10 +14,16 @@ a = Analysis(
     ['tools/pica_utils_portable.py'],
     pathex=['.'],
     binaries=[],
-    # The tool scripts resolve their logo as <module dir>/../assets/LOGO/...,
-    # so the assets have to keep their position relative to the pica package
-    # inside the bundle.
-    datas=[('pica/assets/LOGO', 'pica/assets/LOGO')],
+    # Bundle only the runtime logo files (skip archival masters and unused
+    # logos, saving ~2.95 MB in the single-file EXE).
+    datas=[
+        ('pica/assets/LOGO/PICA_LOGO_ICON.ico', 'pica/assets/LOGO'),
+        ('pica/assets/LOGO/UGC_DAE_CSR_NBG.png', 'pica/assets/LOGO'),
+        ('pica/assets/LOGO/UGC_DAE_CSR_NBG_140.png', 'pica/assets/LOGO'),
+        ('pica/assets/LOGO/UGC_DAE_CSR_NBG_110.png', 'pica/assets/LOGO'),
+        ('pica/assets/LOGO/UGC_DAE_CSR_NBG_104.png', 'pica/assets/LOGO'),
+        ('pica/assets/LOGO/UGC_DAE_CSR_NBG_64.png', 'pica/assets/LOGO'),
+    ],
     hiddenimports=[
         # Keep the three bundled PPMS tools pinned explicitly for PyInstaller.
         'pica.PPMS.PPMS_Plotter_GUI',

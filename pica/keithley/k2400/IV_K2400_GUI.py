@@ -52,6 +52,36 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib as mpl
 
+def _pica_logo_path(filename="UGC_DAE_CSR_NBG.png"):
+    """Resolve a PICA logo via pica.logo with standalone walk-up fallback."""
+    import os as _os
+    import sys as _sys
+    try:
+        from pica.logo import resolve_logo_path
+        path = resolve_logo_path(filename, start_file=globals().get("__file__"))
+        if path:
+            return path
+    except Exception:
+        pass
+    base = getattr(_sys, "_MEIPASS", None)
+    if base:
+        for parts in (("pica", "assets", "LOGO", filename), ("assets", "LOGO", filename)):
+            cand = _os.path.join(base, *parts)
+            if _os.path.isfile(cand):
+                return cand
+    here = _os.path.dirname(_os.path.abspath(__file__)) if "__file__" in globals() else _os.getcwd()
+    for _ in range(6):
+        for parts in (("assets", "LOGO", filename), ("pica", "assets", "LOGO", filename)):
+            cand = _os.path.join(here, *parts)
+            if _os.path.isfile(cand):
+                return cand
+        parent = _os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return ""
+
+
 # --- winsound for run-end alerts (stdlib, Windows only; optional) ---
 try:
     import winsound
@@ -585,17 +615,7 @@ class MeasurementAppGUI:
     FONT_BASE = ('Segoe UI', FONT_SIZE_BASE)
     FONT_TITLE = ('Segoe UI', FONT_SIZE_BASE + 2, 'bold')
     FONT_HINT = ('Segoe UI', FONT_SIZE_BASE - 2, 'italic')
-    try:
-        SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-        LOGO_FILE = os.path.join(
-            SCRIPT_DIR,
-            "..",
-            "..",
-            "assets",
-            "LOGO",
-            "UGC_DAE_CSR_NBG.png")
-    except NameError:
-        LOGO_FILE = "../../assets/LOGO/UGC_DAE_CSR_NBG.png"
+    LOGO_FILE = _pica_logo_path()
     LOGO_SIZE = 120
     LEFT_PANEL_WIDTH = 480  # default sash position so the left panel starts fully visible
     BASE_TITLE = "Keithley 2400 I-V Measurement"

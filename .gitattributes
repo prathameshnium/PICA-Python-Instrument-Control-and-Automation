@@ -6,6 +6,8 @@
 # Runtime logos kept in archives:
 #   UGC_DAE_CSR_NBG.png
 #   UGC_DAE_CSR_NBG_140.png
+#   UGC_DAE_CSR_NBG_110.png
+#   UGC_DAE_CSR_NBG_104.png
 #   UGC_DAE_CSR_NBG_64.png
 #   PICA_LOGO_ICON.ico
 
@@ -17,3 +19,4 @@
 /pica/assets/LOGO/UGC_DAE_CSR.ico export-ignore
 /pica/assets/LOGO/UGC_DAE_CSR.jpeg export-ignore
 /pica/assets/LOGO/UGC_DAE_CSR_NBG_Full_Size.png export-ignore
+/pica/assets/LOGO/UGC_DAE_CSR_New_Original.png export-ignore

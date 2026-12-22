@@ -9,19 +9,20 @@ prune pica/assets/Images/screenshots
 # Logos the programs never load (README, docs site and portable build read
 # them from the repository) are excluded below. Shipped, because they are in
 # use:
-#   UGC_DAE_CSR_NBG.png            every GUI header
-#   UGC_DAE_CSR_NBG_140.png / _64   launcher, pre-scaled, loaded without Pillow
-#   PICA_LOGO_ICON.ico              IN USE: the title-bar and taskbar icon of
-#                                   every PICA window (launchers and launched
-#                                   modules), set by use_pica_icon() in
-#                                   pica/spawn_target.py. Built from
-#                                   PICA_LOGO_NBG.png, 16-256 px.
+#   UGC_DAE_CSR_NBG.png                    every GUI header (202x202)
+#   UGC_DAE_CSR_NBG_140/_110/_104/_64.png  pre-scaled, loaded without Pillow
+#   PICA_LOGO_ICON.ico                     IN USE: the title-bar and taskbar icon of
+#                                          every PICA window (launchers and launched
+#                                          modules), set by use_pica_icon() in
+#                                          pica/spawn_target.py. Built from
+#                                          PICA_LOGO_NBG.png, 16-256 px.
 exclude pica/assets/LOGO/PICA_LOGO.png pica/assets/LOGO/PICA_LOGO_NBG.png
 exclude pica/assets/LOGO/PICA_LOGO.ico pica/assets/LOGO/PICA_LOGO_ICON.png
 exclude pica/assets/LOGO/UGC_DAE_CSR.ico pica/assets/LOGO/UGC_DAE_CSR.jpeg
-# Full-resolution master of the GUI logo; the shipped UGC_DAE_CSR_NBG.png is
-# a 280 px copy of it (renamed from .jpeg to .png to match its PNG format).
+# Archival master copies of the institute logo; the shipped UGC_DAE_CSR_NBG*.png
+# files are optimised 8-bit RGBA PNGs derived from UGC_DAE_CSR_New_Original.png.
 exclude pica/assets/LOGO/UGC_DAE_CSR_NBG_Full_Size.png
+exclude pica/assets/LOGO/UGC_DAE_CSR_New_Original.png
 recursive-include pica *.py
 include pica/utils/parameter_api_catalog.json
 # Local staged modules never ship: only the README that explains the folder.
