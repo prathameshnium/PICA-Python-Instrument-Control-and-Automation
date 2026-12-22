@@ -341,7 +341,7 @@ pip install -r requirements-dev.txt
 python -B -m pytest -p no:cacheprovider
 ```
 
-To see the coverage percentage as well:
+To see statement and branch coverage as well (without `PICA_REAL_WINDOWS=1`, real-window tests are skipped so the local total reads lower than CI; on Windows you can include them quietly via `python tools/run_tests_hidden.py -- --cov=pica --cov-report=term-missing`):
 
 ```bash
 python -B -m pytest --cov=pica --cov-report=term-missing -p no:cacheprovider

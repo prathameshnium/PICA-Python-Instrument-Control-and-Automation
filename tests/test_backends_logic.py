@@ -1,146 +1,97 @@
 """
-Purpose: Structure verification for control scripts.
-
-Task Analyzes your backend files to determine if they are classes, procedural scripts, or functions, and attempts to run them in a "dry" mode to verify their logic structure.
+Purpose: Structure and pure-logic checks for standalone Instrument_Control
+backend scripts and the Keithley output parser.
 """
 
-import pytest
-from unittest.mock import MagicMock, patch
-import sys
-import os
 import inspect
+import os
+import sys
+from unittest.mock import patch
+
+import pytest
 
 # Setup path
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-def analyze_module_content(module):
-    """
-    Analyzes a loaded module to determine how to test it.
-    Returns: (category, object_name)
-    """
-    # 1. Look for a Class defined in this module
-    for name, obj in inspect.getmembers(module, inspect.isclass):
-        if obj.__module__ == module.__name__:
-            return 'class', obj
-
-    # 2. Look for a 'main' function
-    if hasattr(module, 'main') and inspect.isfunction(module.main):
-        return 'main', module.main
-
-    # 3. Look for ANY local function
-    for name, obj in inspect.getmembers(module, inspect.isfunction):
-        if obj.__module__ == module.__name__:
-            return 'function', obj
-
-    # 4. Fallback: It's a script that runs on import
-    return 'script', None
 
 # ---------------------------------------------------------------------------
-# 1. LCR Meter Test
+# 1. LCR Meter Backend (Keysight E4980A C-V standalone script)
 # ---------------------------------------------------------------------------
 def test_lcr_backend_structure():
     with patch('pyvisa.ResourceManager'), patch('pyvisa.resources.MessageBasedResource'):
-        try:
-            from pica.keysight.Instrument_Control import CV_KE4980A_Simple_Instrument_Control as LCR_Module
-        except ImportError:
-            pytest.fail("Could not import LCR Instrument Control.")
+        from pica.keysight.Instrument_Control import (
+            CV_KE4980A_Simple_Instrument_Control as lcr_module,
+        )
 
-        category, obj = analyze_module_content(LCR_Module)
-        
-        if category == 'class':
-            # Try to instantiate to boost coverage
-            try:
-                obj(MagicMock())
-            except:
-                pass 
-            print(f"\n[LCR] Class structure verified: {obj.__name__}")
-        elif category in ['main', 'function']:
-            print(f"\n[LCR] Procedural structure verified: Found '{obj.__name__}'")
-        else:
-            # If we got here, the import succeeded, which is good enough for a flat script
-            print("\n[LCR] Flat script verified (ran on import).")
+    assert inspect.isclass(lcr_module.E4980ALink)
+    assert inspect.isclass(lcr_module.CVWorker)
+    assert callable(lcr_module.main)
+
+    # Default USER INPUT block must pass the script's own validation cleanly.
+    validated = lcr_module.validate_params(lcr_module.params_from_user_input())
+    assert validated["freqs"] == [1000.0]
+    assert len(validated["waveform"]) > 0
+    assert validated["clamped"] is False
+
 
 # ---------------------------------------------------------------------------
-# 2. Delta Mode Test
+# 2. Delta Mode Backend (Keithley 6221 + 2182 standalone script)
 # ---------------------------------------------------------------------------
 def test_delta_backend_structure():
     with patch('pyvisa.ResourceManager'):
-        try:
-            from pica.keithley.delta_mode.Instrument_Control import Delta_K6221_K2182_Simple_Instrument_Control as Delta_Module
-        except ImportError:
-            pytest.fail("Could not import Delta Instrument Control.")
+        from pica.keithley.delta_mode.Instrument_Control import (
+            Delta_K6221_K2182_Simple_Instrument_Control as delta_module,
+        )
 
-        category, obj = analyze_module_content(Delta_Module)
-        
-        if category == 'class':
-            try:
-                obj(MagicMock())
-            except:
-                pass
-            print(f"\n[Delta] Class structure verified: {obj.__name__}")
-        elif category in ['main', 'function']:
-            print(f"\n[Delta] Procedural structure verified: Found '{obj.__name__}'")
-        else:
-            print("\n[Delta] Flat script verified (ran on import).")
+    assert callable(delta_module.run_delta_measurement)
+    assert delta_module.DELTA_CURRENT > 0
+
 
 # ---------------------------------------------------------------------------
-# 4. Data Parsing Test
+# 3. Data Parsing Test
 # ---------------------------------------------------------------------------
 def test_keithley_data_parser():
     """
     Tests the utility function that parses comma-separated scientific notation strings.
     This is a functional test, not just a structural one.
     """
-    try:
-        from pica.utils.parser import parse_keithley_output
-    except ImportError:
-        pytest.fail("Could not import the parser module.")
+    from pica.utils.parser import parse_keithley_output
 
     # Test case 1: Standard scientific notation
     raw_string_1 = "+1.2345E-06,+2.5000E+00"
     expected_1 = [1.2345e-6, 2.5]
     assert parse_keithley_output(raw_string_1) == expected_1, "Failed on standard scientific notation."
-    print(f"\n[Parser] Verified: '{raw_string_1}' -> {expected_1}")
 
     # Test case 2: Negative values and different spacing
     raw_string_2 = "-5.0E-03, -1.0E+01"
     expected_2 = [-0.005, -10.0]
     assert parse_keithley_output(raw_string_2) == expected_2, "Failed on negative values."
-    print(f"[Parser] Verified: '{raw_string_2}' -> {expected_2}")
 
     # Test case 3: Single value
     raw_string_3 = "+3.14159E+00"
     expected_3 = [3.14159]
     assert parse_keithley_output(raw_string_3) == expected_3, "Failed on single value."
-    print(f"[Parser] Verified: '{raw_string_3}' -> {expected_3}")
 
     # Test case 4: Malformed string (should raise ValueError)
     with pytest.raises(ValueError):
         parse_keithley_output("1.23, NOT_A_NUMBER")
-    print("[Parser] Verified: Correctly raises ValueError on malformed string.")
 
 
 # ---------------------------------------------------------------------------
-# 3. Keithley 2400 Test
+# 4. Keithley 2400 Backend (I-V Loop standalone script)
 # ---------------------------------------------------------------------------
 def test_k2400_backend_structure():
     with patch('pyvisa.ResourceManager'):
-        try:
-            from pica.keithley.k2400.Instrument_Control import IV_K2400_Loop_Instrument_Control as K2400_Module
-        except ImportError:
-            pytest.fail("Could not import Keithley 2400 Instrument Control.")
+        from pica.keithley.k2400.Instrument_Control import (
+            IV_K2400_Loop_Instrument_Control as k2400_module,
+        )
 
-        category, obj = analyze_module_content(K2400_Module)
+    assert callable(k2400_module.main)
+    assert callable(k2400_module.validate_k2400_source)
 
-        if category == 'class':
-            try:
-                obj(MagicMock())
-            except:
-                pass
-            print(f"\n[K2400] Class structure verified: {obj.__name__}")
-        elif category in ['main', 'function']:
-            print(f"\n[K2400] Procedural structure verified: Found '{obj.__name__}'")
-        else:
-            print("\n[K2400] Flat script verified (ran on import).")
+    # Valid source point passes; over-power point is rejected.
+    k2400_module.validate_k2400_source(0.01, 10.0)
+    with pytest.raises(ValueError):
+        k2400_module.validate_k2400_source(1.0, 200.0)

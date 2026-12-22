@@ -1,4 +1,4 @@
 freezegun
 pytest
-pytest-cov
+pytest-cov>=7.0
 flake8

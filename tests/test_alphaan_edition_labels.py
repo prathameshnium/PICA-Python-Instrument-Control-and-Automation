@@ -9,6 +9,7 @@ window is ever created. Runnable as plain Python as well as under pytest.
 """
 
 import ast
+import functools
 import os
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -29,20 +30,42 @@ def _gui_files():
                   if n.endswith(".py") and n not in NOT_A_GUI)
 
 
+def _segment(lines, node):
+    """Fast equivalent of ast.get_source_segment using pre-split lines."""
+    lineno = node.lineno - 1
+    end_lineno = node.end_lineno - 1
+    if lineno == end_lineno:
+        return lines[lineno].encode("utf-8")[node.col_offset:node.end_col_offset].decode("utf-8")
+    first = lines[lineno].encode("utf-8")[node.col_offset:].decode("utf-8")
+    last = lines[end_lineno].encode("utf-8")[:node.end_col_offset].decode("utf-8")
+    return "".join([first, *lines[lineno + 1:end_lineno], last])
+
+
+def _is_self_root(node):
+    return (isinstance(node, ast.Attribute)
+            and node.attr == "root"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self")
+
+
+@functools.lru_cache(maxsize=None)
 def _labels(path):
     """(window-title sources, text= sources) of one module."""
-    src = open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    lines = src.splitlines(keepends=True)
     titles, texts = [], []
     for node in ast.walk(ast.parse(src)):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         if (isinstance(func, ast.Attribute) and func.attr == "title"
-                and ast.get_source_segment(src, func.value) == "self.root"):
-            titles += [ast.get_source_segment(src, a) for a in node.args]
-        texts += [ast.get_source_segment(src, k.value)
-                  for k in node.keywords if k.arg == "text"]
-    return titles, texts
+                and _is_self_root(func.value)):
+            titles.extend(_segment(lines, a) for a in node.args)
+        for kw in node.keywords:
+            if kw.arg == "text":
+                texts.append(_segment(lines, kw.value))
+    return tuple(titles), tuple(texts)
 
 
 def test_every_alpha_gui_names_its_edition_in_title_and_header():

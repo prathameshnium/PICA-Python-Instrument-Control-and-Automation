@@ -58,7 +58,7 @@ The suite performs automated protocols including:
 <p align="center">
   <img src="pica/assets/Images/screenshots/00_PICA_Launcher.png" alt="PICA Launcher — Python GUI dashboard for laboratory instrument control and measurement automation" width="800">
   <br>
-  <em>PICA Launcher v2. Quick Select picks a category, a module and a protocol, then launches that program; the status strip shows the temperature, the pressure (when a gauge is configured) and the result of the bus scan, read at startup, on Reload, or continuously via a long press on Reload. This is Launcher v2 (<code>python run_pica_v2.py</code> or <code>python -m pica.main_v2</code>; <code>pica-gui</code> opens straight into Advanced Options, below); the 2.1.0 in its title is the launcher's own version, not the package version.</em>
+  <em>PICA Launcher v2. Quick Select picks a category, a module and a protocol, then launches that program; the status strip shows the temperature, the pressure (when a gauge is configured) and the result of the bus scan, read at startup, on Reload, or continuously via a long press on Reload. This is Launcher v2 (<code>python run_pica_v2.py</code> or <code>python -m pica.main_v2</code>; <code>pica-gui</code> opens straight into Advanced Options, below); the 2.2.0 in its title is the launcher's own version, not the package version.</em>
 </p>
 <p align="center">
   <img src="pica/assets/Images/screenshots/00b_PICA_Launcher_Advanced.png" alt="PICA Launcher Advanced Options — full catalogue of measurement modules grouped by resistance range and instrument" width="800">
@@ -491,7 +491,7 @@ Upon launching PICA (`pica-gui`), click your measurement module in Advanced Opti
 
 ## Running Tests Locally
 
-**Test coverage:** the suite has about 4,500 tests and needs no hardware: instrument tests run against fake VISA instruments. They cover **39% of the statements in `pica/`** (measured 2026-10-27 with `--cov=pica`, v1.0.8). The [Codecov](https://app.codecov.io/gh/prathameshnium/PICA-Python-Instrument-Control-and-Automation) badge measures the whole repository, so its figure differs.
+**Test coverage:** the suite has thousands of tests and needs no hardware: instrument tests run against fake VISA instruments. The [Codecov](https://app.codecov.io/gh/prathameshnium/PICA-Python-Instrument-Control-and-Automation) badge tracks line coverage of `pica/`, with partially taken branches not counted as covered, merged across Linux and Windows CI (including subprocesses and real-window tests, configured in `.coveragerc`).
 
 To test a specific release, clone its tag into a fresh virtual environment and install from the clone. Do not also install from PyPI in the same environment, because the two installs replace each other. On Windows, clone into a short folder path, since some file paths in the repository are long.
 ```bash
@@ -528,7 +528,7 @@ What to expect:
 
 **How to Check Coverage Locally**
 
-To see the coverage percentage on your local machine, run this command instead:
+To see statement and branch coverage on your local machine, run this command instead (without `PICA_REAL_WINDOWS=1`, real-window tests are skipped so the local total reads lower than CI; on Windows you can include them without flashing windows via `python tools/run_tests_hidden.py -- --cov=pica --cov-report=term-missing`):
 
 ```powershell
 python -B -m pytest --cov=pica --cov-report=term-missing -p no:cacheprovider

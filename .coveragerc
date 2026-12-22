@@ -1,14 +1,18 @@
 [run]
+source = pica
+branch = true
 concurrency = multiprocessing,thread
 parallel = true
-omit = 
-    tests/*
-    venv/*
-    build/*
-    pica_suite.egg-info/*
-    .github/*
-    data/*
-    docs/*
-    paper/*
-    Untracked_Stuff/*
-    */__init__.py
+# pytest-cov >= 7.0 delegates subprocess tracking to coverage.py (>= 7.10).
+# `_exit` flushes child coverage before os._exit() (used by GUI smoke tests).
+patch = subprocess, _exit
+omit =
+    # Local per-PC directories inside pica/ (gitignored, excluded from wheels)
+    pica/staging/*
+    pica/logs/*
+    pica/local_data/*
+    */data_file_for_ref/*
+
+[report]
+skip_empty = true
+precision = 1

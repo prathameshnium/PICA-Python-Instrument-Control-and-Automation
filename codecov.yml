@@ -1,7 +1,13 @@
 # Codecov configuration
 # https://docs.codecov.com/docs/codecov-yaml
 
+codecov:
+  notify:
+    after_n_builds: 2
+
 coverage:
+  precision: 1
+  round: down
   status:
     project:
       default:
@@ -10,7 +16,14 @@ coverage:
         informational: true
     patch:
       default:
+        target: auto
         informational: true
+
+flags:
+  linux:
+    carryforward: false
+  windows:
+    carryforward: false
 
 comment:
   layout: "reach, diff, flags, files"
@@ -22,4 +35,13 @@ ignore:
   - "docs/**"
   - "paper/**"
   - "publications/**"
+  - "tools/**"
+  - "examples/**"
+  - "prototypes/**"
+  - "pica/staging/**"
+  - "pica/logs/**"
+  - "pica/local_data/**"
+  - "run_pica.py"
+  - "run_pica_v2.py"
   - "setup.py"
+

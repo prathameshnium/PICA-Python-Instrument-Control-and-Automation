@@ -41,7 +41,7 @@ jobs:
   test:
     name: Test & Get Coverage
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
     - name: Checkout repository
@@ -63,18 +63,20 @@ jobs:
         sudo apt-get install -y --no-install-recommends python3-tk xvfb
 
     - name: Install Python and Project Dependencies
-      run: uv pip install --system pytest pytest-cov -e .
+      run: uv pip install --system pytest "pytest-cov>=7.0" -e .
 
     - name: Run All Tests and Generate Reports
       run: |
         echo "Running tests with coverage within a virtual display..."
-        xvfb-run --auto-servernum pytest --cov=pica --cov-report=xml --junitxml=junit.xml -o junit_family=legacy tests/
+        xvfb-run --auto-servernum pytest --cov=pica --cov-report=xml --cov-report=term --junitxml=junit.xml -o junit_family=legacy tests/
 
     - name: Upload Coverage Report to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: ./coverage.xml
+        flags: linux
+        name: linux-py310
         fail_ci_if_error: false
 
     - name: Upload Test Results to Codecov
@@ -88,13 +90,15 @@ jobs:
 
   # Windows is the platform the lab PCs run, so the suite must pass there too.
   # Tk ships with the python.org builds setup-python installs, so no virtual
-  # display is needed. Coverage is reported from the Linux job only. Every
-  # Python the package claims (pyproject classifiers) is run, so a version-
-  # specific break on the lab platform is caught before it reaches a lab PC.
+  # display is needed. Python 3.10 also uploads Windows coverage to Codecov
+  # (flag: windows) so Windows-only branches (winreg, ctypes.windll, os.name ==
+  # 'nt') are measured alongside Linux. Every Python the package claims
+  # (pyproject classifiers) is run, so a version-specific break on the lab
+  # platform is caught before it reaches a lab PC.
   test-windows:
     name: Test (Windows, Python ${{ matrix.python-version }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       UV_LINK_MODE: copy
     strategy:
@@ -116,11 +120,40 @@ jobs:
       with:
         enable-cache: true
 
+    - name: Install Python and Project Dependencies (with coverage)
+      if: ${{ matrix.python-version == '3.10' }}
+      run: uv pip install --system pytest "pytest-cov>=7.0" -e .
+
     - name: Install Python and Project Dependencies
+      if: ${{ matrix.python-version != '3.10' }}
       run: uv pip install --system pytest -e .
 
+    - name: Run All Tests (with coverage)
+      if: ${{ matrix.python-version == '3.10' }}
+      run: python -B -m pytest -p no:cacheprovider --cov=pica --cov-report=xml --cov-report=term --junitxml=junit-windows.xml -o junit_family=legacy tests/
+
     - name: Run All Tests
+      if: ${{ matrix.python-version != '3.10' }}
       run: python -B -m pytest -p no:cacheprovider tests/
+
+    - name: Upload Windows Coverage Report to Codecov
+      if: ${{ matrix.python-version == '3.10' }}
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        files: ./coverage.xml
+        flags: windows
+        name: windows-py310
+        fail_ci_if_error: false
+
+    - name: Upload Windows Test Results to Codecov
+      if: ${{ !cancelled() && matrix.python-version == '3.10' }}
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        files: ./junit-windows.xml
+        report_type: test_results
+        fail_ci_if_error: false
 
   # The Linux claim made to reviewers is "every GUI window opens". This job
   # states exactly that as its own check: tests/test_gui_windows_open_for_real.py
