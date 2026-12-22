@@ -1437,9 +1437,9 @@ SEARCH_ALIASES = {
     'mt': ['m t'],
     'mh': ['m h'],
     'rf': ['r f'],
-    '4wire': ['four wire'],
+    '4wire': ['four wire', '4probe', 'four probe'],
     '2wire': ['two wire', 'two or four wire'],
-    '4probe': ['four probe'],
+    '4probe': ['four probe', '4wire', 'four wire'],
     'temp': ['temperature'],
     'freq': ['frequency'],
     'poling': ['polling'],
@@ -1500,6 +1500,9 @@ _WIRE_RE = re.compile(r"(?<![a-z0-9])([234])[\s-]*(wire|probe)s?(?![a-z0-9])")
 _READS_T_RE = re.compile(r"\breads?\s+t(?:\s+only)?\b")
 _CONTROLS_T_RE = re.compile(r"\bcontrols?\s+t\b")
 _T_ROLE_RE = re.compile(r"(?<![a-z0-9])t[\s_-]+(control|sensing)\b")
+_SPACE_PAIR_RE = re.compile(
+    r"(?<![a-z0-9])(r\s+t|i\s+v|c\s+v|p\s+e|m\s+t|m\s+h)(?![a-z0-9])"
+)
 _CRYOCON_RE = re.compile(r"\bcryo[\s-]+con\b")
 
 
@@ -1930,7 +1933,8 @@ def build_search_index(catalog, quick_catalog, script_paths,
         role_tags = []
         if key in CCR_EDITIONS:
             role_tags.append("CCR")
-            role_tags.append("ccr " + CCR_EDITIONS[key][1])
+            variant = CCR_EDITIONS[key][1]
+            role_tags.append("ccr " + CCR_VARIANT_WORDS.get(variant, variant))
         elif family in ('sensing', 'control', 'master') and category != "Diagnostic Tools":
             if ctrl or _ROLE_TAG_RE.search(label):
                 role_tags.append(MODE_TAGS[family])
@@ -2032,6 +2036,7 @@ def _preprocess_query(query):
     q = _READS_T_RE.sub("tsensing", q)
     q = _CONTROLS_T_RE.sub("tcontrol", q)
     q = _T_ROLE_RE.sub(r"t\1", q)
+    q = _SPACE_PAIR_RE.sub(lambda m: "".join(m.group(1).split()), q)
     q = _CRYOCON_RE.sub("cryocon", q)
     return q
 
@@ -2041,8 +2046,17 @@ def _expand_query(query):
     q = _preprocess_query(query)
     if not q:
         return []
+    words = _words(q)
+    if not words:
+        # When every token so far is a single character (e.g. "w", "k 2",
+        # "r v", "2 w"), score each as a prefix term so typing never flashes
+        # "No module matches that" before the second character lands.
+        raw = _WORD_RE.findall(_clean_lower(q))
+        if raw:
+            return [[(tok, 1.0)] for tok in raw]
+        return []
     terms = []
-    for word in _words(q):
+    for word in words:
         alts = [(word, 1.0)]
         seen = {word}
         for alias in SEARCH_ALIASES.get(word, ()):
@@ -2102,6 +2116,34 @@ def _score_term_candidates(alts, index, meta, allowed=None):
             continue
 
         wlen = len(word)
+
+        # Single-character prefix term ("w", "2", "k 2", "r v", "2 w"): match
+        # word starts in module titles/labels or instrument names, preferring a
+        # leading token match. When already narrowed by an earlier term
+        # (allowed is not None), also allow body-text word starts at lower
+        # weight so mid-typing queries like "2 w" ("2 wire") never flash empty.
+        if wlen == 1:
+            scan = allowed if allowed is not None else range(len(index))
+            for idx in scan:
+                e = index[idx]
+                shown_toks = e['_shown_tokens']
+                label_toks = e['_label_tokens']
+                if ((shown_toks and shown_toks[0].startswith(word))
+                        or (label_toks and label_toks[0].startswith(word))):
+                    bump(idx, 85.0 * weight)
+                elif (any(t.startswith(word) for t in shown_toks)
+                      or any(t.startswith(word) for t in label_toks)):
+                    bump(idx, 70.0 * weight)
+                elif any(w.startswith(word) for w in e['_inst_words']):
+                    bump(idx, 55.0 * weight)
+                elif allowed is not None and any(
+                        w.startswith(word) for w in e['_text_words']):
+                    bump(idx, 35.0 * weight)
+            if not scores:
+                for vw in meta.prefix_words(word):
+                    for idx in w_text.get(vw, ()):
+                        bump(idx, 35.0 * weight)
+            continue
 
         # 1. Exact whole-word hits via O(1) inverted-index lookups.
         exact_hits = w_text.get(word)
@@ -2205,6 +2247,18 @@ def _score_term_candidates(alts, index, meta, allowed=None):
                 if (_matches_initials(word, e['_label_tokens'])
                         or _matches_initials(word, e['_shown_tokens'])):
                     bump(idx, ac_score)
+
+    # Fallback for 2-letter alphabetic prefixes ("wa" -> "warming",
+    # "hy" -> "hysteresis", "fe" -> "ferroelectric", "lo" -> "loop"):
+    # only runs when higher tiers found nothing, so existing results are
+    # never diluted and normal typing never flashes empty on character 2.
+    if not scores:
+        for word, weight in alts:
+            if (len(word) == 2 and word.isalpha()
+                    and word not in _EXACT_TWO_LETTER):
+                for vw in meta.prefix_words(word):
+                    for idx in w_text.get(vw, ()):
+                        bump(idx, 35.0 * weight)
 
     return scores
 
