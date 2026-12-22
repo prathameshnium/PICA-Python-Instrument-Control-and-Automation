@@ -462,14 +462,32 @@ class VT_Backend:
                 "(CSET, RANGE n) to it. Pick the right address.")
 
     def configure_instruments(self, current_ma, compliance_v,
-                              terminals=TERMINAL_REAR):
-        """Lakeshore: *CLS, Loop 1 enabled and verified, ramp off, CLIMIT?
-        read. Keithley 2400: Rear/Front terminals while output is OFF;
-        K2182 measures V. Returns the CLIMIT? dict."""
+                              terminals=TERMINAL_REAR,
+                              max_target_temp=None):
+        """Lakeshore: *CLS, Loop 1 enabled and verified, ramp off, CLIMIT? &
+        HTRST? checked BEFORE enabling K2400 output. Keithley 2400: Rear/Front
+        terminals while output is OFF; K2182 measures V. Returns CLIMIT? dict."""
         # No *RST: on a 340 it resets loop, setpoint and ramp (printed 9-24).
         self._ls_write('*CLS')
         time.sleep(0.2)
         limits = self.prepare_loop(self.control_input)
+
+        # Verify CLIMIT? and HTRST? BEFORE configuring or enabling K2400 output.
+        if max_target_temp is not None and max_target_temp > limits['sp_limit']:
+            raise ValueError(
+                f"Target {max_target_temp:g} K is above the 340's setpoint limit "
+                f"of {limits['sp_limit']:g} K (CLIMIT). Raise the limit "
+                "in the Direct Control module first.")
+        if self.RAMP_RANGE > limits['max_range']:
+            raise ValueError(
+                f"This module ramps on heater range {self.RAMP_RANGE}, "
+                f"but the 340's max range is {limits['max_range']} "
+                "(CLIMIT). Raise the limit first.")
+        code, text = self.get_heater_status()
+        if code != 0:
+            raise RuntimeError(
+                f"Heater error HTRST? {code:02d}: {text}. "
+                "Fix the heater circuit before ramping.")
 
         # Keithley 2400/2182 setup (K2400 sources I; K2182 measures V)
         validate_k2400_source(float(current_ma) * 1e-3, compliance_v,
@@ -600,26 +618,33 @@ class VT_Backend:
         return int(float(self._ls_query('RANGE?')))
 
     def set_setpoint(self, temperature_k):
+        self._ls_write('RAMP 1,0,0')
         self._ls_write(f'SETP 1,{temperature_k}')
 
     def start_ramp(self, end_temp, rate_k_min, current_temperature):
-        """Range 5, then setpoint = now (ramp off), then ramp on and target.
+        """Ramp off, setpoint = now, then ramp on and target, then Range 5.
 
         The 340 ramps from the current setpoint; pinning it to the present
-        temperature first makes the ramp start from where the sample is.
-        Only the magnitude of the rate is sent (0.1-100 K/min).
+        temperature first makes the ramp start from where the sample is, and
+        enabling the heater only AFTER RAMP/SETP avoids driving full power
+        toward a stale setpoint. Only the magnitude of the rate is sent
+        (0.1-100 K/min).
         """
         rate = abs(float(rate_k_min))
-        if not (0.1 <= rate <= 100):
+        if not (math.isfinite(rate) and 0.1 <= rate <= 100):
             raise ValueError(
                 f"Ramp rate must be 0.1-100 K/min on a Model 340, "
                 f"got {rate_k_min}")
-        self.set_heater_range(self.RAMP_RANGE)  # Heater High for ramp
+        t_now = float(current_temperature)
+        if not (math.isfinite(t_now) and 0 < t_now < 1000):
+            raise RuntimeError(
+                f"Cannot start the ramp from a reading of {t_now} K.")
         self._ls_write('RAMP 1,0,0')
-        self._ls_write(f'SETP 1,{current_temperature:.3f}')
+        self._ls_write(f'SETP 1,{t_now:.3f}')
         time.sleep(0.2)
         self._ls_write(f'RAMP 1,1,{rate}')
         self._ls_write(f'SETP 1,{end_temp}')
+        self.set_heater_range(self.RAMP_RANGE)  # Heater High after RAMP/SETP
 
     def stop_ramp(self):
         """Heater off (RANGE 0) first, read back, one retry after a device
@@ -775,6 +800,7 @@ class VT_GUI_Active:
     PROGRAM_VERSION = "2.3"
     MAX_K2182_MISSES = 3          # consecutive missed 2182 reads that end the run
     MAX_INVALID_READINGS = 10   # consecutive bad RDGST? replies before a stop
+    STABILIZATION_TIMEOUT_S = 3600.0  # 1 hour max stabilization wait
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
@@ -808,6 +834,10 @@ class VT_GUI_Active:
         # Plot updates are decoupled from data acquisition: data callbacks
         # only set this flag; _refresh_plot redraws on a fixed cadence.
         self._plot_dirty = False
+        self._loop_after_id = None
+        self._plot_after_id = None
+        self._stab_start_time = None
+        self._stab_cutoff_armed = False
         self.setup_styles()
         self.create_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -1194,10 +1224,23 @@ class VT_GUI_Active:
         except Exception:
             pass
 
+    def _cancel_timers(self):
+        for attr in ('_loop_after_id', '_plot_after_id'):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
     def start_experiment(self):
         self._compliance_active = False
         self._k2182_misses = 0
         self._invalid_readings = 0
+        self._stab_start_time = None
+        self._stab_cutoff_armed = False
+        self._cancel_timers()
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -1208,16 +1251,16 @@ class VT_GUI_Active:
                 self.params['input'])
             self.log(f"Lakeshore: {self.backend.lakeshore_idn}")
             terminals = self.params.get('terminals', TERMINAL_REAR)
+            highest = max(self.params['start_temp'], self.params['end_temp'])
             limits = self.backend.configure_instruments(
                 self.params['current_ma'], self.params['compliance_v'],
-                terminals=terminals)
+                terminals=terminals, max_target_temp=highest)
             cur = self.backend.MAX_CURRENT_CODES.get(
                 limits['max_current'], f"code {limits['max_current']}")
             self.log(f"Loop 1 enabled on input {self.backend.control_input} "
                      f"(kelvin), Manual PID. CLIMIT: setpoint <= "
                      f"{limits['sp_limit']:g} K, max current {cur}, "
                      f"max range {limits['max_range']}.")
-            highest = max(self.params['start_temp'], self.params['end_temp'])
             if highest > limits['sp_limit']:
                 raise ValueError(
                     f"Target {highest:g} K is above the 340's setpoint limit "
@@ -1258,6 +1301,8 @@ class VT_GUI_Active:
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
+            self._stab_start_time = None
+            self._stab_cutoff_armed = False
             for key in self.data_storage:
                 self.data_storage[key].clear()
             self.line_main.set_data([], [])
@@ -1268,8 +1313,8 @@ class VT_GUI_Active:
 
             self.log(
                 f"Starting stabilization at {self.params['start_temp']} K...")
-            self.root.after(100, self._experiment_loop)
-            self.root.after(250, self._refresh_plot)
+            self._loop_after_id = self.root.after(100, self._experiment_loop)
+            self._plot_after_id = self.root.after(250, self._refresh_plot)
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
             self.backend.shutdown()   # before the dialog, which blocks
@@ -1281,6 +1326,7 @@ class VT_GUI_Active:
         self.log(
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.experiment_state = 'idle'
+        self._cancel_timers()
         self.backend.shutdown()
         problem = getattr(self.backend, 'heater_problem', '')
         if problem and isinstance(problem, str):
@@ -1325,35 +1371,64 @@ class VT_GUI_Active:
             current_temp = self.backend.get_temperature()
             rd_text = describe_reading_status(self.backend.get_reading_status())
             start_temp = self.params['start_temp']
+            rate = self.params.get('rate', 0.0)
+            cutoff = self.params.get('cutoff')
             self._check_heater_status()
             if rd_text:
                 # Not a valid sample: do not act on it, poll again.
                 self.log(f"RDGST {self.backend.control_input}: {rd_text} "
                          f"(reading {current_temp:.4f} K ignored)")
                 if not self._too_many_invalid(rd_text):
-                    self.root.after(2000, self._stabilization_loop)
+                    self._loop_after_id = self.root.after(
+                        2000, self._stabilization_loop)
                 return
             self._too_many_invalid("")
 
-            if current_temp > start_temp + 0.2:
-                self.log(
-                    f"Cooling... Current: {current_temp:.4f} K > Target: {start_temp} K")
-                self.backend.set_heater_range('off')
-            else:
-                self.log(
-                    f"Heating... Current: {current_temp:.4f} K <= Target: {start_temp} K")
-                self.backend.set_heater_range('high')
-                self.backend.set_setpoint(start_temp)
+            if cutoff is not None and math.isfinite(current_temp):
+                safe_side = (rate > 0 and current_temp < cutoff) or (
+                    rate < 0 and current_temp > cutoff)
+                crossed = (rate > 0 and current_temp >= cutoff) or (
+                    rate < 0 and current_temp <= cutoff)
+                if safe_side:
+                    self._stab_cutoff_armed = True
+                elif getattr(self, '_stab_cutoff_armed', False) and crossed:
+                    self.stop_experiment(
+                        f"Safety cutoff reached during stabilization at {current_temp:.2f} K.")
+                    return
 
-            if abs(current_temp - start_temp) < 5:
+            if abs(current_temp - start_temp) < 5.0:
+                self._stab_start_time = None
+                if rate < 0 and current_temp >= start_temp:
+                    self.log(
+                        f"At/above start temp ({current_temp:.4f} K >= {start_temp} K) "
+                        "for cooling sweep; keeping heater OFF.")
+                    self.backend.set_heater_range('off')
                 self.log(
                     f"Stabilized at {current_temp:.4f} K. Waiting 5s before starting ramp...")
                 self.experiment_state = 'ramping_setup'
-                # Transition to next state
-                self.root.after(5000, self._experiment_loop)
+                self._loop_after_id = self.root.after(5000, self._experiment_loop)
+            elif current_temp > start_temp:
+                # Passive cooldown: never timeout while heater is OFF.
+                self._stab_start_time = None
+                self.log(
+                    f"Cooling... Current: {current_temp:.4f} K > Target: {start_temp} K")
+                self.backend.set_heater_range('off')
+                self._loop_after_id = self.root.after(2000, self._stabilization_loop)
             else:
-                # Continue stabilizing
-                self.root.after(2000, self._stabilization_loop)
+                stab_t0 = getattr(self, '_stab_start_time', None)
+                if stab_t0 is None:
+                    self._stab_start_time = time.monotonic()
+                elif (time.monotonic() - stab_t0) > self.STABILIZATION_TIMEOUT_S:
+                    self.stop_experiment(
+                        f"Stabilization timeout ({self.STABILIZATION_TIMEOUT_S / 60:.0f} min) "
+                        f"exceeded while heating at {current_temp:.2f} K (target {start_temp:g} K).")
+                    return
+                self.log(
+                    f"Heating... Current: {current_temp:.4f} K < Target: {start_temp} K")
+                # RAMP 1,0,0 & SETP before enabling heater RANGE 5
+                self.backend.set_setpoint(start_temp)
+                self.backend.set_heater_range('high')
+                self._loop_after_id = self.root.after(2000, self._stabilization_loop)
         except Exception as e:
             self.log(f"ERROR during stabilization: {e}")
             self.stop_experiment("Stabilization Error")
@@ -1387,17 +1462,18 @@ class VT_GUI_Active:
                     self.log(f"RDGST {self.backend.control_input}: {rd_text}; "
                              "ramp start postponed.")
                     if not self._too_many_invalid(rd_text):
-                        self.root.after(2000, self._experiment_loop)
+                        self._loop_after_id = self.root.after(
+                            2000, self._experiment_loop)
                     return
                 self.backend.start_ramp(
                     self.params['end_temp'], self.params['rate'], temp_now)
-                self.log(f"RANGE {self.backend.RAMP_RANGE} set; setpoint pinned "
-                         f"to {temp_now:.3f} K; ramp started towards "
-                         f"{self.params['end_temp']} K at "
-                         f"{abs(self.params['rate'])} K/min.")
+                self.log(f"Setpoint pinned to {temp_now:.3f} K; ramp started "
+                         f"towards {self.params['end_temp']} K at "
+                         f"{abs(self.params['rate'])} K/min; RANGE "
+                         f"{self.backend.RAMP_RANGE} set.")
                 self.experiment_state = 'ramping'
                 self.start_time = time.time()
-                self.root.after(100, self._experiment_loop)
+                self._loop_after_id = self.root.after(100, self._experiment_loop)
                 return
 
             elif self.experiment_state == 'ramping':
@@ -1434,7 +1510,7 @@ class VT_GUI_Active:
                 if self._too_many_invalid(rd_text):
                     return
                 if rd_text:
-                    self.root.after(
+                    self._loop_after_id = self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)
                 elif (self.params['rate'] > 0 and temp >= self.params['cutoff']) or \
                      (self.params['rate'] < 0 and temp <= self.params['cutoff']):
@@ -1444,7 +1520,7 @@ class VT_GUI_Active:
                      (self.params['rate'] < 0 and temp <= self.params['end_temp']):
                     self.stop_experiment("End temperature reached.")
                 else:
-                    self.root.after(
+                    self._loop_after_id = self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)
 
         except Exception as e:
@@ -1475,7 +1551,7 @@ class VT_GUI_Active:
             self.canvas.draw_idle()
 
         if self.experiment_state != 'idle':
-            self.root.after(250, self._refresh_plot)
+            self._plot_after_id = self.root.after(250, self._refresh_plot)
 
     def _autoscale_axis(self, ax, x, y, log_y=False, margin=0.05):
         """Rescale an axis, ignoring non-finite and (for log) non-positive
@@ -1525,6 +1601,10 @@ class VT_GUI_Active:
                 'k2182_visa': self.k2182_cb.get(),
                 'terminals': terminals
             }
+            for _k in ('start_temp', 'end_temp', 'rate', 'cutoff',
+                       'current_ma', 'compliance_v', 'delay_s'):
+                if not math.isfinite(params[_k]):
+                    raise ValueError(f"{_k} must be a finite number.")
             if not all([params['name'], params['save_path'], params['ls_visa'],
                         params['input'], params['k2400_visa'],
                         params['k2182_visa']]):
@@ -1574,7 +1654,11 @@ class VT_GUI_Active:
             self.log("ERROR: PyVISA library missing.")
             return
         self.log("Scanning for VISA instruments...")
-        resources = self.backend.rm.list_resources()
+        try:
+            resources = self.backend.rm.list_resources()
+        except Exception as e:
+            self.log(f"VISA scan error: {e}")
+            return
         if resources:
             self.log(f"Found: {resources}")
             self.ls_cb['values'] = resources
@@ -1649,12 +1733,19 @@ class VT_GUI_Active:
         return cb
 
     def _on_closing(self):
-        if self.experiment_state != 'idle' and messagebox.askyesno(
-                "Exit", "Experiment is running. Stop and exit?"):
+        if self.experiment_state != 'idle':
+            if not messagebox.askyesno(
+                    "Exit", "Experiment is running. Stop and exit?"):
+                return
             self.stop_experiment("Application closed by user.")
-            self.root.destroy()
-        elif self.experiment_state == 'idle':
-            self.root.destroy()
+        problem = getattr(self.backend, 'heater_problem', '')
+        if problem and isinstance(problem, str):
+            messagebox.showwarning(
+                "HEATER STATE UNKNOWN",
+                f"Could not confirm Lake Shore heater OFF:\n\n{problem}\n\n"
+                "Check the Lake Shore 340 front panel before leaving.")
+        self._cancel_timers()
+        self.root.destroy()
 
 
 if __name__ == '__main__':

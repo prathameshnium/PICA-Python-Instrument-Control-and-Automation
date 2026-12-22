@@ -3031,6 +3031,7 @@ class K2400CCRSensingGUI:
         self._plot_dirty = False
         self._closing_pending = False
         self._heater_problems = []
+        self._k2400_problems = []
         self._close_deadline = 0.0
         self._terminal_status = None
 
@@ -4044,12 +4045,18 @@ class K2400CCRSensingGUI:
             current_ma = float(self.entries["Source Current (mA)"].get())
             current = current_ma * 1e-3
             compliance = float(self.entries["Compliance (V)"].get())
-            delay = max(0.2, float(self.entries["Read Delay (s)"].get()))
-            win_s = max(5.0, float(self.entries["dT/dt Window (s)"].get()))
+            raw_delay = float(self.entries["Read Delay (s)"].get())
+            raw_win_s = float(self.entries["dT/dt Window (s)"].get())
             stop_txt = self.entries["Stop at T (K, opt)"].get().strip()
             stop_temp = float(stop_txt) if stop_txt else None
-            if stop_temp is not None and stop_temp <= 0:
-                raise ValueError("Stop temperature must be > 0 K.")
+            for _lbl, _val in (("Source Current", current_ma), ("Compliance", compliance),
+                               ("Read Delay", raw_delay), ("dT/dt Window", raw_win_s)):
+                if not math.isfinite(_val):
+                    raise ValueError(f"{_lbl} must be a finite number.")
+            if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
+                raise ValueError("Stop temperature must be a finite number > 0 K.")
+            delay = max(0.2, raw_delay)
+            win_s = max(5.0, raw_win_s)
 
             validate_k2400_params(current_ma, compliance)
             terminals = self.terminals_var.get()
@@ -4093,6 +4100,7 @@ class K2400CCRSensingGUI:
             self._clear_plot_for_new_run()
             self.stop_event.clear()
             self._heater_problems = []
+            self._k2400_problems = []
             self.worker_done.clear()
             while not self.data_queue.empty():
                 self.data_queue.get_nowait()
@@ -4458,6 +4466,7 @@ class K2400CCRSensingGUI:
             )
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
+            self._k2400_problems = [p for p in probs if p.startswith("K2400")]
             if probs:
                 self.data_queue.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
@@ -4757,16 +4766,31 @@ class K2400CCRSensingGUI:
         self.root.after(100, self._poll_close_ready)
 
     def _finish_close(self, warned=False):
-        """Close the window; say so first if the heaters may still be on."""
+        """Close the window; say so first if the heaters or K2400 output may still be on."""
         if getattr(self, '_close_done', False):
             return
         self._close_done = True
-        problems = getattr(self, '_heater_problems', None)
-        if problems and not warned:
-            messagebox.showwarning(
-                "HEATER STATE UNKNOWN - CHECK LS350",
-                "Heater OFF was not confirmed:\n" + "\n".join(problems)
-                + "\n\nCheck the LS350 front panel.")
+        heater_probs = list(getattr(self, '_heater_problems', None) or [])
+        k2400_probs = list(getattr(self, '_k2400_problems', None) or [])
+        if (heater_probs or k2400_probs) and not warned:
+            if heater_probs and k2400_probs:
+                title = "HEATER & K2400 OUTPUT STATE UNKNOWN"
+                msg = (
+                    "Heater OFF and Keithley 2400 output OFF were not confirmed:\n"
+                    + "\n".join(heater_probs + k2400_probs)
+                    + "\n\nCheck both the LS350 and Keithley 2400 front panels.")
+            elif k2400_probs:
+                title = "K2400 OUTPUT STATE UNKNOWN - CHECK KEITHLEY 2400"
+                msg = (
+                    "Keithley 2400 output OFF was not confirmed:\n"
+                    + "\n".join(k2400_probs)
+                    + "\n\nCheck the Keithley 2400 front panel.")
+            else:
+                title = "HEATER STATE UNKNOWN - CHECK LS350"
+                msg = (
+                    "Heater OFF was not confirmed:\n" + "\n".join(heater_probs)
+                    + "\n\nCheck the LS350 front panel.")
+            messagebox.showwarning(title, msg)
         try:
             self.root.destroy()
         except tk.TclError:

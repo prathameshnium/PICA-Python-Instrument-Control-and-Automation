@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, Canvas
 import os
 import sys
+import math
 import time
 import traceback
 import runpy
@@ -264,10 +265,20 @@ class RT_Backend_Passive:
         print(f"  Lakeshore Connected: {ls_idn}")
 
     def configure_instruments(self, current_ma, compliance_v,
-                              terminals=TERMINAL_REAR, wires=4):
-        # Lakeshore setup for passive monitoring (never *RST a live controller)
+                              terminals=TERMINAL_REAR, wires=4,
+                              heater_off=False):
+        # Lakeshore setup for passive monitoring (never *RST a live controller;
+        # leave heater untouched unless the user explicitly opts in).
         self.lakeshore.write('*CLS')
-        self.lakeshore.write('RANGE 1,0')  # Ensure heater is OFF
+        if heater_off:
+            self.lakeshore.write('RANGE 1,0')
+            time.sleep(0.2)
+            rng = int(float(self.lakeshore.query('RANGE? 1').strip()))
+            if rng != 0:
+                raise RuntimeError(
+                    f"Sent RANGE 1,0 but RANGE? 1 reads back {rng}. Heater is "
+                    "NOT off. Check the front panel (Remote/Local) and try again.")
+            print("  Lakeshore 350 heater turned OFF (RANGE 1,0 sent, RANGE? 1 = 0).")
 
         # Keithley 2400 setup (terminals & sensing set while output is OFF;
         # measure_voltage() before compliance_voltage so range tracks compliance)
@@ -336,11 +347,12 @@ class RT_Backend_Passive:
                 except BaseException:
                     pass
         if self.lakeshore:
+            # Passive monitor: never touch the heater at shutdown/close.
             try:
-                self.lakeshore.write("RANGE 1,0")
                 self.lakeshore.close()
             except BaseException:
                 pass
+            self.lakeshore = None
         print("  Instruments shut down and disconnected.")
 
 # -------------------------------------------------------------------------------
@@ -812,6 +824,15 @@ class RT_GUI_Passive:
         self.ls_cb = self._create_combobox(visa_frame, "Lakeshore VISA", 0)
         self.k2400_cb = self._create_combobox(
             visa_frame, "Keithley 2400 VISA", 1)
+        # Opt-in heater-off at start (OFF by default: passive monitor must not
+        # kill an active front-panel or external cryostat ramp).
+        self.heater_off_var = tk.BooleanVar(master=self.root, value=False)
+        self.heater_off_cb = ttk.Checkbutton(
+            visa_frame,
+            text="Turn Output 1 heater OFF at start (RANGE 1,0)",
+            variable=self.heater_off_var)
+        self.heater_off_cb.grid(
+            row=2, column=0, columnspan=4, sticky='w', padx=10, pady=(3, 6))
 
     def _create_control_panel(self, parent, grid_row):
         frame = ttk.LabelFrame(parent, text='File Control')
@@ -865,8 +886,34 @@ class RT_GUI_Passive:
         self.console.see('end')
         self.console.config(state='disabled')
 
+    def _beep(self):
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+
+    def _cancel_timers(self):
+        aid = getattr(self, '_loop_after_id', None)
+        if aid is not None:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+            self._loop_after_id = None
+        fid = getattr(self, '_plot_flush_id', None)
+        if fid is not None:
+            tk_w = (self.canvas.get_tk_widget()
+                    if hasattr(self, 'canvas') and hasattr(self.canvas, 'get_tk_widget') else None)
+            if tk_w is not None and hasattr(tk_w, 'after_cancel'):
+                try:
+                    tk_w.after_cancel(fid)
+                except Exception:
+                    pass
+            self._plot_flush_id = None
+
     def start_experiment(self):
         self._compliance_active = False
+        self._cancel_timers()
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -876,9 +923,14 @@ class RT_GUI_Passive:
             terminals = self.params.get('terminals', TERMINAL_REAR)
             sense_mode = self.params.get('sense_mode', SENSE_4WIRE)
             wires = self.params.get('wires', 4 if sense_mode == SENSE_4WIRE else 2)
+            heater_off = bool(self.params.get('heater_off', False))
             self.backend.configure_instruments(
                 self.params['current_ma'], self.params['compliance_v'],
-                terminals=terminals, wires=wires)
+                terminals=terminals, wires=wires, heater_off=heater_off)
+            if heater_off:
+                self.log("Lakeshore 350 heater turned OFF (RANGE 1,0 sent, RANGE? 1 = 0).")
+            else:
+                self.log("Lakeshore 350 heater left untouched (passive mode).")
             self.log(
                 f"All instruments connected and configured for passive logging "
                 f"(K2400: {terminals} terminals, {sense_mode}).")
@@ -891,10 +943,14 @@ class RT_GUI_Passive:
                 f.write(
                     f"# Instrument: Keithley 2400 at {self.params['k2400_visa']} "
                     f"({terminals.lower()} terminals, {sense_mode})\n")
+                f.write(
+                    f"# Source current: {self.params['current_ma'] * 1e-3:.6e} A, "
+                    f"compliance: {self.params['compliance_v']:g} V "
+                    "(Compliance column: 1 = K2400 voltage compliance reached)\n")
                 writer = csv.writer(f)
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)",
-                                "LS350 Reading Status"])
+                                "Compliance", "LS350 Reading Status"])
 
             self.set_ui_state(running=True)
             for key in self.data_storage:
@@ -906,7 +962,7 @@ class RT_GUI_Passive:
             self.canvas.draw_idle()
             self.log("Starting passive logging...")
             self.start_time = time.time()
-            self.root.after(100, self._experiment_loop)
+            self._loop_after_id = self.root.after(100, self._experiment_loop)
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
             self.backend.shutdown()   # before the dialog, which blocks
@@ -918,14 +974,17 @@ class RT_GUI_Passive:
         self.log(
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.is_running = False
+        self._cancel_timers()
         self.backend.shutdown()
         self.set_ui_state(running=False)
         if getattr(self, '_plot_dirty', False):
             self._refresh_plot(force=True)
-        self.ax_main.set_title("Logging stopped.")
+        self.ax_main.set_title(
+            f"Logging stopped. {reason}" if reason else "Logging stopped.")
         self.canvas.draw_idle()
-        if reason and reason != "Runtime Error":   # that one has its own dialog
-            messagebox.showinfo("Experiment Finished", f"Reason: {reason}")
+        if reason:
+            self.log(f"Experiment finished: {reason}")
+            self._beep()
 
     def _experiment_loop(self):
         if not self.is_running:
@@ -954,11 +1013,11 @@ class RT_GUI_Passive:
             self.data_storage['resistance'].append(resistance)
             with open(self.data_filepath, 'a', newline='') as f:
                 csv.writer(f).writerow(
-                    [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}",
-                     rd_status])
+                    [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
+                     f"{elapsed:.2f}", "1" if tripped else "0", rd_status])
             self._refresh_plot()
 
-            self.root.after(
+            self._loop_after_id = self.root.after(
                 int(self.params['delay_s'] * 1000), self._experiment_loop)
 
         except Exception as e:
@@ -1017,6 +1076,9 @@ class RT_GUI_Passive:
                 'terminals': terminals,
                 'sense_mode': sense_mode,
                 'wires': 4 if sense_mode == SENSE_4WIRE else 2}
+            for _k in ('current_ma', 'compliance_v', 'delay_s'):
+                if not math.isfinite(params[_k]):
+                    raise ValueError(f"{_k} must be a finite number.")
             if not all([params['name'], params['save_path'],
                         params['ls_visa'], params['k2400_visa']]):
                 raise ValueError("All fields must be filled.")
@@ -1031,6 +1093,8 @@ class RT_GUI_Passive:
             validate_k2400_source(params['current_ma'] * 1e-3, params['compliance_v'])
             if params['delay_s'] <= 0:
                 raise ValueError("Logging Delay (s) must be greater than 0.")
+            hvar = getattr(self, 'heater_off_var', None)
+            params['heater_off'] = bool(hvar.get()) if hvar is not None else False
             return params
         except Exception as e:
             raise ValueError(f"Invalid parameter input: {e}")
@@ -1047,6 +1111,9 @@ class RT_GUI_Passive:
                    getattr(self, 'sense_mode_cb', None)):
             if cb is not None:
                 cb.config(state=cb_state)
+        hcb = getattr(self, 'heater_off_cb', None)
+        if hcb is not None:
+            hcb.config(state=state)
         self.stop_button.config(state='normal' if running else 'disabled')
 
     def _scan_for_visa(self):
@@ -1054,7 +1121,11 @@ class RT_GUI_Passive:
             self.log("ERROR: PyVISA library missing.")
             return
         self.log("Scanning for VISA instruments...")
-        resources = self.backend.rm.list_resources()
+        try:
+            resources = self.backend.rm.list_resources()
+        except Exception as e:
+            self.log(f"VISA scan error: {e}")
+            return
         if resources:
             self.log(f"Found: {resources}")
             self.ls_cb['values'] = resources
@@ -1125,12 +1196,13 @@ class RT_GUI_Passive:
         return cb
 
     def _on_closing(self):
-        if self.is_running and messagebox.askyesno(
-                "Exit", "Experiment is running. Stop and exit?"):
+        if self.is_running:
+            if not messagebox.askyesno(
+                    "Exit", "Experiment is running. Stop and exit?"):
+                return
             self.stop_experiment("Application closed by user.")
-            self.root.destroy()
-        elif not self.is_running:
-            self.root.destroy()
+        self._cancel_timers()
+        self.root.destroy()
 
 
 if __name__ == '__main__':

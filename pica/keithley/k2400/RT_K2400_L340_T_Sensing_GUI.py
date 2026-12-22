@@ -44,6 +44,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, Canvas
 import os
 import sys
+import math
 import time
 import traceback
 import runpy
@@ -951,8 +952,34 @@ class RT_GUI_Passive:
         self.console.see('end')
         self.console.config(state='disabled')
 
+    def _beep(self):
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+
+    def _cancel_timers(self):
+        aid = getattr(self, '_loop_after_id', None)
+        if aid is not None:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+            self._loop_after_id = None
+        fid = getattr(self, '_plot_flush_id', None)
+        if fid is not None:
+            tk_w = (self.canvas.get_tk_widget()
+                    if hasattr(self, 'canvas') and hasattr(self.canvas, 'get_tk_widget') else None)
+            if tk_w is not None and hasattr(tk_w, 'after_cancel'):
+                try:
+                    tk_w.after_cancel(fid)
+                except Exception:
+                    pass
+            self._plot_flush_id = None
+
     def start_experiment(self):
         self._compliance_active = False
+        self._cancel_timers()
         try:
             self.params = self._validate_and_get_params()
             self.log("Connecting to instruments...")
@@ -989,7 +1016,7 @@ class RT_GUI_Passive:
                                  f"K2400: {terminals.lower()} terminals, {sense_mode}"])
                 writer.writerow(["Temperature (K)", "Voltage (V)",
                                 "Resistance (Ohm)", "Elapsed Time (s)",
-                                "LS340 Reading Status"])
+                                "Compliance", "LS340 Reading Status"])
 
             self.set_ui_state(running=True)
             for key in self.data_storage:
@@ -1001,7 +1028,7 @@ class RT_GUI_Passive:
             self.canvas.draw_idle()
             self.log("Starting passive logging...")
             self.start_time = time.time()
-            self.root.after(100, self._experiment_loop)
+            self._loop_after_id = self.root.after(100, self._experiment_loop)
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
             self.backend.shutdown()   # before the dialog, which blocks
@@ -1013,14 +1040,17 @@ class RT_GUI_Passive:
         self.log(
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.is_running = False
+        self._cancel_timers()
         self.backend.shutdown()
         self.set_ui_state(running=False)
         if getattr(self, '_plot_dirty', False):
             self._refresh_plot(force=True)
-        self.ax_main.set_title("Logging stopped.")
+        self.ax_main.set_title(
+            f"Logging stopped. {reason}" if reason else "Logging stopped.")
         self.canvas.draw_idle()
-        if reason and reason != "Runtime Error":   # that one has its own dialog
-            messagebox.showinfo("Experiment Finished", f"Reason: {reason}")
+        if reason:
+            self.log(f"Experiment finished: {reason}")
+            self._beep()
 
     def _experiment_loop(self):
         if not self.is_running:
@@ -1046,16 +1076,17 @@ class RT_GUI_Passive:
             else:
                 self.log(f"T: {temp:.3f} K | R: {resistance:.4e} Ω")
 
-            self.data_storage['temperature'].append(temp)
+            # An invalid temperature stays in the file with its status, not on the plot.
+            self.data_storage['temperature'].append(float('nan') if status_text else temp)
             self.data_storage['voltage'].append(voltage)
             self.data_storage['resistance'].append(resistance)
             with open(self.data_filepath, 'a', newline='') as f:
                 csv.writer(f).writerow(
-                    [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}", f"{elapsed:.2f}",
-                     status])
+                    [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
+                     f"{elapsed:.2f}", "1" if tripped else "0", status])
             self._refresh_plot()
 
-            self.root.after(
+            self._loop_after_id = self.root.after(
                 int(self.params['delay_s'] * 1000), self._experiment_loop)
 
         except Exception as e:
@@ -1114,6 +1145,9 @@ class RT_GUI_Passive:
                 'terminals': terminals,
                 'sense_mode': sense_mode,
                 'wires': 4 if sense_mode == SENSE_4WIRE else 2}
+            for _k in ('current_ma', 'compliance_v', 'delay_s'):
+                if not math.isfinite(params[_k]):
+                    raise ValueError(f"{_k} must be a finite number.")
             if not all([params['name'], params['save_path'],
                         params['ls_visa'], params['k2400_visa']]):
                 raise ValueError("All fields must be filled.")
@@ -1155,7 +1189,11 @@ class RT_GUI_Passive:
             self.log("ERROR: PyVISA library missing.")
             return
         self.log("Scanning for VISA instruments...")
-        resources = self.backend.rm.list_resources()
+        try:
+            resources = self.backend.rm.list_resources()
+        except Exception as e:
+            self.log(f"VISA scan error: {e}")
+            return
         if resources:
             self.log(f"Found: {resources}")
             self.ls_cb['values'] = resources
@@ -1229,12 +1267,13 @@ class RT_GUI_Passive:
         return cb
 
     def _on_closing(self):
-        if self.is_running and messagebox.askyesno(
-                "Exit", "Experiment is running. Stop and exit?"):
+        if self.is_running:
+            if not messagebox.askyesno(
+                    "Exit", "Experiment is running. Stop and exit?"):
+                return
             self.stop_experiment("Application closed by user.")
-            self.root.destroy()
-        elif not self.is_running:
-            self.root.destroy()
+        self._cancel_timers()
+        self.root.destroy()
 
 
 if __name__ == '__main__':

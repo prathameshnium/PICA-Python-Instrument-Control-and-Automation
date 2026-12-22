@@ -40,6 +40,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, Canvas
 import os
 import sys
+import math
 import re
 import time
 import traceback
@@ -1361,11 +1362,11 @@ class RT_GUI_Passive:
             self._schedule(100, self._experiment_loop)
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
-            # Pre-run and user-initiated (Start was just clicked), so a
-            # dialog is fine here; nothing after this point opens one.
-            messagebox.showerror("Start Failed", f"{e}")
-            self._set_keep_awake(False)
             self.backend.shutdown()
+            self._set_keep_awake(False)
+            # Pre-run and user-initiated (Start was just clicked), so a
+            # dialog is fine here AFTER instruments are safely shut down.
+            messagebox.showerror("Start Failed", f"{e}")
 
     def stop_experiment(self, reason=""):
         if not self.is_running:
@@ -1524,6 +1525,9 @@ class RT_GUI_Passive:
                 'terminals': terminals,
                 'sense_mode': sense_mode,
                 'wires': 4 if sense_mode == SENSE_4WIRE else 2}
+            for _k in ('current_ma', 'compliance_v', 'delay_s'):
+                if not math.isfinite(params[_k]):
+                    raise ValueError(f"{_k} must be a finite number.")
             if not all([params['name'], params['save_path'],
                         params['cc_visa'], params['k2400_visa']]):
                 raise ValueError("All fields must be filled.")
@@ -1561,7 +1565,11 @@ class RT_GUI_Passive:
             self.log("ERROR: PyVISA library missing.")
             return
         self.log("Scanning for VISA instruments...")
-        resources = self.backend.rm.list_resources()
+        try:
+            resources = self.backend.rm.list_resources()
+        except Exception as e:
+            self.log(f"VISA scan error: {e}")
+            return
         if resources:
             self.log(f"Found: {resources}")
             self.cc_cb['values'] = resources

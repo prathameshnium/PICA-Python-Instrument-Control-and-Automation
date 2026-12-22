@@ -1477,9 +1477,12 @@ class IV_GUI:
 
         def _num(key, label):
             try:
-                return float(self.entries[key].get().strip())
+                val = float(self.entries[key].get().strip())
             except ValueError:
                 raise ValueError(f"{label} must be a number.")
+            if not math.isfinite(val):
+                raise ValueError(f"{label} must be a finite number.")
+            return val
 
         try:
             params['num_loops'] = int(self.entries["Loops"].get().strip())
@@ -1544,7 +1547,11 @@ class IV_GUI:
             self.log("ERROR: PyVISA library missing.")
             return
         self.log("Scanning for VISA instruments...")
-        resources = self.backend.rm.list_resources()
+        try:
+            resources = self.backend.rm.list_resources()
+        except Exception as e:
+            self.log(f"VISA scan error: {e}")
+            return
         if resources:
             self.log(f"Found: {resources}")
             self.k2400_cb['values'] = resources
@@ -1626,6 +1633,16 @@ class IV_GUI:
             t = self.measurement_thread
             if t is not None and t.is_alive():
                 t.join(timeout=20)
+                if t.is_alive():
+                    self.log(
+                        "WARNING: Worker thread is still shutting down after timeout; "
+                        "K2400 output may still be live.")
+                    if messagebox.askyesno(
+                            "Shutdown Still Running",
+                            "The measurement worker has not finished shutting down the "
+                            "instruments yet.\n\nKeep waiting for a safe shutdown?\n"
+                            "(Select No to close anyway and verify K2400 output is OFF.)"):
+                        return
             try:
                 if self._pump_after_id is not None:
                     self.root.after_cancel(self._pump_after_id)

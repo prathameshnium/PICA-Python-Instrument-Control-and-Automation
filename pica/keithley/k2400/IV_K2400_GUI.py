@@ -43,6 +43,7 @@ import threading
 import queue
 import numpy as np
 import csv
+import math
 import os
 import time
 import traceback
@@ -1384,8 +1385,8 @@ class MeasurementAppGUI:
             params['delay_s'] = float(self.entries["Delay"].get().strip())
         except ValueError:
             raise ValueError("Delay (s) must be a number.")
-        if params['delay_s'] < 0:
-            raise ValueError("Delay (s) cannot be negative.")
+        if not math.isfinite(params['delay_s']) or params['delay_s'] < 0:
+            raise ValueError("Delay (s) must be a finite non-negative number.")
 
         custom_values = None
         if sweep_type == SWEEP_CUSTOM:
@@ -1397,6 +1398,8 @@ class MeasurementAppGUI:
                 params['step_current_uA'] = float(self.entries["Step Current"].get().strip())
             except ValueError:
                 raise ValueError("Max Current and Step Current (µA) must be numbers.")
+            if not (math.isfinite(params['max_current_uA']) and math.isfinite(params['step_current_uA'])):
+                raise ValueError("Max Current and Step Current (µA) must be finite numbers.")
             if params['max_current_uA'] == 0:
                 raise ValueError("Max Current must not be zero.")
             if params['step_current_uA'] <= 0:
@@ -1684,6 +1687,16 @@ class MeasurementAppGUI:
             t = self.measurement_thread
             if t is not None and t.is_alive():
                 t.join(timeout=15)
+                if t.is_alive():
+                    self.log(
+                        "WARNING: Worker thread is still shutting down after timeout; "
+                        "K2400 output may still be live.")
+                    if messagebox.askyesno(
+                            "Shutdown Still Running",
+                            "The measurement worker has not finished shutting down the "
+                            "Keithley 2400 yet.\n\nKeep waiting for a safe shutdown?\n"
+                            "(Select No to close anyway and verify K2400 output is OFF.)"):
+                        return
             try:
                 if self._pump_after_id is not None:
                     self.root.after_cancel(self._pump_after_id)

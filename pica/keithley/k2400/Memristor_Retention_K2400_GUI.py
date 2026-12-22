@@ -201,6 +201,9 @@ SOURCE_RANGE_HEADROOM = 1.05        # each source range spans 105 % of nominal
 V_SOURCE_MAX_V = 210.0
 I_CC_MIN_A = 1e-9                   # p. 6-2: compliance 1 nA to 1.05 A
 I_CC_MAX_A = 1.05
+K2400_MAX_POWER_W = 22.05           # 21 V * 1.05 A = 210 V * 0.105 A = 22.05 W
+K2400_HIGH_I_MAX_VOLTAGE_V = 21.0   # above 21 V, I_cc <= 105 mA; also 2401 / 2400-LV cap
+K2400_HIGH_V_MAX_CURRENT_A = 0.105  # 105 mA max on 200 V range
 COMPLIANCE_READBACK_TOLERANCE = 0.05    # protocol 2.2 step 4 (A6) said 1 %; widened to 5 % for read-back rounding
 COMPLIANCE_AFTER_RST_A = 1.05e-4       # p. 18-12, Table 18-6: :SENS:CURR:PROT after *RST
 CONSOLE_MAX_LINES = 3000                # the console keeps only the newest lines (every point is logged)
@@ -353,10 +356,60 @@ def check_vmax_against_protection(vmax_abs, protection_v, label="V max"):
 
 def validate_i_cc(i_cc_a, label="I cc"):
     i = float(i_cc_a)
-    if not (I_CC_MIN_A <= i <= I_CC_MAX_A):
+    if not (math.isfinite(i) and I_CC_MIN_A <= i <= I_CC_MAX_A):
         raise ValueError(f"{label} must be between 1 nA and 1.05 A "
                          f"(manual p. 6-2); got {i:g} A.")
     return i
+
+
+def is_low_voltage_k2400(idn):
+    """True when *IDN? model field identifies a 21 V-max model (2401 or 2400-LV)."""
+    parts = str(idn or "").split(",")
+    model = (parts[1] if len(parts) > 1 else parts[0]).upper().replace(" ", "")
+    return "2401" in model or "2400-LV" in model or "2400LV" in model
+
+
+def validate_k2400_envelope(voltage_v, i_cc_a, idn="", label="V max"):
+    """Enforce the Keithley 2400 22 W power limit, >21 V / >105 mA block,
+    and 21 V cap on 2401 / 2400-LV models. Raises ValueError on violation."""
+    v = abs(float(voltage_v))
+    i = abs(float(i_cc_a))
+    if not (math.isfinite(v) and math.isfinite(i)):
+        raise ValueError(f"{label} and I cc must be finite numbers.")
+    v_cap = K2400_HIGH_I_MAX_VOLTAGE_V if is_low_voltage_k2400(idn) else V_SOURCE_MAX_V
+    if v > v_cap:
+        if is_low_voltage_k2400(idn):
+            raise ValueError(
+                f"{label} {v:g} V exceeds the 21 V maximum of a Keithley 2401 / 2400-LV.")
+        raise ValueError(f"{label} {v:g} V is above the instrument's 210 V limit.")
+    if v > K2400_HIGH_I_MAX_VOLTAGE_V and i > K2400_HIGH_V_MAX_CURRENT_A:
+        raise ValueError(
+            f"{label} {v:g} V with I cc {i:g} A exceeds the K2400 envelope: "
+            f"above {K2400_HIGH_I_MAX_VOLTAGE_V:g} V, compliance cannot exceed "
+            f"{K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA (22 W limit).")
+    if v * i > K2400_MAX_POWER_W:
+        raise ValueError(
+            f"{label} {v:g} V at I cc {i:g} A ({v * i:.2f} W) exceeds the "
+            f"Keithley 2400 22 W power limit ({K2400_MAX_POWER_W:g} W max).")
+
+
+def validate_k2400_run_envelope(voltages, compliances, idn=""):
+    """Enforce the shared fixed source-range rule across the whole run:
+    because one :SOUR:VOLT:RANG covers every leg, a 200 V source range
+    (any |V| > 21 V) forbids ANY compliance in the run above 105 mA."""
+    max_v = max((abs(float(v)) for v in voltages), default=0.0)
+    max_i = max((abs(float(i)) for i in compliances), default=0.0)
+    if not (math.isfinite(max_v) and math.isfinite(max_i)):
+        raise ValueError("Voltage and compliance values must be finite numbers.")
+    if source_range_for(max_v) >= 200.0 and max_i > K2400_HIGH_V_MAX_CURRENT_A:
+        raise ValueError(
+            f"Shared 200 V source range (max |V| = {max_v:g} V) forbids any "
+            f"compliance above {K2400_HIGH_V_MAX_CURRENT_A * 1e3:g} mA across the run "
+            f"(found I cc = {max_i:g} A; K2400 22 W / range limit).")
+    if is_low_voltage_k2400(idn) and max_v > K2400_HIGH_I_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Max planned voltage {max_v:g} V exceeds the 21 V maximum of a "
+            f"Keithley 2401 / 2400-LV.")
 
 
 def half_leg(vmax, step):
@@ -1071,11 +1124,16 @@ class WorkerBase:
                     continue
 
     # -- startup (protocol 2.2) -------------------------------------------
-    def startup(self, source_range_v, protection_v, i_cc, dwell_s):
+    def startup(self, source_range_v, protection_v, i_cc, dwell_s, max_voltage_v=None):
         self.status(state="configuring")
         self.link.open()
         self.link.ramp_step_v = self.shutdown_step_v()
         idn = self.link.reset_and_identify()
+        check_v = float(max_voltage_v) if max_voltage_v is not None else float(source_range_v)
+        if is_low_voltage_k2400(idn) and check_v > K2400_HIGH_I_MAX_VOLTAGE_V:
+            raise ConfigMismatch(
+                f"planned voltage {check_v:g} V exceeds the 21 V maximum of "
+                f"a Keithley 2401 / 2400-LV ({idn})")
         self.link.configure(
             source_range_v, protection_v, i_cc, dwell_s, NPLC_DEFAULT,
             terminals=self.p.get("terminals", TERMINAL_REAR),
@@ -2341,8 +2399,14 @@ class RetentionWorker(WorkerBase):
 
     def protocol(self):
         p = self.p
-        self.source_range = source_range_for(max(p["vmax_write"], p["v_read"]))
-        self.idn = self.startup(self.source_range, p["protection_v"], p["i_cc_write"], p["dwell_s"])
+        if p.get("state") != "control":
+            validate_k2400_envelope(p["vmax_write"], p["i_cc_write"], label="V max write")
+        validate_k2400_envelope(p["v_read"], p["i_cc_write"], label="V read")
+        largest_v = max(p["vmax_write"], p["v_read"])
+        validate_k2400_run_envelope([largest_v], [p["i_cc_write"]])
+        self.source_range = source_range_for(largest_v)
+        self.idn = self.startup(self.source_range, p["protection_v"], p["i_cc_write"], p["dwell_s"],
+                                max_voltage_v=largest_v)
         self.run_one()
 
     def protocol_pairs(self, log_path, extra_pairs=()):
@@ -2683,8 +2747,14 @@ class MasterRetentionWorker(RetentionWorker):
                           f"points_per_decade={m['points_per_decade']} | delta_t_s={m['dt']:g} | n_avg={m['n_avg']} | "
                           f"rest_s={m['rest_s']:g} | V_protection_V={protection_command_value(m['protection_v']):g} | "
                           f"address={m['visa_address']}")
-        self.source_range = source_range_for(max(m["set_vmax"], m["reset_vmax"], m["v_read"]))
-        self.idn = self.startup(self.source_range, m["protection_v"], m["set_icc"], m["dwell_s"])
+        validate_k2400_envelope(m["set_vmax"], m["set_icc"], label="SET V max")
+        validate_k2400_envelope(m["reset_vmax"], m["reset_icc"], label="RESET V max")
+        validate_k2400_envelope(m["v_read"], max(m["set_icc"], m["reset_icc"]), label="V read")
+        largest_v = max(m["set_vmax"], m["reset_vmax"], m["v_read"])
+        validate_k2400_run_envelope([largest_v], [m["set_icc"], m["reset_icc"]])
+        self.source_range = source_range_for(largest_v)
+        self.idn = self.startup(self.source_range, m["protection_v"], m["set_icc"], m["dwell_s"],
+                                max_voltage_v=largest_v)
         for k, state in enumerate(MASTER_ORDER):
             self.run_index = k
             if k and self.rest(k):
@@ -2759,7 +2829,15 @@ class MasterRetentionWorker(RetentionWorker):
                 self.log(f"Rest: {format_duration(left)} left before run {k + 1}/3 ({nxt}).")
                 next_line += REST_LOG_INTERVAL_S
             if now >= next_check:
-                self.with_retry(self.link.output_is_on, "rest check")
+                is_on = self.with_retry(self.link.output_is_on, "rest check")
+                if not is_on:
+                    self.log("WARNING: K2400 output reported OFF during rest; re-enabling at 0 V.")
+                    self.master_event(
+                        f"REST_OUTPUT_OFF before_run={k + 1}/3 ({nxt}) | action=restore_0V_output_on")
+                    self.with_retry(lambda: (self.link.source(0.0), self.link.output(True)),
+                                    "restore 0 V output during rest")
+                    self.master_event(
+                        f"REST_OUTPUT_RESTORED before_run={k + 1}/3 ({nxt}) | V_set_V=0")
                 next_check = time.perf_counter() + REST_CHECK_INTERVAL_S
                 continue
             if wait_with_stop(min(1.0, left, max(0.0, next_check - now)), self.stop_event, sleep=self.sleep):
@@ -3136,6 +3214,18 @@ class RetentionGUI(MemristorGuiBase):
         if not p["master"] and p["state"] != "control" and p["step_v"] > p["vmax_write"]:
             raise ValueError("Step is larger than V max write.")
         warnings = retention_checks(p)
+        if p["master"]:
+            validate_k2400_envelope(p["set_vmax"], p["set_icc"], label="SET V max")
+            validate_k2400_envelope(p["reset_vmax"], p["reset_icc"], label="RESET V max")
+            validate_k2400_envelope(p["v_read"], max(p["set_icc"], p["reset_icc"]), label="V read")
+            validate_k2400_run_envelope(
+                [p["set_vmax"], p["reset_vmax"], p["v_read"]],
+                [p["set_icc"], p["reset_icc"]])
+        else:
+            if p["state"] != "control":
+                validate_k2400_envelope(p["vmax_write"], p["i_cc_write"], label="V max write")
+            validate_k2400_envelope(p["v_read"], p["i_cc_write"], label="V read")
+            validate_k2400_run_envelope([p["vmax_write"], p["v_read"]], [p["i_cc_write"]])
         p["_warning"] = " ".join(warnings)
         p["_sample_block"] = self.sample_block(p)
         try:

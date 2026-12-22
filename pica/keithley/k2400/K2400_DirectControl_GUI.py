@@ -39,6 +39,7 @@ close the output is switched OFF first, then the VISA session is closed. Every
 other setting is left exactly as the user left it. No *RST is ever sent.
 """
 
+import math
 import os
 import time
 import traceback
@@ -234,6 +235,10 @@ class SourceMeterLimits:
         """
         volts = float(volts)
         amps = float(amps)
+        if not (math.isfinite(volts) and math.isfinite(amps)):
+            raise SafetyError(
+                "Both limits must be finite positive numbers.\n\n"
+                f"Got {volts:g} V and {amps:g} A.")
         if volts <= 0 or amps <= 0:
             raise SafetyError(
                 "Both limits must be positive numbers greater than zero.\n\n"
@@ -264,6 +269,10 @@ class SourceMeterLimits:
         """
         level = float(level)
         compliance = float(compliance)
+        if not (math.isfinite(level) and math.isfinite(compliance)):
+            raise SafetyError(
+                "Source level and compliance must be finite numbers.\n\n"
+                f"Got level={level:g}, compliance={compliance:g}.")
 
         if source_function == 'current':
             amps, volts = abs(level), abs(compliance)
@@ -525,7 +534,7 @@ class Keithley2400Backend:
             self._write(':SOURce:DELay:AUTO ON')
             return
         seconds = float(seconds)
-        if not 0.0 <= seconds <= 999.9999:
+        if not (math.isfinite(seconds) and 0.0 <= seconds <= 999.9999):
             raise SafetyError(
                 "Source delay must be between 0 and 999.9999 seconds.")
         self._write(':SOURce:DELay:AUTO OFF')
@@ -534,16 +543,38 @@ class Keithley2400Backend:
     # -- compliance ---------------------------------------------------------
 
     def set_compliance(self, function, value):
-        """Set the compliance limit for the *measured* quantity.
+        """Set the compliance limit for the *measured* quantity and verify via
+        readback (:SENS:*:PROT?).
 
         Sourcing current, the limit is a voltage (:SENSe:VOLTage:PROTection);
         sourcing voltage, it is a current (:SENSe:CURRent:PROTection).
-        Manual Section 18.
+        Manual Section 18. Raises SafetyError if readback mismatches (e.g.,
+        instrument clamped or rejected the value).
         """
+        value = float(value)
+        if not (math.isfinite(value) and value > 0):
+            raise SafetyError(
+                f"Compliance must be a finite positive number, got {value}.")
         if function == 'current':
             self._write(f':SENSe:VOLTage:PROTection {value:g}')
         else:
             self._write(f':SENSe:CURRent:PROTection {value:g}')
+        try:
+            readback = self.get_compliance(function)
+        except Exception:
+            return None
+        if not math.isfinite(readback):
+            raise SafetyError(
+                f"Compliance readback was non-finite ({readback}) after "
+                f"requesting {value:g}.")
+        tol = max(abs(value) * 0.02, 1e-12)
+        if abs(readback - value) > tol:
+            unit = 'V' if function == 'current' else 'A'
+            raise SafetyError(
+                f"Compliance readback mismatch: requested {value:g} {unit}, "
+                f"instrument reports {readback:g} {unit}. Check the "
+                "measurement range or instrument limits.")
+        return readback
 
     def get_compliance(self, function):
         if function == 'current':
@@ -584,7 +615,7 @@ class Keithley2400Backend:
     def set_nplc(self, quantity, nplc):
         """Integration time in power line cycles. Manual: valid 0.01 to 10."""
         nplc = float(nplc)
-        if not 0.01 <= nplc <= 10.0:
+        if not (math.isfinite(nplc) and 0.01 <= nplc <= 10.0):
             raise SafetyError(
                 "Integration time must be between 0.01 and 10 power line cycles.")
         code = {'voltage': 'VOLTage', 'current': 'CURRent',
@@ -1343,10 +1374,12 @@ class K2400DirectControlGUI:
 
     @staticmethod
     def _format_reading(value, unit):
-        """Engineering-notation reading, or --- for a missing one."""
-        if value is None or value != value:  # NaN
+        """Engineering-notation reading, OVERFLOW on >=9.9e37, or --- for NaN/None."""
+        if value is None or not math.isfinite(value):
             return "---"
         magnitude = abs(value)
+        if magnitude >= 9.9e37:
+            return "OVERFLOW"
         for factor, prefix in ((1e9, 'G'), (1e6, 'M'), (1e3, 'k'),
                                (1.0, ''), (1e-3, 'm'), (1e-6, 'µ'),
                                (1e-9, 'n'), (1e-12, 'p')):
@@ -1357,10 +1390,14 @@ class K2400DirectControlGUI:
     def _read_float(self, entry, what):
         text = entry.get().strip()
         try:
-            return float(text)
+            value = float(text)
         except ValueError:
             raise SafetyError(
                 f"{what} needs to be a number. It currently reads {text!r}.")
+        if not math.isfinite(value):
+            raise SafetyError(
+                f"{what} needs to be a finite number. It currently reads {text!r}.")
+        return value
 
     def _set_controls_enabled(self, enabled):
         state = 'normal' if enabled else 'disabled'
@@ -1743,7 +1780,7 @@ class K2400DirectControlGUI:
                 self.log("Auto ohms sets its own test current; there is no "
                          "compliance value to send here.")
                 return
-            self.backend.set_compliance(function, compliance)
+            readback = self.backend.set_compliance(function, compliance)
         except SafetyError as e:
             self._warn("Outside the safe envelope", str(e))
             return
@@ -1754,7 +1791,12 @@ class K2400DirectControlGUI:
         self._active_compliance[function] = compliance
         self.compliance_confirmed = True
         unit = 'V' if function == 'current' else 'A'
-        self.log(f"Compliance set to {compliance:g} {unit}.")
+        if readback is not None:
+            self.log(f"Compliance set to {compliance:g} {unit} (verified: {readback:g} {unit}).")
+        else:
+            self.log(
+                f"Compliance set to {compliance:g} {unit} "
+                "(WARNING: compliance readback NOT verified).")
 
     def _apply_source_level(self):
         if not self.is_connected:
@@ -1956,6 +1998,35 @@ class K2400DirectControlGUI:
         else:
             self._output_on()
 
+    def _recover_output_on_error(self, exc, output_attempted):
+        """Handle an exception raised at/after output_on(): try output_off()
+        before opening a modal dialog, and mark output_live=True if off fails."""
+        self._ramping = False
+        if output_attempted:
+            self.log(
+                f"Error while output may be live ({exc}); attempting output OFF...")
+            try:
+                self.backend.output_off()
+                self.output_live = False
+                self.log("Output safely switched OFF after error.")
+            except Exception as off_err:
+                self.output_live = True
+                try:
+                    self.output_btn.configure(text="Turn output OFF")
+                    self._start_blinking()
+                except Exception:
+                    pass
+                self.log(
+                    f"CRITICAL: OUTPUT MAY STILL BE LIVE! output_off() failed: {off_err}")
+                self._error(
+                    "OUTPUT STILL LIVE",
+                    f"Output/ramp failed ({exc}) AND output_off() failed ({off_err}).\n\n"
+                    "The Keithley 2400 output may still be LIVE. "
+                    "Turn it OFF from the front panel immediately.")
+                return
+        self.log(f"Could not switch the output on: {exc}")
+        self._error("Command failed", str(exc))
+
     def _output_on(self):
         # Gate 1: the operating point has to be inside the envelope.
         try:
@@ -1968,11 +2039,12 @@ class K2400DirectControlGUI:
         # range, so there is no operating point of ours to confirm. The ohms
         # ranges top out well inside the envelope, so this stays a safe path.
         if function is None:
+            output_enabled = False
             try:
+                output_enabled = True
                 self.backend.output_on()
             except Exception as e:
-                self.log(f"Could not switch the output on: {e}")
-                self._error("Command failed", str(e))
+                self._recover_output_on_error(e, output_enabled)
                 return
             self.output_live = True
             self.output_btn.configure(text="Turn output OFF")
@@ -2003,10 +2075,17 @@ class K2400DirectControlGUI:
                 self.log("Output not switched on: compliance not confirmed.")
                 return
             try:
-                self.backend.set_compliance(function, compliance)
+                readback = self.backend.set_compliance(function, compliance)
+            except SafetyError as e:
+                self._warn("Compliance verification failed", str(e))
+                return
             except Exception as e:
                 self._error("Command failed", str(e))
                 return
+            if readback is None:
+                self.log(
+                    f"Compliance set to {compliance:g} {unit} "
+                    "(WARNING: compliance readback NOT verified).")
             self._active_compliance[function] = compliance
             self.compliance_confirmed = True
         else:
@@ -2019,12 +2098,14 @@ class K2400DirectControlGUI:
                 self._warn("Outside the safe envelope", str(e))
                 return
 
+        output_enabled = False
         try:
             self._ensure_manual_ohms_current_source()
             # Always write the requested source level before energising so a
             # stale non-zero level already in the K2400 is never applied.
             if self.ramp_var.get() and level != 0:
                 self.backend.set_source_level(function, 0.0)
+                output_enabled = True
                 self.backend.output_on()
                 self._ramping = True
                 try:
@@ -2033,11 +2114,10 @@ class K2400DirectControlGUI:
                     self._ramping = False
             else:
                 self.backend.set_source_level(function, level)
+                output_enabled = True
                 self.backend.output_on()
         except Exception as e:
-            self._ramping = False
-            self.log(f"Could not switch the output on: {e}")
-            self._error("Command failed", str(e))
+            self._recover_output_on_error(e, output_enabled)
             return
 
         self.output_live = True
