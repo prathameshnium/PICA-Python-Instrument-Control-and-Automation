@@ -1238,10 +1238,12 @@ class MemristorGuiBase:
     # Palette, fonts and layout identical to the other PICA modules
     # (IV_K6517B_GUI.py / Delta_RT_*_GUI.py).
     CLR_BG_DARK, CLR_HEADER, CLR_FG_LIGHT = '#B8A392', '#E5DCD3', '#2C2825'
-    CLR_ACCENT_GREEN, CLR_ACCENT_RED, CLR_ACCENT_GOLD = '#B68B6E', '#EF233C', '#BA6B5E'
+    CLR_ACCENT_GREEN, CLR_ACCENT_RED, CLR_ACCENT_GOLD = '#B68B6E', '#BA6B5E', '#BA6B5E'
+    CLR_BTN_BG, CLR_BTN_HOVER = '#D6C8BC', '#C8B6A6'
     CLR_TEXT_DARK = '#1A1A1A'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_CONSOLE_BG = '#F4EFEA'
     CLR_GRAPH_BG = '#F4EFEA'
+    CLR_BORDER = '#C8B8A8'
     CLR_WARN = '#C9A227'
     FONT_SIZE_BASE = 11
     FONT_BASE = ('Segoe UI', FONT_SIZE_BASE)
@@ -1311,23 +1313,33 @@ class MemristorGuiBase:
         style.configure('TFrame', background=self.CLR_BG_DARK)
         style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure('TLabel', background=self.CLR_BG_DARK, foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
-        style.configure('Hint.TLabel', font=self.FONT_HINT)
-        style.configure('TButton', font=self.FONT_BASE, padding=(10, 8), foreground=self.CLR_ACCENT_GOLD,
-                        background=self.CLR_HEADER, borderwidth=0, focusthickness=0, focuscolor='none')
-        style.map('TButton', background=[('active', self.CLR_ACCENT_GOLD), ('hover', self.CLR_ACCENT_GOLD)],
+        style.configure('Hint.TLabel', background=self.CLR_BG_DARK, foreground='#5E544C', font=self.FONT_HINT)
+        style.configure('TLabelframe', background=self.CLR_BG_DARK, bordercolor=self.CLR_BORDER)
+        style.configure('TLabelframe.Label', background=self.CLR_BG_DARK, foreground=self.CLR_FG_LIGHT,
+                        font=self.FONT_TITLE)
+        style.configure('TButton', font=self.FONT_BASE, padding=(10, 8), foreground=self.CLR_FG_LIGHT,
+                        background=self.CLR_BTN_BG, borderwidth=1, bordercolor='#C0B0A0',
+                        focusthickness=0, focuscolor='none')
+        style.map('TButton', background=[('active', self.CLR_BTN_HOVER), ('hover', self.CLR_BTN_HOVER)],
                   foreground=[('active', self.CLR_TEXT_DARK), ('hover', self.CLR_TEXT_DARK)])
-        style.configure('Start.TButton', background=self.CLR_ACCENT_GREEN, foreground=self.CLR_TEXT_DARK)
-        style.map('Start.TButton', background=[('active', '#8AB845'), ('hover', '#8AB845')])
-        style.configure('Stop.TButton', background=self.CLR_ACCENT_RED, foreground=self.CLR_FG_LIGHT)
-        style.map('Stop.TButton', background=[('active', '#D63C2A'), ('hover', '#D63C2A')])
+        style.configure('Start.TButton', background=self.CLR_ACCENT_GREEN, foreground=self.CLR_TEXT_DARK,
+                        borderwidth=0)
+        style.map('Start.TButton', background=[('active', '#A57A5D'), ('hover', '#A57A5D')])
+        style.configure('Stop.TButton', background=self.CLR_ACCENT_RED, foreground=self.CLR_FG_LIGHT,
+                        borderwidth=0)
+        style.map('Stop.TButton', background=[('active', '#A6584B'), ('hover', '#A6584B')])
         style.configure('TCheckbutton', background=self.CLR_BG_DARK, foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
-        style.configure('TCombobox', font=self.FONT_BASE)
-        # An active pick-list dropdown looks like an entry (white, dark text);
+        style.configure('TRadiobutton', background=self.CLR_BG_DARK, foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
+        style.configure('TEntry', fieldbackground=self.CLR_GRAPH_BG, foreground=self.CLR_FG_LIGHT,
+                        insertcolor=self.CLR_FG_LIGHT)
+        style.configure('TCombobox', font=self.FONT_BASE, fieldbackground=self.CLR_GRAPH_BG,
+                        background=self.CLR_BTN_BG, foreground=self.CLR_TEXT_DARK)
+        # An active pick-list dropdown looks like an entry (parchment, dark text);
         # only a disabled one is grey with faded text, so greyed means ignored.
         style.map('TCombobox',
-                  fieldbackground=[('disabled', '#DCDAD5'), ('readonly', 'white')],
+                  fieldbackground=[('disabled', '#DCDAD5'), ('readonly', self.CLR_GRAPH_BG)],
                   foreground=[('disabled', '#8C8C8C'), ('readonly', self.CLR_TEXT_DARK)],
-                  selectbackground=[('readonly', 'white')],
+                  selectbackground=[('readonly', self.CLR_GRAPH_BG)],
                   selectforeground=[('readonly', self.CLR_TEXT_DARK)])
         mpl.rcParams['font.family'] = 'Segoe UI'
         mpl.rcParams['font.size'] = self.FONT_SIZE_BASE
@@ -1366,10 +1378,11 @@ class MemristorGuiBase:
         # The wheel scrolls the panel, never a dropdown: the ttk class binding
         # would change a combobox value under the pointer while scrolling
         # (it once moved Never-exceed V to 210 unnoticed). 15 Oct 2026.
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.root.unbind_class("TCombobox", seq)
+        for cls in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(cls, seq)
 
-        right_container = tk.Frame(self.main_pane, bg='white')
+        right_container = tk.Frame(self.main_pane, bg=self.CLR_GRAPH_BG)
         self.main_pane.add(right_container, weight=1)
 
         # Console and graphs first so that logging and the status strip exist
@@ -1434,7 +1447,7 @@ class MemristorGuiBase:
         optional italic hint to its right."""
         holder = tk.Frame(frame, bg=self.CLR_BG_DARK)
         holder.grid(row=row, column=col, columnspan=colspan, padx=padx, pady=(5, 0), sticky='w')
-        chip = Label(holder, text=text)
+        chip = Label(holder, text=text, bg=self.CLR_BG_DARK, fg=self.CLR_FG_LIGHT, font=self.FONT_BASE)
         chip.grid(row=0, column=0, sticky='w')
         if hint:
             # A hint too wide for its column wraps under the label (never cut).
@@ -1451,7 +1464,9 @@ class MemristorGuiBase:
         r, c, span, padx = self._cell(parent, wide=width > 14)
         self._chip(parent, label + ":", hint, r, c, span, padx)
         var = tk.StringVar(master=self.root, value=str(default))
-        entry = Entry(parent, textvariable=var, font=self.FONT_BASE)
+        entry = Entry(parent, textvariable=var, font=self.FONT_BASE, bg=self.CLR_GRAPH_BG,
+                      fg=self.CLR_FG_LIGHT, insertbackground=self.CLR_FG_LIGHT,
+                      relief='flat', highlightthickness=1, highlightbackground=self.CLR_BORDER)
         entry.grid(row=r + 1, column=c, columnspan=span, padx=padx, pady=(0, 5), sticky='ew')
         var.trace_add("write", lambda *a: self.refresh_estimate())
         self.vars[key] = var
@@ -1598,7 +1613,9 @@ class MemristorGuiBase:
         r, c, span, padx = self._cell(frame, wide=True)
         self._chip(frame, "Sample Name:", "file name stem; add electrode / face / notes to it", r, c, span, padx)
         self.vars["sample_name"] = tk.StringVar(master=self.root, value="")
-        Entry(frame, textvariable=self.vars["sample_name"], font=self.FONT_BASE).grid(
+        Entry(frame, textvariable=self.vars["sample_name"], font=self.FONT_BASE,
+              bg=self.CLR_GRAPH_BG, fg=self.CLR_FG_LIGHT, insertbackground=self.CLR_FG_LIGHT,
+              relief='flat', highlightthickness=1, highlightbackground=self.CLR_BORDER).grid(
             row=r + 1, column=c, columnspan=span, padx=padx, pady=(0, 10), sticky='ew')
         self.vars["sample_name"].trace_add("write", lambda *a: self._update_start_state())
 
@@ -1636,7 +1653,9 @@ class MemristorGuiBase:
         frame = LabelFrame(parent, text='Console Output', relief='groove', bg=self.CLR_BG_DARK,
                            fg=self.CLR_FG_LIGHT, font=self.FONT_TITLE)
         self.console = scrolledtext.ScrolledText(frame, height=9, state='disabled', bg=self.CLR_CONSOLE_BG,
-                                                 fg=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE, wrap='word', bd=0)
+                                                 fg=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE, wrap='word', bd=0,
+                                                 relief='flat', highlightthickness=1,
+                                                 highlightbackground=self.CLR_BORDER)
         self.console.pack(pady=5, padx=5, fill='both', expand=True)
         for line in self.pre_init_logs:
             self.log(line)
@@ -1648,7 +1667,7 @@ class MemristorGuiBase:
 
     def create_graph_frame(self, parent):
         graph_container = LabelFrame(parent, text='Live Graphs', relief='groove', bg=self.CLR_GRAPH_BG,
-                                     fg=self.CLR_BG_DARK, font=self.FONT_TITLE)
+                                     fg=self.CLR_FG_LIGHT, font=self.FONT_TITLE)
         graph_container.pack(fill='both', expand=True, padx=5, pady=5)
         # Constrained layout re-flows the axes on every draw, so the gaps stay
         # tight however the window (and hence the figure) is resized.
@@ -2453,8 +2472,8 @@ class SweepGUI(MemristorGuiBase):
     def build_figure(self, fig):
         self.ax_lin = fig.add_subplot(1, 2, 1)
         self.ax_log = fig.add_subplot(1, 2, 2)
-        self.ax_lin.set_title("Current vs. Voltage", fontweight='bold')
-        self.ax_log.set_title("|Current| vs. Voltage", fontweight='bold')
+        self.ax_lin.set_title("I vs. V (Linear)", fontsize=10.5, fontweight='bold', pad=8)
+        self.ax_log.set_title("|I| vs. V (Log)", fontsize=10.5, fontweight='bold', pad=8)
         self.ax_lin.set_xlabel("V (V)")
         self.ax_lin.set_ylabel("I (A)")
         self.ax_log.set_xlabel("V (V)")
@@ -2482,8 +2501,8 @@ class SweepGUI(MemristorGuiBase):
         self.ax_lin.set_ylabel("I (A)")
         self.ax_log.set_ylabel("|I| (A)")
         self.ax_log.set_yscale("log")
-        self.ax_lin.set_title("Current vs. Voltage", fontweight='bold')
-        self.ax_log.set_title("|Current| vs. Voltage", fontweight='bold')
+        self.ax_lin.set_title("I vs. V (Linear)", fontsize=10.5, fontweight='bold', pad=8)
+        self.ax_log.set_title("|I| vs. V (Log)", fontsize=10.5, fontweight='bold', pad=8)
         loops = sorted({r["loop"] for r in self.points})
         for loop in loops:
             for seg in (1, 2, 3, 4):

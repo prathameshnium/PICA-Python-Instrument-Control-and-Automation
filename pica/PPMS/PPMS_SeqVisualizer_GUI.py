@@ -368,12 +368,11 @@ class SeqVisualizerGUI:
                     body.append(b)
             return body
 
-        def body_time(body, start_T=None, start_H=None):
-            # estimated seconds to run the loop body once (uses local T/H
-            # state so inner TMP/FLD/VSMMT steps don't corrupt the outer state)
+        def simulate_body_iter(body, start_T, start_H):
+            # estimated seconds to run the loop body once, plus final (bT, bH)
             body_t = 0.0
-            bT = T if start_T is None else start_T
-            bH = H if start_H is None else start_H
+            bT = start_T
+            bH = start_H
             for b in body:
                 btok = b.split()
                 if not btok:
@@ -422,7 +421,32 @@ class SeqVisualizerGUI:
                             bT = te
                     except ValueError:
                         pass
-            return body_t
+            return body_t, bT, bH
+
+        def body_time(body, start_T=None, start_H=None):
+            # estimated seconds to run the loop body once (uses local T/H
+            # state so inner TMP/FLD/VSMMT steps don't corrupt the outer state)
+            bT = T if start_T is None else start_T
+            bH = H if start_H is None else start_H
+            return simulate_body_iter(body, bT, bH)[0]
+
+        def simulate_scan_body(body, npts, what, v0, v1, cur_T, cur_H):
+            # simulate body across all scan points, carrying the non-scanned
+            # state (H during SCANT, T during SCANH) from iteration to iteration
+            n_iter = max(int(npts), 0)
+            if not body or n_iter == 0:
+                return 0.0, cur_T, cur_H
+            total_body_t = 0.0
+            bT, bH = cur_T, cur_H
+            for k in range(n_iter):
+                scan_val = (v0 + (v1 - v0) * (k / (n_iter - 1))
+                            if n_iter > 1 else v1)
+                if what == 'SCANT':
+                    iter_t, _end_T, bH = simulate_body_iter(body, scan_val, bH)
+                else:
+                    iter_t, bT, _end_H = simulate_body_iter(body, bT, scan_val)
+                total_body_t += iter_t
+            return total_body_t, bT, bH
 
         with open(self.filepath, 'r', encoding='utf-8',
                   errors='ignore') as f:
@@ -632,7 +656,6 @@ class SeqVisualizerGUI:
                 rate, npts = float(tok[4]), int(float(tok[5]))
                 approach = tok[7]
                 body = collect_body()
-                body_t = body_time(body)
                 # raw view: show the whole loop incl. consumed body lines
                 cur_raw[0] = '  ▸  '.join([s] + body + ['ENT EOS'])
                 thing, unit, rate_u = (('Temperature', 'K', 'K/min')
@@ -658,29 +681,38 @@ class SeqVisualizerGUI:
                            f"{rate:g}{rate_u}, in {npts} steps, "
                            f"{spacing}, {mode_mv} "
                            f"[{len(body)} command(s) per step]")
-                if approach == '2':
-                    # continuous sweep: duration set by ramp rate only;
-                    # per the QD manual the recorded point count follows
-                    # the steps/increment defined in the scan command
-                    dur = ramp_s
-                    desc = f"{base} — measuring on the fly ({npts} pts)"
-                else:
-                    dur = ramp_s + npts * (settle + body_t)
-                    desc = f"{base} — settle + measure at each step"
                 if what == 'SCANT':
                     if abs(T - v0) > 1.0 and rate > 0:
                         add(abs(v0 - T) / rate * 60.0, v0, H, 'LPT',
                             f"go to scan start {v0:g} K",
                             mv=f"(implicit ramp to scan start {v0:g} K "
                                "— not a sequence line)")
-                    add(dur, v1, H, 'LPT', desc, kind='meas', mv=mv_scan)
                 else:
                     if abs(H - v0) > 1.0 and rate > 0:
                         add(abs(v0 - H) / rate, T, v0, 'LPT',
                             f"go to scan start {v0:g} Oe",
                             mv=f"(implicit ramp to scan start {v0:g} Oe "
                                "— not a sequence line)")
-                    add(dur, T, v1, 'LPT', desc, kind='meas', mv=mv_scan)
+                total_body_t, end_T, end_H = simulate_scan_body(
+                    body, npts, what, v0, v1, T, H)
+                if approach == '2':
+                    # continuous sweep: body still runs at each scan point, so
+                    # the loop takes at least max(ramp_s, total_body_t) and
+                    # leaves the non-scanned axis at the body's final state
+                    if body and total_body_t > 0:
+                        dur = max(ramp_s, total_body_t)
+                        desc = (f"{base} — measuring on the fly ({npts} pts, "
+                                f"{len(body)} body cmd(s))")
+                    else:
+                        dur = ramp_s
+                        desc = f"{base} — measuring on the fly ({npts} pts)"
+                else:
+                    dur = ramp_s + npts * settle + total_body_t
+                    desc = f"{base} — settle + measure at each step"
+                if what == 'SCANT':
+                    add(dur, v1, end_H, 'LPT', desc, kind='meas', mv=mv_scan)
+                else:
+                    add(dur, end_T, v1, 'LPT', desc, kind='meas', mv=mv_scan)
             elif cmd == 'ENT':
                 pass  # loop terminator without a matching LPT
             elif cmd == 'CALL':

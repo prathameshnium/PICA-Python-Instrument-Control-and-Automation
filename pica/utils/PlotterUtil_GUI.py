@@ -1565,8 +1565,8 @@ class PlotterAppGUI:
             if col.endswith(']') and '[' in col:
                 base, unit = col[:-1].rsplit('[', 1)
                 base, unit = base.strip(), unit.strip()
-            if base.lower() in ('freq', 'freq.', 'frequency') and unit in (None, 'Hz'):
-                base, unit = 'Frequency', None
+            if base.lower() in ('freq', 'freq.', 'frequency'):
+                base = 'Frequency'
             return base, unit
 
         base, unit = split(name)

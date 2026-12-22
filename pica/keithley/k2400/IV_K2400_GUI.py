@@ -543,8 +543,12 @@ class Keithley2400_IV_Backend:
 class MeasurementAppGUI:
     PROGRAM_VERSION = "13.1"
     CLR_BG_DARK, CLR_HEADER, CLR_FG_LIGHT = '#B8A392', '#E5DCD3', '#2C2825'
-    CLR_ACCENT_GREEN, CLR_ACCENT_RED, CLR_ACCENT_GOLD = '#B68B6E', '#EF233C', '#BA6B5E'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_ACCENT_GREEN, CLR_ACCENT_RED, CLR_ACCENT_GOLD = '#B68B6E', '#BA6B5E', '#BA6B5E'
+    CLR_BTN_BG, CLR_BTN_HOVER = '#D6C8BC', '#C8B6A6'
+    CLR_TEXT_DARK = '#1A1A1A'
+    CLR_CONSOLE_BG = '#F4EFEA'
+    CLR_GRAPH_BG = '#F4EFEA'
+    CLR_BORDER = '#C8B8A8'
     FONT_SIZE_BASE = 12
     FONT_BASE = ('Segoe UI', FONT_SIZE_BASE)
     FONT_TITLE = ('Segoe UI', FONT_SIZE_BASE + 2, 'bold')
@@ -604,14 +608,77 @@ class MeasurementAppGUI:
             background=self.CLR_BG_DARK,
             foreground=self.CLR_FG_LIGHT,
             font=self.FONT_BASE)
-        style.configure('Hint.TLabel', font=self.FONT_HINT)
-        style.configure('TButton', font=self.FONT_BASE, padding=(10, 8))
+        style.configure(
+            'Hint.TLabel',
+            background=self.CLR_BG_DARK,
+            foreground='#5E544C',
+            font=self.FONT_HINT)
+        style.configure(
+            'TCheckbutton',
+            background=self.CLR_BG_DARK,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE)
+        style.configure(
+            'TRadiobutton',
+            background=self.CLR_BG_DARK,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_BASE)
+        style.configure(
+            'TLabelframe',
+            background=self.CLR_BG_DARK,
+            bordercolor=self.CLR_BORDER)
+        style.configure(
+            'TLabelframe.Label',
+            background=self.CLR_BG_DARK,
+            foreground=self.CLR_FG_LIGHT,
+            font=self.FONT_TITLE)
+        style.configure(
+            'TButton',
+            font=self.FONT_BASE,
+            padding=(10, 8),
+            foreground=self.CLR_FG_LIGHT,
+            background=self.CLR_BTN_BG,
+            borderwidth=1,
+            bordercolor='#C0B0A0',
+            focusthickness=0,
+            focuscolor='none')
         style.map(
-            'TButton', foreground=[
-                ('!active', '#B8A392'), ('active', '#2C2825')], background=[
-                ('!active', '#BA6B5E'), ('active', '#B8A392')])
-        style.configure('Start.TButton', background=self.CLR_ACCENT_GREEN)
-        style.configure('Stop.TButton', background=self.CLR_ACCENT_RED)
+            'TButton',
+            foreground=[('active', self.CLR_TEXT_DARK), ('hover', self.CLR_TEXT_DARK)],
+            background=[('active', self.CLR_BTN_HOVER), ('hover', self.CLR_BTN_HOVER)])
+        style.configure(
+            'Start.TButton',
+            background=self.CLR_ACCENT_GREEN,
+            foreground=self.CLR_TEXT_DARK,
+            borderwidth=0)
+        style.map(
+            'Start.TButton',
+            background=[('active', '#A57A5D'), ('hover', '#A57A5D')])
+        style.configure(
+            'Stop.TButton',
+            background=self.CLR_ACCENT_RED,
+            foreground=self.CLR_FG_LIGHT,
+            borderwidth=0)
+        style.map(
+            'Stop.TButton',
+            background=[('active', '#A6584B'), ('hover', '#A6584B')])
+        style.configure(
+            'TEntry',
+            fieldbackground=self.CLR_GRAPH_BG,
+            foreground=self.CLR_FG_LIGHT,
+            insertcolor=self.CLR_FG_LIGHT)
+        style.configure(
+            'TCombobox',
+            font=self.FONT_BASE,
+            fieldbackground=self.CLR_GRAPH_BG,
+            background=self.CLR_BTN_BG,
+            foreground=self.CLR_TEXT_DARK)
+        style.map(
+            'TCombobox',
+            fieldbackground=[('disabled', '#DCDAD5'), ('readonly', self.CLR_GRAPH_BG)],
+            foreground=[('disabled', '#8C8C8C'), ('readonly', self.CLR_TEXT_DARK)],
+            selectbackground=[('readonly', self.CLR_GRAPH_BG)],
+            selectforeground=[('readonly', self.CLR_TEXT_DARK)])
         style.configure(
             'TProgressbar',
             thickness=25,
@@ -631,7 +698,7 @@ class MeasurementAppGUI:
         left_panel_container.pack_propagate(False)
         self.main_pane.add(left_panel_container, weight=0)
 
-        right_panel_container = tk.Frame(self.main_pane, bg='white')
+        right_panel_container = tk.Frame(self.main_pane, bg=self.CLR_GRAPH_BG)
         self.main_pane.add(right_panel_container, weight=1)
 
         canvas = Canvas(
@@ -661,6 +728,17 @@ class MeasurementAppGUI:
 
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
+
+        def _on_mousewheel(event):
+            try:
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except Exception:
+                pass
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for cls in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(cls, seq)
 
         self.create_info_frame(scrollable_frame)
         self.create_input_frame(scrollable_frame)
@@ -780,7 +858,7 @@ class MeasurementAppGUI:
                     self.LOGO_SIZE / 2,
                     text="LOGO\nERROR",
                     font=self.FONT_BASE,
-                    fill="white",
+                    fill=self.CLR_FG_LIGHT,
                     justify='center')
         else:
             self.log(
@@ -790,7 +868,7 @@ class MeasurementAppGUI:
                 self.LOGO_SIZE / 2,
                 text="LOGO\nMISSING",
                 font=self.FONT_BASE,
-                fill="white",
+                fill=self.CLR_FG_LIGHT,
                 justify='center')
 
         institute_font = ('Segoe UI', self.FONT_SIZE_BASE + 1, 'bold')
@@ -853,6 +931,16 @@ class MeasurementAppGUI:
         grid.pack(padx=10, pady=10, fill='x')
         grid.grid_columnconfigure((0, 1, 2), weight=1)
 
+        entry_kw = dict(
+            font=self.FONT_BASE,
+            bg=self.CLR_GRAPH_BG,
+            fg=self.CLR_FG_LIGHT,
+            insertbackground=self.CLR_FG_LIGHT,
+            relief='flat',
+            highlightthickness=1,
+            highlightbackground=self.CLR_BORDER,
+        )
+
         ttk.Label(
             grid,
             text="Sample Name:").grid(
@@ -860,8 +948,7 @@ class MeasurementAppGUI:
             column=0,
             columnspan=3,
             sticky='w')
-        self.entries["Sample Name"] = Entry(
-            grid, font=self.FONT_BASE, width=20)
+        self.entries["Sample Name"] = Entry(grid, width=20, **entry_kw)
         self.entries["Sample Name"].grid(
             row=1,
             column=0,
@@ -877,8 +964,7 @@ class MeasurementAppGUI:
             row=2,
             column=0,
             sticky='w')
-        self.entries["Max Current"] = Entry(
-            grid, font=self.FONT_BASE, width=10)
+        self.entries["Max Current"] = Entry(grid, width=10, **entry_kw)
         self.entries["Max Current"].grid(
             row=3, column=0, sticky='ew', padx=(0, 5))
         ttk.Label(
@@ -887,12 +973,11 @@ class MeasurementAppGUI:
             row=2,
             column=1,
             sticky='w')
-        self.entries["Step Current"] = Entry(
-            grid, font=self.FONT_BASE, width=10)
+        self.entries["Step Current"] = Entry(grid, width=10, **entry_kw)
         self.entries["Step Current"].grid(
             row=3, column=1, sticky='ew', padx=(0, 5))
         ttk.Label(grid, text="Loops:").grid(row=2, column=2, sticky='w')
-        self.entries["Num Loops"] = Entry(grid, font=self.FONT_BASE, width=5)
+        self.entries["Num Loops"] = Entry(grid, width=5, **entry_kw)
         self.entries["Num Loops"].grid(row=3, column=2, sticky='ew')
         self.entries["Num Loops"].insert(0, "1")
 
@@ -906,7 +991,7 @@ class MeasurementAppGUI:
             pady=(
                 10,
                 0))
-        self.entries["Compliance"] = Entry(grid, font=self.FONT_BASE, width=10)
+        self.entries["Compliance"] = Entry(grid, width=10, **entry_kw)
         self.entries["Compliance"].grid(
             row=5,
             column=0,
@@ -924,7 +1009,7 @@ class MeasurementAppGUI:
             pady=(
                 10,
                 0))
-        self.entries["Delay"] = Entry(grid, font=self.FONT_BASE, width=5)
+        self.entries["Delay"] = Entry(grid, width=5, **entry_kw)
         self.entries["Delay"].grid(row=5, column=2, sticky='ew')
         self.entries["Delay"].insert(0, "0.1")
 
@@ -981,7 +1066,10 @@ class MeasurementAppGUI:
         self.custom_list_hint.grid(
             row=9, column=0, columnspan=3, sticky='w')
         self.custom_list_text = scrolledtext.ScrolledText(
-            grid, height=5, font=self.FONT_BASE, wrap='word')
+            grid, height=5, font=self.FONT_BASE, wrap='word',
+            bg=self.CLR_GRAPH_BG, fg=self.CLR_FG_LIGHT,
+            insertbackground=self.CLR_FG_LIGHT, relief='flat',
+            highlightthickness=1, highlightbackground=self.CLR_BORDER)
         self.custom_list_text.grid(row=10, column=0, columnspan=3, sticky='ew')
 
         ttk.Label(
@@ -1106,7 +1194,8 @@ class MeasurementAppGUI:
         frame.pack(pady=10, padx=10, fill='x')
         self.console_widget = scrolledtext.ScrolledText(
             frame, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG_LIGHT, font=(
-                'Consolas', 10), wrap='word', bd=0)
+                'Consolas', 10), wrap='word', bd=0, relief='flat',
+            highlightthickness=1, highlightbackground=self.CLR_BORDER)
         self.console_widget.pack(
             pady=5,
             padx=5,
@@ -1130,12 +1219,14 @@ class MeasurementAppGUI:
             parent,
             text='Live I-V Curve',
             relief='groove',
-            bg='white',
-            fg=self.CLR_BG_DARK,
+            bg=self.CLR_GRAPH_BG,
+            fg=self.CLR_FG_LIGHT,
             font=self.FONT_TITLE)
         graph_container.pack(fill='both', expand=True, padx=5, pady=5)
 
-        self.figure = Figure(figsize=(8, 8), dpi=100, constrained_layout=True)
+        self.figure = Figure(
+            figsize=(8, 8), dpi=100, facecolor=self.CLR_GRAPH_BG,
+            constrained_layout=True)
         self.ax_vi, self.ax_ri = self.figure.subplots(2, 1, sharex=True)
 
         self.ax_vi.grid(True, linestyle='--', alpha=0.7)

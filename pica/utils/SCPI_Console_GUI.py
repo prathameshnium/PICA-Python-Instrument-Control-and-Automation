@@ -171,9 +171,13 @@ class PICASCPIConsoleApp:
     CLR_FG_LIGHT = '#2C2825'
     CLR_ACCENT_GOLD = '#BA6B5E'
     CLR_ACCENT_GREEN = '#B68B6E'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_BTN_BG = '#D6C8BC'
+    CLR_BTN_HOVER = '#C8B6A6'
+    CLR_BORDER = '#C8B8A8'
+    CLR_CONSOLE_BG = '#F4EFEA'
     CLR_TEXT_DARK = '#1A1A1A'
     CLR_INPUT_BG = '#F4EFEA'
+    CLR_STATUS_OK = '#4F6F38'
 
     FONT_SIZE_BASE = 11
     FONT_BASE = ('Segoe UI', FONT_SIZE_BASE)
@@ -184,13 +188,16 @@ class PICASCPIConsoleApp:
         self.root = root
         self.root.title(f"PICA SCPI Console v{self.PROGRAM_VERSION}")
         self.root.configure(bg=self.CLR_BG_DARK)
-        self.root.geometry("1000x620")
-        self.root.minsize(880, 540)
+        self.root.geometry("1160x700")
+        self.root.minsize(980, 560)
 
         # --- Backend state ---
         self.rm = None
         self.instrument = None
         self.busy = False               # a VISA transaction is in flight
+        self._closing = False
+        self._poll_job = None
+        self._scan_job = None
         self.msg_queue = queue.Queue()  # (kind, text) tuples from worker threads
 
         # --- Command history ---
@@ -201,7 +208,7 @@ class PICASCPIConsoleApp:
         self.create_widgets()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
-        self.root.after(100, self.process_queue)
+        self._poll_job = self.root.after(100, self.process_queue)
 
         self.log("info", "PICA SCPI Console ready.")
         if not PYVISA_AVAILABLE:
@@ -219,7 +226,7 @@ class PICASCPIConsoleApp:
                 "Tip: Novocontrol Alpha: pick (or type) its GPIB resource -- "
                 "Term auto-sets to EOI. It answers *IDN? and INTTYP?.")
             self.log("info", "Listing VISA resources...")
-            self.root.after(500, self.refresh_instruments)
+            self._scan_job = self.root.after(500, self.refresh_instruments)
 
     # ---------------------------------------------------------------- styling
     def setup_styles(self):
@@ -227,24 +234,58 @@ class PICASCPIConsoleApp:
         style = ttk.Style(self.root)
         style.theme_use('clam')
         style.configure('TFrame', background=self.CLR_BG_DARK)
+        style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure(
             'TLabel',
             background=self.CLR_BG_DARK,
             foreground=self.CLR_FG_LIGHT,
             font=self.FONT_BASE)
         style.configure(
+            'TEntry',
+            fieldbackground=self.CLR_INPUT_BG,
+            foreground=self.CLR_FG_LIGHT,
+            insertcolor=self.CLR_FG_LIGHT)
+        style.configure(
+            'TCombobox',
+            fieldbackground=self.CLR_INPUT_BG,
+            background=self.CLR_BTN_BG,
+            foreground=self.CLR_TEXT_DARK)
+        style.map(
+            'TCombobox',
+            fieldbackground=[('disabled', '#DCDAD5'), ('readonly', self.CLR_INPUT_BG)],
+            foreground=[('disabled', '#8C8C8C'), ('readonly', self.CLR_TEXT_DARK)],
+            selectbackground=[('readonly', self.CLR_INPUT_BG)],
+            selectforeground=[('readonly', self.CLR_TEXT_DARK)])
+        style.configure(
+            'TButton',
+            font=self.FONT_BASE,
+            padding=(10, 6),
+            foreground=self.CLR_FG_LIGHT,
+            background=self.CLR_BTN_BG,
+            borderwidth=1,
+            bordercolor='#C0B0A0',
+            focusthickness=0,
+            focuscolor='none')
+        style.map(
+            'TButton',
+            background=[('active', self.CLR_BTN_HOVER),
+                        ('hover', self.CLR_BTN_HOVER)],
+            foreground=[('active', self.CLR_TEXT_DARK),
+                        ('hover', self.CLR_TEXT_DARK)])
+        style.configure(
             'App.TButton',
             font=self.FONT_BASE,
             padding=(10, 6),
-            foreground=self.CLR_ACCENT_GOLD,
-            background=self.CLR_HEADER,
-            borderwidth=0,
+            foreground=self.CLR_FG_LIGHT,
+            background=self.CLR_BTN_BG,
+            borderwidth=1,
+            bordercolor='#C0B0A0',
             focusthickness=0,
             focuscolor='none')
         style.map(
             'App.TButton',
-            background=[('active', self.CLR_ACCENT_GOLD),
-                        ('hover', self.CLR_ACCENT_GOLD)],
+            background=[('active', self.CLR_BTN_HOVER),
+                        ('hover', self.CLR_BTN_HOVER)],
             foreground=[('active', self.CLR_TEXT_DARK),
                         ('hover', self.CLR_TEXT_DARK)])
         style.configure(
@@ -258,22 +299,23 @@ class PICASCPIConsoleApp:
             focuscolor='none')
         style.map(
             'Scan.TButton',
-            background=[('active', self.CLR_ACCENT_GOLD),
-                        ('hover', self.CLR_ACCENT_GOLD)])
+            background=[('active', '#A57A5D'),
+                        ('hover', '#A57A5D')])
         style.configure(
             'Lib.Treeview',
-            background=self.CLR_CONSOLE_BG,
-            fieldbackground=self.CLR_CONSOLE_BG,
+            background=self.CLR_INPUT_BG,
+            fieldbackground=self.CLR_INPUT_BG,
             foreground=self.CLR_TEXT_DARK,
             font=self.FONT_CONSOLE,
-            rowheight=20,
-            borderwidth=0)
+            rowheight=24,
+            borderwidth=1)
         style.configure(
             'Lib.Treeview.Heading',
             background=self.CLR_HEADER,
-            foreground=self.CLR_ACCENT_GOLD,
-            font=self.FONT_BASE)
-        style.map('Lib.Treeview', background=[('selected', self.CLR_ACCENT_GOLD)])
+            foreground=self.CLR_FG_LIGHT,
+            font=('Segoe UI', self.FONT_SIZE_BASE, 'bold'))
+        style.map('Lib.Treeview', background=[('selected', self.CLR_ACCENT_GOLD)],
+                  foreground=[('selected', '#FFFFFF')])
 
     # ---------------------------------------------------------------- widgets
     def create_widgets(self):
@@ -294,6 +336,10 @@ class PICASCPIConsoleApp:
 
         self.create_entry_bar(main_frame)
         self.create_footer(main_frame)
+
+        for cls in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(cls, seq)
 
         self._set_controls_enabled(connected=False, visa_ok=PYVISA_AVAILABLE)
 
@@ -324,7 +370,7 @@ class PICASCPIConsoleApp:
         # 'normal' (editable), not 'readonly': a VISA address such as
         # GPIB0::5::INSTR can be typed in even when the scan misses it.
         self.instrument_combobox = ttk.Combobox(
-            bar, state='normal', font=self.FONT_BASE)
+            bar, state='normal', width=22, font=self.FONT_BASE)
         self.instrument_combobox.grid(row=0, column=1, sticky='ew', padx=(0, 6))
         self.instrument_combobox.bind(
             '<<ComboboxSelected>>', self._on_address_changed)
@@ -335,17 +381,17 @@ class PICASCPIConsoleApp:
             command=self.refresh_instruments)
         self.refresh_button.grid(row=0, column=2, padx=(0, 6))
 
-        ttk.Label(bar, text="Timeout (ms):").grid(row=0, column=3, padx=(6, 4))
+        ttk.Label(bar, text="Timeout (ms):").grid(row=0, column=3, padx=(4, 4))
         self.timeout_entry = ttk.Entry(bar, width=7, font=self.FONT_BASE)
         self.timeout_entry.insert(0, "2000")
         self.timeout_entry.grid(row=0, column=4, padx=(0, 6))
 
-        ttk.Label(bar, text="Term:").grid(row=0, column=5, padx=(6, 4))
+        ttk.Label(bar, text="Term:").grid(row=0, column=5, padx=(4, 4))
         self.term_combobox = ttk.Combobox(
-            bar, state='readonly', width=12, font=self.FONT_BASE,
+            bar, state='readonly', width=11, font=self.FONT_BASE,
             values=list(TERMINATIONS.keys()))
         self.term_combobox.set("\\n (LF)")
-        self.term_combobox.grid(row=0, column=6, padx=(0, 10))
+        self.term_combobox.grid(row=0, column=6, padx=(0, 8))
 
         self.connect_button = ttk.Button(
             bar, text="Connect", style='Scan.TButton', command=self.connect)
@@ -365,8 +411,8 @@ class PICASCPIConsoleApp:
             style='Lib.Treeview', selectmode='browse')
         tree.heading('#0', text='SCPI Library', anchor='w')
         tree.heading('desc', text='Description', anchor='w')
-        tree.column('#0', width=150, minwidth=110, stretch=False)
-        tree.column('desc', width=210, minwidth=120, stretch=True)
+        tree.column('#0', width=145, minwidth=120, stretch=False)
+        tree.column('desc', width=340, minwidth=220, stretch=True)
         tree.tag_configure('warn', foreground='#BA2D2D')
 
         for category, commands in SCPI_LIBRARY.items():
@@ -377,9 +423,11 @@ class PICASCPIConsoleApp:
                             values=(description,), tags=tags)
 
         scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
+        hscroll = ttk.Scrollbar(frame, orient='horizontal', command=tree.xview)
+        tree.configure(yscrollcommand=scrollbar.set, xscrollcommand=hscroll.set)
         tree.grid(row=0, column=0, sticky='nsew')
         scrollbar.grid(row=0, column=1, sticky='ns')
+        hscroll.grid(row=1, column=0, sticky='ew')
 
         tree.bind('<<TreeviewSelect>>', self._on_library_select)
         tree.bind('<Double-1>', self._on_library_double_click)
@@ -394,7 +442,8 @@ class PICASCPIConsoleApp:
         self.console_widget = scrolledtext.ScrolledText(
             frame, state='disabled', bg=self.CLR_CONSOLE_BG,
             fg=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE,
-            wrap='word', bd=0, padx=8, pady=8)
+            wrap='word', bd=0, relief='flat', highlightthickness=1,
+            highlightbackground=self.CLR_BORDER, padx=8, pady=8)
         self.console_widget.grid(row=0, column=0, sticky='nsew', padx=(8, 0))
 
         self.console_widget.tag_configure(
@@ -482,6 +531,14 @@ class PICASCPIConsoleApp:
     # ------------------------------------------------------- queue / threading
     def process_queue(self):
         """Drains all pending worker-thread messages onto the GUI."""
+        self._poll_job = None
+        if self._closing:
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
         try:
             while True:
                 kind, payload = self.msg_queue.get_nowait()
@@ -496,7 +553,12 @@ class PICASCPIConsoleApp:
         except queue.Empty:
             pass
         finally:
-            self.root.after(100, self.process_queue)
+            if not self._closing:
+                try:
+                    if self.root.winfo_exists():
+                        self._poll_job = self.root.after(100, self.process_queue)
+                except tk.TclError:
+                    pass
 
     def _run_worker(self, target, *args):
         """Starts a daemon worker; guards against overlapping transactions."""
@@ -596,6 +658,9 @@ class PICASCPIConsoleApp:
 
     # ------------------------------------------------------------ VISA: scan
     def refresh_instruments(self):
+        self._scan_job = None
+        if self._closing:
+            return
         if not PYVISA_AVAILABLE:
             self.log("error", "ERROR: PyVISA is not available.")
             return
@@ -663,13 +728,17 @@ class PICASCPIConsoleApp:
 
     def _connect_thread(self, address, timeout_ms, termination):
         """Single attempt: open, configure, one read-only *IDN?. On any
-        failure it reports once and stays disconnected -- no retries."""
+        failure it closes the opened handle, reports once and stays
+        disconnected -- no retries."""
+        device = None
         try:
             if self.rm is None:
                 self.rm = pyvisa.ResourceManager()
             device = self.rm.open_resource(address)
             device.timeout = timeout_ms
-            # Handle the special EOI termination case
+            # Handle the special EOI termination case; keep VISA's default
+            # send_end=True for non-EOI terminations so GPIB/USB/LAN writes
+            # still assert EOI cleanly when required.
             if termination == "EOI":
                 device.read_termination = ""
                 device.write_termination = ""
@@ -677,7 +746,6 @@ class PICASCPIConsoleApp:
             else:
                 device.read_termination = termination
                 device.write_termination = termination
-                device.send_end = False  # Default behavior
             # Strip CR/NUL/DLE padding too (the Novocontrol Alpha pads its
             # EOI-terminated responses with these bytes).
             idn = device.query('*IDN?').strip(" \t\r\n\x00\x10")
@@ -686,6 +754,11 @@ class PICASCPIConsoleApp:
             self.msg_queue.put(('rx', f"<< {idn}"))
             self.msg_queue.put(('connected', idn))
         except Exception as exc:
+            if device is not None:
+                try:
+                    device.close()
+                except Exception:
+                    pass
             self.instrument = None
             self.msg_queue.put(('error', f"ERROR: Could not connect. {exc}"))
         self.msg_queue.put(('done', None))
@@ -694,7 +767,7 @@ class PICASCPIConsoleApp:
         self._set_controls_enabled(connected=True)
         short_idn = idn if len(idn) <= 60 else idn[:57] + "..."
         self.status_label.config(
-            text=f"Connected: {short_idn}", fg=self.CLR_ACCENT_GREEN)
+            text=f"Connected: {short_idn}", fg=self.CLR_STATUS_OK)
         self.command_entry.focus_set()
 
     def disconnect(self):
@@ -814,6 +887,15 @@ class PICASCPIConsoleApp:
 
     # --------------------------------------------------------------- shutdown
     def _on_closing(self):
+        self._closing = True
+        for attr in ('_poll_job', '_scan_job'):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         if self.instrument is not None:
             try:
                 self.instrument.close()

@@ -644,7 +644,10 @@ class IV_GUI:
     CLR_TEXT_DARK = '#1A1A1A'
     CLR_ACCENT_GREEN, CLR_ACCENT_RED, CLR_ACCENT_BLUE = '#B68B6E', '#BA6B5E', '#BA6B5E'
     CLR_ACCENT_GOLD = '#BA6B5E'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_BTN_BG = '#D6C8BC'
+    CLR_BTN_HOVER = '#C8B6A6'
+    CLR_BORDER = '#C8B8A8'
+    CLR_CONSOLE_BG = '#F4EFEA'
     CLR_GRAPH_BG = '#F4EFEA'
     FONT_BASE = ('Segoe UI', 11)
     FONT_TITLE = ('Segoe UI', 13, 'bold')
@@ -685,52 +688,79 @@ class IV_GUI:
             foreground=self.CLR_FG_LIGHT,
             font=self.FONT_BASE)
         style.configure('TFrame', background=self.CLR_BG_DARK)
+        style.configure('Card.TFrame', background=self.CLR_FRAME_BG)
         style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure(
             'TLabel',
             background=self.CLR_FRAME_BG,
             foreground=self.CLR_FG_LIGHT)
         style.configure('Header.TLabel', background=self.CLR_HEADER)
-        style.configure('Hint.TLabel', background=self.CLR_FRAME_BG, font=self.FONT_HINT)
+        style.configure('Hint.TLabel', background=self.CLR_FRAME_BG,
+                        foreground='#5E544C', font=self.FONT_HINT)
+        style.configure(
+            'TCheckbutton',
+            background=self.CLR_FRAME_BG,
+            foreground=self.CLR_FG_LIGHT)
+        style.configure(
+            'TRadiobutton',
+            background=self.CLR_FRAME_BG,
+            foreground=self.CLR_FG_LIGHT)
         style.configure(
             'TEntry',
             fieldbackground=self.CLR_INPUT_BG,
             foreground=self.CLR_FG_LIGHT,
             insertcolor=self.CLR_FG_LIGHT)
         style.configure(
+            'TCombobox',
+            fieldbackground=self.CLR_INPUT_BG,
+            background=self.CLR_BTN_BG,
+            foreground=self.CLR_TEXT_DARK)
+        style.map(
+            'TCombobox',
+            fieldbackground=[('disabled', '#DCDAD5'), ('readonly', self.CLR_INPUT_BG)],
+            foreground=[('disabled', '#8C8C8C'), ('readonly', self.CLR_TEXT_DARK)],
+            selectbackground=[('readonly', self.CLR_INPUT_BG)],
+            selectforeground=[('readonly', self.CLR_TEXT_DARK)])
+        style.configure(
             'TButton',
             font=self.FONT_BASE,
-            padding=(
-                10,
-                9),
-            foreground=self.CLR_ACCENT_GOLD,
-            background=self.CLR_HEADER)
+            padding=(10, 9),
+            foreground=self.CLR_FG_LIGHT,
+            background=self.CLR_BTN_BG,
+            borderwidth=1,
+            bordercolor='#C0B0A0',
+            focusthickness=0,
+            focuscolor='none')
         style.map(
-            'TButton', background=[
-                ('active', self.CLR_ACCENT_GOLD), ('hover', self.CLR_ACCENT_GOLD)], foreground=[
-                ('active', self.CLR_BG_DARK), ('hover', self.CLR_BG_DARK)])
+            'TButton',
+            background=[('active', self.CLR_BTN_HOVER), ('hover', self.CLR_BTN_HOVER)],
+            foreground=[('active', self.CLR_TEXT_DARK), ('hover', self.CLR_TEXT_DARK)])
         style.configure(
             'Start.TButton',
             background=self.CLR_ACCENT_GREEN,
-            foreground=self.CLR_TEXT_DARK)
+            foreground=self.CLR_TEXT_DARK,
+            borderwidth=0)
         style.map(
-            'Start.TButton', background=[
-                ('active', '#8AB845'), ('hover', '#8AB845')])
+            'Start.TButton',
+            background=[('active', '#A57A5D'), ('hover', '#A57A5D')])
         style.configure(
             'Stop.TButton',
             background=self.CLR_ACCENT_RED,
-            foreground=self.CLR_FG_LIGHT)
+            foreground=self.CLR_FG_LIGHT,
+            borderwidth=0)
         style.map(
-            'Stop.TButton', background=[
-                ('active', '#D63C2A'), ('hover', '#D63C2A')])
-        # --- NEW: Style for the Browse button ---
+            'Stop.TButton',
+            background=[('active', '#A6584B'), ('hover', '#A6584B')])
         style.configure(
             'Browse.TButton',
-            foreground=self.CLR_TEXT_DARK,
-            background=self.CLR_ACCENT_BLUE)
+            foreground=self.CLR_FG_LIGHT,
+            background=self.CLR_BTN_BG,
+            borderwidth=1,
+            bordercolor='#C0B0A0')
         style.map(
-            'Browse.TButton', background=[
-                ('active', '#7C899E'), ('hover', '#7C899E')])
+            'Browse.TButton',
+            background=[('active', self.CLR_BTN_HOVER), ('hover', self.CLR_BTN_HOVER)],
+            foreground=[('active', self.CLR_TEXT_DARK), ('hover', self.CLR_TEXT_DARK)])
         style.configure(
             'TLabelframe',
             background=self.CLR_FRAME_BG,
@@ -809,6 +839,17 @@ class IV_GUI:
         self.left_scrollable_frame = left_panel
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
+
+        def _on_mousewheel(event):
+            try:
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except Exception:
+                pass
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for cls in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(cls, seq)
 
         right_panel = self._create_right_panel(main_pane)
         main_pane.add(right_panel, weight=1)
@@ -994,7 +1035,10 @@ class IV_GUI:
             justify='left')
         self.custom_list_hint.grid(row=6, column=0, columnspan=3, sticky='w', padx=10)
         self.custom_list_text = scrolledtext.ScrolledText(
-            sweep_frame, height=5, font=self.FONT_BASE, wrap='word')
+            sweep_frame, height=5, font=self.FONT_BASE, wrap='word',
+            bg=self.CLR_INPUT_BG, fg=self.CLR_FG_LIGHT,
+            insertbackground=self.CLR_FG_LIGHT, relief='flat',
+            highlightthickness=1, highlightbackground=self.CLR_BORDER)
         self.custom_list_text.grid(row=7, column=0, columnspan=3, sticky='ew', padx=10, pady=(0, 6))
 
         self._create_entry(sweep_frame, "Loops", "1", 8)
@@ -1051,7 +1095,7 @@ class IV_GUI:
         frame.grid_columnconfigure(0, weight=1)
         self._create_entry(frame, "Sample Name", "Sample_IV", 0)
         self._create_entry(frame, "Save Location", "", 1, browse=True)
-        button_frame = ttk.Frame(frame)
+        button_frame = ttk.Frame(frame, style='Card.TFrame')
         button_frame.grid(row=2, column=0, columnspan=4, sticky='ew', pady=5)
         button_frame.grid_columnconfigure((0, 1, 2), weight=1)
         self.start_button = ttk.Button(
@@ -1086,7 +1130,10 @@ class IV_GUI:
             fg=self.CLR_FG_LIGHT,
             font=self.FONT_CONSOLE,
             wrap='word',
-            borderwidth=0)
+            borderwidth=0,
+            relief='flat',
+            highlightthickness=1,
+            highlightbackground=self.CLR_BORDER)
         self.console.pack(fill='both', expand=True, padx=5, pady=5)
 
     def log(self, message):

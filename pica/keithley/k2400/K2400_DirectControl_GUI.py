@@ -716,7 +716,10 @@ class K2400DirectControlGUI:
     CLR_ACCENT_GREEN = '#B68B6E'
     CLR_ACCENT_RED = '#BA6B5E'
     CLR_ACCENT_GOLD = '#BA6B5E'
-    CLR_CONSOLE_BG = '#E5DCD3'
+    CLR_BTN_BG = '#D6C8BC'
+    CLR_BTN_HOVER = '#C8B6A6'
+    CLR_BORDER = '#C8B8A8'
+    CLR_CONSOLE_BG = '#F4EFEA'
     CLR_GRAPH_BG = '#F4EFEA'
     CLR_STATUS_OK = '#6B8E4E'
     CLR_STATUS_BAD = '#BA6B5E'
@@ -757,6 +760,7 @@ class K2400DirectControlGUI:
 
         self.output_live = False
         self.compliance_confirmed = False
+        self._active_compliance = {}
         self._last_compliance_state = False
         self._ramping = False
 
@@ -775,31 +779,34 @@ class K2400DirectControlGUI:
         style.configure('.', background=self.CLR_BG_DARK,
                         foreground=self.CLR_FG_LIGHT, font=self.FONT_BASE)
         style.configure('TFrame', background=self.CLR_BG_DARK)
+        style.configure('Card.TFrame', background=self.CLR_FRAME_BG)
         style.configure('TPanedWindow', background=self.CLR_BG_DARK)
         style.configure('TLabel', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT)
         style.configure('Header.TLabel', background=self.CLR_HEADER)
         style.configure('TButton', font=self.FONT_BASE, padding=(10, 9),
-                        foreground=self.CLR_TEXT_DARK,
-                        background=self.CLR_HEADER, borderwidth=0,
+                        foreground=self.CLR_FG_LIGHT,
+                        background=self.CLR_BTN_BG, borderwidth=1,
+                        bordercolor='#C0B0A0',
                         focusthickness=0, focuscolor='none')
         style.map('TButton',
-                  background=[('active', self.CLR_ACCENT_GOLD),
-                              ('hover', self.CLR_ACCENT_GOLD)],
+                  background=[('active', self.CLR_BTN_HOVER),
+                              ('hover', self.CLR_BTN_HOVER)],
                   foreground=[('active', self.CLR_TEXT_DARK),
                               ('hover', self.CLR_TEXT_DARK)])
         style.configure('Connect.TButton', background=self.CLR_ACCENT_GREEN,
-                        foreground=self.CLR_TEXT_DARK)
+                        foreground=self.CLR_TEXT_DARK, borderwidth=0)
         style.map('Connect.TButton',
-                  background=[('active', '#8AB845'), ('hover', '#8AB845')])
+                  background=[('active', '#A4795C'), ('hover', '#A4795C')])
         style.configure('Disconnect.TButton', background=self.CLR_ACCENT_RED,
-                        foreground=self.CLR_FG_LIGHT)
+                        foreground=self.CLR_FG_LIGHT, borderwidth=0)
         style.map('Disconnect.TButton',
-                  background=[('active', '#D63C2A'), ('hover', '#D63C2A')])
+                  background=[('active', '#A8594C'), ('hover', '#A8594C')])
         style.configure('Danger.TButton', background='#C0392B',
-                        foreground='#FFFFFF', font=('Segoe UI', 12, 'bold'))
+                        foreground='#FFFFFF', font=('Segoe UI', 12, 'bold'),
+                        borderwidth=0)
         style.map('Danger.TButton',
-                  background=[('active', '#E74C3C'), ('hover', '#E74C3C')])
+                  background=[('active', '#A93226'), ('hover', '#A93226')])
         style.configure('TLabelframe', background=self.CLR_FRAME_BG,
                         bordercolor='#BA6B5E')
         style.configure('TLabelframe.Label', background=self.CLR_FRAME_BG,
@@ -808,7 +815,13 @@ class K2400DirectControlGUI:
                         foreground=self.CLR_TEXT_DARK,
                         insertcolor=self.CLR_TEXT_DARK)
         style.configure('TCombobox', fieldbackground=self.CLR_GRAPH_BG,
+                        background=self.CLR_BTN_BG,
                         foreground=self.CLR_TEXT_DARK)
+        style.map('TCombobox',
+                  fieldbackground=[('readonly', self.CLR_GRAPH_BG)],
+                  foreground=[('readonly', self.CLR_TEXT_DARK)],
+                  selectbackground=[('readonly', self.CLR_GRAPH_BG)],
+                  selectforeground=[('readonly', self.CLR_TEXT_DARK)])
         style.configure('TCheckbutton', background=self.CLR_FRAME_BG,
                         foreground=self.CLR_FG_LIGHT)
         style.configure('TRadiobutton', background=self.CLR_FRAME_BG,
@@ -888,9 +901,17 @@ class K2400DirectControlGUI:
         def _on_mousewheel(event):
             canvas.yview_scroll(int(-1 * (event.delta / 120)), 'units')
 
+        def _wheel_scrolls_panel(event):
+            _on_mousewheel(event)
+            return 'break'
+
         canvas.bind('<Enter>',
                     lambda e: canvas.bind_all('<MouseWheel>', _on_mousewheel))
         canvas.bind('<Leave>', lambda e: canvas.unbind_all('<MouseWheel>'))
+        for cls in ('TCombobox', 'TSpinbox'):
+            for seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(cls, seq)
+            self.root.bind_class(cls, '<MouseWheel>', _wheel_scrolls_panel)
 
         scroll_frame.grid_columnconfigure(0, weight=1)
         scroll_frame.grid_rowconfigure(99, weight=1)
@@ -937,12 +958,12 @@ class K2400DirectControlGUI:
 
         institute_font = ('Segoe UI', self.FONT_BASE[1] + 1, 'bold')
         ttk.Label(frame, text="UGC-DAE Consortium for Scientific Research",
-                  font=institute_font,
+                  font=institute_font, wraplength=300, justify='left',
                   background=self.CLR_FRAME_BG).grid(
-            row=0, column=1, padx=10, pady=(20, 0), sticky='sw')
+            row=0, column=1, padx=10, pady=(16, 0), sticky='sw')
         ttk.Label(frame, text="Mumbai Centre", font=institute_font,
                   background=self.CLR_FRAME_BG).grid(
-            row=1, column=1, padx=10, pady=(0, 5), sticky='nw')
+            row=1, column=1, padx=10, pady=(2, 5), sticky='nw')
 
         self.model_label = ttk.Label(frame, text="Keithley 2400 | not connected",
                                      background=self.CLR_FRAME_BG)
@@ -960,7 +981,7 @@ class K2400DirectControlGUI:
                                     state='readonly')
         self.visa_cb.grid(row=0, column=1, sticky='ew', padx=10, pady=5)
 
-        btn_frame = ttk.Frame(frame)
+        btn_frame = ttk.Frame(frame, style='Card.TFrame')
         btn_frame.grid(row=1, column=0, columnspan=2, sticky='ew', pady=5)
         btn_frame.grid_columnconfigure((0, 1, 2), weight=1)
         self.connect_btn = ttk.Button(btn_frame, text="Connect",
@@ -1027,7 +1048,7 @@ class K2400DirectControlGUI:
         ttk.Label(frame, text="Source:").grid(row=0, column=0, sticky='w',
                                               padx=10, pady=5)
         self.source_func_var = tk.StringVar(value='current')
-        func_frame = ttk.Frame(frame)
+        func_frame = ttk.Frame(frame, style='Card.TFrame')
         func_frame.grid(row=0, column=1, columnspan=2, sticky='w', padx=10)
         ttk.Radiobutton(func_frame, text="Current, measure voltage",
                         variable=self.source_func_var, value='current',
@@ -1240,8 +1261,9 @@ class K2400DirectControlGUI:
         frame.grid_columnconfigure(0, weight=1)
         self.console = scrolledtext.ScrolledText(
             frame, height=10, bg=self.CLR_CONSOLE_BG,
-            fg=self.CLR_TEXT_DARK, font=self.FONT_CONSOLE, wrap='word',
-            relief='flat')
+            fg=self.CLR_FG_LIGHT, font=self.FONT_CONSOLE, wrap='word',
+            relief='flat', highlightthickness=1,
+            highlightbackground=self.CLR_BORDER)
         self.console.grid(row=0, column=0, sticky='nsew', padx=8, pady=8)
 
     # -----------------------------------------------------------------------
@@ -1339,6 +1361,7 @@ class K2400DirectControlGUI:
             return
 
         self.is_connected = True
+        self._active_compliance = {}
         limits = self.backend.limits
         self.status_label.configure(text="● Connected",
                                     foreground=self.CLR_STATUS_OK)
@@ -1422,6 +1445,7 @@ class K2400DirectControlGUI:
         self.is_connected = False
         self.output_live = False
         self.compliance_confirmed = False
+        self._active_compliance = {}
         self.status_label.configure(text="● Not Connected",
                                     foreground=self.CLR_STATUS_BAD)
         self.model_label.configure(text="Keithley 2400 | not connected")
@@ -1530,11 +1554,16 @@ class K2400DirectControlGUI:
         if self.source_func_var.get() != 'resistance':
             return
         auto = self.ohms_mode_cb.current() == 0
+        self.compliance_confirmed = False
         self._sync_source_entry_state()
         if not self.is_connected:
             return
         try:
             self.backend.set_resistance_mode(auto)
+            if not auto:
+                # Manual ohms sources current; explicitly switch source mode
+                # so coming from Voltage mode cannot leave the K2400 sourcing V.
+                self.backend.set_source_function('current')
         except Exception as e:
             self.log(f"Could not set the ohms mode: {e}")
             self._error("Command failed", str(e))
@@ -1545,8 +1574,8 @@ class K2400DirectControlGUI:
                      "current cannot be changed in this mode, so the source "
                      "boxes are disabled.")
         else:
-            self.log("Manual ohms: set the source yourself; the instrument "
-                     "computes V/I.")
+            self.log("Manual ohms: source switched to current; set the source "
+                     "yourself and the instrument computes V/I.")
 
     def _sync_source_entry_state(self):
         """Grey the source boxes out when auto ohms forbids editing them."""
@@ -1604,6 +1633,64 @@ class K2400DirectControlGUI:
         self.backend.limits.check_operating_point(function, level, compliance)
         return function, level, compliance
 
+    def _get_active_compliance(self, function):
+        """Return the compliance limit currently active on the hardware.
+
+        Queries the instrument first so front-panel changes or unsent edits in
+        compliance_entry cannot spoof the 22 W operating-point check. Falls
+        back to the last value explicitly sent in this session if the readback
+        query fails.
+        """
+        try:
+            active = self.backend.get_compliance(function)
+            self._active_compliance[function] = active
+            return active
+        except Exception:
+            if function in self._active_compliance:
+                return self._active_compliance[function]
+            raise SafetyError(
+                "Could not verify the active hardware compliance from the "
+                "instrument. Click 'Send compliance' first so the operating "
+                "point and 22 W power envelope can be checked safely.")
+
+    def _validate_against_active_compliance(self, function, level):
+        """Validate `level` against the active hardware compliance, not the
+        potentially unsent compliance_entry text box."""
+        active_compliance = self._get_active_compliance(function)
+        try:
+            form_comp = self._read_float(self.compliance_entry,
+                                         "The compliance value")
+        except SafetyError:
+            form_comp = None
+        try:
+            self.backend.limits.check_operating_point(
+                function, level, active_compliance)
+        except SafetyError as e:
+            msg = str(e)
+            if (form_comp is not None
+                    and abs(form_comp - active_compliance)
+                    > 1e-12 * max(1.0, abs(active_compliance))):
+                unit_c = 'V' if function == 'current' else 'A'
+                msg += (
+                    f"\n\nChecked against active hardware compliance "
+                    f"({active_compliance:g} {unit_c}), not the unsent value "
+                    f"in the box ({form_comp:g} {unit_c}). Click 'Send "
+                    f"compliance' first.")
+            raise SafetyError(msg)
+        return active_compliance
+
+    def _ensure_manual_ohms_current_source(self):
+        """Ensure the K2400 is in CURR source mode before writing current in
+        Manual Ohms, even if the user selected Manual Ohms before connecting."""
+        if self.source_func_var.get() != 'resistance' or self.auto_ohms:
+            return
+        try:
+            hw_func = self.backend.get_source_function()
+        except Exception:
+            hw_func = None
+        if hw_func != 'current':
+            self.backend.set_source_function('current')
+
     def _apply_compliance(self):
         if not self.is_connected:
             return
@@ -1621,6 +1708,7 @@ class K2400DirectControlGUI:
             self.log(f"Could not set compliance: {e}")
             self._error("Command failed", str(e))
             return
+        self._active_compliance[function] = compliance
         self.compliance_confirmed = True
         unit = 'V' if function == 'current' else 'A'
         self.log(f"Compliance set to {compliance:g} {unit}.")
@@ -1631,19 +1719,22 @@ class K2400DirectControlGUI:
         if self._ramping:
             self.log("Still stepping to the last level; ignoring.")
             return
+        if self.auto_ohms:
+            self.log("Auto ohms picks the test current itself; the "
+                     "manual warns the instrument errors if you try to "
+                     "set it.")
+            return
         try:
-            function, level, _compliance = self._current_operating_point()
-            if function is None:
-                self.log("Auto ohms picks the test current itself; the "
-                         "manual warns the instrument errors if you try to "
-                         "set it.")
-                return
+            function = self._effective_source_function()
+            level = self._read_float(self.level_entry, "The source level")
+            self._validate_against_active_compliance(function, level)
         except SafetyError as e:
             self._warn("Outside the safe envelope", str(e))
             return
 
         unit = 'A' if function == 'current' else 'V'
         try:
+            self._ensure_manual_ohms_current_source()
             if self.ramp_var.get() and self.output_live:
                 self._ramping = True
                 try:
@@ -1873,11 +1964,22 @@ class K2400DirectControlGUI:
             except Exception as e:
                 self._error("Command failed", str(e))
                 return
+            self._active_compliance[function] = compliance
             self.compliance_confirmed = True
+        else:
+            # Compliance was already confirmed earlier; re-check against the
+            # active hardware compliance in case compliance_entry was edited
+            # without clicking "Send compliance".
+            try:
+                self._validate_against_active_compliance(function, level)
+            except SafetyError as e:
+                self._warn("Outside the safe envelope", str(e))
+                return
 
         try:
-            # Always start from zero and walk up, so switching the output on
-            # never lands a finite level on the sample as a step.
+            self._ensure_manual_ohms_current_source()
+            # Always write the requested source level before energising so a
+            # stale non-zero level already in the K2400 is never applied.
             if self.ramp_var.get() and level != 0:
                 self.backend.set_source_level(function, 0.0)
                 self.backend.output_on()
@@ -1887,6 +1989,7 @@ class K2400DirectControlGUI:
                 finally:
                     self._ramping = False
             else:
+                self.backend.set_source_level(function, level)
                 self.backend.output_on()
         except Exception as e:
             self._ramping = False

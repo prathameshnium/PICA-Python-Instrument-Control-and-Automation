@@ -339,16 +339,21 @@ def apply_pattern(base, pattern="none", cycles=1, repeat_turning_points=True, ho
             virgin = [0.0] + [v for v in to_pos if v > 0]
             loop = [to_neg, to_pos]
         else:
-            # The range stays on one side of zero (e.g. 0 to 5, or 0.1 to 1000
-            # log): treat it as the quarter ramp and mirror it about zero.
-            #   Q1  start -> stop        Q2  stop -> start
-            #   Q3  -start -> -stop      Q4  -stop -> -start
+            # The range stays on one side of zero (e.g. 0 to 5, 5 to 0, or
+            # 0.1 to 1000 log): orient the quarter ramp from near-zero -> peak
+            # (q_out) and peak -> near-zero (q_in) so mirroring about zero
+            # always crosses smoothly through the near-zero end and never
+            # jumps directly from ±V_max to ∓V_max when |start| > |stop|.
             # Q2+Q3 and Q4+Q1 are each stitched into ONE full swing first, so
             # the seam at zero is never treated as a turning point (no
             # "0, 0" repeat there; a 0 shared by both quarters appears once).
-            virgin = up
-            to_neg = _join([down, _neg(up)], False)
-            to_pos = _join([_neg(down), up], False)
+            if abs(start) <= abs(stop):
+                q_out, q_in = up, down
+            else:
+                q_out, q_in = down, up
+            virgin = q_out
+            to_neg = _join([q_in, _neg(q_out)], False)
+            to_pos = _join([_neg(q_in), q_out], False)
             loop = [to_neg, to_pos]
         segs = []
         if pattern == "hyst5":
@@ -406,11 +411,39 @@ def analyze_list(values, rel_tol=0.02):
         "turning_points": 0,
         "repeats": 0,
         "integers": bool(vals) and all(float(v).is_integer() for v in vals),
+        "polarity_jumps": [],
+        "warnings": [],
     }
     if len(vals) < 2:
         return info
     diffs = [b - a for a, b in zip(vals, vals[1:])]
     info["repeats"] = sum(1 for d in diffs if d == 0)
+
+    # Detect large instantaneous polarity reversals (e.g. +V_max -> -V_max) on
+    # the full list before any monotonic-run slicing below.
+    span = info["max"] - info["min"]
+    nz_steps = [abs(d) for d in diffs if d != 0]
+    med_step = float(np.median(nz_steps)) if nz_steps else 0.0
+    if span > 0:
+        jumps = []
+        for idx, (a, b) in enumerate(zip(vals, vals[1:])):
+            if (a > 0 and b < 0) or (a < 0 and b > 0):
+                jump = abs(b - a)
+                is_large = (
+                    (jump >= 0.5 * span
+                     and (len(nz_steps) <= 1 or jump > 2.0 * med_step or jump >= 0.8 * span))
+                    or (med_step > 0 and jump > 3.0 * med_step
+                        and abs(a) > med_step and abs(b) > med_step)
+                )
+                if is_large:
+                    jumps.append((idx, a, b))
+        if jumps:
+            info["polarity_jumps"] = jumps
+            first_i, first_a, first_b = jumps[0]
+            info["warnings"].append(
+                f"Warning: {len(jumps)} large polarity-reversing jump(s) "
+                f"(e.g. index {first_i}: {first_a:g} -> {first_b:g})."
+            )
     signs = [1 if d > 0 else -1 for d in diffs if d != 0]
     info["turning_points"] = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
     if not signs:
@@ -938,6 +971,8 @@ class PICAListMakerApp:
         if info["repeats"]:
             lines.append(f"{info['repeats']} repeated neighbour(s).")
         lines.append("All whole numbers." if info["integers"] else "Contains non-integers.")
+        for warning in info.get("warnings", []):
+            lines.append(warning)
         self.check_result_var.set("\n".join(lines))
         self._plot_source = "check"
         self._plot(vals, "Pasted list")

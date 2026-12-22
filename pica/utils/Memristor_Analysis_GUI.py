@@ -165,11 +165,14 @@ def sweep_loops(rows, cycle=None):
     for r in rows:
         if r.get("phase") not in ("sweep", "pulse"):
             continue
-        if cycle is not None and int(num(r.get("cycle"))) != int(cycle):
-            continue
-        loop = int(num(r.get("loop"))) if r.get("loop") not in ("", None) else 1
-        seg = r.get("segment")
-        seg = int(num(seg)) if seg not in ("", None) else 0
+        if cycle is not None:
+            c = num(r.get("cycle"))
+            if not math.isfinite(c) or int(c) != int(cycle):
+                continue
+        l_val = num(r.get("loop"))
+        loop = int(l_val) if math.isfinite(l_val) else 1
+        s_val = num(r.get("segment"))
+        seg = int(s_val) if math.isfinite(s_val) else 0
         loops.setdefault(loop, {}).setdefault(seg, []).append(r)
     return loops
 
@@ -200,10 +203,13 @@ def endurance_leg_segments(rows, cycle):
     time in the _log file identifies the repeat)."""
     out = {}
     for r in rows:
-        if r.get("phase") != "sweep" or int(num(r.get("cycle"))) != int(cycle):
+        if r.get("phase") != "sweep":
             continue
-        seg = r.get("segment")
-        seg = int(num(seg)) if seg not in ("", None) else 0
+        c = num(r.get("cycle"))
+        if not math.isfinite(c) or int(c) != int(cycle):
+            continue
+        s_val = num(r.get("segment"))
+        seg = int(s_val) if math.isfinite(s_val) else 0
         out.setdefault((str(r.get("leg", "")), seg), []).append(r)
     order = {"set": 0, "reset": 1}
     return [(leg, seg, out[(leg, seg)]) for leg, seg in sorted(out, key=lambda k: (order.get(k[0], 2), k[0], k[1]))]
@@ -365,7 +371,7 @@ def read_curve(rows):
         if row.get("phase") != "read":
             continue
         tt, rr = num(row.get("t_since_write_s")), num(row.get("R_ohm"))
-        if math.isnan(tt) or math.isnan(rr) or tt <= 0 or rr == 0:
+        if not math.isfinite(tt) or not math.isfinite(rr) or tt <= 0 or rr == 0:
             continue
         t.append(tt)
         r.append(abs(rr))
@@ -426,10 +432,17 @@ def first_failure_cycle(cycles, windows, threshold, k):
     """First cycle from which the window stays below threshold for k cycles
     in a row (an empty window counts as below). None if never."""
     k = max(1, int(k))
-    below = [(math.isnan(w) or w < threshold) for w in windows]
+    pairs = []
+    for c, w in zip(cycles, windows):
+        cf = num(c)
+        if not math.isfinite(cf):
+            continue
+        pairs.append((int(cf), num(w)))
+    pairs.sort(key=lambda cw: cw[0])
+    below = [(math.isnan(w) or w < threshold) for _, w in pairs]
     for start in range(0, len(below) - k + 1):
         if all(below[start:start + k]):
-            return int(cycles[start])
+            return pairs[start][0]
     return None
 
 
@@ -519,6 +532,8 @@ class _TabBase:
             v = float(text)
         except ValueError:
             raise ValueError(f"{label}: '{text}' is not a number.")
+        if not math.isfinite(v):
+            raise ValueError(f"{label}: '{text}' must be a finite number.")
         if minimum is not None and v < minimum:
             raise ValueError(f"{label} must be at least {minimum:g}.")
         return v
@@ -834,8 +849,8 @@ class EnduranceTab(_TabBase):
             self.results.append((name, mode, len(rows), fail, n_ret))
             vs = [num(r.get("V_set_trip_V")) for r in rows]
             vr = [num(r.get("V_reset_trip_V")) for r in rows]
-            vs = [v for v in vs if not math.isnan(v)]
-            vr = [abs(v) for v in vr if not math.isnan(v)]
+            vs = [abs(v) for v in vs if math.isfinite(v)]
+            vr = [abs(v) for v in vr if math.isfinite(v)]
             if vs:
                 self.ax_h.hist(vs, bins=min(20, max(3, len(set(vs)))), color=MARK_SET, alpha=0.7, label=f"|V set trip| n={len(vs)}")
             if vr:
@@ -865,13 +880,15 @@ class EnduranceTab(_TabBase):
         self.ax_iv.set_ylabel("I (A)")
         self.ax_iv.grid(True, alpha=0.3)
         if raws and cycle_text:
-            cycle = int(float(cycle_text))
-            for path, blocks, columns, rows in raws:
-                plot_raw_cycle(self.ax_iv, self.rows_of_cycle(path, rows, cycle), cycle)
-            self.ax_iv.set_title(f"raw cycle {cycle}", fontsize=9)
-            handles, labels = self.ax_iv.get_legend_handles_labels()
-            if labels:
-                self.ax_iv.legend(fontsize=7, loc='best')
+            c_val = num(cycle_text)
+            if math.isfinite(c_val):
+                cycle = int(c_val)
+                for path, blocks, columns, rows in raws:
+                    plot_raw_cycle(self.ax_iv, self.rows_of_cycle(path, rows, cycle), cycle)
+                self.ax_iv.set_title(f"raw cycle {cycle}", fontsize=9)
+                handles, labels = self.ax_iv.get_legend_handles_labels()
+                if labels:
+                    self.ax_iv.legend(fontsize=7, loc='best')
         self.figure.suptitle("Endurance", fontsize=10)
         self.say(lines, clear=True)
         self.redraw()

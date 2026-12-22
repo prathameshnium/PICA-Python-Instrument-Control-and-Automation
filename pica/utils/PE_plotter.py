@@ -54,6 +54,7 @@ class PEPlotterAppGUI:
         self._layout_key = None    # what tight_layout was last computed for
         self.file_ui_elements = {} # {filepath: {'var': boolVar, 'chk': checkbutton, 'lbl': label, 'frame': frame}}
         self.logo_image = None
+        self._pending_logs = []
 
         self.setup_styles()
         self.create_widgets()
@@ -180,6 +181,12 @@ class PEPlotterAppGUI:
         self.console = scrolledtext.ScrolledText(console_frame, state='disabled', bg=self.CLR_CONSOLE_BG, fg=self.CLR_FG, font=('Consolas', 9), wrap='word', borderwidth=0)
         self.console.pack(fill='both', expand=True, padx=5, pady=5)
 
+        if getattr(self, '_pending_logs', None):
+            pending = list(self._pending_logs)
+            self._pending_logs.clear()
+            for msg in pending:
+                self.log(msg)
+
         return panel
 
     def _create_right_panel(self, parent):
@@ -208,6 +215,11 @@ class PEPlotterAppGUI:
         return panel
 
     def log(self, message):
+        if not hasattr(self, 'console') or self.console is None:
+            if not hasattr(self, '_pending_logs'):
+                self._pending_logs = []
+            self._pending_logs.append(message)
+            return
         ts = datetime.now().strftime("%H:%M:%S")
         log_msg = f"[{ts}] {message}\n"
         self.console.config(state='normal')
