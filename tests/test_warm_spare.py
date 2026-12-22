@@ -88,6 +88,76 @@ def test_env_opt_out(monkeypatch):
 def test_preload_list_leaves_pyplot_out():
     # pyplot would settle matplotlib's backend before a module picks one.
     assert "matplotlib.pyplot" not in spawn_target.PREWARM_MODULES
+    assert "matplotlib.pyplot" not in spawn_target.PREWARM_TAIL_MODULES
+    # Heavy optional tail runs after core matplotlib + Agg warmup.
+    assert "pymeasure.instruments.keithley" not in spawn_target.PREWARM_MODULES
+    assert "pymeasure.instruments.keithley" in spawn_target.PREWARM_TAIL_MODULES
+
+
+def test_prewarm_interrupted_handles_poll_states_and_broken_pipe():
+    import types
+    assert spawn_target._prewarm_interrupted(None) is False
+    assert spawn_target._prewarm_interrupted(types.SimpleNamespace()) is False
+    assert spawn_target._prewarm_interrupted(
+        types.SimpleNamespace(poll=lambda: False)) is False
+    assert spawn_target._prewarm_interrupted(
+        types.SimpleNamespace(poll=lambda: True)) is True
+
+    def _raise_broken():
+        raise BrokenPipeError("pipe closed")
+
+    def _raise_eof():
+        raise EOFError("eof")
+
+    assert spawn_target._prewarm_interrupted(
+        types.SimpleNamespace(poll=_raise_broken)) is True
+    assert spawn_target._prewarm_interrupted(
+        types.SimpleNamespace(poll=_raise_eof)) is True
+
+
+def test_prewarm_stops_early_when_job_arrives_or_pipe_closes(monkeypatch):
+    import importlib
+    import types
+
+    imported = []
+    monkeypatch.setattr(spawn_target, "PREWARM_MODULES", ("mod_a", "mod_b", "mod_c"))
+    monkeypatch.setattr(spawn_target, "PREWARM_TAIL_MODULES", ("mod_tail",))
+    monkeypatch.setattr(importlib, "import_module", imported.append)
+
+    calls = {"n": 0}
+
+    def poll_after_first():
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    spawn_target._prewarm(types.SimpleNamespace(poll=poll_after_first))
+    assert imported == ["mod_a"]
+
+    imported.clear()
+
+    def poll_broken():
+        raise BrokenPipeError("launcher closed")
+
+    spawn_target._prewarm(types.SimpleNamespace(poll=poll_broken))
+    assert imported == []
+
+
+def test_prewarm_tail_runs_last_and_interrupts_between_tail_steps(monkeypatch):
+    import importlib
+    import types
+
+    events = []
+    monkeypatch.setattr(spawn_target, "PREWARM_MODULES", ("mod_core",))
+    monkeypatch.setattr(
+        spawn_target, "PREWARM_TAIL_MODULES", ("pandas", "pymeasure.instruments.keithley"))
+    monkeypatch.setattr(importlib, "import_module", lambda name: events.append(name))
+
+    def poll_between_tail():
+        # Stop after pandas has imported, before pymeasure starts.
+        return "pandas" in events
+
+    spawn_target._prewarm(types.SimpleNamespace(poll=poll_between_tail))
+    assert events == ["mod_core", "pandas"]
 
 
 def test_launcher_routes_every_launch_through_spawn_module():

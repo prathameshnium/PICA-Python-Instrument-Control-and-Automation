@@ -486,7 +486,7 @@ def test_the_warm_spare_passes_the_flag_on(staged, monkeypatch):
     spare._proc = types.SimpleNamespace(is_alive=lambda: True)
     spare._conn = types.SimpleNamespace(send=sent.append, close=lambda: None)
     spare.take("x.py", ["a"], **({"staged": True} if staged else {}))
-    monkeypatch.setattr(spawn_target, "_prewarm", lambda: None)
+    monkeypatch.setattr(spawn_target, "_prewarm", lambda *a: None)
     monkeypatch.setattr(spawn_target, "run_script_process", lambda *a: ran.append(("stock",) + a))
     monkeypatch.setattr(spawn_target, "run_staged_process", lambda *a: ran.append(("staged",) + a))
     spawn_target.warm_spare_main(types.SimpleNamespace(recv=sent.pop, close=lambda: None))

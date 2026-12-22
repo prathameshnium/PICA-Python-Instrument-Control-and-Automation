@@ -379,6 +379,7 @@ def fail_staged_run():
 TK_OPT_ENV = "PICA_NO_TK_OPT"
 MPL_RESIZE_DEBOUNCE_MS = 50
 MPL_DRAW_IDLE_MIN_MS = 33
+MPL_DRAW_IDLE_MAX_MS = 500
 CANVAS_SCROLLREGION_DEBOUNCE_MS = 40
 TEXT_NEAR_BOTTOM_FRAC = 0.999
 
@@ -421,7 +422,8 @@ def _apply_mpl_fast_rcparams():
 
 
 def _patch_mpl_draw_idle():
-    """Coalesce rapid FigureCanvasTkAgg.draw_idle() calls (33 ms floor) if
+    """Coalesce rapid FigureCanvasTkAgg.draw_idle() calls (33 ms floor,
+    adapting to the previous draw's duration up to MPL_DRAW_IDLE_MAX_MS) if
     matplotlib's TkAgg backend is already imported. Never imports matplotlib."""
     mod = sys.modules.get("matplotlib.backends.backend_tkagg")
     if mod is None:
@@ -441,6 +443,7 @@ def _patch_mpl_draw_idle():
         tcl_error = Exception
     import time
     min_interval_s = MPL_DRAW_IDLE_MIN_MS / 1000.0
+    max_interval_s = MPL_DRAW_IDLE_MAX_MS / 1000.0
 
     def coalesced_draw_idle(self, *args, **kwargs):
         if getattr(self, "_idle_draw_id", None):
@@ -452,22 +455,30 @@ def _patch_mpl_draw_idle():
 
         now = time.monotonic()
         last = getattr(self, "_pica_last_idle_draw", 0.0)
+        last_dur = getattr(self, "_pica_last_draw_duration", 0.0)
+        # Measure spacing from draw completion and adapt to the last draw's
+        # duration (capped at MPL_DRAW_IDLE_MAX_MS) so slow renders never run
+        # back-to-back and starve Tk input/Stop buttons.
+        target_interval_s = min(max_interval_s, max(min_interval_s, last_dur))
         elapsed = now - last
 
         def _run_idle_draw(*_args):
+            t0 = time.monotonic()
             try:
-                self._pica_last_idle_draw = time.monotonic()
                 self.draw()
             except tcl_error:
                 pass
             finally:
+                t1 = time.monotonic()
+                self._pica_last_idle_draw = t1
+                self._pica_last_draw_duration = max(0.0, t1 - t0)
                 self._idle_draw_id = None
 
         try:
-            if last == 0.0 or elapsed >= min_interval_s:
+            if last == 0.0 or elapsed >= target_interval_s:
                 self._idle_draw_id = tkcanvas.after_idle(_run_idle_draw)
             else:
-                delay_ms = max(1, int((min_interval_s - elapsed) * 1000.0))
+                delay_ms = max(1, int((target_interval_s - elapsed) * 1000.0))
                 self._idle_draw_id = tkcanvas.after(delay_ms, _run_idle_draw)
         except tcl_error:
             self._idle_draw_id = None
@@ -1064,18 +1075,28 @@ def run_staged_process(script_path, argv=None, source="launcher-staged"):
 # run unchanged, exactly as run_script_process runs them.
 
 # What the modules import (tallied over pica/): Tk dialogs on every window,
-# matplotlib's TkAgg canvas in ~105 scripts, pyvisa in ~125, pymeasure's
-# Keithley drivers in ~28. Each is optional; a missing one is just skipped.
-# pyplot is left out on purpose: it is rare in the modules and importing it
-# would settle matplotlib's backend before the script chooses its own.
+# Pillow on ~120 scripts, pyvisa on ~127, matplotlib's TkAgg canvas on ~124.
+# Ordered fastest/most-universal first so early clicks interrupt cleanly with
+# maximum useful warmup already done. pyplot is left out on purpose: it is
+# rare in the modules and importing it would settle matplotlib's backend
+# before the script chooses its own.
 PREWARM_MODULES = (
     "tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox",
     "tkinter.scrolledtext", "tkinter.font",
+    "PIL.Image", "PIL.ImageTk",
+    "pyvisa", "pyvisa.errors",
     "numpy",
     "matplotlib", "matplotlib.figure", "matplotlib.gridspec",
     "matplotlib.ticker", "matplotlib.backends.backend_tkagg",
-    "PIL.Image", "PIL.ImageTk",
-    "pyvisa", "pyvisa.errors",
+)
+
+# Heavy optional tail (~17% of GUIs import pymeasure, which pulls in pandas).
+# Runs LAST -- after the Matplotlib Agg font warmup -- and only while the
+# spare is still idle, so early clicks on non-pymeasure modules avoid waiting
+# on unstarted tail imports. pandas is listed explicitly first to give an
+# extra interruption point before the remaining pymeasure drivers load.
+PREWARM_TAIL_MODULES = (
+    "pandas",
     "pymeasure.instruments.keithley",
 )
 
@@ -1088,23 +1109,53 @@ def warm_spare_enabled():
         "1", "true", "yes", "on")
 
 
-def _prewarm():
+def _prewarm_interrupted(conn):
+    """True if a job has arrived on `conn` or the launcher closed the pipe.
+
+    On Windows a closed Pipe raises BrokenPipeError from poll() rather than
+    returning True, so treat OSError/EOFError as interrupted and let recv()
+    exit cleanly.
+    """
+    if conn is None:
+        return False
+    poll = getattr(conn, "poll", None)
+    if poll is None:
+        return False
+    try:
+        return bool(poll())
+    except (OSError, EOFError):
+        return True
+
+
+def _prewarm(conn=None):
     """Import what the modules use, then warm matplotlib's font caches.
 
-    Warnings are silenced only here (gpib_ctypes complains when no GPIB
-    library is installed); a module that imports the same package later
-    simply finds it loaded. Nothing global is changed: no backend is
-    selected, no rcParams are touched and no Tk window is made.
+    When `conn` is supplied, checks between steps and returns early as soon
+    as a job arrives (or the pipe closes) so an early click never waits for
+    unused imports. Warnings are silenced only here (gpib_ctypes complains
+    when no GPIB library is installed); nothing global is changed: no backend
+    is selected, no rcParams are touched and no Tk window is made.
     """
     import importlib
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for name in PREWARM_MODULES:
+            if _prewarm_interrupted(conn):
+                return
             try:
                 importlib.import_module(name)
             except Exception:
                 pass
+        if _prewarm_interrupted(conn):
+            return
+        try:
+            import PIL.Image
+            PIL.Image.preinit()
+        except Exception:
+            pass
+        if _prewarm_interrupted(conn):
+            return
         # The first figure a process lays out loads the font files and
         # builds the text-metric caches (over a second of tight_layout in a
         # module's first draw). An off-screen Agg figure does that once
@@ -1123,6 +1174,13 @@ def _prewarm():
             fig.canvas.draw()
         except Exception:
             pass
+        for name in PREWARM_TAIL_MODULES:
+            if _prewarm_interrupted(conn):
+                return
+            try:
+                importlib.import_module(name)
+            except Exception:
+                pass
 
 
 def warm_spare_main(conn):
@@ -1132,7 +1190,7 @@ def warm_spare_main(conn):
     script; closing the pipe instead (the
     launcher quit or replaced the spare) ends the process quietly.
     """
-    _prewarm()
+    _prewarm(conn)
     try:
         job = conn.recv()
     except (EOFError, OSError):

@@ -480,6 +480,96 @@ def test_patch_mpl_draw_idle_coalesces_bursts(monkeypatch):
     assert len(draws) == 2
 
 
+def test_patch_mpl_draw_idle_adapts_spacing_to_slow_draws_and_caps(monkeypatch):
+    import time as _time
+
+    clock = [100.0]
+    draw_cost = [0.15]  # 150 ms slow draw (> 33 ms floor)
+    draws = []
+
+    class _FakeCanvas:
+        def __init__(self, tkcanvas):
+            self._tkcanvas = tkcanvas
+            self._idle_draw_id = None
+
+        def draw(self):
+            draws.append(1)
+            clock[0] += draw_cost[0]
+
+        def draw_idle(self):
+            self.draw()
+
+    class _FakeTkCanvas:
+        def __init__(self):
+            self.idle_cbs = []
+            self.after_cbs = []
+            self._tok = 0
+
+        def after_idle(self, cb):
+            self._tok += 1
+            self.idle_cbs.append(cb)
+            return f"idle_{self._tok}"
+
+        def after(self, ms, cb):
+            self._tok += 1
+            self.after_cbs.append((ms, cb))
+            return f"after_{self._tok}"
+
+    fake_mod = types.ModuleType("matplotlib.backends.backend_tkagg")
+    fake_mod.FigureCanvasTkAgg = _FakeCanvas
+    monkeypatch.setitem(sys.modules, "matplotlib.backends.backend_tkagg",
+                        fake_mod)
+    monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+    assert spawn_target._patch_mpl_draw_idle() is True
+
+    host = _FakeTkCanvas()
+    c = _FakeCanvas(host)
+
+    # First draw runs via after_idle and takes 150 ms.
+    c.draw_idle()
+    assert len(host.idle_cbs) == 1
+    host.idle_cbs.pop(0)()
+    assert len(draws) == 1
+
+    # Immediate follow-up right after completion must wait ~150 ms (not 0 ms).
+    c.draw_idle()
+    assert len(host.after_cbs) == 1
+    ms, cb = host.after_cbs.pop(0)
+    assert ms == 150
+
+    # A very slow 2.0 s draw must cap spacing at MPL_DRAW_IDLE_MAX_MS.
+    draw_cost[0] = 2.0
+    cb()
+    assert len(draws) == 2
+    c.draw_idle()
+    assert len(host.after_cbs) == 1
+    ms2, _cb2 = host.after_cbs.pop(0)
+    assert ms2 == spawn_target.MPL_DRAW_IDLE_MAX_MS
+
+    # Non-Tcl exception during draw() still clears _idle_draw_id so later draws run.
+    c._idle_draw_id = None
+    c._pica_last_idle_draw = 0.0
+    orig_draw = c.draw
+
+    def _boom():
+        raise ValueError("transient draw error")
+
+    c.draw = _boom
+    c.draw_idle()
+    try:
+        host.idle_cbs.pop(0)()
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+    assert c._idle_draw_id is None
+    c.draw = orig_draw
+    clock[0] += 1.0
+    c.draw_idle()
+    assert len(host.idle_cbs) == 1
+    host.idle_cbs.pop(0)()
+    assert len(draws) == 3
+
+
 # ------------------------------------ batched tk.Text console flush (zero-loss)
 def _fake_tk_with_text_and_canvas(monkeypatch):
     """Fake tkinter with Misc, Canvas, Frame, Text, PanedWindow, Tk."""

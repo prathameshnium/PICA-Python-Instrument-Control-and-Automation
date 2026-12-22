@@ -786,7 +786,28 @@ def test_sweep_legend_adds_a_column_per_25_loops_and_redraws_fast():
         gui.figure.canvas.draw()
         leg = gui.ax_lin.get_legend()
         assert leg._ncols == ncol and len(leg.texts) == n, n
+        assert len(gui.ax_lin.lines) + len(gui.ax_log.lines) <= 24, n
         assert time.time() - t0 < 5, n
+
+
+def test_sweep_redraw_batches_all_segments_and_only_labels_seg1_loops():
+    from matplotlib.figure import Figure
+    gui = object.__new__(sweep.SweepGUI)
+    gui.figure = Figure(figsize=(9, 4))
+    gui.ax_lin, gui.ax_log = gui.figure.subplots(1, 2)
+    gui.params = {}
+    gui.points = [
+        {"loop": 1, "segment": 1, "V_meas_V": 0.0, "I_A": 0.0, "compliance_flag": 0},
+        {"loop": 1, "segment": 1, "V_meas_V": 1.0, "I_A": 1e-5, "compliance_flag": 1},
+        {"loop": 1, "segment": 2, "V_meas_V": 0.5, "I_A": 5e-6, "compliance_flag": 0},
+        # Loop 2 has only segment 3 (no segment 1): must not get a legend label.
+        {"loop": 2, "segment": 3, "V_meas_V": -1.0, "I_A": -1e-5, "compliance_flag": 1},
+    ]
+    gui.redraw()
+    gui.figure.canvas.draw()
+    leg = gui.ax_lin.get_legend()
+    assert [t.get_text() for t in leg.texts] == ["loop 1"]
+    assert len(gui.ax_lin.lines) + len(gui.ax_log.lines) <= 24
 
 
 if __name__ == "__main__":

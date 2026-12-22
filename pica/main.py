@@ -178,6 +178,17 @@ def launch_plotter_utility():
         messagebox.showerror("Launch Error", f"Failed to launch Plotter Utility: {e}")
 
 
+_RESOURCE_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_RESOURCE_PARENT_DIR = os.path.join(_RESOURCE_SCRIPT_DIR, '..')
+_RESOURCE_IS_SOURCE_CHECKOUT = os.path.exists(
+    os.path.join(_RESOURCE_PARENT_DIR, 'pyproject.toml'))
+try:
+    _RESOURCE_PARENT_TOP = frozenset(
+        os.path.normcase(name) for name in os.listdir(_RESOURCE_PARENT_DIR))
+except OSError:
+    _RESOURCE_PARENT_TOP = None
+
+
 def resource_path(relative_path):
     """
     Get absolute path to resource, works for dev and for PyInstaller.
@@ -186,13 +197,25 @@ def resource_path(relative_path):
         base_path = sys._MEIPASS
         return os.path.join(base_path, relative_path)
     except Exception:
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        installed_path = os.path.join(script_dir, relative_path)
-        dev_path = os.path.join(script_dir, '..', relative_path)
+        installed_path = os.path.join(_RESOURCE_SCRIPT_DIR, relative_path)
+        if (_RESOURCE_PARENT_TOP is not None
+                and isinstance(relative_path, str)
+                and not os.path.isabs(relative_path)):
+            parts = relative_path.replace('\\', '/').split('/')
+            top = parts[0]
+            if (top not in ('', '.', '..')
+                    and '..' not in parts
+                    and os.path.normcase(top) not in _RESOURCE_PARENT_TOP):
+                # Top-level entry is absent from the parent directory, so
+                # dev_path cannot exist and both remaining checks return
+                # installed_path.
+                return installed_path
+
+        dev_path = os.path.join(_RESOURCE_PARENT_DIR, relative_path)
 
         # In a source checkout, prefer the repo root over stale copies left
         # inside pica/ by a prior wheel build (setup.py build_py).
-        if os.path.exists(os.path.join(script_dir, '..', 'pyproject.toml')) and os.path.exists(dev_path):
+        if _RESOURCE_IS_SOURCE_CHECKOUT and os.path.exists(dev_path):
             return dev_path
 
         if os.path.exists(installed_path):

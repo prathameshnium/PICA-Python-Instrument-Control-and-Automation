@@ -3847,11 +3847,10 @@ class PICALauncherV2:
         self._tplog_ui = None
         self._reload_press_after = None
         self._reload_long_fired = False
-        # Ctrl+F search: one index for every window, one panel per window
-        # (built on first use), and what is on screen right now.
-        self._search_index = build_search_index(
-            CATALOG, QUICK_CATALOG, self.SCRIPT_PATHS, UTILITY_TOOLS,
-            SETTINGS_TOOLS)
+        # Ctrl+F search: one index for every window (built on first access via
+        # the _search_index property), one panel per window (built on first
+        # use), and what is on screen right now.
+        self._search_index_cache = None
         self._search_panels = {}        # str(window) -> its panel
         self._search_window = None      # the window the open panel is over
         self._search_win = None         # the open panel's frame, if any
@@ -3905,6 +3904,21 @@ class PICALauncherV2:
         self._startup_status_after = self.root.after(450, self._open_startup_status)
         # Backstop for _reveal: shown even if the logo canvas is never exposed.
         self._reveal_after = self.root.after(1500, self._reveal)
+
+    @property
+    def _search_index(self):
+        """Lazily build and cache the shared module search index on first use."""
+        idx = getattr(self, '_search_index_cache', None)
+        if idx is None:
+            idx = build_search_index(
+                CATALOG, QUICK_CATALOG, self.SCRIPT_PATHS, UTILITY_TOOLS,
+                SETTINGS_TOOLS)
+            self._search_index_cache = idx
+        return idx
+
+    @_search_index.setter
+    def _search_index(self, value):
+        self._search_index_cache = value
 
     def _reveal(self):
         """Make the launcher visible, once, after its first layout."""

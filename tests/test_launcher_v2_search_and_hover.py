@@ -368,7 +368,10 @@ def test_search_avoids_scattered_subsequence_and_category_pollution():
 
 # ---------------------------------------------------------- launcher wiring
 def _method_source(name):
-    return inspect.getsource(getattr(launcher.PICALauncherV2, name))
+    obj = getattr(launcher.PICALauncherV2, name)
+    if isinstance(obj, property):
+        obj = obj.fget
+    return inspect.getsource(obj)
 
 
 def test_no_toolbar_carries_a_search_box_any_more():
@@ -416,8 +419,20 @@ def test_closing_advanced_closes_its_popups():
 
 
 def test_the_launcher_uses_the_shared_index_and_search():
-    assert "build_search_index(" in _method_source("__init__")
+    assert "build_search_index(" in _method_source("_search_index")
+    assert "build_search_index(" not in _method_source("__init__")
     assert "search_modules(" in _method_source("run_search")
+
+
+def test_search_index_property_builds_lazily_and_supports_setter():
+    app = object.__new__(launcher.PICALauncherV2)
+    assert getattr(app, "_search_index_cache", None) is None
+    idx = app._search_index
+    assert idx is app._search_index
+    assert len(idx) >= len(CATALOG_KEYS)
+    custom = [{"key": "stub"}]
+    app._search_index = custom
+    assert app._search_index is custom
 
 
 # -------------------------------------------------------- real Tk (optional)

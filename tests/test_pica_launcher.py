@@ -50,3 +50,36 @@ def test_pica_launcher_initialization(mock_app_dependencies):
         assert app is not None
         
         print("\n[SUCCESS] PICALauncherApp initialized safely with Mock Tk and Mock Font.")
+
+
+def test_resource_path_resolution_and_meipass(monkeypatch):
+    import pica.main as pica_main
+
+    # Package script skips repo-root stat when top-level dir isn't in repo root.
+    iv_path = pica_main.resource_path("keithley/k2400/IV_K2400_GUI.py")
+    assert os.path.samefile(
+        iv_path,
+        os.path.join(project_root, "pica", "keithley", "k2400", "IV_K2400_GUI.py"),
+    )
+
+    # Repo-root docs prefer the repo checkout over any stale copy in pica/.
+    readme_path = pica_main.resource_path("README.md")
+    assert os.path.samefile(readme_path, os.path.join(project_root, "README.md"))
+    dot_readme = pica_main.resource_path("./README.md")
+    assert os.path.samefile(dot_readme, os.path.join(project_root, "README.md"))
+    if os.name == "nt":
+        backslash_docs = pica_main.resource_path(r"docs\User_Manual.md")
+        assert os.path.samefile(
+            backslash_docs, os.path.join(project_root, "docs", "User_Manual.md"))
+    parent_traversal = pica_main.resource_path("keithley/../README.md")
+    assert os.path.samefile(
+        parent_traversal, os.path.join(project_root, "README.md"))
+
+    # Fallback when _RESOURCE_PARENT_TOP is unavailable matches fast path.
+    monkeypatch.setattr(pica_main, "_RESOURCE_PARENT_TOP", None)
+    assert pica_main.resource_path("keithley/k2400/IV_K2400_GUI.py") == iv_path
+
+    # PyInstaller _MEIPASS is checked dynamically on every call.
+    monkeypatch.setattr(sys, "_MEIPASS", "/fake_meipass", raising=False)
+    assert pica_main.resource_path("README.md") == os.path.join(
+        "/fake_meipass", "README.md")
