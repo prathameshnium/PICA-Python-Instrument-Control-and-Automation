@@ -916,16 +916,28 @@ def test_window_find_replace_goto_and_hunk_navigation(bench, tmp_path):
     bench.hide_find_bar()
 
 
+def test_syntax_check_catches_compile_time_errors_and_counts_stats():
+    for bad in ("return 5\n", "break\n", "def f(a, a):\n    pass\n"):
+        res = sm.check_syntax(bad, "bad.py")
+        assert not res.ok and res.line == 1
+    stats = sm.syntax_stats("class A:\n    def m(self):\n        return 1\n\ndef g():\n    pass\n")
+    assert stats == {"lines": 6, "functions": 2, "classes": 1}
+
+
 def test_window_large_file_viewport_highlighting_is_fast(bench):
-    big = "\n".join(f"def fn_{i}(x):\n    return x + {i}  # comment {i}" for i in range(2500)) + "\n"
+    big = '"""\nmulti-line\ndocstring\n"""\n' + "\n".join(
+        f"@dec\ndef fn_{i}(self, x):\n    return len(str(x)) + {i}  # comment {i}"
+        for i in range(2000)
+    ) + "\n"
     _open_new(bench, big, "big_module.py")
     t0 = time.monotonic()
     bench.gutter.redraw()
     bench.highlighter.highlight_visible()
     elapsed = time.monotonic() - t0
     assert elapsed < 0.5, f"viewport redraw took {elapsed:.3f}s"
-    assert bench.code.tag_ranges("syn_keyword")
-    assert bench.code.tag_ranges("syn_comment")
+    for tag in ("syn_keyword", "syn_defname", "syn_decorator", "syn_self",
+                "syn_builtin", "syn_string", "syn_comment", "syn_number"):
+        assert bench.code.tag_ranges(tag), f"expected {tag} to be highlighted"
 
 
 def test_apply_unified_diff_exact_fuzz_and_errors(tmp_path):

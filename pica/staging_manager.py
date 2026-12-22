@@ -558,19 +558,41 @@ class SyntaxResult(namedtuple("SyntaxResult", "ok line col message")):
 
 
 def check_syntax(source_text, filename="<staged>"):
-    """Parse without running anything -> SyntaxResult(ok, line, col, message).
-    Line and column count from 1; both are None when Python gives none."""
-    import ast
+    """Compile without running anything -> SyntaxResult(ok, line, col, message).
+
+    Uses Python's built-in compile(..., 'exec'), which never executes code and
+    catches both grammar errors (SyntaxError, IndentationError, TabError) and
+    compile-time errors ast.parse() misses (return/yield outside a function,
+    break/continue outside a loop, duplicate parameter names).
+    Line and column count from 1; both are None when Python gives none.
+    """
     import warnings
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")     # e.g. "\d" in a normal string
-            ast.parse(source_text, filename=str(filename))
+            compile(source_text, str(filename), "exec")
     except SyntaxError as e:
         return SyntaxResult(False, e.lineno, e.offset, e.msg or "invalid syntax")
     except (ValueError, RecursionError, MemoryError) as e:
         return SyntaxResult(False, None, None, str(e) or type(e).__name__)
     return SyntaxResult(True, None, None, "")
+
+
+def syntax_stats(source_text, filename="<staged>"):
+    """Summary counts (lines, functions, classes) for valid Python source."""
+    import ast
+    import warnings
+    lines = len(source_text.splitlines())
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source_text, filename=str(filename))
+    except Exception:
+        return {"lines": lines, "functions": 0, "classes": 0}
+    funcs = sum(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                for n in ast.walk(tree))
+    classes = sum(isinstance(n, ast.ClassDef) for n in ast.walk(tree))
+    return {"lines": lines, "functions": funcs, "classes": classes}
 
 
 # ------------------------------------------------------------------- drift

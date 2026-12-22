@@ -29,6 +29,7 @@
 '''
 
 import builtins
+import io
 import json
 import keyword
 import os
@@ -41,6 +42,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tokenize
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 # Started directly, sys.path[0] is pica/utils: put this PICA tree first so
@@ -60,23 +62,10 @@ MAX_DIFF_DISPLAY_LINES = 25000  # prevents Tk stalls on unrelated giant files
 POLL_MS = 100
 DRAIN_S = 0.6
 
-# Single compiled regex for viewport-only Python syntax highlighting.
-_KW_PATTERN = "|".join(re.escape(w) for w in sorted(keyword.kwlist, key=len, reverse=True))
-_BUILTIN_NAMES = sorted(
-    (name for name in dir(builtins) if not name.startswith("_")),
-    key=len,
-    reverse=True,
-)
-_BUILTIN_PATTERN = "|".join(re.escape(w) for w in _BUILTIN_NAMES)
-_SYNTAX_RE = re.compile(
-    r"(?P<comment>#[^\n]*)"
-    r"|(?P<string>(?:[rRbBuUfF]{0,2})(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'))"
-    r"|(?P<decorator>@[A-Za-z_][A-Za-z0-9_.]*)"
-    r"|(?P<defname>(?<=\bdef\s)[A-Za-z_][A-Za-z0-9_]*|(?<=\bclass\s)[A-Za-z_][A-Za-z0-9_]*)"
-    r"|(?P<keyword>\b(?:" + _KW_PATTERN + r")\b)"
-    r"|(?P<builtin>\b(?:" + _BUILTIN_PATTERN + r")\b)"
-    r"|(?P<number>\b(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b)"
-)
+# Sets used by Python's built-in tokenize syntax highlighter.
+_KEYWORDS = frozenset(keyword.kwlist) | frozenset(getattr(keyword, 'softkwlist', ()))
+_BUILTINS = frozenset(name for name in dir(builtins) if not name.startswith("_"))
+_SELF_NAMES = frozenset(("self", "cls"))
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _TB_FILE_RE = re.compile(r'File "([^"]+)", line (\d+)')
@@ -452,10 +441,13 @@ class _LineNumberGutter(tk.Canvas):
 
 
 class _ViewportSyntaxHighlighter:
-    """Debounced, viewport-only Python syntax highlighter (< 2 ms per update)."""
+    """Debounced viewport-only Python syntax highlighter powered by Python's
+    built-in `tokenize` lexer (~10 ms per viewport, handles multi-line
+    docstrings, decorators, def/class names, calls, self/cls, builtins,
+    keywords, strings, comments, and numbers accurately)."""
 
     TAGS = ('syn_comment', 'syn_string', 'syn_decorator', 'syn_defname',
-            'syn_keyword', 'syn_builtin', 'syn_number')
+            'syn_keyword', 'syn_self', 'syn_builtin', 'syn_call', 'syn_number')
 
     def __init__(self, text_widget, colors):
         self._text = text_widget
@@ -475,6 +467,48 @@ class _ViewportSyntaxHighlighter:
         except tk.TclError:
             self._after_id = None
 
+    @staticmethod
+    def _open_triple_quote(prefix_text):
+        """Return '\"\"\"' or \"'''\" if prefix_text ends inside an unclosed
+        triple-quoted string, else None. Fast single-pass scan."""
+        state = None
+        i, n = 0, len(prefix_text)
+        while i < n:
+            ch = prefix_text[i]
+            if state is None:
+                if ch == '#':
+                    nl = prefix_text.find('\n', i + 1)
+                    i = n if nl == -1 else nl + 1
+                    continue
+                if ch in ('"', "'"):
+                    tri = ch * 3
+                    if prefix_text[i:i + 3] == tri:
+                        state = tri
+                        i += 3
+                        continue
+                    # Skip single-line string literal so quotes inside it don't fool us.
+                    i += 1
+                    while i < n and prefix_text[i] != '\n':
+                        if prefix_text[i] == '\\':
+                            i += 2
+                            continue
+                        if prefix_text[i] == ch:
+                            i += 1
+                            break
+                        i += 1
+                    continue
+                i += 1
+            else:
+                if ch == '\\':
+                    i += 2
+                    continue
+                if prefix_text[i:i + 3] == state:
+                    state = None
+                    i += 3
+                    continue
+                i += 1
+        return state
+
     def highlight_visible(self):
         self._after_id = None
         try:
@@ -483,33 +517,98 @@ class _ViewportSyntaxHighlighter:
             top = int(self._text.index('@0,0').split('.')[0])
             bottom = int(self._text.index(f'@0,{max(self._text.winfo_height(), 400)}').split('.')[0])
             total = int(self._text.index('end-1c').split('.')[0])
-            start_ln = max(1, top - 20)
-            end_ln = min(total, bottom + 25)
-            start_idx = f'{start_ln}.0'
-            end_idx = f'{end_ln}.end'
-            for tag in self.TAGS:
-                self._text.tag_remove(tag, start_idx, end_idx)
-            chunk = self._text.get(start_idx, end_idx)
-            if not chunk:
-                return
-            offsets = [0]
-            pos = chunk.find('\n')
-            while pos != -1:
-                offsets.append(pos + 1)
-                pos = chunk.find('\n', pos + 1)
-            import bisect
-            for m in _SYNTAX_RE.finditer(chunk):
-                kind = m.lastgroup
-                if not kind:
-                    continue
-                s, e = m.start(), m.end()
-                s_row = bisect.bisect_right(offsets, s) - 1
-                e_row = bisect.bisect_right(offsets, e) - 1
-                s_idx = f'{start_ln + s_row}.{s - offsets[s_row]}'
-                e_idx = f'{start_ln + e_row}.{e - offsets[e_row]}'
-                self._text.tag_add('syn_' + kind, s_idx, e_idx)
+            start_ln = max(1, top - 15)
+            end_ln = min(total, bottom + 20)
+            self.highlight_range(start_ln, end_ln)
         except tk.TclError:
             pass
+
+    def highlight_range(self, start_ln, end_ln):
+        start_idx = f'{start_ln}.0'
+        end_idx = f'{end_ln}.end'
+        for tag in self.TAGS:
+            self._text.tag_remove(tag, start_idx, end_idx)
+        chunk = self._text.get(start_idx, end_idx)
+        if not chunk:
+            return
+
+        # If start_ln starts mid-docstring, highlight through its closing triple quote.
+        lex_text = chunk
+        line_offset = start_ln - 1
+        col_offset_first_line = 0
+        if start_ln > 1:
+            prefix = self._text.get('1.0', start_idx)
+            open_q = self._open_triple_quote(prefix)
+            if open_q:
+                close_pos = chunk.find(open_q)
+                if close_pos == -1:
+                    self._text.tag_add('syn_string', start_idx, end_idx)
+                    return
+                end_pos = close_pos + 3
+                before_end = chunk[:end_pos]
+                nl_count = before_end.count('\n')
+                end_col = len(before_end) - (before_end.rfind('\n') + 1)
+                self._text.tag_add('syn_string', start_idx, f'{start_ln + nl_count}.{end_col}')
+                lex_text = chunk[end_pos:]
+                line_offset = start_ln - 1 + nl_count
+                col_offset_first_line = end_col
+
+        def _tk_pos(r, c):
+            abs_r = r + line_offset
+            abs_c = c + (col_offset_first_line if r == 1 else 0)
+            return f'{abs_r}.{abs_c}'
+
+        tokens = []
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(lex_text).readline):
+                tokens.append(tok)
+        except (tokenize.TokenError, IndentationError):
+            pass
+
+        prev_meaningful = None
+        n_tok = len(tokens)
+        for idx, tok in enumerate(tokens):
+            ttype, tstr, (sr, sc), (er, ec), _ = tok
+            if ttype in (tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                         tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER):
+                continue
+            tag = None
+            if ttype == tokenize.COMMENT:
+                tag = 'syn_comment'
+            elif ttype == tokenize.STRING:
+                tag = 'syn_string'
+            elif ttype == tokenize.NUMBER:
+                tag = 'syn_number'
+            elif ttype == tokenize.OP and tstr == '@':
+                # Highlight '@decorator' together with the following dotted name.
+                end_r, end_c = er, ec
+                j = idx + 1
+                while j < n_tok and tokens[j].type == tokenize.NAME:
+                    end_r, end_c = tokens[j].end
+                    if j + 1 < n_tok and tokens[j + 1].string == '.':
+                        j += 2
+                    else:
+                        break
+                self._text.tag_add('syn_decorator', _tk_pos(sr, sc), _tk_pos(end_r, end_c))
+                prev_meaningful = tok
+                continue
+            elif ttype == tokenize.NAME:
+                if prev_meaningful is not None and prev_meaningful.string in ('def', 'class'):
+                    tag = 'syn_defname'
+                elif prev_meaningful is not None and prev_meaningful.string == '@':
+                    tag = None   # already highlighted with '@'
+                elif tstr in _KEYWORDS:
+                    tag = 'syn_keyword'
+                elif tstr in _SELF_NAMES:
+                    tag = 'syn_self'
+                elif tstr in _BUILTINS and (
+                        prev_meaningful is None or prev_meaningful.string != '.'):
+                    tag = 'syn_builtin'
+                elif idx + 1 < n_tok and tokens[idx + 1].string == '(':
+                    tag = 'syn_call'
+            if tag:
+                self._text.tag_add(tag, _tk_pos(sr, sc), _tk_pos(er, ec))
+            prev_meaningful = tok
 
 
 class ModuleWorkbenchApp:
@@ -929,15 +1028,18 @@ class ModuleWorkbenchApp:
         self.code.tag_configure('find_match', background=self.CLR_FIND_BG)
         self.code.tag_configure('find_active', background=self.CLR_FIND_ACTIVE)
 
-        self.highlighter = _ViewportSyntaxHighlighter(self.code, {
-            'syn_comment': {'foreground': '#7A6E62', 'font': self.FONT_MONO + ('italic',)},
-            'syn_string': {'foreground': '#35682A'},
-            'syn_decorator': {'foreground': '#7B4B94'},
-            'syn_defname': {'foreground': '#1E5270', 'font': self.FONT_MONO + ('bold',)},
-            'syn_keyword': {'foreground': '#9C3D2E', 'font': self.FONT_MONO + ('bold',)},
-            'syn_builtin': {'foreground': '#7A5416'},
-            'syn_number': {'foreground': '#2D5F8A'},
-        })
+        self._syntax_colors = {
+            'syn_comment': {'foreground': '#6A737D', 'font': self.FONT_MONO + ('italic',)},
+            'syn_string': {'foreground': '#067D17'},
+            'syn_decorator': {'foreground': '#9A6000', 'font': self.FONT_MONO + ('bold',)},
+            'syn_defname': {'foreground': '#0033B3', 'font': self.FONT_MONO + ('bold',)},
+            'syn_keyword': {'foreground': '#AF00DB', 'font': self.FONT_MONO + ('bold',)},
+            'syn_self': {'foreground': '#7B3FA0', 'font': self.FONT_MONO + ('italic',)},
+            'syn_builtin': {'foreground': '#007090'},
+            'syn_call': {'foreground': '#1D569E'},
+            'syn_number': {'foreground': '#098658'},
+        }
+        self.highlighter = _ViewportSyntaxHighlighter(self.code, self._syntax_colors)
         self.code._on_viewport_change = lambda: self.highlighter.schedule(35)
         self.code.bind('<<Modified>>', self._on_code_modified)
         for event in ('<KeyRelease>', '<ButtonRelease-1>', '<Configure>'):
@@ -1073,6 +1175,7 @@ class ModuleWorkbenchApp:
         self.hist_detail.tag_configure('hunk', foreground=self.CLR_DIFF_HUNK, background=self.CLR_DIFF_HUNK_BG,
                                        font=self.FONT_MONO + ('bold',))
         self.hist_detail.tag_configure('head', foreground=self.CLR_DIFF_HUNK, font=self.FONT_MONO + ('bold',))
+        self.hist_highlighter = _ViewportSyntaxHighlighter(self.hist_detail, self._syntax_colors)
         split.add(bot_frame, minsize=140)
 
     def _bind_shortcuts(self):
@@ -1765,7 +1868,8 @@ class ModuleWorkbenchApp:
         txt.focus_set()
 
     def check_syntax(self):
-        """Parse the editor text and update the visual Syntax pill; nothing is run or saved."""
+        """Compile the editor text with Python's built-in compiler (never executes)
+        and update the visual Syntax pill; nothing is run or saved."""
         text = self.code_text()
         if self.current is None and not text:
             self._set_syntax_badge('unchecked')
@@ -1774,11 +1878,16 @@ class ModuleWorkbenchApp:
         self.code.tag_remove('error', '1.0', 'end')
         self._checked_text = text
         result = sm.check_syntax(text, self.current or "<scratchpad>")
-        self.say(result.describe(), error=not result.ok)
         if result.ok:
+            stats = sm.syntax_stats(text, self.current or "<scratchpad>")
             self._set_syntax_badge('ok', result.describe())
+            self.say(
+                f"Python syntax OK — compiled {stats['lines']} line(s) "
+                f"({stats['functions']} def, {stats['classes']} class, 0 errors)."
+            )
         else:
             self._set_syntax_badge('error', result.describe(), result.line)
+            self.say(f"Python syntax error at {result.describe()}", error=True)
             if result.line:
                 self.code.tag_add('error', f'{result.line}.0', f'{result.line}.0 lineend +1c')
                 self.code.mark_set('insert', f'{result.line}.{max((result.col or 1) - 1, 0)}')
@@ -2385,9 +2494,9 @@ class ModuleWorkbenchApp:
             body = snap["run_output"] or "(No run output / error log was captured with this snapshot.)\n"
             self._set_hist_detail(body, color_diff=False)
         else:
-            self._set_hist_detail(snap["code"], color_diff=False)
+            self._set_hist_detail(snap["code"], color_diff=False, highlight_py=True)
 
-    def _set_hist_detail(self, text, color_diff=False):
+    def _set_hist_detail(self, text, color_diff=False, highlight_py=False):
         self.hist_detail.config(state='normal')
         self.hist_detail.delete('1.0', 'end')
         if color_diff:
@@ -2408,6 +2517,9 @@ class ModuleWorkbenchApp:
                 self.hist_detail.insert('1.0', *pieces)
         else:
             self.hist_detail.insert('1.0', text)
+            if highlight_py:
+                total = min(int(self.hist_detail.index('end-1c').split('.')[0]), 250)
+                self.hist_highlighter.highlight_range(1, total)
         self.hist_detail.config(state='disabled')
 
     def restore_selected_snapshot(self):
