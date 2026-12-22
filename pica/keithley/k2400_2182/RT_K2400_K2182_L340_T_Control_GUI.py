@@ -829,8 +829,6 @@ class VT_Backend:
 class VT_GUI_Active:
     PROGRAM_VERSION = "2.3"
     MAX_K2182_MISSES = 3          # consecutive missed 2182 reads that end the run
-    MAX_INVALID_READINGS = 10   # consecutive bad RDGST? replies before a stop
-    STABILIZATION_TIMEOUT_S = 3600.0  # 1 hour max stabilization wait
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
@@ -866,7 +864,6 @@ class VT_GUI_Active:
         self._plot_dirty = False
         self._loop_after_id = None
         self._plot_after_id = None
-        self._stab_start_time = None
         self._stab_cutoff_armed = False
         self.setup_styles()
         self.create_widgets()
@@ -1260,8 +1257,6 @@ class VT_GUI_Active:
     def start_experiment(self):
         self._compliance_active = False
         self._k2182_misses = 0
-        self._invalid_readings = 0
-        self._stab_start_time = None
         self._stab_cutoff_armed = False
         self._cancel_timers()
         try:
@@ -1324,7 +1319,6 @@ class VT_GUI_Active:
 
             self.set_ui_state(running=True)
             self.experiment_state = 'stabilizing'
-            self._stab_start_time = None
             self._stab_cutoff_armed = False
             for key in self.data_storage:
                 self.data_storage[key].clear()
@@ -1377,16 +1371,6 @@ class VT_GUI_Active:
             else:
                 self.log("Heater error cleared (HTRST? 00).")
 
-    def _too_many_invalid(self, rd_text):
-        """Count consecutive invalid Lakeshore readings; at the limit stop the
-        run (heater off). Returns True once it has stopped it."""
-        self._invalid_readings = (getattr(self, '_invalid_readings', 0) + 1) if rd_text else 0
-        if self._invalid_readings < self.MAX_INVALID_READINGS:
-            return False
-        self.stop_experiment(
-            f"{self._invalid_readings} consecutive invalid Lakeshore readings ({rd_text}).")
-        return True
-
     def _stabilization_loop(self):
         if self.experiment_state != 'stabilizing':
             return
@@ -1401,11 +1385,14 @@ class VT_GUI_Active:
                 # Not a valid sample: do not act on it, poll again.
                 self.log(f"RDGST {self.backend.control_input}: {rd_text} "
                          f"(reading {current_temp:.4f} K ignored)")
-                if not self._too_many_invalid(rd_text):
-                    self._loop_after_id = self.root.after(
-                        2000, self._stabilization_loop)
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
+                self._loop_after_id = self.root.after(
+                    2000, self._stabilization_loop)
                 return
-            self._too_many_invalid("")
 
             if cutoff is not None and math.isfinite(current_temp):
                 safe_side = (rate > 0 and current_temp < cutoff) or (
@@ -1420,7 +1407,6 @@ class VT_GUI_Active:
                     return
 
             if abs(current_temp - start_temp) < 5.0:
-                self._stab_start_time = None
                 if rate < 0 and current_temp >= start_temp:
                     self.log(
                         f"At/above start temp ({current_temp:.4f} K >= {start_temp} K) "
@@ -1431,21 +1417,11 @@ class VT_GUI_Active:
                 self.experiment_state = 'ramping_setup'
                 self._loop_after_id = self.root.after(5000, self._experiment_loop)
             elif current_temp > start_temp:
-                # Passive cooldown: never timeout while heater is OFF.
-                self._stab_start_time = None
                 self.log(
                     f"Cooling... Current: {current_temp:.4f} K > Target: {start_temp} K")
                 self.backend.set_heater_range('off')
                 self._loop_after_id = self.root.after(2000, self._stabilization_loop)
             else:
-                stab_t0 = getattr(self, '_stab_start_time', None)
-                if stab_t0 is None:
-                    self._stab_start_time = time.monotonic()
-                elif (time.monotonic() - stab_t0) > self.STABILIZATION_TIMEOUT_S:
-                    self.stop_experiment(
-                        f"Stabilization timeout ({self.STABILIZATION_TIMEOUT_S / 60:.0f} min) "
-                        f"exceeded while heating at {current_temp:.2f} K (target {start_temp:g} K).")
-                    return
                 self.log(
                     f"Heating... Current: {current_temp:.4f} K < Target: {start_temp} K")
                 # RAMP 1,0,0 & SETP before enabling heater RANGE 5
@@ -1484,9 +1460,9 @@ class VT_GUI_Active:
                 if rd_text:
                     self.log(f"RDGST {self.backend.control_input}: {rd_text}; "
                              "ramp start postponed.")
-                    if not self._too_many_invalid(rd_text):
-                        self._loop_after_id = self.root.after(
-                            2000, self._experiment_loop)
+                    # No stop on repeated bad readings here either: see the note above.
+                    self._loop_after_id = self.root.after(
+                        2000, self._experiment_loop)
                     return
                 self.backend.start_ramp(
                     self.params['end_temp'], self.params['rate'], temp_now)
@@ -1530,8 +1506,7 @@ class VT_GUI_Active:
                 self._plot_dirty = True
 
                 # Check end conditions (only on a valid reading)
-                if self._too_many_invalid(rd_text):
-                    return
+                # No stop on repeated bad readings here either: see the note above.
                 if rd_text:
                     self._loop_after_id = self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)

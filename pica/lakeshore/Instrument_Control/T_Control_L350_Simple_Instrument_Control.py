@@ -16,7 +16,6 @@ from datetime import datetime
 VISA_ADDRESS = "GPIB1::12::INSTR"
 SENSOR_INPUT = 'A'        # Sensor input to monitor (A, B, C, or D)
 HEATER_OUTPUT = 1         # Control output loop for the heater (1 or 2)
-MAX_INVALID_READINGS = 10
 DEFAULT_STABILIZE_TIMEOUT_S = 3600.0
 
 
@@ -291,7 +290,7 @@ def _initialize_instrument_and_plot(start_temp):
 
 def _stabilize_temperature(
         controller, start_temp, safety_cutoff=None,
-        timeout_s=DEFAULT_STABILIZE_TIMEOUT_S, max_invalid=MAX_INVALID_READINGS):
+        timeout_s=DEFAULT_STABILIZE_TIMEOUT_S):
     if not (math.isfinite(start_temp) and start_temp > 0.0):
         raise ValueError(f"Invalid start temperature: {start_temp}")
     if safety_cutoff is not None and not math.isfinite(safety_cutoff):
@@ -309,13 +308,13 @@ def _stabilize_temperature(
         if not math.isfinite(current_temp) or current_temp <= 0.0:
             invalid_count += 1
             print(
-                f"\nWarning: Invalid temperature reading ({invalid_count}/{max_invalid}) during stabilization."
+                f"\nWarning: Invalid temperature reading ({invalid_count} in a row) during stabilization."
             )
-            if invalid_count >= max_invalid:
-                controller.stop_ramp(HEATER_OUTPUT)
-                raise RuntimeError(
-                    f"Aborted stabilization after {invalid_count} consecutive invalid/non-finite readings."
-                )
+            # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+            # it does not make sense for our setups. A sensor or controller can give bad
+            # readings for a while and then recover, and a stop throws away a good run.
+            # Bad readings are only logged and flagged. While they last the software
+            # cutoff cannot see the temperature, so check the heater if this is logged.
             time.sleep(2)
             continue
 
@@ -363,8 +362,7 @@ def _start_ramp_and_log_header(controller, end_temp, rate, filename):
 
 def _run_experiment_loop(
         controller, start_time, filename, safety_cutoff, end_temp,
-        fig, ax, line, time_data, temp_data, last_temp, last_time,
-        max_invalid=MAX_INVALID_READINGS):
+        fig, ax, line, time_data, temp_data, last_temp, last_time):
     if not (math.isfinite(safety_cutoff) and math.isfinite(end_temp)):
         controller.stop_ramp(HEATER_OUTPUT)
         raise ValueError("safety_cutoff and end_temp must be finite numbers.")
@@ -379,13 +377,9 @@ def _run_experiment_loop(
         if not math.isfinite(current_temp) or current_temp <= 0.0:
             invalid_count += 1
             print(
-                f"\nWarning: Invalid/non-finite temperature reading ({invalid_count}/{max_invalid})."
+                f"\nWarning: Invalid/non-finite temperature reading ({invalid_count} in a row)."
             )
-            if invalid_count >= max_invalid:
-                controller.stop_ramp(HEATER_OUTPUT)
-                raise RuntimeError(
-                    f"Aborted ramp after {invalid_count} consecutive invalid/non-finite readings."
-                )
+            # No stop on repeated bad readings here either: see the note above.
             time.sleep(2)
             continue
 

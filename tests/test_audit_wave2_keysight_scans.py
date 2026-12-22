@@ -293,11 +293,11 @@ def test_final_c01_l340_heater_off_still_runs_range0_if_ramp_fails(monkeypatch):
     assert "RANGE 0" in writes
 
 
-def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeypatch):
+def test_final_c01_l340_bad_readings_never_stop(monkeypatch):
     mod = _load("Temprature_Scan_L340_E4980A_GUI.py")
     monkeypatch.setattr(mod.time, "sleep", lambda *_: None)
 
-    # 1) Stabilization loop aborts on 10 consecutive invalid RDGST? readings
+    # 1) Stabilization goes on through any number of invalid RDGST? readings
     gui = object.__new__(mod.Integrated_CT_GUI)
     gui.is_stabilizing = True
     gui.is_running = False
@@ -309,7 +309,14 @@ def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeyp
 
     ls = MagicMock()
     ls.get_temperature.return_value = 100.0
-    ls.get_reading_status.return_value = (1, "invalid reading")
+    reads = [0]
+
+    def _bad(*_a):
+        reads[0] += 1
+        gui.stop_event.is_set.return_value = reads[0] >= 50      # Stop
+        return 1, "invalid reading"
+
+    ls.get_reading_status.side_effect = _bad
     ls.get_heater_status.return_value = (0, "No error")
 
     be = mod.Combined_Backend()
@@ -326,20 +333,14 @@ def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeyp
     gui.frequencies = [1000.0]
 
     gui._measurement_worker()
-    ls.heater_off.assert_called()
+    assert reads[0] == 50
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    errs = [
-        x[1] if (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
-        else x
-        for x in items
-        if isinstance(x, RuntimeError)
-        or (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
-    ]
-    assert errs and "consecutive invalid readings" in str(errs[0])
+    assert not [x for x in items if isinstance(x, RuntimeError)
+                or (isinstance(x, tuple) and x and x[0] == "ERROR")], items
 
-    # 2) Measurement loop tolerates a single flagged reading, aborts after 10
+    # 2) So does the measurement loop
     gui2 = object.__new__(mod.Integrated_CT_GUI)
     gui2.is_stabilizing = False
     gui2.is_running = True
@@ -360,6 +361,8 @@ def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeyp
 
     def fake_sweep(freqs, delay, stop_event=None):
         calls["n"] += 1
+        if calls["n"] == 50:
+            gui2.stop_event.set()
         return {
             "heater": 50.0,
             "heater_status": (0, "No error"),
@@ -373,19 +376,13 @@ def test_final_c01_l340_consecutive_invalid_rdgst_aborts_with_heater_off(monkeyp
     gui2.backend = be2
     gui2._measurement_worker()
 
-    assert calls["n"] == gui2.MAX_CONSECUTIVE_INVALID_READINGS == 10
-    ls2.heater_off.assert_called()
-    items2 = []
+    assert calls["n"] == 50
+    ls2.heater_off.assert_not_called()
+    items = []
     while not gui2.data_queue.empty():
-        items2.append(gui2.data_queue.get_nowait())
-    errs2 = [
-        x[1] if (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
-        else x
-        for x in items2
-        if isinstance(x, RuntimeError)
-        or (isinstance(x, tuple) and len(x) >= 2 and x[0] == "ERROR" and isinstance(x[1], RuntimeError))
-    ]
-    assert errs2 and "consecutive invalid readings" in str(errs2[0])
+        items.append(gui2.data_queue.get_nowait())
+    assert not [x for x in items if isinstance(x, RuntimeError)
+                or (isinstance(x, tuple) and x and x[0] == "ERROR")], items
 
 
 # ===========================================================================

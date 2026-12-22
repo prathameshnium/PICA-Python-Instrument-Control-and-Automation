@@ -997,7 +997,6 @@ class Lakeshore350_Backend:
 
 class TempControlGUI:
     PROGRAM_VERSION = "9.1"
-    MAX_INVALID_READINGS = 10
     LEFT_PANEL_WIDTH = 720
     IDLE_POLL_MS = 2000
     CLR_BG_DARK = '#B8A392'
@@ -3038,22 +3037,17 @@ class TempControlGUI:
                     else:
                         self.log(f"Output {n} heater error cleared.")
 
-            # Safety maximum + bounded sensor-fault abort
+            # Safety maximum; an invalid reading is only logged
             invalid_reading = bool(rd_status) or (not math.isfinite(temp))
             if invalid_reading:
                 self._consecutive_invalid = getattr(self, '_consecutive_invalid', 0) + 1
                 reason_txt = rd_status or "non-finite reading"
                 self._csv_row(elapsed, setp, temp, htr, rng, f"reading: {reason_txt}")
-                if self._consecutive_invalid >= self.MAX_INVALID_READINGS:
-                    self._beep()
-                    self.stop_ramp(
-                        reason=(f"Aborted after {self._consecutive_invalid} consecutive "
-                                f"invalid sensor readings ({reason_txt})."),
-                        heater_off=True,
-                        banner="SAFETY STOP: SENSOR FAULT, HEATER OFF",
-                        banner_color=self.CLR_ACCENT_RED,
-                    )
-                    return
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
             else:
                 self._consecutive_invalid = 0
                 if not math.isfinite(self.params['max_temp']) or temp >= self.params['max_temp']:

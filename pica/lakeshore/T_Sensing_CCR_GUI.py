@@ -3895,6 +3895,12 @@ class CCRTempMonitorGUI:
             self.ls340.close()
             self._refresh_states()
             return
+        # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+        # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+        # answering while the LS350 and the measurement are still fine, and stopping
+        # would throw away a good run. Its columns become NaN with the dropout flag
+        # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+        # measuring instrument may end a run.
         ta, tb, sa, sb = self.ls340.read_ab()
         for msg in self.ls340.pop_events():          # LS340 recovery steps
             self.log(msg)
@@ -3920,6 +3926,12 @@ class CCRTempMonitorGUI:
             self._schedule_poll(int(self.params['delay'] * 1000))
             return
 
+        # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+        # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+        # answering while the LS350 and the measurement are still fine, and stopping
+        # would throw away a good run. Its columns become NaN with the dropout flag
+        # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+        # measuring instrument may end a run.
         ta, tb, sa, sb = self.ls340.read_ab()
         for msg in self.ls340.pop_events():          # LS340 recovery steps
             self.log(msg)

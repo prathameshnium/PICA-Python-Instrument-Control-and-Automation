@@ -6,7 +6,7 @@ Covers Waves 1, 2, 3, and 5 verified findings:
   - H2-05: Passive LS350 T-Sensing never kills heater at shutdown and makes
     start-time RANGE 1,0 opt-in (unticked by default) with RANGE? 1 readback.
   - H2-06 & N-A-NEW-01: RAMP 1,0,0 & SETP strictly precede RANGE 5 in L340
-    start_ramp() and _stabilization_loop(); MAX_INVALID_READINGS = 10 abort in
+    start_ramp() and _stabilization_loop(); bad readings never stop
     Delta_RT_K6221_K2182_L340_T_Control_GUI.py.
   - H2-07: RT_AC_K6221_K197A_L340_T_Control_GUI.py L350 safety parity (pre-ramp
     RDGST?, 10-invalid abort, RANGE 0 first + retry + RANGE? readback, heater-first).
@@ -275,7 +275,7 @@ def test_h2_06_l340_k2182_start_ramp_and_stabilization_order(monkeypatch):
     assert ls.writes.index("RAMP 1,0,0") < ls.writes.index("SETP 1,300.0") < ls.writes.index("RANGE 5")
 
 
-def test_h2_06_na_new_01_delta_l340_order_and_ten_invalid_abort(monkeypatch):
+def test_h2_06_na_new_01_delta_l340_order_and_bad_readings_never_stop(monkeypatch):
     mod = _load("pica/keithley/delta_mode/Delta_RT_K6221_K2182_L340_T_Control_GUI.py")
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
 
@@ -304,14 +304,16 @@ def test_h2_06_na_new_01_delta_l340_order_and_ten_invalid_abort(monkeypatch):
     gui._stabilization_loop()
     assert ls.writes.index("RAMP 1,0,0") < ls.writes.index("SETP 1,300.0") < ls.writes.index("RANGE 5")
 
-    # 10 consecutive invalid RDGST readings abort stabilization
+    # Repeated invalid RDGST readings never stop the run (user rule, 23 Dec 2026)
     ls.rdgst = "16"
     gui._invalid_temp_count = 0
-    for _ in range(gui.MAX_INVALID_READINGS - 1):
+    for _ in range(50):
         gui._stabilization_loop()
     gui.stop_measurement.assert_not_called()
+    assert gui._invalid_temp_count == 50
+    ls.rdgst = "0"
     gui._stabilization_loop()
-    gui.stop_measurement.assert_called_once()
+    assert gui._invalid_temp_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +389,7 @@ def test_na_new_02_l340_control_checks_climit_and_htrst_before_k6221_outp_on(mon
 # 4. H2-07: K197A L340 T-Control safety parity
 # ---------------------------------------------------------------------------
 
-def test_h2_07_k197a_l340_start_ramp_shutdown_and_ten_invalid_abort(monkeypatch):
+def test_h2_07_k197a_l340_start_ramp_shutdown_and_bad_readings_never_stop(monkeypatch):
     mod = _load("pica/keithley/k6221_k197a/RT_AC_K6221_K197A_L340_T_Control_GUI.py")
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
 
@@ -407,7 +409,7 @@ def test_h2_07_k197a_l340_start_ramp_shutdown_and_ten_invalid_abort(monkeypatch)
     assert ls.clears == 1
     assert "RANGE?" in ls.queries
 
-    # Worker aborts after 10 consecutive invalid RDGST readings and shuts heater first
+    # Repeated invalid readings never end the worker; Stop does, heater first
     gui = object.__new__(mod.ACResistanceTControlGUI)
     gui.io_lock = threading.Lock()
     gui.data_queue = queue.Queue()
@@ -423,11 +425,14 @@ def test_h2_07_k197a_l340_start_ramp_shutdown_and_ten_invalid_abort(monkeypatch)
         },
     }
     order = []
+    reads = [0]
 
     class _FaultyThermo:
         channel = "A"
 
         def read_temperature_status(self):
+            reads[0] += 1
+            gui.stop_requested = reads[0] >= 50
             return 0.0, 16
 
         def read_heater_status(self):
@@ -446,7 +451,8 @@ def test_h2_07_k197a_l340_start_ramp_shutdown_and_ten_invalid_abort(monkeypatch)
     events = []
     while not gui.data_queue.empty():
         events.append(gui.data_queue.get_nowait())
-    assert events[-1][0] == "done" and "10 consecutive invalid" in events[-1][1]
+    assert reads[0] == 50
+    assert events[-1][0] == "done" and "Aborted" not in str(events[-1][1])
 
 
 # ---------------------------------------------------------------------------
@@ -578,7 +584,7 @@ def test_h2_17_shutdown_reports_heater_problem_on_stuck_range(monkeypatch):
     assert be_d.heater_problem == ""
 
 
-def test_h2_18_delta_l350_cli_aborts_on_ten_invalid_rdgst(monkeypatch, tmp_path):
+def test_h2_18_delta_l350_cli_bad_readings_never_stop(monkeypatch, tmp_path):
     mod = _load("pica/keithley/delta_mode/Instrument_Control/Delta_K6221_K2182_L350_T_Sensing_Instrument_Control.py")
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
     monkeypatch.setattr(mod, "OUTPUT_FILENAME", str(tmp_path / "out.csv"))
@@ -593,7 +599,10 @@ def test_h2_18_delta_l350_cli_aborts_on_ten_invalid_rdgst(monkeypatch, tmp_path)
     def _q(cmd):
         if cmd == "RDGST? A":
             rdgst_calls[0] += 1
-            # First call is start_heater_ramp (valid), subsequent 10 in loop are invalid
+            # First call is start_heater_ramp (valid), all later ones are invalid;
+            # only the operator (Ctrl+C) ends the run.
+            if rdgst_calls[0] == 50:
+                raise KeyboardInterrupt
             return "0" if rdgst_calls[0] == 1 else "16"
         return orig_q(cmd)
 
@@ -605,7 +614,7 @@ def test_h2_18_delta_l350_cli_aborts_on_ten_invalid_rdgst(monkeypatch, tmp_path)
     monkeypatch.setattr(mod.pyvisa, "ResourceManager", lambda: fake_rm)
 
     mod.run_combined_measurement()
-    assert rdgst_calls[0] == 1 + mod.MAX_INVALID_READINGS
+    assert rdgst_calls[0] == 50
     assert "RANGE 1,0" in ls.writes
 
 
@@ -805,7 +814,7 @@ def test_opus_item2_k197a_poll_close_drains_final_points_and_done_before_destroy
     assert gui.data_queue.empty()
 
 
-def test_opus_item3_nan_temp_with_rdgst_zero_never_heats_and_aborts():
+def test_opus_item3_nan_temp_with_rdgst_zero_never_heats_and_never_stops():
     # 1. K6221 + K197A L350 T_Control
     mod_ac = _load("pica/keithley/k6221_k197a/RT_AC_K6221_K197A_L350_T_Control_GUI.py")
     gui_ac = object.__new__(mod_ac.ACResistanceTControlGUI)
@@ -823,12 +832,15 @@ def test_opus_item3_nan_temp_with_rdgst_zero_never_heats_and_aborts():
         },
     }
     heated = []
+    reads = [0]
 
     class _NaNThermo:
         channel = "A"
         output = 1
 
         def read_temperature_status(self):
+            reads[0] += 1
+            gui_ac.stop_requested = reads[0] >= 50
             return float("nan"), 0
 
         def read_heater_status(self):
@@ -855,7 +867,8 @@ def test_opus_item3_nan_temp_with_rdgst_zero_never_heats_and_aborts():
     events = []
     while not gui_ac.data_queue.empty():
         events.append(gui_ac.data_queue.get_nowait())
-    assert events[-1][0] == "done" and "10 consecutive invalid" in events[-1][1]
+    assert reads[0] == 50
+    assert events[-1][0] == "done" and "Aborted" not in str(events[-1][1])
 
     # 2. K6221 + K2182 L350 T_Control
     mod_dc = _load("pica/keithley/k6221_2182/RT_K6221_K2182_L350_T_Control_GUI.py")
@@ -868,10 +881,10 @@ def test_opus_item3_nan_temp_with_rdgst_zero_never_heats_and_aborts():
     gui_dc.backend = MagicMock()
     gui_dc.backend.get_reading_status.return_value = 0
     gui_dc.backend.get_temperature.return_value = float("nan")
-    for _ in range(10):
+    for _ in range(50):
         gui_dc._stabilization_loop()
     gui_dc.backend.set_heater_range.assert_not_called()
-    gui_dc.stop_experiment.assert_called_once()
+    gui_dc.stop_experiment.assert_not_called()
 
 
 def test_opus_item4_delta_l350_sensing_failed_rdgst_never_masked_as_zero(tmp_path):

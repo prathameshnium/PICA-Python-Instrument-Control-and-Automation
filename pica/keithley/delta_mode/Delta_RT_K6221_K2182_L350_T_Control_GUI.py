@@ -1072,7 +1072,6 @@ class Active_Delta_Backend(K6221BackendMixin):
 # -------------------------------------------------------------------------------
 class Advanced_Delta_GUI(K6221GuiMixin):
     PROGRAM_VERSION = "2.1"
-    MAX_INVALID_READINGS = 10
     LOGO_SIZE = 110
     LOGO_FILE_PATH = _pica_logo_path()
 
@@ -1869,17 +1868,16 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             self.log("Lakeshore 350 heater error cleared (HTRST? 1 = 0).")
 
     def _record_invalid_temp(self, temp, status, phase, retry_cb):
-        """Track consecutive invalid readings; abort at MAX_INVALID_READINGS."""
+        """Log an invalid reading and poll again; never ends the run."""
         self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
         self.log(
             f"Lakeshore 350 RDGST? A = {status} at {temp:.4f} K during {phase} "
-            f"({self._invalid_temp_count}/{self.MAX_INVALID_READINGS}); sample ignored.")
-        if self._invalid_temp_count >= self.MAX_INVALID_READINGS:
-            self.log(
-                f"ABORT: {self.MAX_INVALID_READINGS} consecutive invalid "
-                f"Lakeshore 350 readings during {phase}.")
-            self.stop_measurement()
-            return True
+            f"({self._invalid_temp_count} in a row); sample ignored.")
+        # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+        # it does not make sense for our setups. A sensor or controller can give bad
+        # readings for a while and then recover, and a stop throws away a good run.
+        # Bad readings are only logged and flagged. While they last the software
+        # cutoff cannot see the temperature, so check the heater if this is logged.
         self._ramp_after_id = self.root.after(2000, retry_cb)
         return True
 
@@ -1988,17 +1986,13 @@ class Advanced_Delta_GUI(K6221GuiMixin):
 
             # The safety cutoff acts on every sample (stopping is the safe
             # direction); the end-of-ramp test only on a valid one
-            # (RDGST? = 0). Sustained invalid readings also abort safely.
+            # (RDGST? = 0).
             if math.isfinite(temp) and (
                     (heating and temp >= self.params['cutoff'])
                     or (not heating and temp <= self.params['cutoff'])):
                 self.log(f"!!! SAFETY CUTOFF REACHED at {temp:.4f} K !!!")
                 self.stop_measurement()
-            elif self._invalid_temp_count >= self.MAX_INVALID_READINGS:
-                self.log(
-                    f"ABORT: {self.MAX_INVALID_READINGS} consecutive invalid "
-                    "Lakeshore 350 readings during ramp.")
-                self.stop_measurement()
+            # No stop on repeated bad readings here either: see the note above.
             elif status == 0 and math.isfinite(temp) and (
                     (heating and temp >= self.params['end_temp'])
                     or (not heating and temp <= self.params['end_temp'])):

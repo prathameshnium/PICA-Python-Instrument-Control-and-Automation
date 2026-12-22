@@ -11,7 +11,7 @@ import queue
 import sys
 import threading
 import types
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -212,7 +212,6 @@ def test_h1_01_l340_setp_and_ramp_always_precede_range_high(rel, be_cls, gui_cls
     gui.experiment_state = "stabilizing"
     gui.last_htr_error = 0
     gui._invalid_readings = 0
-    gui._stab_start_time = mod.time.monotonic()
     gui.params = dict(start_temp=310.0, end_temp=350.0, rate=2.0, cutoff=360.0)
     gui._stabilization_loop()
     assert ls.writes == ["RAMP 1,0,0", "SETP 1,310.0", "RANGE 5"], ls.writes
@@ -527,7 +526,6 @@ def test_h1_07_stabilization_cutoff_timeout_and_cooling_no_heat(rel, _be, gui_cl
         g.experiment_state = "stabilizing"
         g.last_htr_error = 0
         g._invalid_readings = 0
-        g._stab_start_time = None
         g._stab_cutoff_armed = False
         g.params = dict(start_temp=300.0, end_temp=100.0, rate=-2.0, cutoff=90.0)
         g.params.update(params)
@@ -567,18 +565,16 @@ def test_h1_07_stabilization_cutoff_timeout_and_cooling_no_heat(rel, _be, gui_cl
     g._stabilization_loop()  # 85 K <= 90 K -> trips!
     assert g.stopped and "Safety cutoff" in g.stopped[0]
 
-    # Review item 2: >1 h passive cooling (heater OFF) MUST NOT timeout
-    g, calls = _make(320.0, start_temp=300.0, end_temp=100.0, rate=-2.0, cutoff=90.0)
-    g._stab_start_time = mod.time.monotonic() - (g.STABILIZATION_TIMEOUT_S + 100.0)
-    g._stabilization_loop()
-    assert g.stopped == [], g.stopped
-    assert g._stab_start_time is None
-
-    # Review item 2: >1 h active heating (T < start_temp) DOES timeout
-    g, calls = _make(250.0, start_temp=300.0, end_temp=350.0, rate=2.0, cutoff=360.0)
-    g._stab_start_time = mod.time.monotonic() - (g.STABILIZATION_TIMEOUT_S + 10.0)
-    g._stabilization_loop()
-    assert g.stopped and "timeout" in g.stopped[0].lower()
+    # No time limit on reaching the start temperature: a slow warm-up or
+    # cooldown keeps polling, however long it takes.
+    for t_now, wanted in ((320.0, "off"), (250.0, "high")):
+        g, calls = _make(t_now, start_temp=300.0, end_temp=350.0, rate=2.0, cutoff=360.0)
+        clock = iter(range(0, 10**9, 36000))   # 10 h between polls
+        with patch.object(mod.time, "monotonic", lambda: float(next(clock))):
+            for _ in range(5):
+                g._stabilization_loop()
+        assert g.stopped == [], g.stopped
+        assert sum(wanted in str(c) for c in calls) == 5, calls
 
 
 @pytest.mark.parametrize("rel,be_cls,_gui,_two", L350_CTRL)

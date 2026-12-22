@@ -4614,6 +4614,12 @@ class K2400CCRTControlGUI:
                 dt_read = t_after - t_before
 
                 # Auxiliary LS340 read (isolated, never raises)
+                # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+                # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+                # answering while the LS350 and the measurement are still fine, and stopping
+                # would throw away a good run. Its columns become NaN with the dropout flag
+                # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+                # measuring instrument may end a run.
                 ta, tb, sa, sb = ls340.read_ab()
                 for msg in ls340.pop_events():          # LS340 recovery steps
                     self.data_queue.put(("log", msg))
@@ -4861,11 +4867,14 @@ class K2400CCRTControlGUI:
                     self.data_queue.put(("log", f"SAFETY CUTOFF REACHED at {t_after:.3f} K!"))
                     self.data_queue.put(("status", (f"SAFETY CUTOFF AT {t_after:.2f} K", self.CLR_ACCENT_RED)))
                     break
-                if not t_valid and ls350_invalid >= 10:
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
+                if not t_valid and (ls350_invalid in (1, 3) or ls350_invalid % 10 == 0):
                     bad_reason = rdgst350 or f"non-finite T={t_after}"
-                    self.data_queue.put(("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!"))
-                    self.data_queue.put(("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED)))
-                    break
+                    self.data_queue.put(("log", f"WARN LS350 bad reading, {ls350_invalid} in a row: {bad_reason}"))
 
                 if heater_trip:
                     run_error = f"heater tripped: {heater_trip}"

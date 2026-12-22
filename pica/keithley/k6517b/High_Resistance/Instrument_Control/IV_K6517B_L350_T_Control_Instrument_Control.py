@@ -28,7 +28,6 @@ K6517B_LOW_RANGE_V = 100.0
 K6517B_MAX_VOLTAGE_V = 1000.0
 HV_RAMP_STEP_V = 10.0
 HV_RAMP_DWELL_S = 0.05
-MAX_CONSECUTIVE_INVALID_READINGS = 10
 
 
 def validate_source_voltage(voltage):
@@ -377,19 +376,14 @@ def stabilize_temperature(lakeshore, target_temp, safety_cutoff=None):
             consecutive_invalid += 1
             print(
                 f"Warning: Invalid temperature reading ({current_temp} K, "
-                f"RDGST={rd_status}, {consecutive_invalid}/{MAX_CONSECUTIVE_INVALID_READINGS}); "
+                f"RDGST={rd_status}, {consecutive_invalid} in a row); "
                 "holding heater OFF.", end='\r')
             lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
-            if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                try:
-                    if getattr(lakeshore, 'instrument', None) is not None:
-                        lakeshore.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
-                except Exception:
-                    pass
-                raise RuntimeError(
-                    f"CRITICAL: {consecutive_invalid} consecutive invalid temperature "
-                    f"readings during stabilization (last RDGST={rd_status}, "
-                    f"T={current_temp}). Heater turned OFF.")
+            # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+            # it does not make sense for our setups. A sensor or controller can give bad
+            # readings for a while and then recover, and a stop throws away a good run.
+            # Bad readings are only logged and flagged. While they last the software
+            # cutoff cannot see the temperature, so check the heater if this is logged.
             time.sleep(2)
             continue
         consecutive_invalid = 0
@@ -507,18 +501,7 @@ def run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff,
 
         if rd_status != 0 or not temp_finite:
             consecutive_invalid += 1
-            if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                print(
-                    f"\n\n!!! CRITICAL: {consecutive_invalid} consecutive invalid "
-                    f"temperature readings (last RDGST={rd_status}, T={current_temp}). "
-                    "Turning heater OFF and aborting measurement! !!!")
-                try:
-                    lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
-                    if getattr(lakeshore, 'instrument', None) is not None:
-                        lakeshore.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
-                except Exception:
-                    pass
-                break
+            # No stop on repeated bad readings here either: see the note above.
         else:
             consecutive_invalid = 0
             if current_temp >= end_temp:

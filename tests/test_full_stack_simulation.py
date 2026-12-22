@@ -104,7 +104,7 @@ class TestDeepSimulation(unittest.TestCase):
                     "10.1",                      # Stability check 2
                     "10.2,55.0",                 # Loop 2
                     "10.2",                      # Stability check 3
-                    Exception("Force Test Exit") # Force exit
+                    KeyboardInterrupt(),         # Ctrl+C: bad readings never end the run
                 ]
 
                 # 2. Mock Inputs and File Dialog

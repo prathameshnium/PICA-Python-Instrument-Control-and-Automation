@@ -240,20 +240,18 @@ def test_cooling_and_heating_end_conditions(rel, _be, cls, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("rel,_be,cls", LEGACY)
-def test_invalid_readings_never_end_the_ramp_but_stop_after_ten(rel, _be, cls, tmp_path, monkeypatch):
+def test_invalid_readings_never_end_the_ramp(rel, _be, cls, tmp_path, monkeypatch):
     gui, order = _gui(rel, cls, tmp_path, monkeypatch)
     gui.backend.temp, gui.backend.status = 400.0, 32      # above the cutoff but invalid
-    for _ in range(gui.MAX_INVALID_READINGS - 1):
+    for _ in range(50):
         gui._experiment_loop()
     assert "shutdown" not in order
-    gui._experiment_loop()
-    assert order[0] == "shutdown" and "consecutive invalid" in "\n".join(gui.logs)
     # same rule before the ramp
     gui, order = _gui(rel, cls, tmp_path, monkeypatch)
     gui.experiment_state, gui.backend.status = "stabilizing", 1
-    for _ in range(gui.MAX_INVALID_READINGS):
+    for _ in range(50):
         gui._stabilization_loop()
-    assert order[0] == "shutdown"
+    assert "shutdown" not in order
 
 
 @pytest.mark.parametrize("rel,cls", [(r, g) for r, _b, g in LEGACY] + SENSING)
@@ -502,8 +500,10 @@ def test_cutoff_skips_the_handover_and_invalid_rows_are_tagged(rel, gui, k2182):
             ls.state["RDGST? A"] = "32"
     _rig, _cfg, msgs, events = _faulty_run(rel, gui, k2182, bad, points=60)
     assert [e for e in events if "ls350_invalid" in e][0].endswith("ls350_invalid_1")
-    assert "ls350_invalid_10" in events[-1]
-    assert any("SAFETY CUTOFF" in str(p) for k, p in msgs if k == "status")
+    # Bad readings never stop the run: it goes on far past ten, with a warning.
+    assert int(events[-1].rsplit("ls350_invalid_", 1)[1].split(";")[0]) > 40
+    assert not any("SAFETY CUTOFF" in str(p) for k, p in msgs if k == "status")
+    assert any("LS350 bad reading, 10 in a row" in str(p) for k, p in msgs if k == "log")
 
 
 def test_fault_handling_is_the_same_in_all_four_modules():

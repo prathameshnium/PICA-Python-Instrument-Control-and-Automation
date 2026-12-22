@@ -15,7 +15,6 @@ import tkinter as tk
 from tkinter import filedialog
 
 K6517B_OVERFLOW = 9.9e37
-MAX_CONSECUTIVE_INVALID_READINGS = 10
 
 
 def _readback_output_off(keithley):
@@ -266,9 +265,11 @@ def main():
                 is_running = False
             elif not temp_finite or rd_status != 0:
                 consecutive_invalid += 1
-                if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                    print(f"\nCRITICAL: {consecutive_invalid} consecutive invalid temperature readings. Stopping.")
-                    is_running = False
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
             else:
                 consecutive_invalid = 0
                 if temperature >= T_final:

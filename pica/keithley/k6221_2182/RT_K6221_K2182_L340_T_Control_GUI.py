@@ -1586,16 +1586,17 @@ class VT_GUI_Active:
             start_temp = self.params['start_temp']
             self._check_heater_status()
             if rd_text or not math.isfinite(current_temp):
-                # Not a valid sample: do not act on it; abort after 10 consecutive faults.
+                # Not a valid sample: do not act on it, poll again.
                 self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                 reason_txt = rd_text or f"non-finite temp {current_temp}"
                 self.log(f"RDGST {self.backend.control_input}: {reason_txt} "
                          f"(reading {current_temp:.4f} K ignored, "
-                         f"{self._invalid_temp_count}/10)")
-                if self._invalid_temp_count >= 10:
-                    self.stop_experiment(
-                        f"LS340 sensor fault ({reason_txt} for 10 consecutive reads)")
-                    return
+                         f"{self._invalid_temp_count} in a row)")
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
                 self.root.after(2000, self._stabilization_loop)
                 return
             self._invalid_temp_count = 0
@@ -1638,10 +1639,8 @@ class VT_GUI_Active:
                 rd_text = describe_reading_status(self.backend.get_reading_status())
                 if rd_text:
                     self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
-                    self.log(f"WARN: RDGST {self.backend.control_input}: {rd_text} before ramp start ({self._invalid_temp_count}/10).")
-                    if self._invalid_temp_count >= 10:
-                        self.stop_experiment(f"LS340 sensor fault ({rd_text})")
-                        return
+                    self.log(f"WARN: RDGST {self.backend.control_input}: {rd_text} before ramp start ({self._invalid_temp_count} in a row).")
+                    # No stop on repeated bad readings here either: see the note above.
                     self.root.after(2000, self._experiment_loop)
                     return
                 self._invalid_temp_count = 0
@@ -1689,7 +1688,7 @@ class VT_GUI_Active:
                 line = f"T: {temp:.3f} K | R: {resistance:.4e} Ω"
                 if rd_text:
                     self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
-                    line += f" | RDGST {self.backend.control_input}: {rd_text} ({self._invalid_temp_count}/10)"
+                    line += f" | RDGST {self.backend.control_input}: {rd_text} ({self._invalid_temp_count} in a row)"
                 else:
                     self._invalid_temp_count = 0
                 self.log(line)
@@ -1709,10 +1708,7 @@ class VT_GUI_Active:
 
                 # Check end conditions (only on a valid reading; direction-aware cutoff)
                 if rd_text:
-                    if self._invalid_temp_count >= 10:
-                        self.stop_experiment(
-                            f"LS340 sensor fault ({rd_text} for 10 consecutive reads)")
-                        return
+                    # No stop on repeated bad readings here either: see the note above.
                     self.root.after(
                         int(self.params['delay_s'] * 1000), self._experiment_loop)
                 elif (self.params['rate'] > 0 and temp >= self.params['cutoff']) or \

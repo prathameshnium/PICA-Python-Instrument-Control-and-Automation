@@ -2794,23 +2794,11 @@ class CombinedGUI:
                 self._put_gui_msg("log", text="Heater error cleared (HTRST? 1 = 00).")
         if rd_code:
             self._consec_invalid_rdgst = getattr(self, "_consec_invalid_rdgst", 0) + 1
-            if self._consec_invalid_rdgst >= 10:
-                htr_ok = self.ls_backend.stop_ramp()
-                self.is_running = False
-                if htr_ok is False:
-                    self._put_gui_msg("log",
-                        text="CRITICAL: HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT")
-                    self._put_gui_msg("status",
-                        text="HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT",
-                        color=self.CLR_ACCENT_RED)
-                    self._put_gui_msg("beep", times=5)
-                    htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
-                else:
-                    htr_msg = "heater turned OFF."
-                raise RuntimeError(
-                    f"Lakeshore 350 reported {self._consec_invalid_rdgst} "
-                    f"consecutive invalid readings (RDGST? {rd_code}: "
-                    f"{rd_text}); {htr_msg}")
+            # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+            # it does not make sense for our setups. A sensor or controller can give bad
+            # readings for a while and then recover, and a stop throws away a good run.
+            # Bad readings are only logged and flagged. While they last the software
+            # cutoff cannot see the temperature, so check the heater if this is logged.
         else:
             self._consec_invalid_rdgst = 0
         if self.ls_backend.check_overtemp(temp):

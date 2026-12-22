@@ -112,10 +112,25 @@ def _fake_tk_with_listbox():
     return mods
 
 
+@contextlib.contextmanager
+def _fake_tk_installed():
+    """Put the fake tkinter and ImageTk in place, whatever was imported before.
+
+    `from PIL import ImageTk` reads the attribute on the PIL package first, so
+    once another test has loaded the real ImageTk, replacing it in sys.modules
+    alone is not enough: the logo would then need a real Tk window.
+    """
+    import PIL
+    mods = _fake_tk_with_listbox()
+    with mock.patch.dict(sys.modules, mods), \
+            mock.patch.object(PIL, "ImageTk", mods["PIL.ImageTk"], create=True):
+        yield
+
+
 def _build_mapped_gui(stem):
     """Load and build a mapped module on fake Tk + stubbed VISA."""
     spec = runner.MAPPED_MODULES[stem]
-    with mock.patch.dict(sys.modules, _fake_tk_with_listbox()), \
+    with _fake_tk_installed(), \
             runner.stub_visa_for_check():
         _path, ns = runner.load_module_namespace(stem)
         gui_cls = ns[spec["gui_class"]]
@@ -241,9 +256,8 @@ def test_mapped_modules_cover_all_non_ccr_guis_and_match_catalog_and_console():
 
 def test_all_mapped_modules_build_and_resolve_every_field():
     """Live check across every mapped non-CCR GUI on fake Tk + stubbed VISA."""
-    fake_tk = _fake_tk_with_listbox()
     failures = []
-    with mock.patch.dict(sys.modules, fake_tk), \
+    with _fake_tk_installed(), \
             runner.stub_visa_for_check(), \
             mock.patch.object(atexit, "register", lambda fn, *a, **k: fn):
         for stem, spec in sorted(runner.MAPPED_MODULES.items()):
@@ -722,7 +736,7 @@ def test_cli_list_modules_errors_and_flag_inside_set_value():
 
 def test_cli_check_json_and_crash_fallback_l2():
     out = io.StringIO()
-    with mock.patch.dict(sys.modules, _fake_tk_with_listbox()), \
+    with _fake_tk_installed(), \
             contextlib.redirect_stdout(out):
         rc = runner.main([
             "IV_K2400_GUI",
@@ -755,7 +769,7 @@ def test_cli_interactive_path_runs_delayed_apply_and_prints_outcome():
     fake_log = mock.MagicMock()
     prev_cwd = os.getcwd()
     try:
-        with mock.patch.dict(sys.modules, _fake_tk_with_listbox()), \
+        with _fake_tk_installed(), \
                 runner.stub_visa_for_check(), \
                 mock.patch.object(runner, "_setup_interactive_hooks", return_value=fake_log), \
                 contextlib.redirect_stdout(out):

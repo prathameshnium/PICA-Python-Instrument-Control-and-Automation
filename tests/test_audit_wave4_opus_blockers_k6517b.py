@@ -902,7 +902,7 @@ def test_blocker4_pyro_csv_write_error_never_skips_safety_cutoff(rel_path, monke
 
 # ===========================================================================
 # BLOCKER 5 (M5): 400 K overrange cutoff (RDGST?=32 vs 320 K cutoff) AND
-# 10 consecutive invalid RDGST? abort across ALL 5 K6517B heater loops
+# invalid RDGST? readings never stopping any of the 5 K6517B heater loops
 # ===========================================================================
 
 @pytest.mark.parametrize(
@@ -994,10 +994,10 @@ def test_blocker5_rt_control_overrange_400k_triggers_cutoff_immediately(rel_path
         ("pica/keithley/k6517b/High_Resistance/RT_K6517B_L350_T_Control_GUI.py", False),
     ],
 )
-def test_blocker5_rt_control_10_consecutive_invalid_rdgst_aborts_and_shuts_down(
+def test_blocker5_rt_control_bad_readings_never_stop(
     rel_path, is_l340, monkeypatch
 ):
-    """10 consecutive invalid readings (RDGST?=16, T=200 K) MUST abort & shut down heater."""
+    """Invalid readings (RDGST?=16, T=200 K) never stop the run (user rule, 23 Dec 2026)."""
     mod = _load(rel_path)
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
 
@@ -1054,8 +1054,8 @@ def test_blocker5_rt_control_10_consecutive_invalid_rdgst_aborts_and_shuts_down(
 
     def _counting_get(*a, **k):
         calls["meas"] += 1
-        if calls["meas"] > 20:
-            raise AssertionError("Infinite loop — 10-invalid abort never fired!")
+        if calls["meas"] == 50:
+            gui.stop_event.set()      # the operator's Stop
         return orig_get(*a, **k)
 
     be.get_measurement = _counting_get
@@ -1063,12 +1063,11 @@ def test_blocker5_rt_control_10_consecutive_invalid_rdgst_aborts_and_shuts_down(
 
     gui._measurement_worker(gui.data_queue)
 
-    assert calls["meas"] == mod.MAX_CONSECUTIVE_INVALID_READINGS == 10
-    assert calls["closed"] == 1, "Heater was not shut down after 10 invalid readings!"
+    assert calls["meas"] == 50
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    assert any(isinstance(x, RuntimeError) and "10 consecutive invalid" in str(x) for x in items)
+    assert not any(isinstance(x, Exception) for x in items)
 
 
 @pytest.mark.parametrize(
@@ -1078,8 +1077,8 @@ def test_blocker5_rt_control_10_consecutive_invalid_rdgst_aborts_and_shuts_down(
         ("pica/keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L350_GUI.py", False),
     ],
 )
-def test_blocker5_pyro_worker_overrange_400k_and_10_invalid_abort(rel_path, is_l340, monkeypatch):
-    """Both Pyro workers must abort on 400 K overrange AND on 10 consecutive NaN/invalid readings."""
+def test_blocker5_pyro_worker_overrange_400k_stops_bad_readings_do_not(rel_path, is_l340, monkeypatch):
+    """Both Pyro workers abort on 400 K overrange, never on NaN/invalid readings."""
     mod = _load(rel_path)
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
 
@@ -1118,7 +1117,7 @@ def test_blocker5_pyro_worker_overrange_400k_and_10_invalid_abort(rel_path, is_l
         items1.append(gui1.data_queue.get_nowait())
     assert any(isinstance(x, tuple) and x and x[0] == "SAFETY_CUTOFF" for x in items1)
 
-    # Case B: 10 consecutive NaN/invalid readings -> abort at exactly 10 & shut down heater
+    # Case B: NaN/invalid readings -> keeps going until Stop
     gui2 = object.__new__(mod.PyroelectricAppGUI)
     gui2.is_running = True
     gui2.experiment_state = "ramping"
@@ -1134,8 +1133,8 @@ def test_blocker5_pyro_worker_overrange_400k_and_10_invalid_abort(rel_path, is_l
 
         def get_measurement(self):
             count2[0] += 1
-            if count2[0] > 20:
-                raise AssertionError("Infinite loop on repeated NaN/invalid readings!")
+            if count2[0] == 50:
+                gui2.is_running = False      # the operator's Stop
             if is_l340:
                 return float("nan"), float("nan"), 1, -1, "VISA error"
             return float("nan"), float("nan")
@@ -1146,16 +1145,16 @@ def test_blocker5_pyro_worker_overrange_400k_and_10_invalid_abort(rel_path, is_l
 
     gui2.backend = _NanBackend()
     gui2._measurement_worker(gui2.data_queue)
-    assert count2[0] == mod.MAX_CONSECUTIVE_INVALID_READINGS == 10
-    assert closed2 == [True]
+    assert count2[0] == 50
+    assert closed2 == []
     items2 = []
     while not gui2.data_queue.empty():
         items2.append(gui2.data_queue.get_nowait())
-    assert any(isinstance(x, tuple) and x and x[0] == "INVALID_ABORT" for x in items2)
+    assert not any(isinstance(x, Exception) for x in items2)
 
 
-def test_blocker5_cli_l350_t_control_overrange_400k_and_10_invalid_abort(monkeypatch, tmp_path):
-    """IV_K6517B_L350_T_Control CLI must abort on 400 K overrange AND on 10 invalid readings."""
+def test_blocker5_cli_l350_t_control_overrange_400k_stops_bad_readings_do_not(monkeypatch, tmp_path):
+    """IV_K6517B_L350_T_Control CLI aborts on 400 K overrange, never on invalid readings."""
     mod = _load(
         "pica/keithley/k6517b/High_Resistance/Instrument_Control/"
         "IV_K6517B_L350_T_Control_Instrument_Control.py"
@@ -1213,43 +1212,41 @@ def test_blocker5_cli_l350_t_control_overrange_400k_and_10_invalid_abort(monkeyp
     ls_a.set_heater_range.assert_called_with(mod.HEATER_OUTPUT, "off")
     ls_a.instrument.write.assert_called_with(f"RAMP {mod.HEATER_OUTPUT},0,0")
 
-    # Case B: 10 consecutive invalid RDGST?=16 below cutoff -> aborts at 10 & turns heater OFF
+    # Case B: invalid RDGST?=16 below cutoff -> goes on until Ctrl+C
     ls_b = MagicMock()
     ls_b.instrument = MagicMock()
     reads_b = [0]
 
     def _get_t_b(s):
         reads_b[0] += 1
-        if reads_b[0] > 20:
-            raise AssertionError("CLI loop did not abort after 10 invalid readings!")
+        if reads_b[0] == 50:
+            raise KeyboardInterrupt
         return 200.0
 
     ls_b.get_temperature.side_effect = _get_t_b
     ls_b.get_reading_status.return_value = 16
     ls_b.get_heater_output.return_value = 50.0
 
-    mod.run_measurement_loop(
-        ls_b, FakeK6517B(), str(tmp_path / "cli_b.csv"),
-        end_temp=310.0, safety_cutoff=320.0, source_voltage=10.0, delay=0.0)
-    assert reads_b[0] == mod.MAX_CONSECUTIVE_INVALID_READINGS == 10
-    ls_b.set_heater_range.assert_called_with(mod.HEATER_OUTPUT, "off")
-    ls_b.instrument.write.assert_called_with(f"RAMP {mod.HEATER_OUTPUT},0,0")
+    with pytest.raises(KeyboardInterrupt):
+        mod.run_measurement_loop(
+            ls_b, FakeK6517B(), str(tmp_path / "cli_b.csv"),
+            end_temp=310.0, safety_cutoff=320.0, source_voltage=10.0, delay=0.0)
+    assert reads_b[0] == 50
+    ls_b.set_heater_range.assert_not_called()
 
-    # Case C: stabilize_temperature ALSO aborts after 10 consecutive invalid readings
+    # Case C: stabilize_temperature holds the heater OFF on them, and waits
     ls_c = MagicMock()
     ls_c.instrument = MagicMock()
-    ls_c.get_temperature.return_value = float("nan")
+    ls_c.get_temperature.side_effect = [float("nan")] * 50 + [KeyboardInterrupt()]
     ls_c.get_reading_status.return_value = 1
-    with pytest.raises(RuntimeError, match="10 consecutive invalid"):
+    with pytest.raises(KeyboardInterrupt):
         mod.stabilize_temperature(ls_c, 300.0)
     ls_c.set_heater_range.assert_called_with(mod.HEATER_OUTPUT, "off")
-    ls_c.instrument.write.assert_called_with(f"RAMP {mod.HEATER_OUTPUT},0,0")
 
 
 # ===========================================================================
 # OPUS PASS-2 RE-VERIFICATION (R1 & R2):
-# R1: Pyro L340 & L350 real-worker auto-aborts (400 K cutoff & 10 invalid on
-#     dead bus) with failing heater-off writes MUST report CRITICAL unconfirmed
+# R1: Pyro L340 & L350 real-worker auto-aborts (400 K cutoff) with failing heater-off writes MUST report CRITICAL unconfirmed
 #     and NEVER log "Heater is OFF" or overwrite the CRITICAL title.
 # R2: RT_K6517B_L340_T_Control_GUI stop_ramp() sends RANGE 0 FIRST in its own
 #     try/except and reports unconfirmed heater/HV shutdown honestly.
@@ -1262,7 +1259,7 @@ def test_blocker5_cli_l350_t_control_overrange_400k_and_10_invalid_abort(monkeyp
         ("pica/keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L350_GUI.py", False),
     ],
 )
-@pytest.mark.parametrize("scenario", ["cutoff_400k", "dead_bus_10_invalid"])
+@pytest.mark.parametrize("scenario", ["cutoff_400k"])
 def test_r1_pyro_real_worker_failed_heater_off_reports_critical_never_heater_is_off(
     rel_path, is_l340, scenario, monkeypatch, tmp_path
 ):
@@ -1273,8 +1270,6 @@ def test_r1_pyro_real_worker_failed_heater_off_reports_critical_never_heater_is_
 
     class _DeadWriteLS:
         def query(self, cmd):
-            if scenario == "dead_bus_10_invalid":
-                raise mod.pyvisa.errors.VisaIOError(-1073807339)
             if "KRDG?" in cmd:
                 return "400.0"
             if "RDGST?" in cmd:
@@ -1311,7 +1306,6 @@ def test_r1_pyro_real_worker_failed_heater_off_reports_critical_never_heater_is_
     gui.experiment_state = "ramping"
     gui.start_time = time.time() - 5.0
     gui.last_htr_error = 0
-    gui._consecutive_invalid_readings = 0
     gui.data_filepath = str(tmp_path / f"pyro_{scenario}.csv")
     with open(gui.data_filepath, "w", newline="") as f:
         f.write("Time (s),Temperature (K),Current (A)\n")
@@ -1462,7 +1456,7 @@ def test_r2_rt_l340_stop_ramp_sends_range_0_first_and_reports_unconfirmed_shutdo
 # NEVER prevent COMPLETE / CUTOFF from turning heater off in RT L340 & L350.
 # ===========================================================================
 
-@pytest.mark.parametrize("scenario", ["cutoff_400k", "invalid_10_at_305k"])
+@pytest.mark.parametrize("scenario", ["cutoff_400k"])
 def test_r3_rt_l340_real_worker_and_queue_with_rdgst32_and_failing_range0(
     scenario, monkeypatch, tmp_path
 ):
@@ -1485,7 +1479,7 @@ def test_r3_rt_l340_real_worker_and_queue_with_rdgst32_and_failing_range0(
             pass
 
         def get_temperature(self, *a):
-            return 400.0 if scenario == "cutoff_400k" else 305.0
+            return 400.0
 
         def get_reading_status(self, *a):
             return 32  # temp overrange -> triggers _log_measurement_data RDGST branch!

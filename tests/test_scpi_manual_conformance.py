@@ -13,7 +13,8 @@ Scope & Known Limits
   Keysight, Novocontrol, SRS SR830, Tektronix AFG3022B, Pfeiffer TPG 361),
   plus top-level ``pica/main_v2.py``, VISA/GPIB utilities under ``pica/utils/``
   (excluding free-form user-typed console text boxes in ``SCPI_Console_GUI.py``
-  and ``GPIB_Lifeline_CLI.py``), and ``pica/staging/scratch_module.py``.
+  and ``GPIB_Lifeline_CLI.py``). ``pica/staging/`` is each PC's own git-ignored
+  scratch area, so it is not scanned.
 * Pure UI/data/metadata modules without instrument I/O (plotters, stitchers,
   ``module_info.py``, ``api_maps/``, ``PPMS/`` offline estimators) are skipped.
 * 33 modules also import third-party ``pymeasure`` drivers whose internal SCPI
@@ -30,7 +31,7 @@ Explicit Non-Manual Exception Tables
 ------------------------------------
 1. ``K6221_PENDING_BENCH_EXCEPTIONS`` — pre-existing Keithley 6221 items kept
    untouched until live 6221 hardware diagnostics complete:
-     * ``SOUR:DELT:PROT`` in the 8 Delta-mode GUIs, ``scratch_module.py``, and
+     * ``SOUR:DELT:PROT`` in the 8 Delta-mode GUIs, and
        the deliberate compliance diagnostic steps in
        ``Diagnostics_K6221_Compliance_GUI.py``.
      * ``SOUR:FUNC CURR`` and double-quoted ``FUNC "VOLT"`` in deferred Wave-4
@@ -751,7 +752,6 @@ K6221_PENDING_BENCH_EXCEPTIONS: Dict[Tuple[str, str], str] = {
     ("Delta_RT_K6221_K2182_L350_Sensing_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
     ("Delta_RT_K6221_K2182_L350_T_Control_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
     ("Delta_vs_Time_K6221_K2182_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("scratch_module.py", "SOUR:DELT:PROT {ARG}"): "Staging Delta script # BENCH CHECK PENDING",
     ("IV_K6221_DC_Sweep_GUI.py", "SOUR:FUNC CURR"): "Wave 4 legacy K6221 file (pending diagnostic)",
     ("IV_K6221_DC_Sweep_GUI.py", 'FUNC "VOLT"'): "Wave 4 legacy K2182A passthrough quoting (pending diagnostic)",
 }
@@ -1250,7 +1250,6 @@ def _iter_scanned_module_paths() -> List[str]:
     """Return all Python modules under pica/ that send instrument commands."""
     extra_included = {
         "pica/main_v2.py",
-        "pica/staging/scratch_module.py",
         "pica/utils/Diagnostics_Comms_Interfaces_GUI.py",
         "pica/utils/GPIB_Address_Book_GUI.py",
         "pica/utils/GPIB_Instrument_Scanner_GUI.py",

@@ -3128,6 +3128,11 @@ class AlphaAN_Backend:
                 if visa_error_code(exc) != VI_ERROR_NCIC:
                     raise
                 board = gpib_board_of(visa_addr)
+                # INTENDED (user rule, 23 Dec 2026): do not take the bus back automatically.
+                # Interface Clear resets the GPIB interface of EVERY instrument on the bus
+                # and could cut off a Lake Shore in the middle of a run. If WinDETA or
+                # WinALPHA holds the bus, this error is the right outcome: close that
+                # program and connect again.
                 if not allow_ifc:
                     print(f"  WARN: GPIB board {board} is not "
                           f"Controller-In-Charge (VI_ERROR_NCIC). GPIB "
@@ -6257,6 +6262,12 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
         write it with T = the reading before the point, flagged READ MISS."""
         t = t_before if t_before > 0 else math.nan
         ev = "ls350_read_miss_after_point (T = reading before the point)"
+        # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+        # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+        # answering while the LS350 and the measurement are still fine, and stopping
+        # would throw away a good run. Its columns become NaN with the dropout flag
+        # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+        # measuring instrument may end a run.
         ta, tb, sa, sb = ls340.read_ab()
         elapsed = time.time() - t_start
         stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -6503,6 +6514,12 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
 
                     t_mean = 0.5 * (t_before + t_after)
                     dt_read = t_after - t_before
+                    # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+                    # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+                    # answering while the LS350 and the measurement are still fine, and stopping
+                    # would throw away a good run. Its columns become NaN with the dropout flag
+                    # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+                    # measuring instrument may end a run.
                     ta, tb, sa, sb = ls340.read_ab()
                     self._note_ls340(ls340, state340)
 
@@ -6712,13 +6729,14 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                         raise RuntimeError(self._range_off_text(range_off, hstate, t_after, rdgst350))
                     if not t_valid:
                         ls350_invalid += 1
-                        if ls350_invalid >= 10:
+                        # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                        # it does not make sense for our setups. A sensor or controller can give bad
+                        # readings for a while and then recover, and a stop throws away a good run.
+                        # Bad readings are only logged and flagged. While they last the software
+                        # cutoff cannot see the temperature, so check the heater if this is logged.
+                        if ls350_invalid in (1, 3) or ls350_invalid % 10 == 0:
                             bad_reason = rdgst350 or f"non-finite T={t_after}"
-                            self._put("log", f"SAFETY CUTOFF: {ls350_invalid} consecutive invalid LS350 readings ({bad_reason})!")
-                            self._put("status", ("SAFETY CUTOFF: LS350 INVALID READINGS", self.CLR_ACCENT_RED))
-                            end_reason = f"safety cutoff: {ls350_invalid} invalid LS350 readings ({bad_reason})"
-                            end_now = True
-                            break
+                            self._put("log", f"WARN LS350 bad reading, {ls350_invalid} in a row: {bad_reason}")
 
                     # Direction-safe tolerance + dwell arrival check
                     if t_valid:

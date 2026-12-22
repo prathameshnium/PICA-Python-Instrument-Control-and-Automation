@@ -231,7 +231,6 @@ LAKESHORE340_ADDRESS_HINT = "::19::"
 K6517B_OVERFLOW = 9.9e37
 # Abort and turn heater OFF after this many consecutive invalid temperature readings
 # (RDGST? != 0 or None/NaN/Inf temperature).
-MAX_CONSECUTIVE_INVALID_READINGS = 10
 
 
 def _readback_output_off(keithley):
@@ -1480,7 +1479,6 @@ class PyroelectricAppGUI:
             self.log(
                 "Moving to start temperature for stabilization...")
             self.experiment_state = 'stabilizing'
-            self._consecutive_invalid_readings = 0
             self.backend.start_stabilization()
 
             # Fresh queue and stop event per run so stale None sentinels
@@ -1578,7 +1576,6 @@ class PyroelectricAppGUI:
         queue."""
         out_q = self.data_queue if run_queue is None else run_queue
         stop_ev = getattr(self, 'stop_event', None)
-        consecutive_invalid = 0
         while self.is_running and not (stop_ev is not None and stop_ev.is_set()):
             try:
                 current_temp, current_val, rd_status, htr_code, htr_text = \
@@ -1603,21 +1600,11 @@ class PyroelectricAppGUI:
                     out_q.put(("SAFETY_CUTOFF", current_temp, close_errs))
                     break
 
-                if (not temp_finite) or (rd_status != 0):
-                    consecutive_invalid += 1
-                    if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                        close_errs = []
-                        if hasattr(self.backend, 'close_instruments'):
-                            try:
-                                close_errs = self.backend.close_instruments() or []
-                            except Exception as ce:
-                                close_errs = [f"close_instruments() failed: {ce}"]
-                        out_q.put((
-                            "INVALID_ABORT", consecutive_invalid,
-                            rd_status, current_temp, close_errs))
-                        break
-                else:
-                    consecutive_invalid = 0
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
 
                 if stop_ev is not None:
                     if stop_ev.wait(2.0):
@@ -1633,8 +1620,6 @@ class PyroelectricAppGUI:
         """Processes data from the queue to update the GUI. Runs in the
         main thread."""
         stopped_by_sentinel = False
-        if not hasattr(self, '_consecutive_invalid_readings'):
-            self._consecutive_invalid_readings = 0
         try:
             while self.is_running and not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
@@ -1650,17 +1635,6 @@ class PyroelectricAppGUI:
                     _, cutoff_temp, close_errs = data
                     self.stop_measurement(
                         f"SAFETY CUTOFF REACHED at {cutoff_temp:.4f} K!",
-                        prior_close_errs=close_errs)
-                    stopped_by_sentinel = True
-                    return
-                if isinstance(data, tuple) and data and data[0] == "INVALID_ABORT":
-                    _, count, rd_status, last_temp, close_errs = data
-                    self.log(
-                        f"CRITICAL: {count} consecutive invalid temperature "
-                        f"readings (last RDGST={rd_status}, T={last_temp}). "
-                        "Aborting measurement and shutting down heater!")
-                    self.stop_measurement(
-                        f"ABORTED after {count} consecutive invalid temperature readings",
                         prior_close_errs=close_errs)
                     stopped_by_sentinel = True
                     return
@@ -1680,22 +1654,6 @@ class PyroelectricAppGUI:
                             f"SAFETY CUTOFF REACHED at {current_temp:.4f} K!")
                         stopped_by_sentinel = True
                         return
-
-                    if (not temp_finite) or (rd_status != 0):
-                        self._consecutive_invalid_readings += 1
-                        if self._consecutive_invalid_readings >= MAX_CONSECUTIVE_INVALID_READINGS:
-                            self.log(
-                                f"CRITICAL: {self._consecutive_invalid_readings} "
-                                f"consecutive invalid temperature readings "
-                                f"(last RDGST={rd_status}, T={current_temp}). "
-                                "Aborting measurement and shutting down heater!")
-                            self.stop_measurement(
-                                f"ABORTED after {self._consecutive_invalid_readings} "
-                                "consecutive invalid temperature readings")
-                            stopped_by_sentinel = True
-                            return
-                    else:
-                        self._consecutive_invalid_readings = 0
 
                     if state == 'stabilizing':
                         self._process_stabilizing_state(

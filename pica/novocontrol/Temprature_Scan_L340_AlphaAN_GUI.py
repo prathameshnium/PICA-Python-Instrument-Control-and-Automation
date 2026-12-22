@@ -1014,6 +1014,11 @@ class AlphaAN_Backend:
                 if visa_error_code(exc) != VI_ERROR_NCIC:
                     raise
                 board = gpib_board_of(visa_addr)
+                # INTENDED (user rule, 23 Dec 2026): do not take the bus back automatically.
+                # Interface Clear resets the GPIB interface of EVERY instrument on the bus
+                # and could cut off a Lake Shore in the middle of a run. If WinDETA or
+                # WinALPHA holds the bus, this error is the right outcome: close that
+                # program and connect again.
                 if not allow_ifc:
                     raise ConnectionError(
                         f"GPIB board {board} is not Controller-In-Charge "
@@ -1448,8 +1453,6 @@ class AlphaAN_Backend:
 # BACKEND: COMBINED  (Appendix A.1 — per-point temperature binding)
 # ===============================================================================
 
-MAX_CONSECUTIVE_INVALID_READINGS = 10
-
 
 class Combined_Backend:
     """Manages the Lakeshore 340 and the Novocontrol Alpha-AN together."""
@@ -1621,29 +1624,11 @@ class Combined_Backend:
 
                 if rdg_code != 0:
                     consec_invalid += 1
-                    if consec_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                        heater_turned_off = False
-                        try:
-                            self.lakeshore.heater_off()
-                            heater_turned_off = True
-                        except Exception as hof_err:
-                            print(
-                                f"CRITICAL: HEATER OFF NOT CONFIRMED — "
-                                f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                                f"(heater_off() failed during sensor-fault "
-                                f"abort: {hof_err})")
-                        heater_note = (
-                            "Heater turned OFF and sweep aborted."
-                            if heater_turned_off else
-                            "CRITICAL: HEATER OFF NOT CONFIRMED — "
-                            "TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                            "Sweep aborted."
-                        )
-                        raise RuntimeError(
-                            f"Lake Shore 340 sensor {sensor} returned "
-                            f"{consec_invalid} consecutive invalid readings "
-                            f"(RDGST? = {rdg_code}: {rdg_text}). "
-                            f"{heater_note}")
+                    # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                    # it does not make sense for our setups. A sensor or controller can give bad
+                    # readings for a while and then recover, and a stop throws away a good run.
+                    # Bad readings are only logged and flagged. While they last the software
+                    # cutoff cannot see the temperature, so check the heater if this is logged.
                 else:
                     consec_invalid = 0
 
@@ -2968,32 +2953,8 @@ class Integrated_CT_GUI:
                         f"LOG:Lakeshore 340 RDGST? {sensor} = {rdg_code} "
                         f"({rdg_text}) at {current_temp:.4f} K; sample "
                         f"ignored for the stabilization test "
-                        f"({consec_invalid}/{MAX_CONSECUTIVE_INVALID_READINGS}).")
-                    if consec_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                        heater_turned_off = False
-                        try:
-                            lakeshore.heater_off()
-                            heater_turned_off = True
-                        except Exception as hof_err:
-                            self.data_queue.put(
-                                f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
-                                f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                                f"(heater_off() failed during sensor-fault "
-                                f"abort: {hof_err})")
-                        self.is_stabilizing = False
-                        self.is_running = False
-                        heater_note = (
-                            "Heater turned OFF and run aborted."
-                            if heater_turned_off else
-                            "CRITICAL: HEATER OFF NOT CONFIRMED — "
-                            "TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                            "Run aborted."
-                        )
-                        raise RuntimeError(
-                            f"Lake Shore 340 sensor {sensor} returned "
-                            f"{consec_invalid} consecutive invalid readings "
-                            f"(RDGST? = {rdg_code}: {rdg_text}) during "
-                            f"stabilization. {heater_note}")
+                        f"({consec_invalid} in a row).")
+                    # No stop on repeated bad readings here either: see the note above.
                     self.stop_event.wait(2)
                     continue
                 consec_invalid = 0
@@ -3081,8 +3042,7 @@ class Integrated_CT_GUI:
 
                 # Termination check uses the temperature of the LAST
                 # VALID (RDGST? = 0) point measured in this cycle; a cycle
-                # with only flagged readings never ends the run, up to the
-                # consecutive-invalid safety abort limit.
+                # with only flagged readings never ends the run.
                 last_temp = cycle['last_valid_temp']
                 tstatus_list = cycle.get('tstatus')
                 if tstatus_list:
@@ -3095,29 +3055,7 @@ class Integrated_CT_GUI:
                     consec_invalid += 1
                 else:
                     consec_invalid = 0
-                if consec_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                    heater_turned_off = False
-                    try:
-                        lakeshore.heater_off()
-                        heater_turned_off = True
-                    except Exception as hof_err:
-                        self.data_queue.put(
-                            f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
-                            f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                            f"(heater_off() failed during sensor-fault abort: "
-                            f"{hof_err})")
-                    self.is_running = False
-                    heater_note = (
-                        "Heater turned OFF and run aborted."
-                        if heater_turned_off else
-                        "CRITICAL: HEATER OFF NOT CONFIRMED — "
-                        "TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                        "Run aborted."
-                    )
-                    raise RuntimeError(
-                        f"Lake Shore 340 sensor {sensor} returned "
-                        f"{consec_invalid} consecutive invalid readings "
-                        f"(RDGST? != 0). {heater_note}")
+                # No stop on repeated bad readings here either: see the note above.
                 if last_temp is None:
                     continue
                 if last_temp >= params['cutoff']:

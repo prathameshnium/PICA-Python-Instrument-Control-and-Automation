@@ -625,7 +625,8 @@ def test_active_ls350_modules_zero_mout1_and_set_setpoint_before_range_high(rel,
     assert "lakeshore.write('RAMP 1,0,0')" in text
     assert "lakeshore.write('MOUT 1,0')" in text
     if check_stab_order:
-        stab = text[text.index("def _stabilization_loop"):text.index("def _stabilization_loop") + 1600]
+        start = text.index("def _stabilization_loop")
+        stab = text[start:text.index("\n    def ", start)]
         sp_idx = stab.index("self.backend.set_setpoint(1,")
         rng_idx = stab.index("self.backend.set_heater_range(1, 'high')")
         assert sp_idx < rng_idx, f"{rel}: set_setpoint must precede set_heater_range(1, 'high')"

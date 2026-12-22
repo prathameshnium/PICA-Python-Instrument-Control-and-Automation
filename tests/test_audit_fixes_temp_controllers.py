@@ -17,7 +17,7 @@ Covers verified audit findings:
   - H6-07, H6-08, N-B-NEW-02: Live update validation + max_temp cutoff +
     no false-success dialog on worker fatal exception in L350/L340 Step GUIs;
     MODEL350 *IDN? verification & RDGST?/HTRST? in L350 Step/Direct/Sensing
-  - H6-09: MAX_INVALID_READINGS = 10 sensor-fault abort in RangeControl GUIs
+  - H6-09: bad readings never stop the RangeControl GUIs
   - H6-10: CryoconWriteGate.is_allowed rejects ';', '\\n', '\\r' chaining
   - H6-11: CSV OSError catch + os.fsync + encoding='utf-8' + finally reschedule
   - H6-12: set_zone / set_input_curve bounds & isfinite, int() ValueError catch,
@@ -159,15 +159,28 @@ def test_h6_01_simple350_idn_check_no_rst_and_verified_close(monkeypatch):
     assert "HTRSET" not in init_body or "Do NOT overwrite" in init_body
 
 
-def test_h6_02_simple350_stabilize_and_loop_abort_on_nan_cutoff_timeout(monkeypatch, tmp_path):
+def test_h6_02_simple350_nan_never_stops_cutoff_and_timeout_do(monkeypatch, tmp_path):
     monkeypatch.setattr(simple350.time, "sleep", lambda _s: None)
 
-    # NaN bounded abort in _stabilize_temperature
+    class _Done(Exception):
+        """Ends the endless loop from the test side."""
+
+    def _temps(n_nan, then):
+        seq = [float("nan")] * n_nan + [then]
+
+        def _get(_sensor):
+            value = seq.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return _get
+
+    # NaN never aborts _stabilize_temperature; a good reading then finishes it
     dev = FakeVisa(responses={"KRDG? A": "nan"})
     ctl = simple350.Lakeshore350("GPIB0::12::INSTR", resource_manager=FakeRM(dev))
-    with pytest.raises(RuntimeError, match="consecutive invalid"):
-        simple350._stabilize_temperature(ctl, 300.0, safety_cutoff=330.0, max_invalid=3)
-    assert dev.range_val == 0
+    ctl.get_temperature = _temps(50, 300.0)
+    simple350._stabilize_temperature(ctl, 300.0, safety_cutoff=330.0)
+    assert dev.range_val != 0
 
     # Safety cutoff triggers in _stabilize_temperature
     dev2 = FakeVisa(responses={"KRDG? A": "335.0"})
@@ -183,16 +196,16 @@ def test_h6_02_simple350_stabilize_and_loop_abort_on_nan_cutoff_timeout(monkeypa
         simple350._stabilize_temperature(ctl3, 300.0, safety_cutoff=330.0, timeout_s=-1.0)
     assert dev3.range_val == 0
 
-    # NaN bounded abort in _run_experiment_loop
+    # NaN never ends _run_experiment_loop either
     dev4 = FakeVisa(responses={"KRDG? A": "nan", "HTR? 1": "50.0"})
     ctl4 = simple350.Lakeshore350("GPIB0::12::INSTR", resource_manager=FakeRM(dev4))
-    with pytest.raises(RuntimeError, match="consecutive invalid"):
+    ctl4.get_temperature = _temps(50, _Done())
+    with pytest.raises(_Done):
         simple350._run_experiment_loop(
             ctl4, time.time(), str(tmp_path / "out.csv"), 330.0, 320.0,
             MagicMock(), MagicMock(), MagicMock(), [], [], 300.0, time.time(),
-            max_invalid=3,
         )
-    assert dev4.range_val == 0
+    assert "RANGE 1,0" not in dev4.writes
 
 
 def test_h6_14_simple350_destroys_hidden_tk(monkeypatch):
@@ -208,7 +221,7 @@ def test_h6_14_simple350_destroys_hidden_tk(monkeypatch):
 # ===========================================================================
 
 @pytest.mark.parametrize("mod,is_340", [(l350_adv, False), (l340_adv, True)])
-def test_h6_03_advanced_nan_guards_and_invalid_abort(mod, is_340, monkeypatch):
+def test_h6_03_advanced_nan_guards_and_bad_readings_never_stop(mod, is_340, monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
     be = object.__new__(mod.Lakeshore_Backend)
     dev = FakeVisa(idn="LSCI,MODEL340,1,1" if is_340 else "LSCI,MODEL350,1,1")
@@ -252,7 +265,7 @@ def test_h6_03_advanced_nan_guards_and_invalid_abort(mod, is_340, monkeypatch):
     with pytest.raises(ValueError, match="finite"):
         gui._validate_and_get_params()
 
-    # Consecutive RDGST faults abort after MAX_INVALID_READINGS with heater off
+    # Repeated RDGST faults are skipped; the run and the heater go on
     gui.backend = be
     gui.gui_queue = queue.Queue()
     gui.params = {"input": "A", "max_temp": 330.0}
@@ -275,11 +288,32 @@ def test_h6_03_advanced_nan_guards_and_invalid_abort(mod, is_340, monkeypatch):
     dev.responses["HTRST? 1"] = "0"
     dev.range_val = 5
 
-    for _ in range(gui.MAX_INVALID_READINGS - 1):
+    for _ in range(50):
         assert gui._read_temp_point(200.0) is None
-    with pytest.raises(RuntimeError, match="consecutive invalid"):
-        gui._read_temp_point(200.0)
-    assert dev.range_val == 0
+    assert gui.is_running is True
+    assert dev.range_val == 5
+    dev.responses["RDGST? A"] = "0"
+    assert gui._read_temp_point(200.0) == 100.0
+    assert gui._consecutive_invalid == 0
+
+
+@pytest.mark.parametrize("mod", [l350_adv, l340_adv])
+def test_advanced_step_waits_for_a_good_reading_until_stop(mod):
+    """The start of a step waits as long as it takes; only Stop ends the wait."""
+    gui = object.__new__(mod.TempControlAdvancedGUI)
+    gui.params = {"delay": 0.0}
+    gui.is_running = True
+    gui._stop_event = threading.Event()
+    polls = [0]
+
+    def _bad(_target):
+        polls[0] += 1
+        if polls[0] == 50:
+            gui._stop_event.set()
+
+    gui._read_temp_point = _bad
+    assert gui._ramp_and_stabilize(200.0, 1.0)[0] == "stopped"
+    assert polls[0] == 50
 
 
 # ===========================================================================
@@ -478,7 +512,7 @@ def test_h6_07_l350_sensing_rejects_wrong_idn_and_closes():
 # ===========================================================================
 
 @pytest.mark.parametrize("mod,is_340", [(l350_rc, False), (l340_rc, True)])
-def test_h6_09_rangecontrol_aborts_after_max_invalid_readings(mod, is_340):
+def test_h6_09_rangecontrol_never_stops_on_bad_readings(mod, is_340):
     gui = object.__new__(mod.TempControlGUI)
     gui.params = {"input": "A", "max_temp": 340.0, "delay_s": 1.0, "setpoint": 300.0, "tol": 0.5, "dwell": 10.0}
     gui.run_outputs = (1,)
@@ -512,13 +546,10 @@ def test_h6_09_rangecontrol_aborts_after_max_invalid_readings(mod, is_340):
     b.get_status.return_value = (0.0, 0.0, 300.0, "invalid reading")
     gui.backend = b
 
-    for _ in range(gui.MAX_INVALID_READINGS - 1):
+    for _ in range(50):
         gui._monitoring_tick()
     gui.stop_ramp.assert_not_called()
-
-    gui._monitoring_tick()
-    gui.stop_ramp.assert_called_once()
-    assert gui.stop_ramp.call_args.kwargs.get("heater_off") is True
+    assert gui._schedule_poll.call_count == 50
 
 
 def test_h6_10_cryocon_write_gate_rejects_command_chaining():

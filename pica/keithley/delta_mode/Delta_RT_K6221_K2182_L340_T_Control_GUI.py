@@ -1234,7 +1234,6 @@ class Active_Delta_Backend(K6221BackendMixin):
 # -------------------------------------------------------------------------------
 class Advanced_Delta_GUI(K6221GuiMixin):
     PROGRAM_VERSION = "2.1"
-    MAX_INVALID_READINGS = 10
     LOGO_SIZE = 110
     LOGO_FILE_PATH = _pica_logo_path()
 
@@ -2140,18 +2139,16 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             current_temp, status = self._read_temperature_status()
             self._check_heater_status()
             if status or not math.isfinite(current_temp):
-                # Flagged or non-finite reading: do not drive the heater on it,
-                # and abort after MAX_INVALID_READINGS consecutive faults.
+                # Flagged or non-finite reading: do not drive the heater on it.
                 self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                 self.log(
                     f"WARN: invalid temperature reading during stabilization "
-                    f"({self._invalid_temp_count}/{self.MAX_INVALID_READINGS}).")
-                if self._invalid_temp_count >= self.MAX_INVALID_READINGS:
-                    self.log(
-                        f"ABORT: {self.MAX_INVALID_READINGS} consecutive invalid "
-                        "Lakeshore 340 readings during stabilization.")
-                    self.stop_measurement()
-                    return
+                    f"({self._invalid_temp_count} in a row).")
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
                 self.root.after(2000, self._stabilization_loop)
                 return
             self._invalid_temp_count = 0
@@ -2200,11 +2197,8 @@ class Advanced_Delta_GUI(K6221GuiMixin):
                 self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                 self.log(
                     f"WARN: invalid LS340 reading before ramp start "
-                    f"({self._invalid_temp_count}/{self.MAX_INVALID_READINGS}).")
-                if self._invalid_temp_count >= self.MAX_INVALID_READINGS:
-                    self.log("ABORT: 10 consecutive invalid readings before ramp start.")
-                    self.stop_measurement()
-                    return
+                    f"({self._invalid_temp_count} in a row).")
+                # No stop on repeated bad readings here either: see the note above.
                 self._ramp_after_id = self.root.after(2000, self._start_hardware_ramp)
                 return
             self._invalid_temp_count = 0
@@ -2265,15 +2259,11 @@ class Advanced_Delta_GUI(K6221GuiMixin):
 
             # The safety cutoff acts on every sample (stopping is the safe
             # direction); the end-of-ramp test only on a valid one
-            # (RDGST? = 0). Sustained invalid readings also abort safely.
+            # (RDGST? = 0).
             if math.isfinite(temp) and temp >= self.params['cutoff']:
                 self.log(f"!!! SAFETY CUTOFF REACHED at {temp:.4f} K !!!")
                 self.stop_measurement()
-            elif self._invalid_temp_count >= self.MAX_INVALID_READINGS:
-                self.log(
-                    f"ABORT: {self.MAX_INVALID_READINGS} consecutive invalid "
-                    "Lakeshore 340 readings during ramp.")
-                self.stop_measurement()
+            # No stop on repeated bad readings here either: see the note above.
             elif status == 0 and math.isfinite(temp) and temp >= self.params['end_temp']:
                 self.log("Target temperature reached. Measurement complete.")
                 self.stop_measurement()

@@ -3107,6 +3107,11 @@ class AlphaAN_Backend:
                 if visa_error_code(exc) != VI_ERROR_NCIC:
                     raise
                 board = gpib_board_of(visa_addr)
+                # INTENDED (user rule, 23 Dec 2026): do not take the bus back automatically.
+                # Interface Clear resets the GPIB interface of EVERY instrument on the bus
+                # and could cut off a Lake Shore in the middle of a run. If WinDETA or
+                # WinALPHA holds the bus, this error is the right outcome: close that
+                # program and connect again.
                 if not allow_ifc:
                     print(f"  WARN: GPIB board {board} is not "
                           f"Controller-In-Charge (VI_ERROR_NCIC). GPIB "
@@ -6081,6 +6086,12 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
         write it with T = the reading before the point, flagged READ MISS."""
         t = t_before if t_before > 0 else math.nan
         ev = "ls350_read_miss_after_point (T = reading before the point)"
+        # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+        # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+        # answering while the LS350 and the measurement are still fine, and stopping
+        # would throw away a good run. Its columns become NaN with the dropout flag
+        # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+        # measuring instrument may end a run.
         ta, tb, sa, sb = ls340.read_ab()
         elapsed = time.time() - t_start
         stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -6218,6 +6229,12 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
 
                     t_mean = 0.5 * (t_before + t_after)
                     dt_read = t_after - t_before
+                    # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+                    # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+                    # answering while the LS350 and the measurement are still fine, and stopping
+                    # would throw away a good run. Its columns become NaN with the dropout flag
+                    # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+                    # measuring instrument may end a run.
                     ta, tb, sa, sb = ls340.read_ab()
                     self._note_ls340(ls340, state340)
 

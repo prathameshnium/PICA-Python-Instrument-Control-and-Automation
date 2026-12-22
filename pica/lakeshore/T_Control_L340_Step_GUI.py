@@ -520,7 +520,6 @@ class Lakeshore_Backend:
 
 class TempControlGUI:
     PROGRAM_VERSION = "9.4-Step"
-    MAX_INVALID_READINGS = 10
     DEFAULT_MAX_TEMP_K = 340.0
     CLR_BG_DARK = "#B8A392"
     CLR_HEADER = "#E5DCD3"
@@ -2030,20 +2029,20 @@ class TempControlGUI:
                             self._put_gui_msg(
                                 "log", text="Heater error cleared (HTRST? 00).")
 
-                    # 2c. Bounded invalid / non-finite sensor abort + software max_temp cutoff
+                    # 2c. Skip an invalid / non-finite reading; software max_temp cutoff
                     if (not math.isfinite(temp)) or bool(rd_status):
                         consecutive_invalid += 1
                         reason_txt = rd_status or "non-finite reading"
                         self._put_gui_msg(
                             "log",
                             text=f"T:{temp} K   [RDGST {reason_txt}] "
-                                 f"({consecutive_invalid}/{self.MAX_INVALID_READINGS})",
+                                 f"({consecutive_invalid} in a row)",
                         )
-                        if consecutive_invalid >= self.MAX_INVALID_READINGS:
-                            raise RuntimeError(
-                                f"Aborted after {consecutive_invalid} consecutive "
-                                f"invalid sensor readings ({reason_txt})."
-                            )
+                        # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                        # it does not make sense for our setups. A sensor or controller can give bad
+                        # readings for a while and then recover, and a stop throws away a good run.
+                        # Bad readings are only logged and flagged. While they last the software
+                        # cutoff cannot see the temperature, so check the heater if this is logged.
                         self._wait_poll_delay(self.params["delay"])
                         continue
                     consecutive_invalid = 0

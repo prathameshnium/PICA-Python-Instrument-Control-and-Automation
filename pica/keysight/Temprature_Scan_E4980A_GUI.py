@@ -684,7 +684,6 @@ class Integrated_CT_GUI:
 
     PROGRAM_VERSION = "1.1"
     LOGO_SIZE = 110
-    MAX_CONSECUTIVE_INVALID_READINGS = 10
 
     # --- Default frequency list (Section 4 of original instructions) ---
     DEFAULT_FREQS = (
@@ -1754,30 +1753,12 @@ class Integrated_CT_GUI:
                     self.data_queue.put(
                         f"LOG:Lakeshore 350 invalid reading (RDGST? A = "
                         f"{rdg_code} {rdg_text}, T={current_temp}) "
-                        f"({consec_invalid}/{self.MAX_CONSECUTIVE_INVALID_READINGS}).")
-                    if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
-                        htr_ok = False
-                        try:
-                            if hasattr(lakeshore, 'heater_off'):
-                                htr_ok = bool(lakeshore.heater_off(1))
-                            else:
-                                lakeshore.set_heater_range(1, 'off')
-                                htr_ok = self.backend._verify_heater_range_off()
-                        except Exception:
-                            htr_ok = False
-                        self.is_stabilizing = False
-                        self.is_running = False
-                        if not htr_ok:
-                            self.data_queue.put(
-                                "LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
-                                "CHECK INSTRUMENT!")
-                            htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
-                        else:
-                            htr_msg = "heater turned OFF."
-                        raise RuntimeError(
-                            f"Lakeshore 350 reported {consec_invalid} "
-                            f"consecutive invalid readings during stabilization; "
-                            f"{htr_msg}")
+                        f"({consec_invalid} in a row).")
+                    # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                    # it does not make sense for our setups. A sensor or controller can give bad
+                    # readings for a while and then recover, and a stop throws away a good run.
+                    # Bad readings are only logged and flagged. While they last the software
+                    # cutoff cannot see the temperature, so check the heater if this is logged.
                     self.stop_event.wait(2)
                     continue
                 consec_invalid = 0
@@ -1850,26 +1831,7 @@ class Integrated_CT_GUI:
                         consec_invalid += 1
                     else:
                         consec_invalid = 0
-                if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
-                    htr_ok = False
-                    try:
-                        if hasattr(lakeshore, 'heater_off'):
-                            htr_ok = bool(lakeshore.heater_off(1))
-                        else:
-                            lakeshore.set_heater_range(1, 'off')
-                            htr_ok = self.backend._verify_heater_range_off()
-                    except Exception:
-                        htr_ok = False
-                    if not htr_ok:
-                        self.data_queue.put(
-                            "LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
-                            "CHECK INSTRUMENT!")
-                        htr_msg = "HEATER OFF NOT CONFIRMED — CHECK INSTRUMENT!"
-                    else:
-                        htr_msg = "heater turned OFF."
-                    raise RuntimeError(
-                        f"Lakeshore 350 reported {consec_invalid} consecutive "
-                        f"invalid readings while heater was ON; {htr_msg}")
+                # No stop on repeated bad readings here either: see the note above.
 
                 # Termination check uses the temperature of the LAST
                 # valid finite point measured in this cycle.

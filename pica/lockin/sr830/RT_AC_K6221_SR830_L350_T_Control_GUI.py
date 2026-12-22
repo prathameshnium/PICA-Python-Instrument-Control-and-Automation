@@ -919,7 +919,6 @@ HEATER_RANGE_CODES = {"Off": 0, "Low": 2, "Medium": 4, "High": 5}
 
 # RAMP <output>,<on/off>,<K per minute>. The 350 accepts 0.001 to 100 K/min.
 RAMP_RATE_MIN, RAMP_RATE_MAX = 0.001, 100.0
-MAX_INVALID_READINGS = 10
 
 
 class Lakeshore350Controller:
@@ -1733,7 +1732,7 @@ class ACResistanceTControlGUI:
             values=HEATER_RANGE_LABELS)
         self.heater_cb.grid(row=row, column=1, columnspan=2, padx=(0, 10),
                             pady=3, sticky='ew')
-        self.heater_cb.current(1)
+        self.heater_cb.current(3)
         row += 1
 
         row = self._add_entry(frame, row, 'start_temp', "Start temp (K)",
@@ -2463,18 +2462,15 @@ class ACResistanceTControlGUI:
                     invalid_count += 1
                     self.data_queue.put((
                         'log', "Lakeshore 350 RDGST? %s = %d (%s) at "
-                        "%.3f K (%d/%d); sample ignored for stabilisation."
+                        "%.3f K (%d in a row); sample ignored for stabilisation."
                         % (self.thermometer.channel, status,
                            describe_reading_status(status) or "invalid T",
-                           temperature, invalid_count, MAX_INVALID_READINGS)))
-                    if invalid_count >= MAX_INVALID_READINGS:
-                        reason = (
-                            "Aborted: %d consecutive invalid temperature "
-                            "readings (RDGST? %s = %d)."
-                            % (invalid_count, self.thermometer.channel,
-                               status))
-                        terminal_event = ('done', reason)
-                        return
+                           temperature, invalid_count)))
+                    # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                    # it does not make sense for our setups. A sensor or controller can give bad
+                    # readings for a while and then recover, and a stop throws away a good run.
+                    # Bad readings are only logged and flagged. While they last the software
+                    # cutoff cannot see the temperature, so check the heater if this is logged.
                     if not self._sleep_interruptibly(
                             max(2.0, control['interval'])):
                         break
@@ -2537,17 +2533,11 @@ class ACResistanceTControlGUI:
                 pin_invalid += 1
                 self.data_queue.put((
                     'log', "Lakeshore 350 RDGST? %s = %d (%s) before ramp "
-                    "start (%d/%d); waiting for valid reading."
+                    "start (%d in a row); waiting for valid reading."
                     % (self.thermometer.channel, st_read,
                        describe_reading_status(st_read) or "invalid T",
-                       pin_invalid, MAX_INVALID_READINGS)))
-                if pin_invalid >= MAX_INVALID_READINGS:
-                    reason = (
-                        "Aborted before ramp: %d consecutive invalid "
-                        "temperature readings (RDGST? %s = %d)."
-                        % (pin_invalid, self.thermometer.channel, st_read))
-                    terminal_event = ('done', reason)
-                    return
+                       pin_invalid)))
+                # No stop on repeated bad readings here either: see the note above.
                 if not self._sleep_interruptibly(1.0):
                     break
             if self.stop_requested or pin_temp is None:
@@ -2596,13 +2586,7 @@ class ACResistanceTControlGUI:
                        point['resistance'], heater_percent)))
                 if temp_invalid:
                     invalid_count += 1
-                    if invalid_count >= MAX_INVALID_READINGS:
-                        reason = (
-                            "Aborted: %d consecutive invalid temperature "
-                            "readings (RDGST? %s = %d)."
-                            % (invalid_count, self.thermometer.channel,
-                               status))
-                        break
+                    # No stop on repeated bad readings here either: see the note above.
                     if not self._sleep_interruptibly(control['interval']):
                         break
                     continue

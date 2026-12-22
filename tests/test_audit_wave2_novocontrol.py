@@ -278,7 +278,7 @@ def test_final_c01_l340_stabilization_triggers_safety_kill_at_350k():
     assert "CUTOFF" in items
 
 
-def test_final_c01_l340_consec_invalid_rdgst_aborts_stabilization():
+def test_final_c01_l340_bad_readings_never_stop_stabilization():
     mod, _ = load_port("Temprature_Scan_L340_AlphaAN_GUI.py")
     ls = _FakeL340(temps=(120.0,), rdgst=16)
     backend = mod.Combined_Backend()
@@ -297,24 +297,28 @@ def test_final_c01_l340_consec_invalid_rdgst_aborts_stabilization():
     gui.data_queue = queue.Queue()
     gui.frequencies = [1000.0]
 
+    reads = [0]
+    read_status = ls.get_reading_status
+
+    def _count(*a):
+        reads[0] += 1
+        if reads[0] == 50:
+            gui.stop_event.set()      # the operator's Stop
+        return read_status(*a)
+
+    ls.get_reading_status = _count
+
     gui._measurement_worker()
 
-    assert gui.is_stabilizing is False
-    assert gui.is_running is False
-    assert ("heater_off", ()) in ls.calls
+    assert reads[0] == 50
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    errs = [i for i in items if isinstance(i, RuntimeError)]
-    assert len(errs) == 1
-    assert "consecutive invalid" in str(errs[0])
+    assert not [i for i in items if isinstance(i, Exception)]
 
 
-def test_final_c01_l340_consec_invalid_rdgst_aborts_sweep_and_worker():
+def test_final_c01_l340_bad_readings_never_stop_sweep_or_worker():
     mod, _ = load_port("Temprature_Scan_L340_AlphaAN_GUI.py")
-    limit = mod.MAX_CONSECUTIVE_INVALID_READINGS
-    assert limit >= 2
-
     # 1) Single-point flagged sweep still keeps last_valid_temp = None (no abort)
     combined = mod.Combined_Backend()
     combined.lcr, _ = connected_backend(mod, FakeAlpha())
@@ -324,19 +328,17 @@ def test_final_c01_l340_consec_invalid_rdgst_aborts_sweep_and_worker():
     assert cycle["last_valid_temp"] is None
     assert cycle["tstatus"] == [(4, "T.OVERR")]
 
-    # 2) Multi-point sweep hitting `limit` consecutive invalid readings aborts
-    #    and turns heater OFF.
+    # 2) A long sweep with only invalid readings still measures every point.
     combined2 = mod.Combined_Backend()
     combined2.lcr, _ = connected_backend(mod, FakeAlpha())
     combined2.lakeshore = _FakeL340(temps=(300.0,), rdgst=4)
     combined2.params = {"sensor": "A"}
-    freqs = [1000.0 * (i + 1) for i in range(limit + 2)]
-    with pytest.raises(RuntimeError, match="consecutive invalid"):
-        combined2.measure_frequency_sweep(freqs, 0.0)
-    assert ("heater_off", ()) in combined2.lakeshore.calls
+    freqs = [1000.0 * (i + 1) for i in range(25)]
+    cycle2 = combined2.measure_frequency_sweep(freqs, 0.0)
+    assert len(cycle2["points"]) == 25
+    assert ("heater_off", ()) not in combined2.lakeshore.calls
 
-    # 3) Across 1-point cycles in _measurement_worker: `limit` invalid cycles
-    #    turn heater OFF and queue RuntimeError.
+    # 3) Invalid 1-point cycles never end _measurement_worker; Stop does.
     ls3 = _FakeL340(temps=(200.0,), rdgst=4)
     backend3 = mod.Combined_Backend()
     backend3.lcr, _ = connected_backend(mod, FakeAlpha())
@@ -354,16 +356,24 @@ def test_final_c01_l340_consec_invalid_rdgst_aborts_sweep_and_worker():
     gui.data_queue = queue.Queue()
     gui.frequencies = [1000.0]
 
+    reads = [0]
+    read_status = ls3.get_reading_status
+
+    def _count(*a):
+        reads[0] += 1
+        if reads[0] == 50:
+            gui.stop_event.set()      # the operator's Stop
+        return read_status(*a)
+
+    ls3.get_reading_status = _count
+
     gui._measurement_worker()
 
-    assert gui.is_running is False
-    assert ("heater_off", ()) in ls3.calls
+    assert reads[0] >= 50
     items = []
     while not gui.data_queue.empty():
         items.append(gui.data_queue.get_nowait())
-    errs = [i for i in items if isinstance(i, RuntimeError)]
-    assert len(errs) == 1
-    assert "consecutive invalid" in str(errs[0])
+    assert not [i for i in items if isinstance(i, Exception)]
 
 
 # ===========================================================================

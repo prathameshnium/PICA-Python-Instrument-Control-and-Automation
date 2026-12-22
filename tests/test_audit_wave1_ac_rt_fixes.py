@@ -346,7 +346,7 @@ def test_l350_stabilise_disarms_ramp_and_handles_rdgst_and_htrst(rel, monkeypatc
 
 
 @pytest.mark.parametrize("rel", L350_CONTROL_FILES)
-def test_l350_control_aborts_after_ten_consecutive_invalid_rdgst(rel):
+def test_l350_control_never_stops_on_bad_readings(rel):
     mod = _load(rel)
     gui_cls = _find_gui_class(mod)
     gui = object.__new__(gui_cls)
@@ -364,12 +364,15 @@ def test_l350_control_aborts_after_ten_consecutive_invalid_rdgst(rel):
         },
     }
     shutdown_called = []
+    reads = [0]
 
     class FaultyThermo:
         channel = "A"
         output = 1
 
         def read_temperature_status(self):
+            reads[0] += 1
+            gui.stop_requested = reads[0] >= 50      # the operator's Stop
             return 0.0, 16  # underrange
 
         def read_heater_status(self):
@@ -390,7 +393,8 @@ def test_l350_control_aborts_after_ten_consecutive_invalid_rdgst(rel):
     while not gui.data_queue.empty():
         events.append(gui.data_queue.get_nowait())
     assert events[-1][0] == "done"
-    assert "10 consecutive invalid" in events[-1][1]
+    assert reads[0] == 50
+    assert "Aborted" not in str(events[-1][1])
 
 
 @pytest.mark.parametrize("rel", L350_SENSING_FILES)

@@ -6123,6 +6123,12 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
             self._wait_or_stop(0.5)
             return None
+        # DO NOT make an LS340 fault stop this run. Intended (user rule, 23 Dec 2026):
+        # the LS340 is only a side log (cold head / sample stage). It sometimes stops
+        # answering while the LS350 and the measurement are still fine, and stopping
+        # would throw away a good run. Its columns become NaN with the dropout flag
+        # and it is retried by itself. Only the LS350 (sample T, heaters) or the
+        # measuring instrument may end a run.
         ta, tb, sa, sb = run.ls340.read_ab()
         self._note_ls340(run.ls340, run.state340)
         requested = run.ls340.is_requested
@@ -6207,11 +6213,14 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             raise SafetyCutoffReached(f"LS350 sample at {t:.3f} K >= {cfg['cutoff']:g} K.")
         if range_off:
             raise RuntimeError(self._range_off_text(range_off, hs, t, rdgst))
-        if not t_valid and getattr(run, "ls350_invalid", 0) >= 10:
-            raise SafetyCutoffReached(
-                f"LS350 invalid reading limit ({run.ls350_invalid} consecutive: "
-                f"{rdgst or f'non-finite T={t}'})."
-            )
+        # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+        # it does not make sense for our setups. A sensor or controller can give bad
+        # readings for a while and then recover, and a stop throws away a good run.
+        # Bad readings are only logged and flagged. While they last the software
+        # cutoff cannot see the temperature, so check the heater if this is logged.
+        if not t_valid and (run.ls350_invalid in (1, 3) or run.ls350_invalid % 10 == 0):
+            bad_reason = rdgst or f"non-finite T={t}"
+            self._put("log", f"WARN LS350 bad reading, {run.ls350_invalid} in a row: {bad_reason}")
         act_out = hs.active_output or 1
         return t, htr.get(act_out, 0.0), not t_valid
 

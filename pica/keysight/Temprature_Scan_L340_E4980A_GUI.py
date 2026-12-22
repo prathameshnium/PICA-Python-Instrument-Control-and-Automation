@@ -821,7 +821,6 @@ class Integrated_CT_GUI:
 
     PROGRAM_VERSION = "1.1"
     LOGO_SIZE = 110
-    MAX_CONSECUTIVE_INVALID_READINGS = 10
 
     # --- Default frequency list (Section 4 of original instructions) ---
     DEFAULT_FREQS = (
@@ -1901,39 +1900,18 @@ class Integrated_CT_GUI:
                     return
                 if rdg_code:
                     # A flagged reading (RDGST? != 0) is logged and never
-                    # used to decide that the sample has stabilized; too many
-                    # consecutive invalid readings while heating aborts safely.
+                    # used to decide that the sample has stabilized.
                     consec_invalid += 1
                     self.data_queue.put(
                         f"LOG:Lakeshore 340 RDGST? {sensor} = {rdg_code} "
                         f"({rdg_text}) at {current_temp:.4f} K "
-                        f"({consec_invalid}/"
-                        f"{self.MAX_CONSECUTIVE_INVALID_READINGS}); sample "
+                        f"({consec_invalid} in a row); sample "
                         f"ignored for the stabilization test.")
-                    if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
-                        heater_turned_off = False
-                        try:
-                            lakeshore.heater_off()
-                            heater_turned_off = True
-                        except Exception as h_err:
-                            self.data_queue.put(
-                                f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
-                                f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                                f"(heater_off() failed during RDGST abort: "
-                                f"{h_err})")
-                        self.is_stabilizing = False
-                        self.is_running = False
-                        heater_note = (
-                            "Heater turned OFF."
-                            if heater_turned_off else
-                            "CRITICAL: HEATER OFF NOT CONFIRMED — "
-                            "TURN OFF LAKE SHORE 340 HEATER MANUALLY!"
-                        )
-                        raise RuntimeError(
-                            f"Lakeshore 340 reported {consec_invalid} "
-                            f"consecutive invalid readings (RDGST? {sensor} "
-                            f"= {rdg_code}: {rdg_text}) during stabilization; "
-                            f"{heater_note}")
+                    # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                    # it does not make sense for our setups. A sensor or controller can give bad
+                    # readings for a while and then recover, and a stop throws away a good run.
+                    # Bad readings are only logged and flagged. While they last the software
+                    # cutoff cannot see the temperature, so check the heater if this is logged.
                     self.stop_event.wait(2)
                     continue
                 consec_invalid = 0
@@ -2005,34 +1983,13 @@ class Integrated_CT_GUI:
                     self.data_queue.put("CUTOFF")
                     break
 
-                # Track consecutive invalid readings (RDGST? != 0) while
-                # heater is ON; single/transient flagged readings never end
-                # the ramp, but sustained sensor failure aborts safely.
+                # Count consecutive invalid readings (RDGST? != 0).
                 for rdg_code, _rdg_text in cycle.get('tstatus', []):
                     if rdg_code:
                         consec_invalid += 1
                     else:
                         consec_invalid = 0
-                if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
-                    heater_turned_off = False
-                    try:
-                        lakeshore.heater_off()
-                        heater_turned_off = True
-                    except Exception as h_err:
-                        self.data_queue.put(
-                            f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
-                            f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
-                            f"(heater_off() failed during RDGST abort: {h_err})")
-                    heater_note = (
-                        "Heater turned OFF."
-                        if heater_turned_off else
-                        "CRITICAL: HEATER OFF NOT CONFIRMED — "
-                        "TURN OFF LAKE SHORE 340 HEATER MANUALLY!"
-                    )
-                    raise RuntimeError(
-                        f"Lakeshore 340 reported {consec_invalid} consecutive "
-                        f"invalid readings (RDGST? != 0) while heater was ON; "
-                        f"{heater_note}")
+                # No stop on repeated bad readings here either: see the note above.
 
                 # Termination check uses the temperature of the LAST
                 # VALID (RDGST? = 0) point measured in this cycle; a cycle

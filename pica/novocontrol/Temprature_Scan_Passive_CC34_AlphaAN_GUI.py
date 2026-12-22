@@ -1347,6 +1347,11 @@ class AlphaAN_Backend:
                 if visa_error_code(exc) != VI_ERROR_NCIC:
                     raise
                 board = gpib_board_of(visa_addr)
+                # INTENDED (user rule, 23 Dec 2026): do not take the bus back automatically.
+                # Interface Clear resets the GPIB interface of EVERY instrument on the bus
+                # and could cut off a Lake Shore in the middle of a run. If WinDETA or
+                # WinALPHA holds the bus, this error is the right outcome: close that
+                # program and connect again.
                 if not allow_ifc:
                     raise ConnectionError(
                         f"GPIB board {board} is not Controller-In-Charge "

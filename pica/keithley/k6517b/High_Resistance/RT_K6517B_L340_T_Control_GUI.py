@@ -228,7 +228,6 @@ K6517B_LOW_RANGE_V = 100.0
 K6517B_MAX_VOLTAGE_V = 1000.0
 HV_RAMP_STEP_V = 10.0
 HV_RAMP_DWELL_S = 0.05
-MAX_CONSECUTIVE_INVALID_READINGS = 10
 
 
 def validate_source_voltage(voltage):
@@ -1773,24 +1772,12 @@ class Integrated_RT_GUI:
                     out_q.put(
                         f"LOG:RDGST {ls.control_input}: {rd_text or 'non-finite'} "
                         f"(reading {current_temp} K ignored; "
-                        f"invalid {consecutive_invalid}/{MAX_CONSECUTIVE_INVALID_READINGS})")
-                    if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                        close_errs = self.backend.close_instruments() or []
-                        status_txt = (
-                            "CRITICAL: HEATER/HV OFF NOT CONFIRMED ("
-                            + "; ".join(close_errs) + ")"
-                            if close_errs
-                            else "Heater and HV source shut down."
-                        )
-                        msg = (
-                            f"CRITICAL: {consecutive_invalid} consecutive invalid "
-                            f"temperature readings during stabilization "
-                            f"(last RDGST={rd_status}, T={current_temp}). "
-                            f"{status_txt}"
-                        )
-                        out_q.put(f"LOG:{msg}")
-                        out_q.put(RuntimeError(msg))
-                        return
+                        f"invalid {consecutive_invalid} in a row)")
+                    # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                    # it does not make sense for our setups. A sensor or controller can give bad
+                    # readings for a while and then recover, and a stop throws away a good run.
+                    # Bad readings are only logged and flagged. While they last the software
+                    # cutoff cannot see the temperature, so check the heater if this is logged.
                     if _wait(2):
                         break
                     continue
@@ -1856,22 +1843,7 @@ class Integrated_RT_GUI:
 
                 if rd_status != 0 or not temp_finite:
                     consecutive_invalid += 1
-                    if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
-                        close_errs = self.backend.close_instruments() or []
-                        status_txt = (
-                            "CRITICAL: HEATER/HV OFF NOT CONFIRMED ("
-                            + "; ".join(close_errs) + ")"
-                            if close_errs
-                            else "Heater and HV source shut down."
-                        )
-                        msg = (
-                            f"CRITICAL: {consecutive_invalid} consecutive invalid "
-                            f"temperature readings (last RDGST={rd_status}, "
-                            f"T={temp}). {status_txt}"
-                        )
-                        out_q.put(f"LOG:{msg}")
-                        out_q.put(RuntimeError(msg))
-                        break
+                    # No stop on repeated bad readings here either: see the note above.
                     # Invalid / over-range reading never ends the ramp normally.
                     continue
                 consecutive_invalid = 0

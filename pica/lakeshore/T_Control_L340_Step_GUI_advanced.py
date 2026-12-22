@@ -827,7 +827,6 @@ class Lakeshore_Backend:
 
 class TempControlAdvancedGUI:
     PROGRAM_VERSION = "1.1-Step-Advanced"  # ultra-slow anti-windup PID <100 K
-    MAX_INVALID_READINGS = 10
 
     # --- FRZ-1 / FRZ-2 / FRZ-4 tuning knobs ---
     REDRAW_MS = 750           # plot redraw interval (ms), one redraw per tick
@@ -2401,27 +2400,15 @@ class TempControlAdvancedGUI:
             self._put_gui_msg(
                 "log",
                 text=f"T:{temp:.3f} K   [RDGST {rd_status}] - sample not "
-                     f"used for stability ({self._consecutive_invalid}/{self.MAX_INVALID_READINGS})")
-            if self._consecutive_invalid >= self.MAX_INVALID_READINGS:
-                self.backend.stop_ramp()
-                self.is_running = False
-                raise RuntimeError(
-                    f"Aborted after {self._consecutive_invalid} consecutive "
-                    f"invalid sensor readings ({rd_status}).")
+                     f"used for stability ({self._consecutive_invalid} in a row)")
+            # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+            # it does not make sense for our setups. A sensor or controller can give bad
+            # readings for a while and then recover, and a stop throws away a good run.
+            # Bad readings are only logged and flagged. While they last the software
+            # cutoff cannot see the temperature, so check the heater if this is logged.
             return None
         self._consecutive_invalid = 0
         return temp
-
-    def _read_valid_temperature(self, target, attempts=5):
-        """A reading RDGST? calls good, retrying briefly; raises otherwise."""
-        for _ in range(attempts):
-            temp = self._read_temp_point(target)
-            if temp is not None:
-                return temp
-            self._wait_poll_delay(self.params["delay"])
-        raise RuntimeError(
-            f"Input {self.params['input']} gave no valid reading in "
-            f"{attempts} polls (see RDGST lines in the console).")
 
     def _apply_dynamic_pid(self, target):
         if not self.params["auto_pid"]:
@@ -2465,7 +2452,15 @@ class TempControlAdvancedGUI:
         p = self.params
         self._current_rate = ramp_rate
         self._current_target = target
-        temp = self._read_valid_temperature(target)
+        # Wait for a good reading however long it takes; only Stop ends the wait
+        # (no stop on repeated bad readings, see the note in _read_temp_point).
+        while True:
+            temp = self._read_temp_point(target)
+            if temp is not None:
+                break
+            if not self.is_running or self._stop_event.is_set():
+                return "stopped", 0.0
+            self._wait_poll_delay(p["delay"])
         pre_target = self._choose_pre_target(temp, target)
         # Low-T safety envelope applies to the approach rate too
         app_rate, app_msg = capped_rate(p["app_rate"], temp, target, p,

@@ -274,7 +274,10 @@ def test_module_imports_cleanly_and_is_self_contained(filename):
         stripped = ln.lstrip()
         if stripped.startswith("#"):
             continue
-        assert "from pica." not in ln, f"{filename}:{line_no}: cross-module import"
+        # pica.logo is the one shared import the repo allows, always with a
+        # standalone fallback (see tests/test_repo_wide_guards.py).
+        if not stripped.startswith("from pica.logo import "):
+            assert "from pica." not in ln, f"{filename}:{line_no}: cross-module import"
         assert "wait_for_srq" not in ln, f"{filename}:{line_no}: SRQ forbidden"
         assert "SYST:COMM:SER:" not in ln, f"{filename}:{line_no}: RS-232 passthrough forbidden"
         assert "from pymeasure" not in ln, f"{filename}:{line_no}: PyMeasure forbidden"

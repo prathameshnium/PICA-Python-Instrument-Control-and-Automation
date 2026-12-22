@@ -819,6 +819,10 @@ def _unzoom_and_resize(root, width, height):
         root.state("normal")
     except Exception:
         pass
+    # Windows caps a window at the screen size unless maxsize says otherwise,
+    # and the CI runners' screen is only 1024 px wide.
+    root.maxsize(max(width, root.winfo_screenwidth()),
+                 max(height, root.winfo_screenheight()))
     root.geometry(f"{width}x{height}+0+0")
     _pump(root, 120)
     assert abs(root.winfo_width() - width) <= 30, (root.winfo_width(), width)

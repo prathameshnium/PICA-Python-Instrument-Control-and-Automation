@@ -8,8 +8,6 @@ import os
 import pyvisa
 import time
 
-MAX_INVALID_READINGS = 10
-
 # --- Configuration ---
 # Centralized configuration for easy modification.
 KEITHLEY_6221_ADDRESS = "GPIB1::13::INSTR"
@@ -158,7 +156,7 @@ def run_combined_measurement():
             )
             if rdgst != 0 or not math.isfinite(temperature):
                 invalid_temp_count += 1
-                log_msg += f"  [INVALID RDGST? A={rdgst} ({invalid_temp_count}/{MAX_INVALID_READINGS})]"
+                log_msg += f"  [INVALID RDGST? A={rdgst} ({invalid_temp_count} in a row)]"
             else:
                 invalid_temp_count = 0
             print(log_msg)
@@ -177,11 +175,11 @@ def run_combined_measurement():
                     f"\nTemperature limit of {TEMPERATURE_LIMIT} K reached. Stopping measurement.")
                 break
 
-            if invalid_temp_count >= MAX_INVALID_READINGS:
-                print(
-                    f"\nABORT: {MAX_INVALID_READINGS} consecutive invalid LS350 readings "
-                    f"(RDGST? A = {rdgst}). Turning heater off.")
-                break
+            # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+            # it does not make sense for our setups. A sensor or controller can give bad
+            # readings for a while and then recover, and a stop throws away a good run.
+            # Bad readings are only logged and flagged. While they last the software
+            # cutoff cannot see the temperature, so check the heater if this is logged.
 
             # Wait before next measurement
             time.sleep(1)

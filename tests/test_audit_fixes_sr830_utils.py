@@ -141,12 +141,12 @@ def test_h7_02_safe_shutdown_turns_heater_off_before_6221(rel_path):
     assert order == ["thermometer.shutdown", "source.output_off"]
 
 
-def test_h7_01_l340_has_max_invalid_readings_and_preramp_rdgst():
+def test_h7_01_l340_bad_readings_never_stop_and_preramp_rdgst():
     mod = _load("sr830_l340_h701", "pica/lockin/sr830/RT_AC_K6221_SR830_L340_T_Control_GUI.py")
-    assert mod.MAX_INVALID_READINGS == 10
+    assert not hasattr(mod, "MAX_INVALID_READINGS")
     src = _read("pica/lockin/sr830/RT_AC_K6221_SR830_L340_T_Control_GUI.py")
-    assert "pin_invalid >= MAX_INVALID_READINGS" in src
-    assert "invalid_count >= MAX_INVALID_READINGS" in src
+    assert "pin_invalid += 1" in src          # still waits for a good reading
+    assert "DO NOT stop the run after N bad temperature readings" in src
 
 
 def test_h7_05_afg3022b_backend_close_never_closes_shared_rm():
@@ -258,7 +258,7 @@ def test_h7_07_l350_prepare_queries_htrset_never_writes_it_and_checks_tlimit():
         ctrl.check_tlimit((300.0, 350.0))
     ctrl.check_tlimit((300.0, 320.0))
     src = _read("pica/lockin/sr830/RT_AC_K6221_SR830_L350_T_Control_GUI.py")
-    assert "self.heater_cb.current(1)" in src
+    assert "self.heater_cb.current(3)" in src
 
 
 def test_h7_04_and_h7_09_afg3022b_validation_and_snapshot_guard():
@@ -681,8 +681,8 @@ def test_h7_16_and_h7_18_ppms_plotter_and_tpg361_guards():
 # =========================================================================
 
 @pytest.mark.parametrize("bad_temp", [float("nan"), 0.0, -1.0])
-def test_opus_1_l350_run_worker_aborts_on_invalid_temp_with_rdgst_zero(bad_temp):
-    """L350 _run_worker must abort stabilisation, pin, and ramp on NaN/<=0 T even when RDGST? == 0."""
+def test_opus_1_l350_run_worker_skips_invalid_temp_with_rdgst_zero(bad_temp):
+    """L350 _run_worker must not act on NaN/<=0 T even when RDGST? == 0, and never stops on it."""
     mod = _load("sr830_l350_worker_t", "pica/lockin/sr830/RT_AC_K6221_SR830_L350_T_Control_GUI.py")
 
     def _make_gui(readings):
@@ -712,8 +712,11 @@ def test_opus_1_l350_run_worker_aborts_on_invalid_temp_with_rdgst_zero(bad_temp)
 
             def __init__(self, seq):
                 self._seq = list(seq)
+                self.reads = 0
 
             def read_temperature_status(self):
+                self.reads += 1
+                gui.stop_requested = self.reads >= 50      # the operator's Stop
                 return self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
 
             def read_heater_status(self):
@@ -759,7 +762,7 @@ def test_opus_1_l350_run_worker_aborts_on_invalid_temp_with_rdgst_zero(bad_temp)
         }
         return gui
 
-    # Phase 1: stabilisation receives bad_temp with status=0 -> must abort, never energise heater
+    # Phase 1: stabilisation receives bad_temp with status=0 -> never energises the heater
     g1 = _make_gui([(bad_temp, 0)])
     g1._run_worker()
     events1 = []
@@ -767,18 +770,20 @@ def test_opus_1_l350_run_worker_aborts_on_invalid_temp_with_rdgst_zero(bad_temp)
         events1.append(g1.data_queue.get_nowait())
     assert g1.thermometer.heater_ranges == []
     assert g1.thermometer.shutdown_called is True
-    assert any(k == "done" and "consecutive invalid" in str(v) for k, v in events1)
+    assert g1.thermometer.reads == 50
+    assert not any("Aborted" in str(v) for _k, v in events1)
 
-    # Phase 2: stabilise succeeds (300.0, 0), pre-ramp pin gets bad_temp with status=0 -> aborts before ramp
+    # Phase 2: stabilise succeeds (300.0, 0), pre-ramp pin gets bad_temp with status=0 -> waits, no ramp
     g2 = _make_gui([(300.0, 0), (bad_temp, 0)])
     g2._run_worker()
     events2 = []
     while not g2.data_queue.empty():
         events2.append(g2.data_queue.get_nowait())
     assert g2.thermometer.ramp_started is False
-    assert any(k == "done" and "Aborted before ramp" in str(v) for k, v in events2)
+    assert g2.thermometer.reads == 50
+    assert not any("Aborted" in str(v) for _k, v in events2)
 
-    # Phase 3: stabilise + pin succeed, ramp gets bad_temp with status=0 -> aborts & flags problem
+    # Phase 3: stabilise + pin succeed, ramp gets bad_temp with status=0 -> goes on & flags it
     g3 = _make_gui([(300.0, 0), (300.0, 0), (bad_temp, 0)])
     g3._run_worker()
     events3 = []
@@ -786,9 +791,9 @@ def test_opus_1_l350_run_worker_aborts_on_invalid_temp_with_rdgst_zero(bad_temp)
         events3.append(g3.data_queue.get_nowait())
     assert g3.thermometer.ramp_started is True
     pts = [v for k, v in events3 if k == "point"]
-    assert len(pts) == mod.MAX_INVALID_READINGS
+    assert len(pts) >= 40
     assert any("invalid temperature reading" in p for p in pts[0]["problems"])
-    assert any(k == "done" and "consecutive invalid" in str(v) for k, v in events3)
+    assert not any("Aborted" in str(v) for _k, v in events3)
 
 
 @pytest.mark.parametrize("rel_path", [

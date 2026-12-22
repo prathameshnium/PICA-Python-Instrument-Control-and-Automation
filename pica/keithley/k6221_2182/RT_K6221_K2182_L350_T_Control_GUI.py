@@ -1350,10 +1350,12 @@ class VT_GUI_Active:
                 self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                 self.log(
                     f"WARN: LS350 invalid reading (RDGST? A = {rd_status}, T = {current_temp} K, "
-                    f"{self._invalid_temp_count}/10); skipping heater update.")
-                if self._invalid_temp_count >= 10:
-                    self.stop_experiment(f"LS350 sensor fault (RDGST? A = {rd_status} for 10 reads)")
-                    return
+                    f"{self._invalid_temp_count} in a row); skipping heater update.")
+                # DO NOT stop the run after N bad temperature readings (user rule, 23 Dec 2026):
+                # it does not make sense for our setups. A sensor or controller can give bad
+                # readings for a while and then recover, and a stop throws away a good run.
+                # Bad readings are only logged and flagged. While they last the software
+                # cutoff cannot see the temperature, so check the heater if this is logged.
                 self.root.after(2000, self._stabilization_loop)
                 return
             self._invalid_temp_count = 0
@@ -1395,10 +1397,8 @@ class VT_GUI_Active:
                 if rd_status != 0 or not math.isfinite(temp_now):
                     self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                     self.log(f"WARN: LS350 invalid reading before ramp start "
-                             f"(RDGST? A = {rd_status}, T = {temp_now} K, {self._invalid_temp_count}/10).")
-                    if self._invalid_temp_count >= 10:
-                        self.stop_experiment(f"LS350 sensor fault (RDGST? A = {rd_status})")
-                        return
+                             f"(RDGST? A = {rd_status}, T = {temp_now} K, {self._invalid_temp_count} in a row).")
+                    # No stop on repeated bad readings here either: see the note above.
                     self.root.after(2000, self._experiment_loop)
                     return
                 self._invalid_temp_count = 0
@@ -1443,11 +1443,9 @@ class VT_GUI_Active:
                     self._invalid_temp_count = getattr(self, '_invalid_temp_count', 0) + 1
                     self.log(
                         f"WARN: LS350 invalid reading (RDGST? A = {rd_status}, "
-                        f"{self._invalid_temp_count}/10) | "
+                        f"{self._invalid_temp_count} in a row) | "
                         f"T: {temp:.3f} K | R: {resistance:.4e} Ω")
-                    if self._invalid_temp_count >= 10:
-                        self.stop_experiment(f"LS350 sensor fault (RDGST? A = {rd_status} for 10 reads)")
-                        return
+                    # No stop on repeated bad readings here either: see the note above.
                 else:
                     self._invalid_temp_count = 0
                     self.log(f"T: {temp:.3f} K | R: {resistance:.4e} Ω")
