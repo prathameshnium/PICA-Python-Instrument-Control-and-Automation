@@ -36,12 +36,12 @@ class TestDeepSimulation(unittest.TestCase):
                 print(f"   [Exec] Module {module_name} ran on import.")
 
         except Exception as e:
-            # We expect 'Force Test Exit' from our time.sleep mock
+            # We expect 'Force Test Exit' from our time.sleep / query mock
             if "Force Test Exit" in str(e):
                 print(
                     "   [Info] Simulation loop broken successfully (Circuit Breaker).")
             else:
-                print(f"   [Info] Script stopped with: {e}")
+                raise
 
     # =========================================================================
     # TEST 1: KEITHLEY 2400 (Standard Script)
@@ -124,9 +124,15 @@ class TestDeepSimulation(unittest.TestCase):
                 self.assertTrue(any("HTRSET" in c for c in write_calls), "HTRSET command not found")
                 print("   -> Verified: Heater Configured (HTRSET)")
 
-                self.assertTrue(any("RANGE 1,0" in c for c in write_calls) or spy_instr.close.called,
-                                "Safety Shutdown Failed: Heater not off and connection not closed.")
-                print("   -> Verified: Safety Shutdown (Heater Off or Connection Closed)")
+                self.assertTrue(
+                    any("RANGE 1,0" in c for c in write_calls),
+                    "Safety Shutdown Failed: Heater off command ('RANGE 1,0') was not sent.",
+                )
+                self.assertTrue(
+                    spy_instr.close.called,
+                    "Safety Shutdown Failed: VISA connection was not closed.",
+                )
+                print("   -> Verified: Safety Shutdown (RANGE 1,0 sent and connection closed)")
 
 
 

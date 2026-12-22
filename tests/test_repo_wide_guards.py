@@ -34,8 +34,14 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PICA_DIR = ROOT / "pica"
+STAGING_DIR = PICA_DIR / "staging"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _is_staged(path):
+    """True when `path` lives inside untracked/gitignored `pica/staging/`."""
+    return STAGING_DIR in path.parents
 
 # Documented allow-list for *_GUI.py modules permitted to cross-import pica.*.
 # Every PICA measurement module is self-contained. The Module Workbench is part
@@ -70,6 +76,8 @@ def _scan_pica_ast():
     gui_files = []       # rel_path
 
     for path in sorted(PICA_DIR.rglob("*.py")):
+        if _is_staged(path):
+            continue
         rel = _rel(path)
         is_gui = path.name.endswith("_GUI.py")
         if is_gui:
@@ -141,7 +149,8 @@ def _discover_ccr_guis():
     return {
         _rel(path)
         for path in sorted(PICA_DIR.rglob("*.py"))
-        if "_CCR" in path.name and path.name.endswith("_GUI.py")
+        if not _is_staged(path)
+        and "_CCR" in path.name and path.name.endswith("_GUI.py")
     }
 
 
@@ -390,7 +399,7 @@ def test_launcher_v2_catalogs_agree_with_scripts_and_module_info():
 
     broken_script_files = sorted(
         f"{key} -> {script_paths[key]}"
-        for key in (catalog_keys | quick_keys)
+        for key in script_paths
         if not pathlib.Path(script_paths[key]).is_file()
     )
     assert not broken_script_files, (

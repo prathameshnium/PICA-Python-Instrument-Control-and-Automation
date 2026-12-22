@@ -156,6 +156,17 @@ for _key, _t in (("Delta Mode R-T (T_Sensing)", _L350),
          "sample name; applied current (A); compliance (V); " + _VISA +
          ("; sensor input channel" if _t != _L350 else ""))
 
+_add("K6221 Compliance Diagnostics",
+     "Safe SCPI bench diagnostic for the Keithley 6221 (and linked 2182 / "
+     "2182A): tests SOUR:DELT:PROT vs. SOUR:CURR:COMP compliance commands, "
+     "2182 analog/digital filter passthrough, and 6221 averaging filter, "
+     "restoring baseline settings afterwards. Output is never turned ON.",
+     _DELTA,
+     "6221 VISA address; test compliance voltage (V); command delay (s); "
+     "front-panel error observations; optional JSON report export",
+     "Writes allowlisted compliance and filter commands (never OUTP ON) and "
+     "restores baseline; do not run beside an active 6221 experiment.")
+
 # ---- Non-Delta (separate GPIB): Keithley 6221 + 2182 -----------------------
 _K6221_2182 = ("Keithley 6221 (current source, GPIB), Keithley 2182 "
                "(nanovoltmeter, GPIB)")
@@ -167,8 +178,8 @@ _add("K6221_2182 I-V",
      "I-V sweep at a fixed temperature: " + _K6221_2182_WHAT +
      "Supports -Max to Max, linear, 0 to Max, loop and custom current lists.",
      _K6221_2182,
-     "sample name; terminals (Rear or Front); sweep type; current range or "
-     "list; compliance (V); step delay (s); 6221 and 2182 VISA addresses")
+     "sample name; sweep type; current range or list; compliance (V); "
+     "step delay (s); 6221 and 2182 VISA addresses")
 
 _add("K6221_2182 R vs Time",
      "Resistance against elapsed time at a fixed DC current with an "
@@ -184,8 +195,8 @@ for _key, _t in (("K6221_2182 R-T", _L350),
     _add(_key,
          "Resistance against temperature. " + _K6221_2182_WHAT + _t_control(_t),
          _K6221_2182 + ", " + _t,
-         "sample name; " + _RAMP_INPUTS + "; source current (A); terminals "
-         "(Rear or Front); compliance (V); logging delay (s); " + _VISA +
+         "sample name; " + _RAMP_INPUTS + "; source current (mA); "
+         "compliance (V); logging delay (s); " + _VISA +
          ("; Lakeshore input channel" if _t == _L340 else ""))
 
 for _key, _t in (("K6221_2182 R-T (T_Sensing)", _L350),
@@ -194,9 +205,8 @@ for _key, _t in (("K6221_2182 R-T (T_Sensing)", _L350),
     _add(_key,
          "Resistance against temperature. " + _K6221_2182_WHAT + _t_sensing(_t),
          _K6221_2182 + ", " + _t,
-         "sample name; source current (A); terminals (Rear or Front); "
-         "compliance (V); logging delay (s); " + _VISA +
-         ("; sensor input channel" if _t != _L350 else ""))
+         "sample name; source current (mA); compliance (V); logging delay "
+         "(s); " + _VISA + ("; sensor input channel" if _t != _L350 else ""))
 
 # ---- Keithley 2400 alone ----------------------------------------------------
 _K2400 = "Keithley 2400 SourceMeter"
@@ -407,17 +417,16 @@ _add("K6221_2182 R-T (CCR)",
      "Resistance against temperature on a CCR warming ramp. " +
      _K6221_2182_WHAT + _CCR_HANDOVER,
      _K6221_2182 + ", " + _CCR_PAIR_SHORT,
-     "sample name; source current (A); terminals (Rear or Front); compliance "
-     "(V); target temperature (K); ramp rate (K/min); safety cutoff (K); read "
-     "delay (s); zone preset; " + _VISA + "; Lakeshore 340 channel labels")
+     "sample name; source current (mA); compliance (V); target temperature "
+     "(K); ramp rate (K/min); safety cutoff (K); read delay (s); zone "
+     "preset; " + _VISA + "; Lakeshore 340 channel labels")
 
 _add("K6221_2182 R-T (T_Sensing, CCR)",
      "Resistance against temperature during a CCR cooldown. " +
      _K6221_2182_WHAT + _CCR_PASSIVE,
      _K6221_2182 + ", " + _CCR_PAIR_SHORT,
-     "sample name; source current (A); terminals (Rear or Front); compliance "
-     "(V); read delay (s); " + _VISA + "; Lakeshore 340 channel labels; "
-     "heater-off at start")
+     "sample name; source current (mA); compliance (V); read delay (s); " +
+     _VISA + "; Lakeshore 340 channel labels; heater-off at start")
 
 _add("K6517B R-T (CCR)",
      "Resistance against temperature for high-resistance samples on a CCR "
@@ -1072,6 +1081,7 @@ UTILITY_TOOLS = [
     ("Unit Converter", "Unit Converter", "Calculators"),
     ("Ohm's Law Calculator", "Ohm's Law Calculator", "Calculators"),
     ("List Maker", "List Maker", "Calculators"),
+    ("PID Simulator", "PID Simulator", "Calculators"),
     ("Module Workbench", "Module Workbench", "Local Modules"),
 ]
 
@@ -1188,6 +1198,14 @@ _add("List Maker",
      "into any module's custom list field.",
      "none", "start, stop and point count; cycles; options; or any pasted "
      "list")
+_add("PID Simulator",
+     "Multi-PID setpoint simulator for cryogenic probes and refrigerators: "
+     "compare several P, I, D parameter sets side by side under adjustable "
+     "heat load and vacuum level. Pure software simulation; touches no "
+     "instrument.",
+     "none",
+     "PID presets or custom P, I, D values; initial and target temperature "
+     "(K); simulation duration; probe thermal load and vacuum level")
 _add("Module Workbench",
      "Write, clone and try out local modules in pica/staging: edit, check the "
      "syntax, compare with any file, run with live output, and let a staged "

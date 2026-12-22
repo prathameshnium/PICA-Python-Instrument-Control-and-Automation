@@ -1295,6 +1295,9 @@ CATALOG = [
             ("Delta Mode R vs. T (CCR Heating, L350 + L340)", "Delta Mode R-T (CCR)", "control"),
             ("Delta Mode R vs. T (CCR Passive, L350 + L340)", "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
             ("Delta Mode R vs. Time", "Delta Mode vs Time", None),
+            # Standalone K6221 compliance/filter bench diagnostic (writes allowlisted
+            # SCPI commands and restores baseline, so kept out of read-only DIAGNOSTIC_TOOLS).
+            ("Compliance & Filter Diagnostics", "K6221 Compliance Diagnostics", None),
         ],
     },
     {
@@ -1440,6 +1443,7 @@ CATALOG = [
             ("Temperature Monitor (Cryocon 34)", "Cryocon Temp Monitor", "sensing"),
             ("Sensor Curve Loader (Cryocon 34)", "Cryocon Sensor Curve Loader", "control"),
             ("Sensor Curve Viewer (Cryocon 34, read only)", "Cryocon Sensor Curve Viewer", "sensing"),
+            ("PID Simulator", "PID Simulator", None),
         ],
     },
     {
@@ -9634,7 +9638,8 @@ class PICALauncherV2:
                              ("Time Utility", "Time Utility"),
                              ("Unit Converter", "Unit Converter"),
                              ("Ohm's Law Calculator", "Ohm's Law Calculator"),
-                             ("List Maker", "List Maker")]),
+                             ("List Maker", "List Maker"),
+                             ("PID Simulator", "PID Simulator")]),
             ("Local Modules", [("Module Workbench", "Module Workbench")]),
         ]
 

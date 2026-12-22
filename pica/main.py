@@ -297,6 +297,7 @@ class PICALauncherApp:
         "Delta Mode R-T (T_Sensing, CCR)": resource_path("keithley/delta_mode/Delta_RT_K6221_K2182_CCR_Sensing_GUI.py"),
         # Fixed-current Delta Mode R vs time, no temperature control (experimental).
         "Delta Mode vs Time": resource_path("keithley/delta_mode/Delta_vs_Time_K6221_K2182_GUI.py"),
+        "K6221 Compliance Diagnostics": resource_path("keithley/delta_mode/Diagnostics_K6221_Compliance_GUI.py"),
         "K6517B R-T (CCR)": resource_path("keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py"),
         "K6517B R-T (T_Sensing, CCR)": resource_path("keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Sensing_GUI.py"),
         "K2400 R-T (CCR)": resource_path("keithley/k2400/RT_K2400_CCR_T_Control_GUI.py"),
@@ -420,6 +421,7 @@ class PICALauncherApp:
         "Unit Converter": resource_path("utils/Unit_Converter_GUI.py"),
         "Ohm's Law Calculator": resource_path("utils/Ohms_Law_Calculator_GUI.py"),
         "List Maker": resource_path("utils/List_Maker_GUI.py"),
+        "PID Simulator": resource_path("utils/PID_Simulator_GUI.py"),
         "Sequence Visualizer": resource_path("PPMS/PPMS_SeqVisualizer_GUI.py"),
         "PPMS Time Estimator": resource_path("PPMS/PPMS_TimeEstimator_GUI.py"),
         "MD Ratio Calculator": resource_path("utils/MD_Ratio_Calculator_GUI.py"),
@@ -920,6 +922,8 @@ class PICALauncherApp:
                                       "Delta Mode R-T (T_Sensing, CCR)", "sensing"),
                                   ("Delta Mode R vs. Time",
                                    "Delta Mode vs Time"),
+                                  ("Compliance & Filter Diagnostics",
+                                   "K6221 Compliance Diagnostics"),
                                   ])
         self._create_suite_frame(left_col,
                                  'Mid Resistance (100 µΩ to 200 MΩ)',
@@ -1411,6 +1415,7 @@ class PICALauncherApp:
                 ("Unit Converter", "Unit Converter"),
                 ("Ohm's Law Calculator", "Ohm's Law Calculator"),
                 ("List Maker", "List Maker"),
+                ("PID Simulator", "PID Simulator"),
             ]),
             ("P-E Measurement", [
                 ("PE Plotter", "PE Plotter"),

@@ -10,6 +10,7 @@ blitting API reappears anywhere under pica/.
 from pathlib import Path
 
 PICA_DIR = Path(__file__).resolve().parent.parent / "pica"
+STAGING_DIR = PICA_DIR / "staging"
 
 FORBIDDEN_TOKENS = (
     "copy_from_bbox",
@@ -21,8 +22,16 @@ FORBIDDEN_TOKENS = (
 )
 
 
+def _discover_gui_files():
+    """Return all tracked GUI source files under `pica/`, excluding `pica/staging/`."""
+    return sorted(
+        p for p in PICA_DIR.rglob("*GUI*.py")
+        if STAGING_DIR not in p.parents
+    )
+
+
 def test_no_blitting_apis_in_gui_sources():
-    gui_files = sorted(PICA_DIR.rglob("*GUI*.py"))
+    gui_files = _discover_gui_files()
     assert gui_files, f"No GUI files found under {PICA_DIR} - broken scan?"
 
     violations = []

@@ -311,8 +311,16 @@ def test_every_module_with_a_tolerant_reader_is_tested_here():
     """
     tested = {os.path.join(*parts) for parts in MODULE_PATHS.values()}
     missing = []
-    for folder, _dirs, names in os.walk(os.path.join(REPO_ROOT, "pica")):
-        if "__pycache__" in folder:
+    pica_dir = os.path.abspath(os.path.join(REPO_ROOT, "pica"))
+    staging_dir = os.path.join(pica_dir, "staging")
+    for folder, dirs, names in os.walk(pica_dir):
+        abs_folder = os.path.abspath(folder)
+        if abs_folder == pica_dir:
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", "staging")]
+        else:
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+        if (abs_folder == staging_dir
+                or abs_folder.startswith(staging_dir + os.sep)):
             continue
         for name in names:
             if not name.endswith(".py"):
