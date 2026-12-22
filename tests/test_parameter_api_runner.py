@@ -987,7 +987,9 @@ def test_opus_b1_to_b5_blocker_guards():
     _ns, cv_aa, _root = _build_mapped_gui("CV_AlphaAN_GUI")
     assert runner.check_app(cv_aa, "CV_AlphaAN_GUI", [("ladder", "banana 9999")])["errors"]
     _ns, ms_lad, _root = _build_mapped_gui("Memristor_Sweep_K2400_GUI")
-    assert runner.check_app(ms_lad, "Memristor_Sweep_K2400_GUI", [("Ladder", "5000")])["errors"]
+    assert runner.check_app(ms_lad, "Memristor_Sweep_K2400_GUI", [("Ladder", "211")])["errors"]
+    assert runner.check_app(ms_lad, "Memristor_Sweep_K2400_GUI", [("Ladder", "-5")])["errors"]
+    assert runner.check_app(ms_lad, "Memristor_Sweep_K2400_GUI", [("Ladder", "0")])["errors"]
     assert runner.check_app(ms_lad, "Memristor_Sweep_K2400_GUI", [("Ladder", "nan")])["errors"]
     assert runner.check_app(
         ms_lad, "Memristor_Sweep_K2400_GUI", [("Waveform", "ladder"), ("Ladder", "1, 2, 5")]

@@ -1006,7 +1006,9 @@ KEITHLEY_MODULES = {
                 dict_getter('widgets', 'ladder'),
                 numeric_list=True,
                 unit='V',
-                max_abs=210.0,
+                min_val=0.0,
+                strict_min=True,
+                max_val=210.0,
             ),
             field_spec(
                 'Pause (s)',
