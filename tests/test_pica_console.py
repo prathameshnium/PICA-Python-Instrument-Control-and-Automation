@@ -294,5 +294,17 @@ def test_window_launch_warns_on_immediate_exit():
     assert app._launch_check_ids == []
 
 
+def test_default_logs_folder_matches_console_log(monkeypatch, tmp_path):
+    """Guard against drift between PICA_Console_GUI and pica.console_log."""
+    from pica import console_log
+
+    c = console()
+    assert c._default_logs_folder() == console_log.default_logs_folder(create=False)
+
+    custom = str(tmp_path / "custom_logs")
+    monkeypatch.setenv("PICA_LOG_DIR", custom)
+    assert c._default_logs_folder() == console_log.default_logs_folder(create=False)
+
+
 if __name__ == "__main__":
     sup.run_module_tests(dict(globals()))

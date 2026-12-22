@@ -40,6 +40,45 @@ PROGRAM_VERSION = "1.0"
 PICA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECK_TIMEOUT_S = 120
 
+
+def _allow_foreground(pid=None):
+    """Grant a launched child process permission to raise its window on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        target = int(pid) if pid else -1
+        ctypes.windll.user32.AllowSetForegroundWindow(target)
+    except Exception:
+        pass
+
+
+def _default_logs_folder():
+    """Return the console logs folder without cross-importing pica.*."""
+    override = os.environ.get("PICA_LOG_DIR", "").strip()
+    if override:
+        return os.path.abspath(override)
+    repo_root = os.path.dirname(PICA_DIR)
+    parts = [p.lower() for p in os.path.normpath(PICA_DIR).split(os.sep)]
+    is_checkout = (
+        not getattr(sys, "frozen", False)
+        and "site-packages" not in parts
+        and "dist-packages" not in parts
+        and (
+            os.path.exists(os.path.join(repo_root, "pyproject.toml"))
+            or os.path.exists(os.path.join(repo_root, ".git"))
+        )
+    )
+    if is_checkout:
+        return os.path.abspath(os.path.join(PICA_DIR, "logs"))
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.abspath(os.path.join(base, "PICA", "logs"))
+    base = (os.environ.get("XDG_DATA_HOME")
+            or os.path.join(os.path.expanduser("~"), ".local", "share"))
+    return os.path.abspath(os.path.join(base, "pica", "logs"))
+
+
 # Module stem -> (path under pica/, short title). Only these modules carry
 # the PARAMETER API BLOCK.
 CCR_MODULES = {
@@ -578,11 +617,7 @@ class PICAConsoleApp:
         except OSError as e:
             self.say(f"ERROR: could not launch: {e}", 'err')
             return
-        try:
-            from pica.spawn_target import allow_foreground
-            allow_foreground(proc.pid)
-        except Exception:
-            pass
+        _allow_foreground(proc.pid)
         stem = self._parsed['stem']
         self.say(f"Launched {stem} ({action_text(self._parsed['req'])})", 'ok')
         self._schedule_launch_check(proc, stem)
@@ -604,8 +639,7 @@ class PICAConsoleApp:
             if code is not None:
                 log_loc = "pica/logs/"
                 try:
-                    from pica.console_log import default_logs_folder
-                    folder = default_logs_folder(create=False)
+                    folder = _default_logs_folder()
                     if folder:
                         log_loc = folder
                 except Exception:
