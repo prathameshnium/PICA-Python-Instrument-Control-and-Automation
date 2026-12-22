@@ -3,6 +3,9 @@ Module: RT_K6517B_L350_T_Sensing_GUI.py
 Purpose: GUI module for RT K6517B L350 T Sensing GUI.
 Legacy tag: v14 (old file-series number; current version is PROGRAM_VERSION)
 """
+# AUDIT-FIX-2026-12-22: isolated keithley/lakeshore shutdown, fresh data_queue
+# per run, worker join + backend lock, +/-1000 V validation & 1000 V source
+# range, RDGST? query, startup-error cleanup, and resistance_nplc.
 
 # --- Packages for Front end ---
 import tkinter as tk
@@ -106,6 +109,43 @@ def launch_gpib_scanner():
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
 # "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
 K6517B_OVERFLOW = 9.9e37
+K6517B_LOW_RANGE_V = 100.0
+K6517B_MAX_VOLTAGE_V = 1000.0
+HV_RAMP_STEP_V = 10.0
+HV_RAMP_DWELL_S = 0.05
+
+
+def validate_source_voltage(voltage):
+    """Validate finite Keithley 6517B source voltage within +/-1000 V."""
+    v = float(voltage)
+    if not math.isfinite(v):
+        raise ValueError(f"Source voltage must be finite, got {voltage!r}.")
+    if abs(v) > K6517B_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Source voltage {v} V exceeds Keithley 6517B limit (±{K6517B_MAX_VOLTAGE_V:g} V).")
+    return v
+
+
+def source_range_for(voltage):
+    """100 V range when |V| <= 100 V, else 1000 V range (*RST leaves 100 V)."""
+    v = validate_source_voltage(voltage)
+    return K6517B_LOW_RANGE_V if abs(v) <= K6517B_LOW_RANGE_V else K6517B_MAX_VOLTAGE_V
+
+
+def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
+    """Build a safe stepped voltage trajectory from start_v to target_v (<= step_v/step)."""
+    start_v = validate_source_voltage(start_v)
+    target_v = validate_source_voltage(target_v)
+    step_v = float(step_v)
+    if not math.isfinite(step_v) or step_v <= 0:
+        raise ValueError(f"Ramp step must be positive and finite, got {step_v!r}.")
+    delta = target_v - start_v
+    if delta == 0.0:
+        return [target_v]
+    n_steps = max(1, int(math.ceil(abs(delta) / step_v)))
+    steps = [start_v + delta * (k / n_steps) for k in range(1, n_steps)]
+    steps.append(target_v)
+    return steps
 
 
 class Lakeshore350_Backend:
@@ -132,6 +172,12 @@ class Lakeshore350_Backend:
     def get_temperature(self, sensor):
         return float(self.instrument.query(f'KRDG? {sensor}').strip())
 
+    def get_reading_status(self, sensor='A'):
+        """RDGST? <sensor> -> bit-weighted reading status (0 = good)."""
+        if not self.instrument:
+            return 0
+        return int(float(self.instrument.query(f'RDGST? {sensor}').strip()))
+
     def get_heater_output(self, output):
         return float(self.instrument.query(f'HTR? {output}').strip())
 
@@ -143,6 +189,8 @@ class Lakeshore350_Backend:
                 self.instrument.close()
             except Exception as e:
                 print(f"Warning: Issue during Lakeshore shutdown: {e}")
+            finally:
+                self.instrument = None
 
 
 class Combined_Backend:
@@ -152,25 +200,56 @@ class Combined_Backend:
         self.lakeshore = None
         self.keithley = None
         self.params = {}
+        self._current_source_voltage = 0.0
+        self._lock = threading.RLock()
 
-    def initialize_instruments(self, parameters):
-        self.params = parameters
-        print("\n--- [Backend] Initializing Instruments ---")
-        self.lakeshore = Lakeshore350_Backend(self.params['lakeshore_visa'])
-        self.lakeshore.reset_and_clear()
-        # --- ENSURE HEATER IS OFF ---
-        # Explicitly set heater off for safety
-        self.lakeshore.instrument.write('RANGE 1,0')
-        print("Lakeshore heater set to OFF.")
+    def _ramp_keithley_voltage(self, target_v, step_v=HV_RAMP_STEP_V,
+                               dwell_s=HV_RAMP_DWELL_S, stop_event=None):
+        """Step the Keithley 6517B source from _current_source_voltage to target_v."""
+        steps = compute_voltage_ramp(
+            self._current_source_voltage, target_v, step_v=step_v)
+        for v in steps:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Stopped during Keithley 6517B voltage ramp.")
+            self.keithley.source_voltage = v
+            self._current_source_voltage = v
+            if dwell_s > 0 and v != target_v:
+                if stop_event is not None:
+                    if stop_event.wait(dwell_s):
+                        raise InterruptedError(
+                            "Stopped during Keithley 6517B voltage ramp.")
+                else:
+                    time.sleep(dwell_s)
 
-        self.keithley = Keithley6517B(self.params['keithley_visa'])
-        print(f"Keithley Connected: {self.keithley.id}")
-        self._perform_keithley_zero_check()
+    def initialize_instruments(self, parameters, stop_event=None):
+        source_v = validate_source_voltage(parameters['source_voltage'])
+        with self._lock:
+            self.params = parameters
+            print("\n--- [Backend] Initializing Instruments ---")
+            try:
+                self.lakeshore = Lakeshore350_Backend(self.params['lakeshore_visa'])
+                self.lakeshore.reset_and_clear()
+                # --- ENSURE HEATER IS OFF ---
+                # Explicitly set heater off for safety
+                self.lakeshore.instrument.write('RANGE 1,0')
+                print("Lakeshore heater set to OFF.")
 
-        self.keithley.source_voltage = self.params['source_voltage']
-        self.keithley.current_nplc = 1
-        self.keithley.enable_source()
-        print(f"Keithley source enabled: {self.params['source_voltage']} V")
+                self.keithley = Keithley6517B(self.params['keithley_visa'])
+                print(f"Keithley Connected: {self.keithley.id}")
+                self._perform_keithley_zero_check()
+
+                rng = source_range_for(source_v)
+                self.keithley.write(f':SOURce:VOLTage:RANGe {rng:g}')
+                self.keithley.source_voltage = 0.0
+                self._current_source_voltage = 0.0
+                self.keithley.resistance_nplc = 1
+                self.keithley.enable_source()
+                if source_v != 0.0:
+                    self._ramp_keithley_voltage(source_v, stop_event=stop_event)
+                print(f"Keithley source enabled: {source_v} V (range {rng:g} V)")
+            except Exception:
+                self.close_instruments()
+                raise
 
     def _perform_keithley_zero_check(self):
         print("  --- Starting Keithley Zero Correction ---")
@@ -190,28 +269,63 @@ class Combined_Backend:
         time.sleep(1)
         print("  Zero Correction Complete.")
 
-    def get_measurement(self):
-        time.sleep(self.params['delay'])
-        current_temp = self.lakeshore.get_temperature('A')
-        heater_output = self.lakeshore.get_heater_output(1)  # Will always be 0
-        resistance = self.keithley.resistance
-        resistance = float(resistance) if resistance is not None else float('nan')
-        if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
-            resistance = float('nan')
-        if math.isfinite(resistance) and resistance != 0:
-            current = self.params['source_voltage'] / resistance
-        else:
-            current = float('nan')
-        return current_temp, heater_output, current, resistance
+    def get_measurement(self, stop_event=None):
+        delay = self.params['delay']
+        if delay > 0:
+            if stop_event is not None:
+                stop_event.wait(delay)
+            else:
+                time.sleep(delay)
+        with self._lock:
+            if not self.lakeshore or not self.keithley:
+                raise ConnectionError("One or more instruments are not connected.")
+            current_temp = self.lakeshore.get_temperature('A')
+            heater_output = self.lakeshore.get_heater_output(1)  # Will always be 0
+            resistance = self.keithley.resistance
+            resistance = float(resistance) if resistance is not None else float('nan')
+            if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
+                resistance = float('nan')
+            if math.isfinite(resistance) and resistance != 0:
+                current = self.params['source_voltage'] / resistance
+            else:
+                current = float('nan')
+            return current_temp, heater_output, current, resistance
 
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
-        if self.keithley:
-            self.keithley.shutdown()
-            print("  Keithley connection closed and source OFF.")
-        if self.lakeshore:
-            self.lakeshore.close()  # Heater state is not touched at close.
-            print("  Lakeshore connection closed and heater OFF.")
+        with self._lock:
+            if self.keithley:
+                k = self.keithley
+                try:
+                    if self._current_source_voltage != 0.0:
+                        self._ramp_keithley_voltage(0.0)
+                    k.shutdown()
+                    print("  Keithley connection closed and source OFF.")
+                except Exception as e:
+                    print(f"  Warning: Keithley shutdown failed: {e}")
+                    try:
+                        k.write(":SOUR:VOLT:LEV 0")
+                    except Exception:
+                        pass
+                    try:
+                        k.write(":OUTP OFF")
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        k.adapter.close()
+                    except Exception:
+                        pass
+                    self._current_source_voltage = 0.0
+                    self.keithley = None
+            if self.lakeshore:
+                try:
+                    self.lakeshore.close()  # Heater state is not touched at close.
+                    print("  Lakeshore connection closed; heater state not touched.")
+                except Exception as e:
+                    print(f"  Warning: Lakeshore close failed: {e}")
+                finally:
+                    self.lakeshore = None
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -274,6 +388,7 @@ class Integrated_RT_GUI:
         self.log_scale_var = tk.BooleanVar(value=True)
         self.logo_image = None  # Attribute to hold the logo image reference
         self.data_queue = queue.Queue()
+        self.stop_event = threading.Event()
         self.measurement_thread = None
         self._plot_dirty = False
 
@@ -789,9 +904,19 @@ class Integrated_RT_GUI:
                 'lakeshore_visa': self.lakeshore_cb.get(),
                 'keithley_visa': self.keithley_cb.get()
             }
-            if not all(params.values()) or not self.file_location_path:
+            if not all([params['sample_name'],
+                        params['lakeshore_visa'],
+                        params['keithley_visa'],
+                        self.file_location_path]):
                 raise ValueError(
                     "All fields, VISA addresses, and save location are required.")
+            if not (math.isfinite(params['source_voltage'])
+                    and math.isfinite(params['delay'])):
+                raise ValueError(
+                    "Source voltage and delay must be finite numbers.")
+            if params['delay'] < 0:
+                raise ValueError("Delay must be non-negative.")
+            validate_source_voltage(params['source_voltage'])
 
             self.backend.initialize_instruments(params)
             self.log(
@@ -817,6 +942,13 @@ class Integrated_RT_GUI:
             self.log(
                 f"Output file created: {os.path.basename(self.data_filepath)}")
 
+            self.data_queue = queue.Queue()
+            if not hasattr(self, 'stop_event') or self.stop_event is None:
+                self.stop_event = threading.Event()
+            else:
+                self.stop_event.clear()
+            run_queue = self.data_queue
+
             # --- START LOGGING DIRECTLY ---
             self.is_running = True
             self.start_button.config(state='disabled')
@@ -835,38 +967,79 @@ class Integrated_RT_GUI:
             self.start_time = time.time()
 
             self.measurement_thread = threading.Thread(
-                target=self._measurement_worker, daemon=True)
+                target=self._measurement_worker, args=(run_queue,), daemon=True)
             self.measurement_thread.start()
             self.root.after(100, self._process_data_queue)
             self.root.after(250, self._refresh_plot)
 
         except Exception as e:
+            self.is_running = False
+            try:
+                self.start_button.config(state='normal')
+                self.stop_button.config(state='disabled')
+            except Exception:
+                pass
+            if getattr(self, 'backend', None) is not None:
+                self.backend.close_instruments()
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             messagebox.showerror(
                 "Initialization Error",
                 f"Could not start measurement.\n{e}")
 
+    def _drain_data_queue(self):
+        q = getattr(self, 'data_queue', None)
+        if q is None:
+            return
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
     def stop_measurement(self, from_user=True):
         if self.is_running:
             self.is_running = False
+            stop_ev = getattr(self, 'stop_event', None)
+            if stop_ev is not None:
+                stop_ev.set()
             self.log("Measurement stopped by user.")
             self.canvas.draw_idle()
             self.start_button.config(state='normal')
             self.stop_button.config(state='disabled')
+            if (self.measurement_thread is not None
+                    and self.measurement_thread.is_alive()
+                    and threading.current_thread()
+                    is not self.measurement_thread):
+                self.measurement_thread.join(timeout=12.0)
+                if self.measurement_thread.is_alive():
+                    self.log("WARNING: worker thread did not exit in 12 s; "
+                             "closing instruments under lock.")
+            self._drain_data_queue()
             self.backend.close_instruments()
             if from_user:
                 messagebox.showinfo(
                     "Info", "Measurement stopped and instruments disconnected.")
 
-    def _measurement_worker(self):
+    def _measurement_worker(self, run_queue=None):
         """Worker thread to perform measurements and put data into a queue."""
-        while self.is_running:
+        out_q = self.data_queue if run_queue is None else run_queue
+        stop_ev = getattr(self, 'stop_event', None)
+        while self.is_running and not (stop_ev is not None and stop_ev.is_set()):
             try:
-                temp, htr, cur, res = self.backend.get_measurement()
+                temp, htr, cur, res = self.backend.get_measurement(stop_event=stop_ev)
+                if not self.is_running or (stop_ev is not None and stop_ev.is_set()):
+                    break
+                with self.backend._lock:
+                    rd_status = (self.backend.lakeshore.get_reading_status('A')
+                                 if self.backend.lakeshore and hasattr(
+                                     self.backend.lakeshore, 'get_reading_status')
+                                 else 0)
+                if rd_status != 0:
+                    out_q.put(f"LOG:WARNING: Lakeshore 350 RDGST? A = {rd_status} at {temp:.4f} K")
                 elapsed = time.time() - self.start_time
-                self.data_queue.put((temp, htr, cur, res, elapsed))
+                out_q.put((temp, htr, cur, res, elapsed))
             except Exception as e:
-                self.data_queue.put(e)
+                out_q.put(e)
                 break
 
     def _process_data_queue(self):
@@ -874,6 +1047,9 @@ class Integrated_RT_GUI:
         try:
             while not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
+                if isinstance(data, str) and data.startswith("LOG:"):
+                    self.log(data[4:])
+                    continue
                 if isinstance(data, Exception):
                     # Format the exception the worker sent. format_exc() here only
                     # ever printed "NoneType: None" (same fix as commit 391f2b7).

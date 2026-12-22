@@ -350,7 +350,8 @@ class Keithley6517B_Backend:
             time.sleep(1)
             log("  Zero Correction Complete.")
 
-            # Set integration rate for noise reduction (as per V5 core script)
+            # Set resistance integration rate (and keep current_nplc synced for V5 compatibility)
+            self.keithley.resistance_nplc = 1
             self.keithley.current_nplc = 1
 
             # Source range: *RST leaves 100 V; anything above needs 1000 V.

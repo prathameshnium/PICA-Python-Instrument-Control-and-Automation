@@ -49,6 +49,7 @@ Commands used (all verified against the Model 340 User's Manual, Chapter 9):
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, Entry, filedialog, messagebox, scrolledtext, Canvas
+import math
 import os
 import time
 import traceback
@@ -165,6 +166,13 @@ def describe_reading_status(status):
 LAKESHORE340_ADDRESS_HINT = "::19::"
 
 
+# A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59).
+K6517B_OVERFLOW = 9.9e37
+# Abort and turn heater OFF after this many consecutive invalid temperature readings
+# (RDGST? != 0 or None/NaN/Inf temperature).
+MAX_CONSECUTIVE_INVALID_READINGS = 10
+
+
 class PyroelectricBackend:
     """
     Handles all backend instrument communication.
@@ -194,6 +202,8 @@ class PyroelectricBackend:
         self.lakeshore_idn = ""
         self.control_input = 'A'
         self.limits = {}
+        self._lock = threading.RLock()
+        self._last_shutdown_errors = []
         if PYVISA_AVAILABLE:
             try:
                 self.rm = pyvisa.ResourceManager()
@@ -208,108 +218,123 @@ class PyroelectricBackend:
         """Connects and performs initial configuration of instruments
         (no *RST is sent to either)."""
         print("\n--- [Backend] Initializing Instruments ---")
-        self.params = parameters
-        if not self.rm:
-            raise ConnectionError("VISA Resource Manager is not available.")
-        try:
-            # --- Connect and Configure Lakeshore 340 ---
-            print(
-                f"  Connecting to Lakeshore 340 via "
-                f"{self.params['lakeshore_visa']}...")
-            self.lakeshore = self.rm.open_resource(
-                self.params['lakeshore_visa'])
-            self.lakeshore.timeout = 15000
-            # The 340 answers with <CR><LF> and EOI by default (IEEE
-            # command, printed 9-33); '\n' as read terminator works on
-            # the lab's 340.
-            self.lakeshore.read_termination = '\n'
-            self.lakeshore.write_termination = '\n'
-            self.lakeshore_idn = self._ls_query('*IDN?')
-            print(f"    Connected to: {self.lakeshore_idn}")
-            if not self.is_model_340():
-                raise RuntimeError(
-                    f"'{self.params['lakeshore_visa']}' answered "
-                    f"'{self.lakeshore_idn}', which is not a Lake Shore "
-                    "Model 340. Refusing to send 340-only commands (CSET, "
-                    "RANGE n) to it. Pick the right address.")
+        with self._lock:
+            self._last_shutdown_errors = []
+            self.params = parameters
+            if not self.rm:
+                raise ConnectionError("VISA Resource Manager is not available.")
+            try:
+                # --- Connect and Configure Lakeshore 340 ---
+                print(
+                    f"  Connecting to Lakeshore 340 via "
+                    f"{self.params['lakeshore_visa']}...")
+                self.lakeshore = self.rm.open_resource(
+                    self.params['lakeshore_visa'])
+                self.lakeshore.timeout = 15000
+                # The 340 answers with <CR><LF> and EOI by default (IEEE
+                # command, printed 9-33); '\n' as read terminator works on
+                # the lab's 340.
+                self.lakeshore.read_termination = '\n'
+                self.lakeshore.write_termination = '\n'
+                self.lakeshore_idn = self._ls_query('*IDN?')
+                print(f"    Connected to: {self.lakeshore_idn}")
+                if not self.is_model_340():
+                    raise RuntimeError(
+                        f"'{self.params['lakeshore_visa']}' answered "
+                        f"'{self.lakeshore_idn}', which is not a Lake Shore "
+                        "Model 340. Refusing to send 340-only commands (CSET, "
+                        "RANGE n) to it. Pick the right address.")
 
-            # No *RST: on a 340 it resets loop, setpoint and ramp
-            # (printed 9-24).  *CLS only.
-            self._ls_write('*CLS')
-            time.sleep(0.2)
+                # No *RST: on a 340 it resets loop, setpoint and ramp
+                # (printed 9-24).  *CLS only.
+                self._ls_write('*CLS')
+                time.sleep(0.2)
 
-            # Enable Loop 1 (a 340 loop is disabled from the factory),
-            # Manual PID, ramp off, and read the CLIMIT? limits.
-            self.limits = self.prepare_loop(self.params.get('input', 'A'))
-            cur = self.MAX_CURRENT_CODES.get(
-                self.limits['max_current'],
-                f"code {self.limits['max_current']}")
-            print(f"  Loop 1 enabled on input {self.control_input} "
-                  f"(kelvin), Manual PID. CLIMIT: setpoint <= "
-                  f"{self.limits['sp_limit']:g} K, max current {cur}, "
-                  f"max range {self.limits['max_range']}.")
+                # Enable Loop 1 (a 340 loop is disabled from the factory),
+                # Manual PID, ramp off, and read the CLIMIT? limits.
+                self.limits = self.prepare_loop(self.params.get('input', 'A'))
+                cur = self.MAX_CURRENT_CODES.get(
+                    self.limits['max_current'],
+                    f"code {self.limits['max_current']}")
+                print(f"  Loop 1 enabled on input {self.control_input} "
+                      f"(kelvin), Manual PID. CLIMIT: setpoint <= "
+                      f"{self.limits['sp_limit']:g} K, max current {cur}, "
+                      f"max range {self.limits['max_range']}.")
 
-            # --- Connect and Configure Keithley 6517B ---
-            print(
-                f"  Connecting to Keithley 6517B via "
-                f"{self.params['keithley_visa']}...")
-            self.keithley = Keithley6517B(self.params['keithley_visa'])
-            time.sleep(1)
-            print(f"    Connected to: {self.keithley.id}")
+                # --- Connect and Configure Keithley 6517B ---
+                print(
+                    f"  Connecting to Keithley 6517B via "
+                    f"{self.params['keithley_visa']}...")
+                self.keithley = Keithley6517B(self.params['keithley_visa'])
+                time.sleep(1)
+                print(f"    Connected to: {self.keithley.id}")
 
-            # Configure for current measurement
-            self.keithley.measure_current()
+                # High-voltage safety guard: zero and disable the 6517B HV
+                # source BEFORE releasing Zero Check (e.g. after HV poling).
+                self.keithley.write(":SOUR:VOLT:LEV 0")
+                self.keithley.write(":OUTP OFF")
+                time.sleep(0.2)
 
-            # --- Disable Zero Check (CRITICAL) ---
-            # After *RST / power-up the 6517B input is internally
-            # disconnected (Zero Check ON), which returns the ~9.9e37
-            # overflow value.
-            # SYST:ZCH OFF reconnects the input so real current is read.
-            self.keithley.write("SYST:ZCH OFF")
-            time.sleep(0.5)
+                # Configure for current measurement
+                self.keithley.measure_current()
 
-            # Enable autorange so a too-low fixed range does not also
-            # trigger overflow.
-            self.keithley.write("CURR:RANG:AUTO ON")
-            time.sleep(0.5)
+                # --- Disable Zero Check (CRITICAL) ---
+                # After *RST / power-up the 6517B input is internally
+                # disconnected (Zero Check ON), which returns the ~9.9e37
+                # overflow value.
+                # SYST:ZCH OFF reconnects the input so real current is read.
+                self.keithley.write("SYST:ZCH OFF")
+                time.sleep(0.5)
 
-            # --- Perform zero correction (best practice) ---
-            # 1. Re-enable zero check to acquire the zero reference.
-            self.keithley.write("SYST:ZCH ON")
-            time.sleep(0.5)
-            # 2. Acquire the zero-correction value.
-            self.keithley.write("SYST:ZCOR:ACQ")
-            time.sleep(0.5)
-            # 3. Disable zero check so real current can be measured.
-            self.keithley.write("SYST:ZCH OFF")
-            time.sleep(0.5)
-            # 4. Enable zero correction on the measurement.
-            self.keithley.write("SYST:ZCOR ON")
-            time.sleep(0.5)
+                # Enable autorange so a too-low fixed range does not also
+                # trigger overflow.
+                self.keithley.write("CURR:RANG:AUTO ON")
+                time.sleep(0.5)
 
-            print(
-                "  Keithley 6517B configured: current mode, Zero Check OFF, "
-                "autorange ON, zero correction applied.")
-            print(
-                "--- [Backend] Instrument Initialization Complete ---")
+                # --- Perform zero correction (best practice, non-*RST safe) ---
+                # 1. Disable prior zero correction and enable zero check so a
+                #    fresh reference can be acquired even on Run 2+.
+                self.keithley.write("SYST:ZCOR OFF")
+                self.keithley.write("SYST:ZCH ON")
+                time.sleep(0.5)
+                self.keithley.write(":INIT")
+                time.sleep(0.5)
+                # 2. Acquire the zero-correction value.
+                self.keithley.write("SYST:ZCOR:ACQ")
+                time.sleep(0.5)
+                # 3. Disable zero check so real current can be measured.
+                self.keithley.write("SYST:ZCH OFF")
+                time.sleep(0.5)
+                # 4. Enable zero correction on the measurement.
+                self.keithley.write("SYST:ZCOR ON")
+                time.sleep(0.5)
 
-        except Exception as e:
-            print(
-                f"  ERROR: Could not connect/configure an instrument. {e}")
-            self.close_instruments()
-            raise e
+                print(
+                    "  Keithley 6517B configured: HV source OFF at 0 V, "
+                    "current mode, Zero Check OFF, autorange ON, zero "
+                    "correction applied.")
+                print(
+                    "--- [Backend] Instrument Initialization Complete ---")
+
+            except Exception as e:
+                print(
+                    f"  ERROR: Could not connect/configure an instrument. {e}")
+                self.close_instruments()
+                raise e
 
     # --- Lake Shore 340 helpers ---
 
     def _ls_write(self, cmd):
-        if not self.lakeshore:
-            raise ConnectionError("Lakeshore 340 is not connected.")
-        self.lakeshore.write(cmd)
+        with self._lock:
+            if not self.lakeshore:
+                raise ConnectionError("Lakeshore 340 is not connected.")
+            self.lakeshore.write(cmd)
 
     def _ls_query(self, cmd):
-        if not self.lakeshore:
-            raise ConnectionError("Lakeshore 340 is not connected.")
-        return self.lakeshore.query(cmd).strip()
+        with self._lock:
+            if not self.lakeshore:
+                raise ConnectionError("Lakeshore 340 is not connected.")
+            return self.lakeshore.query(cmd).strip()
 
     def is_model_340(self):
         idn = self.lakeshore_idn.upper().replace(' ', '')
@@ -382,14 +407,15 @@ class PyroelectricBackend:
 
     def start_stabilization(self):
         """Begins moving to the start temperature for stabilization."""
-        print(
-            f"  Moving to start temperature: "
-            f"{self.params['start_temp']} K")
-        # Ramp is off (prepare_loop), so the setpoint jumps at once.
-        self._ls_write(f"SETP 1,{self.params['start_temp']}")
-        # Use 'high' range (5) for stabilization, verified with RANGE?.
-        self.set_heater_range(self.RAMP_RANGE)
-        print("  Heater range set to 'High' (5) for stabilization.")
+        with self._lock:
+            print(
+                f"  Moving to start temperature: "
+                f"{self.params['start_temp']} K")
+            # Ramp is off (prepare_loop), so the setpoint jumps at once.
+            self._ls_write(f"SETP 1,{self.params['start_temp']}")
+            # Use 'high' range (5) for stabilization, verified with RANGE?.
+            self.set_heater_range(self.RAMP_RANGE)
+            print("  Heater range set to 'High' (5) for stabilization.")
 
     def start_ramp(self):
         """Configures and starts the temperature ramp.
@@ -398,28 +424,42 @@ class PyroelectricBackend:
         with the ramp off, then RAMP 1,1,<rate> and the end setpoint: a 340
         ramps from the CURRENT SETPOINT, not from the temperature.
         """
-        rate = float(self.params['rate'])
-        if not (0.1 <= rate <= 100):
-            raise ValueError(
-                f"Ramp rate must be 0.1-100 K/min on a Model 340, got {rate}")
-        temp_now = self.get_temperature()
-        print(
-            f"  Ramp starting from {temp_now:.3f} K towards "
-            f"{self.params['end_temp']} K at {rate} K/min.")
-        # Ensure heater range is sufficient for ramp (RANGE before RAMP)
-        self.set_heater_range(self.RAMP_RANGE)
-        self._ls_write('RAMP 1,0,0')
-        self._ls_write(f"SETP 1,{temp_now:.3f}")
-        time.sleep(0.2)
-        # RAMP <loop>,<on/off>,<rate>
-        self._ls_write(f"RAMP 1,1,{rate}")
-        self._ls_write(f"SETP 1,{self.params['end_temp']}")
-        print("  Ramp configured and setpoint updated.")
+        with self._lock:
+            rate = float(self.params['rate'])
+            if not math.isfinite(rate) or not (0.1 <= rate <= 100):
+                raise ValueError(
+                    f"Ramp rate must be 0.1-100 K/min on a Model 340, got {rate}")
+            temp_now = self.get_temperature()
+            if not math.isfinite(temp_now) or not (0 < temp_now < 1000):
+                raise RuntimeError(
+                    f"Cannot start ramp from invalid temperature reading: {temp_now} K")
+            print(
+                f"  Ramp starting from {temp_now:.3f} K towards "
+                f"{self.params['end_temp']} K at {rate} K/min.")
+            # Ensure heater range is sufficient for ramp (RANGE before RAMP)
+            self.set_heater_range(self.RAMP_RANGE)
+            self._ls_write('RAMP 1,0,0')
+            self._ls_write(f"SETP 1,{temp_now:.3f}")
+            time.sleep(0.2)
+            # RAMP <loop>,<on/off>,<rate>
+            self._ls_write(f"RAMP 1,1,{rate}")
+            self._ls_write(f"SETP 1,{self.params['end_temp']}")
+            print("  Ramp configured and setpoint updated.")
 
     def stop_ramp(self):
         """RAMP off and heater off (RANGE 0). Loop stays enabled."""
-        self._ls_write('RAMP 1,0,0')
-        self._ls_write('RANGE 0')
+        with self._lock:
+            errors = []
+            try:
+                self._ls_write('RANGE 0')
+            except Exception as e:
+                errors.append(f"RANGE 0 failed: {e}")
+            try:
+                self._ls_write('RAMP 1,0,0')
+            except Exception as e:
+                errors.append(f"RAMP 1,0,0 failed: {e}")
+            if errors:
+                raise RuntimeError("; ".join(errors))
 
     def get_measurement(self):
         """Reads temperature, current, RDGST? and HTRST? from the instruments.
@@ -429,41 +469,82 @@ class PyroelectricBackend:
             with reading status 1 (invalid) so the sample is never used for
             the stabilisation or end-of-ramp tests.
         """
-        if not self.keithley or not self.lakeshore:
-            raise ConnectionError(
-                "One or more instruments are not connected.")
-        try:
-            temperature = self.get_temperature()
-            rd_status = self.get_reading_status()
-            htr_code, htr_text = self.get_heater_status()
-            current = self.keithley.current
-            return temperature, current, rd_status, htr_code, htr_text
-        except (pyvisa.errors.VisaIOError, ValueError):
-            return (float('nan'), float('nan'), 1,
-                    -1, "no HTRST? reply (VISA error)")
+        with self._lock:
+            if not self.keithley or not self.lakeshore:
+                raise ConnectionError(
+                    "One or more instruments are not connected.")
+            try:
+                temperature = self.get_temperature()
+                rd_status = self.get_reading_status()
+                htr_code, htr_text = self.get_heater_status()
+                raw_current = self.keithley.current
+                if raw_current is None:
+                    current = float('nan')
+                else:
+                    current = float(raw_current)
+                    if not math.isfinite(current) or abs(current) >= K6517B_OVERFLOW:
+                        current = float('nan')
+                return temperature, current, rd_status, htr_code, htr_text
+            except (pyvisa.errors.VisaIOError, ValueError, TypeError):
+                return (float('nan'), float('nan'), 1,
+                        -1, "no HTRST? reply (VISA error)")
 
     def close_instruments(self):
-        """Safely shuts down and disconnects from all instruments."""
+        """Safely shuts down and disconnects from all instruments.
+
+        Returns a list of any shutdown error messages (empty on clean exit).
+        """
         print("--- [Backend] Closing instrument connections. ---")
-        if self.keithley:
-            try:
-                # Re-enable Zero Check to protect the input before shutdown.
-                self.keithley.write("SYST:ZCH ON")
-                self.keithley.shutdown()
-                print("  Keithley 6517B connection closed.")
-            except Exception:
-                pass
-            finally:
-                self.keithley = None
-        if self.lakeshore:
-            try:
-                self.stop_ramp()  # RAMP 1,0,0 + RANGE 0: heater off
-                self.lakeshore.close()
-                print("  Lakeshore 340 connection closed, heater OFF.")
-            except Exception:
-                pass
-            finally:
-                self.lakeshore = None
+        errors = []
+        with self._lock:
+            if self.keithley:
+                try:
+                    # Re-enable Zero Check and ensure HV source is off before shutdown.
+                    self.keithley.write(":SOUR:VOLT:LEV 0")
+                    self.keithley.write(":OUTP OFF")
+                    self.keithley.write("SYST:ZCH ON")
+                    self.keithley.shutdown()
+                    print("  Keithley 6517B connection closed.")
+                except Exception as e:
+                    msg = f"Keithley 6517B shutdown warning: {e}"
+                    print(f"  WARNING: {msg}")
+                    errors.append(msg)
+                    try:
+                        self.keithley.write(":SOUR:VOLT:LEV 0")
+                        self.keithley.write(":OUTP OFF")
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        self.keithley.adapter.close()
+                    except Exception:
+                        pass
+                    self.keithley = None
+            if self.lakeshore:
+                heater_off_ok = False
+                try:
+                    self.stop_ramp()  # RANGE 0 + RAMP 1,0,0: heater off
+                    heater_off_ok = True
+                except Exception as e:
+                    msg = f"Lakeshore 340 heater-off warning: {e}"
+                    print(f"  WARNING: {msg}")
+                    errors.append(msg)
+                try:
+                    self.lakeshore.close()
+                    if heater_off_ok:
+                        print("  Lakeshore 340 connection closed, heater OFF.")
+                    else:
+                        print("  Lakeshore 340 connection closed, but HEATER OFF NOT CONFIRMED!")
+                except Exception as e:
+                    msg = f"Lakeshore 340 close warning: {e}"
+                    print(f"  WARNING: {msg}")
+                    errors.append(msg)
+                finally:
+                    self.lakeshore = None
+            if not hasattr(self, '_last_shutdown_errors'):
+                self._last_shutdown_errors = []
+            self._last_shutdown_errors.extend(errors)
+            return list(self._last_shutdown_errors)
 
 
 class PyroelectricAppGUI:
@@ -501,6 +582,7 @@ class PyroelectricAppGUI:
         self.data_storage = {
             'time': [], 'temperature': [], 'current': []}
         self.data_queue = queue.Queue()
+        self.stop_event = threading.Event()
         self.measurement_thread = None
 
         self.setup_styles()
@@ -1056,9 +1138,10 @@ class PyroelectricAppGUI:
         # Unattended-safe: no dialog. Heater off, console, title, beep.
         self.log(f"RUNTIME ERROR in worker thread: {exception}")
         self.stop_measurement("stopped after a runtime error")
-        self.ax_main.set_title(
-            "ERROR: measurement stopped, heater off (see console)",
-            fontweight='bold')
+        if getattr(self, '_last_heater_off_confirmed', True):
+            self.ax_main.set_title(
+                "ERROR: measurement stopped, heater off (see console)",
+                fontweight='bold')
         self.canvas.draw_idle()
         self._beep()
 
@@ -1073,10 +1156,19 @@ class PyroelectricAppGUI:
                 self.log("Heater error cleared (HTRST? 00).")
 
     def _process_stabilizing_state(self, current_temp, params, rd_text=""):
-        if rd_text:
+        if self.experiment_state != 'stabilizing':
+            return
+        # Always enforce safety cutoff for any finite temperature reading,
+        # even if RDGST? has an overrange bit set.
+        if (current_temp is not None and math.isfinite(current_temp)
+                and current_temp >= params['safety_cutoff']):
+            self.stop_measurement(
+                f"SAFETY CUTOFF REACHED at {current_temp:.4f} K!")
+            return
+        if rd_text or current_temp is None or not math.isfinite(current_temp):
             # Not a valid sample: never drives the stabilisation test.
             self.log(f"Stabilizing... RDGST {self.backend.control_input}: "
-                     f"{rd_text} (reading {current_temp:.4f} K ignored)")
+                     f"{rd_text or 'non-finite'} (reading {current_temp} K ignored)")
             return
         self.log(
             f"Stabilizing... Current Temp: {current_temp:.4f} K "
@@ -1085,27 +1177,65 @@ class PyroelectricAppGUI:
             self.log(
                 f"Stabilized at {params['start_temp']} K. Starting ramp "
                 "(setpoint pinned to the present temperature first).")
+            try:
+                self.backend.start_ramp()
+            except Exception as exc:
+                self.log(
+                    f"CRITICAL: Failed to start temperature ramp: {exc}. "
+                    "Aborting measurement and turning heater OFF.")
+                self.stop_measurement(f"aborted — ramp could not be started ({exc})")
+                return
             self.experiment_state = 'ramping'
-            self.backend.start_ramp()
             self.start_time = time.time()
 
     def _process_ramping_state(self, current_temp, current_val, params,
                                rd_text=""):
+        if self.start_time is None:
+            self.start_time = time.time()
         elapsed_time = time.time() - self.start_time
-        self._log_and_save_ramping_data(
-            elapsed_time, current_temp, current_val, rd_text)
+        if current_val is None:
+            current_val = float('nan')
+        else:
+            current_val = float(current_val)
+            if not math.isfinite(current_val) or abs(current_val) >= K6517B_OVERFLOW:
+                current_val = float('nan')
+
+        # Enforce safety cutoff FIRST (before CSV write, and even if RDGST?
+        # has an overrange bit set) so neither a locked CSV nor a 400 K
+        # overrange flag can ever bypass a safety cutoff.
+        temp_finite = (current_temp is not None and math.isfinite(current_temp))
+        if temp_finite and current_temp >= params['safety_cutoff']:
+            try:
+                self._log_and_save_ramping_data(
+                    elapsed_time, current_temp, current_val, rd_text)
+                self._update_data_storage_and_plots(
+                    elapsed_time, current_temp, current_val)
+            except Exception as save_exc:
+                self.log(f"WARNING: Failed to save cutoff point: {save_exc}")
+            self.stop_measurement(
+                f"SAFETY CUTOFF REACHED at {current_temp:.4f} K!")
+            return
+
+        try:
+            self._log_and_save_ramping_data(
+                elapsed_time, current_temp, current_val, rd_text)
+        except Exception as save_exc:
+            self.log(f"WARNING: Failed to write CSV row: {save_exc}")
         self._update_data_storage_and_plots(
             elapsed_time, current_temp, current_val)
-        if not rd_text:
-            # Only a valid reading may end the ramp.
+        if not rd_text and temp_finite:
+            # Only a valid reading may end the ramp at end_temp.
             self._check_ramping_completion_conditions(current_temp, params)
 
     def _log_and_save_ramping_data(
             self, elapsed_time, current_temp, current_val, rd_text=""):
+        curr_str = (f"{current_val:.2e}A"
+                    if current_val is not None and math.isfinite(current_val)
+                    else "NaN")
         log_msg = (
             f"Time: {elapsed_time:.1f}s | "
             f"Temp: {current_temp:.2f}K | "
-            f"Current: {current_val:.2e}A"
+            f"Current: {curr_str}"
         )
         if rd_text:
             log_msg += f" | RDGST {self.backend.control_input}: {rd_text}"
@@ -1163,6 +1293,10 @@ class PyroelectricAppGUI:
                 raise ValueError(
                     "All fields, VISA addresses, and a save location "
                     "are required.")
+            if not all(math.isfinite(params[k]) for k in (
+                    'start_temp', 'end_temp', 'rate', 'safety_cutoff')):
+                raise ValueError(
+                    "Temperatures and ramp rate must be finite numbers.")
             if not (params['start_temp'] < params['end_temp']
                     < params['safety_cutoff']):
                 raise ValueError(
@@ -1246,23 +1380,60 @@ class PyroelectricAppGUI:
             self.log(
                 "Moving to start temperature for stabilization...")
             self.experiment_state = 'stabilizing'
+            self._consecutive_invalid_readings = 0
             self.backend.start_stabilization()
 
+            # Fresh queue and stop event per run so stale None sentinels
+            # from a previous worker can never freeze Run 2.
+            self.data_queue = queue.Queue()
+            if not hasattr(self, 'stop_event') or self.stop_event is None:
+                self.stop_event = threading.Event()
+            else:
+                self.stop_event.clear()
+            run_queue = self.data_queue
+
             self.measurement_thread = threading.Thread(
-                target=self._measurement_worker, daemon=True)
+                target=self._measurement_worker, args=(run_queue,),
+                daemon=True)
             self.measurement_thread.start()
             self.root.after(100, self._process_data_queue)
 
         except Exception as e:
+            self.is_running = False
+            self.experiment_state = 'idle'
+            try:
+                self.start_button.config(state='normal')
+                self.stop_button.config(state='disabled')
+            except Exception:
+                pass
+            if getattr(self, 'backend', None) is not None:
+                close_errs = self.backend.close_instruments()
+                if close_errs:
+                    self.log("Shutdown warnings after startup error: "
+                             + "; ".join(close_errs))
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             messagebox.showerror(
                 "Initialization Error",
                 f"Could not start measurement.\n\nDetails:\n{e}")
 
-    def stop_measurement(self, reason="stopped by user"):
+    def _drain_data_queue(self):
+        """Remove any leftover items/sentinels from self.data_queue."""
+        q = getattr(self, 'data_queue', None)
+        if q is None:
+            return
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
+    def stop_measurement(self, reason="stopped by user", prior_close_errs=None):
         if self.is_running:
             self.is_running = False
             self.experiment_state = 'idle'
+            stop_ev = getattr(self, 'stop_event', None)
+            if stop_ev is not None:
+                stop_ev.set()
             self.log(f"Measurement loop {reason}.")
             self.start_button.config(state='normal')
             self.stop_button.config(state='disabled')
@@ -1270,62 +1441,179 @@ class PyroelectricAppGUI:
                     and self.measurement_thread.is_alive()
                     and threading.current_thread()
                     is not self.measurement_thread):
-                self.measurement_thread.join(timeout=3.0)
-            self.backend.close_instruments()
-            # Unattended-safe: no dialog after a run. Console + title + beep.
-            self.log(f"Instrument connections closed. Heater is OFF. "
-                     f"Reason: {reason}.")
-            self.ax_main.set_title(f"Measurement {reason}", fontweight='bold')
+                self.measurement_thread.join(timeout=16.0)
+                if self.measurement_thread.is_alive():
+                    self.log("WARNING: worker thread did not exit within "
+                             "16 s; closing instruments under lock.")
+            self._drain_data_queue()
+            close_errs = list(prior_close_errs or [])
+            try:
+                errs = self.backend.close_instruments()
+                if errs:
+                    for err in errs:
+                        if err not in close_errs:
+                            close_errs.append(err)
+            except Exception as exc:
+                close_errs.append(f"close_instruments() exception: {exc}")
+            self._last_heater_off_confirmed = not bool(close_errs)
+            if close_errs:
+                self.log("WARNING during instrument shutdown: "
+                         + "; ".join(close_errs))
+                self.log(
+                    "CRITICAL: HEATER OFF NOT CONFIRMED — "
+                    "TURN OFF LAKE SHORE HEATER MANUALLY!")
+                self.ax_main.set_title(
+                    "CRITICAL: HEATER OFF NOT CONFIRMED — check Lake Shore!",
+                    fontweight='bold')
+            else:
+                # Unattended-safe: no dialog after a run. Console + title + beep.
+                self.log(f"Instrument connections closed. Heater is OFF. "
+                         f"Reason: {reason}.")
+                self.ax_main.set_title(f"Measurement {reason}", fontweight='bold')
             self.canvas.draw_idle()
             self._beep()
 
-    def _measurement_worker(self):
+    def _measurement_worker(self, run_queue=None):
         """Worker thread to perform measurements and put data into a
         queue."""
-        while self.is_running:
+        out_q = self.data_queue if run_queue is None else run_queue
+        stop_ev = getattr(self, 'stop_event', None)
+        consecutive_invalid = 0
+        while self.is_running and not (stop_ev is not None and stop_ev.is_set()):
             try:
                 current_temp, current_val, rd_status, htr_code, htr_text = \
                     self.backend.get_measurement()
-                self.data_queue.put(
+                out_q.put(
                     (current_temp, current_val, self.experiment_state,
                      rd_status, htr_code, htr_text))
-                time.sleep(2)  # Control the measurement frequency
+
+                temp_finite = (
+                    current_temp is not None and math.isfinite(current_temp))
+                params = getattr(self.backend, 'params', None) or {}
+                cutoff = params.get('safety_cutoff')
+                # Safety cutoff acts on ANY finite temperature reading, even if
+                # RDGST? has an overrange bit set.
+                if temp_finite and cutoff is not None and current_temp >= cutoff:
+                    close_errs = []
+                    if hasattr(self.backend, 'close_instruments'):
+                        try:
+                            close_errs = self.backend.close_instruments() or []
+                        except Exception as ce:
+                            close_errs = [f"close_instruments() failed: {ce}"]
+                    out_q.put(("SAFETY_CUTOFF", current_temp, close_errs))
+                    break
+
+                if (not temp_finite) or (rd_status != 0):
+                    consecutive_invalid += 1
+                    if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
+                        close_errs = []
+                        if hasattr(self.backend, 'close_instruments'):
+                            try:
+                                close_errs = self.backend.close_instruments() or []
+                            except Exception as ce:
+                                close_errs = [f"close_instruments() failed: {ce}"]
+                        out_q.put((
+                            "INVALID_ABORT", consecutive_invalid,
+                            rd_status, current_temp, close_errs))
+                        break
+                else:
+                    consecutive_invalid = 0
+
+                if stop_ev is not None:
+                    if stop_ev.wait(2.0):
+                        break
+                else:
+                    time.sleep(2)  # Control the measurement frequency
             except Exception as e:
-                self.data_queue.put(e)
+                out_q.put(e)
                 break
-        self.data_queue.put(None)  # Sentinel value to signal completion
+        out_q.put(None)  # Sentinel value to signal completion
 
     def _process_data_queue(self):
         """Processes data from the queue to update the GUI. Runs in the
         main thread."""
+        stopped_by_sentinel = False
+        if not hasattr(self, '_consecutive_invalid_readings'):
+            self._consecutive_invalid_readings = 0
         try:
-            while not self.data_queue.empty():
+            while self.is_running and not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
                 if data is None:
                     self._handle_worker_thread_completion()
+                    stopped_by_sentinel = True
                     return
                 if isinstance(data, Exception):
                     self._handle_worker_thread_error(data)
+                    stopped_by_sentinel = True
+                    return
+                if isinstance(data, tuple) and data and data[0] == "SAFETY_CUTOFF":
+                    _, cutoff_temp, close_errs = data
+                    self.stop_measurement(
+                        f"SAFETY CUTOFF REACHED at {cutoff_temp:.4f} K!",
+                        prior_close_errs=close_errs)
+                    stopped_by_sentinel = True
+                    return
+                if isinstance(data, tuple) and data and data[0] == "INVALID_ABORT":
+                    _, count, rd_status, last_temp, close_errs = data
+                    self.log(
+                        f"CRITICAL: {count} consecutive invalid temperature "
+                        f"readings (last RDGST={rd_status}, T={last_temp}). "
+                        "Aborting measurement and shutting down heater!")
+                    self.stop_measurement(
+                        f"ABORTED after {count} consecutive invalid temperature readings",
+                        prior_close_errs=close_errs)
+                    stopped_by_sentinel = True
                     return
 
-                (current_temp, current_val, state,
-                 rd_status, htr_code, htr_text) = data
-                params = self.backend.params
-                rd_text = describe_reading_status(rd_status)
-                self._check_heater_status(htr_code, htr_text)
+                try:
+                    (current_temp, current_val, state,
+                     rd_status, htr_code, htr_text) = data
+                    params = self.backend.params
+                    rd_text = describe_reading_status(rd_status)
+                    self._check_heater_status(htr_code, htr_text)
 
-                if state == 'stabilizing':
-                    self._process_stabilizing_state(
-                        current_temp, params, rd_text)
-                elif state == 'ramping':
-                    self._process_ramping_state(
-                        current_temp, current_val, params, rd_text)
+                    temp_finite = (
+                        current_temp is not None and math.isfinite(current_temp))
+                    if (temp_finite and 'safety_cutoff' in params
+                            and current_temp >= params['safety_cutoff']):
+                        self.stop_measurement(
+                            f"SAFETY CUTOFF REACHED at {current_temp:.4f} K!")
+                        stopped_by_sentinel = True
+                        return
+
+                    if (not temp_finite) or (rd_status != 0):
+                        self._consecutive_invalid_readings += 1
+                        if self._consecutive_invalid_readings >= MAX_CONSECUTIVE_INVALID_READINGS:
+                            self.log(
+                                f"CRITICAL: {self._consecutive_invalid_readings} "
+                                f"consecutive invalid temperature readings "
+                                f"(last RDGST={rd_status}, T={current_temp}). "
+                                "Aborting measurement and shutting down heater!")
+                            self.stop_measurement(
+                                f"ABORTED after {self._consecutive_invalid_readings} "
+                                "consecutive invalid temperature readings")
+                            stopped_by_sentinel = True
+                            return
+                    else:
+                        self._consecutive_invalid_readings = 0
+
+                    if state == 'stabilizing':
+                        self._process_stabilizing_state(
+                            current_temp, params, rd_text)
+                    elif state == 'ramping':
+                        self._process_ramping_state(
+                            current_temp, current_val, params, rd_text)
+                except Exception as exc:
+                    self.log(
+                        f"ERROR processing queued reading: {exc}\n"
+                        + "".join(traceback.format_exception(
+                            type(exc), exc, exc.__traceback__)))
 
         except queue.Empty:
             pass
-
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+        finally:
+            if self.is_running and not stopped_by_sentinel:
+                self.root.after(200, self._process_data_queue)
 
     def _scan_for_visa_instruments(self):
         if not self._check_visa_prerequisites():
@@ -1357,6 +1645,9 @@ class PyroelectricAppGUI:
                 self.stop_measurement()
                 self.root.destroy()
         else:
+            if getattr(self, 'backend', None) is not None and (
+                    self.backend.keithley or self.backend.lakeshore):
+                self.backend.close_instruments()
             self.root.destroy()
 
     def _check_visa_prerequisites(self):

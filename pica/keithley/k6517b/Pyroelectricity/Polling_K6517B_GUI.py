@@ -7,7 +7,10 @@ Purpose: GUI module for applying a constant DC voltage bias (Polling)
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, messagebox, scrolledtext, Canvas
+import math
 import os
+import queue
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -71,71 +74,324 @@ def launch_gpib_scanner():
 # --- REAL INSTRUMENT BACKEND ---
 # -------------------------------------------------------------------------------
 
+K6517B_LOW_RANGE_V = 100.0
+K6517B_MAX_VOLTAGE_V = 1000.0
+DEFAULT_RAMP_STEP_V = 10.0
+DEFAULT_RAMP_DWELL_S = 0.05
+
+
+def validate_source_voltage(voltage):
+    """Validate finite Keithley 6517B source voltage within +/-1000 V."""
+    try:
+        v = float(voltage)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Voltage must be a finite number, got {voltage!r}.") from exc
+    if not math.isfinite(v):
+        raise ValueError(
+            f"Voltage must be a finite number (not NaN/Inf), got {voltage!r}.")
+    if abs(v) > K6517B_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Voltage out of range ({v} V). The 6517B source is limited to "
+            f"±{K6517B_MAX_VOLTAGE_V:g} V.")
+    return v
+
+
+def source_range_for(voltage):
+    """100 V range when |V| <= 100 V, else 1000 V range (*RST leaves 100 V)."""
+    v = validate_source_voltage(voltage)
+    return K6517B_LOW_RANGE_V if abs(v) <= K6517B_LOW_RANGE_V else K6517B_MAX_VOLTAGE_V
+
+
+def compute_voltage_ramp(start_v, target_v, step_v=DEFAULT_RAMP_STEP_V):
+    """Build a safe stepped voltage trajectory from start_v to target_v.
+
+    Every step size is guaranteed <= step_v and ends exactly at target_v.
+    """
+    start_v = validate_source_voltage(start_v)
+    target_v = validate_source_voltage(target_v)
+    step_v = float(step_v)
+    if not math.isfinite(step_v) or step_v <= 0:
+        raise ValueError(f"Ramp step must be a positive finite number, got {step_v!r}.")
+    delta = target_v - start_v
+    if delta == 0.0:
+        return [target_v]
+    n_steps = max(1, int(math.ceil(abs(delta) / step_v)))
+    steps = []
+    for k in range(1, n_steps):
+        steps.append(start_v + delta * (k / n_steps))
+    steps.append(target_v)
+    return steps
+
 
 class Keithley6517B_Backend:
     """
     A dedicated class to handle backend communication with a real Keithley 6517B.
-    Configured for voltage sourcing only (no measurement).
+    Configured for voltage sourcing only (no measurement), with strict +/-1000 V
+    validation, 1000 V range selection, stepped HV ramping, and guaranteed
+    OUTPUT OFF shutdown fallback.
     """
 
     def __init__(self):
         self.keithley = None
         self.is_connected = False
+        self._source_enabled = False
+        self._current_voltage = 0.0
+        self.last_shutdown_confirmed = True
+        self.last_shutdown_message = ""
+        self._lock = threading.RLock()
         if not PYMEASURE_AVAILABLE:
             raise ImportError(
                 "PyMeasure or PyVISA is not installed. Please run 'pip install pymeasure'.")
 
+    @staticmethod
+    def _readback_output_off(k):
+        """Query :OUTP? if supported to confirm HV output is OFF.
+
+        Returns True if readback confirms OFF (or the instrument object has no
+        query/ask method, e.g. a minimal test fake), False if readback reports
+        ON or raises an error.
+        """
+        query_fn = getattr(k, "ask", None) or getattr(k, "query", None)
+        if not callable(query_fn):
+            return True
+        try:
+            resp = str(query_fn(":OUTP?")).strip().upper()
+        except Exception:
+            return False
+        if resp in ("0", "OFF", "0.0", "FALSE"):
+            return True
+        if resp in ("1", "ON", "1.0", "TRUE"):
+            return False
+        # Some SCPI formats return "0\n" or numeric string; parse numerically if possible.
+        try:
+            return float(resp) == 0.0
+        except (TypeError, ValueError):
+            return False
+
     def initialize_instruments(self, parameters):
-        """Connects to the instrument and prepares the voltage source."""
+        """Connects to the instrument and prepares the voltage source safely at 0 V."""
         print(
             f"\n--- [Backend] Initializing Instrument at {parameters['keithley_visa']} ---")
-        try:
-            self.keithley = Keithley6517B(
-                parameters['keithley_visa'], timeout=20000)
-            print(f"  Successfully connected to: {self.keithley.id}")
+        target_v = validate_source_voltage(parameters.get('voltage', 0.0))
+        with self._lock:
+            try:
+                self.keithley = Keithley6517B(
+                    parameters['keithley_visa'], timeout=20000)
+                idn = str(self.keithley.id or "").strip()
+                print(f"  Successfully connected to: {idn}")
+                if "6517" not in idn.upper():
+                    raise ConnectionError(
+                        f"Instrument at {parameters['keithley_visa']} is not a "
+                        f"Keithley 6517B (*IDN?: {idn!r}). Aborting before *RST / HV.")
 
-            print("  Resetting instrument and configuring voltage source...")
-            self.keithley.reset()
-            time.sleep(1)
+                print("  Resetting instrument and configuring voltage source...")
+                self.keithley.reset()
+                time.sleep(1)
 
-            self.is_connected = True
-            print("--- [Backend] Instrument Initialized and Ready ---")
+                # *RST leaves the 6517B on the 100 V range; explicitly select
+                # 1000 V whenever |V| > 100 V (before enabling output at 0 V).
+                rng = source_range_for(target_v)
+                self.keithley.write(f":SOURce:VOLTage:RANGe {rng:g}")
+                self.keithley.source_voltage = 0.0
+                self._current_voltage = 0.0
+                self._source_enabled = False
 
-        except VisaIOError as e:
-            print(f"  [VISA Connection Error] Could not connect. Details: {e}")
-            raise ConnectionError(
-                "Could not connect to Keithley 6517B.\nCheck address and connections.") from e
-        except Exception as e:
-            print(f"  [Unexpected Error] during initialization. Details: {e}")
-            raise e
+                self.is_connected = True
+                print(
+                    f"--- [Backend] Instrument Initialized and Ready "
+                    f"(range {rng:g} V, output OFF at 0 V) ---")
 
-    def set_voltage(self, voltage):
-        """Sets the voltage source level and enables the output."""
-        if not self.is_connected:
+            except Exception as e:
+                # Guarantee VISA session cleanup even when *IDN? or reset() fails
+                # before is_connected becomes True.
+                self.close_instruments()
+                if VisaIOError is not None and isinstance(e, VisaIOError):
+                    print(f"  [VISA Connection Error] Could not connect. Details: {e}")
+                    raise ConnectionError(
+                        "Could not connect to Keithley 6517B.\n"
+                        "Check address and connections.") from e
+                print(f"  [Unexpected Error] during initialization. Details: {e}")
+                raise
+
+    def ramp_to_voltage(self, target_voltage, step_v=DEFAULT_RAMP_STEP_V,
+                        dwell_s=DEFAULT_RAMP_DWELL_S, stop_event=None,
+                        on_step=None):
+        """Safely ramp the HV source in bounded steps from current voltage to target.
+
+        If stop_event is set mid-ramp, aborts immediately, ramps cleanly back
+        down to 0 V, disables output, and returns False. Returns True when
+        target_voltage is reached.
+        """
+        target_v = validate_source_voltage(target_voltage)
+        if not self.is_connected or not self.keithley:
             raise ConnectionError("Instrument not connected.")
-        self.keithley.source_voltage = voltage
-        self.keithley.enable_source()
+
+        with self._lock:
+            if not self._source_enabled:
+                rng = source_range_for(target_v)
+                self.keithley.write(f":SOURce:VOLTage:RANGe {rng:g}")
+                self.keithley.source_voltage = 0.0
+                self._current_voltage = 0.0
+                self.keithley.enable_source()
+                self._source_enabled = True
+            elif abs(target_v) > K6517B_LOW_RANGE_V:
+                self.keithley.write(":SOURce:VOLTage:RANGe 1000")
+
+            steps = compute_voltage_ramp(self._current_voltage, target_v, step_v=step_v)
+            for v in steps:
+                if stop_event is not None and stop_event.is_set():
+                    self.ramp_down_to_zero(step_v=step_v, dwell_s=dwell_s, on_step=on_step)
+                    return False
+                self.keithley.source_voltage = v
+                self._current_voltage = v
+                if on_step is not None:
+                    try:
+                        on_step(v)
+                    except Exception:
+                        pass
+                if dwell_s > 0:
+                    if stop_event is not None:
+                        if stop_event.wait(dwell_s):
+                            self.ramp_down_to_zero(
+                                step_v=step_v, dwell_s=dwell_s, on_step=on_step)
+                            return False
+                    else:
+                        time.sleep(dwell_s)
+            return True
+
+    def ramp_down_to_zero(self, step_v=DEFAULT_RAMP_STEP_V,
+                          dwell_s=DEFAULT_RAMP_DWELL_S, on_step=None):
+        """Ramp the HV voltage source safely down to 0 V in bounded steps and disable output.
+
+        Returns (confirmed: bool, message: str).
+        """
+        with self._lock:
+            if not self.keithley:
+                self._current_voltage = 0.0
+                self._source_enabled = False
+                return True, "No instrument connected."
+            if self._current_voltage != 0.0:
+                steps = compute_voltage_ramp(self._current_voltage, 0.0, step_v=step_v)
+                for v in steps:
+                    self.keithley.source_voltage = v
+                    self._current_voltage = v
+                    if on_step is not None:
+                        try:
+                            on_step(v)
+                        except Exception:
+                            pass
+                    if dwell_s > 0 and v != 0.0:
+                        time.sleep(dwell_s)
+            else:
+                self.keithley.source_voltage = 0.0
+            self.keithley.disable_source()
+            self._current_voltage = 0.0
+            self._source_enabled = False
+            if not self._readback_output_off(self.keithley):
+                return (
+                    False,
+                    "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED "
+                    "(:OUTP? readback did not confirm OFF) — TURN OFF "
+                    "KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!",
+                )
+            return True, "Voltage ramped to 0 V and output confirmed OFF."
+
+    def set_voltage(self, voltage, step_v=DEFAULT_RAMP_STEP_V,
+                    dwell_s=DEFAULT_RAMP_DWELL_S, stop_event=None,
+                    on_step=None):
+        """Sets the voltage source level via safe stepped ramping and enables output."""
+        return self.ramp_to_voltage(
+            voltage, step_v=step_v, dwell_s=dwell_s,
+            stop_event=stop_event, on_step=on_step)
 
     def disable_voltage(self):
-        """Disables the voltage source output without disconnecting."""
+        """Ramps down to 0 V and disables the voltage source output without disconnecting."""
         if self.keithley:
-            self.keithley.source_voltage = 0
-            self.keithley.disable_source()
+            return self.ramp_down_to_zero()
+        return True, "No instrument connected."
 
-    def close_instruments(self):
-        """Safely shuts down the voltage source and disconnects."""
+    def close_instruments(self, on_step=None):
+        """Safely ramps down, shuts down the voltage source, and disconnects.
+
+        Guarantees raw SCPI ':SOUR:VOLT:LEV 0' + ':OUTP OFF' fallback if
+        ramping or shutdown() raises, and closes the VISA adapter even if
+        initialization failed before is_connected became True.
+
+        Returns (confirmed: bool, message: str). `confirmed` is True ONLY
+        when source_voltage=0 and output OFF were actually sent without
+        error (and confirmed by :OUTP? readback when supported).
+        """
         print("--- [Backend] Closing instrument connection. ---")
-        if self.keithley:
-            try:
-                print("  Shutting down voltage source...")
-                self.keithley.shutdown()
-                print("  Voltage source OFF. Instrument is safe.")
-            except Exception as e:
-                print(
-                    f"  Warning: Could not gracefully shut down instrument. Error: {e}")
-            finally:
-                self.is_connected = False
-                self.keithley = None
+        confirmed = True
+        message = "No instrument connected."
+        with self._lock:
+            if self.keithley:
+                k = self.keithley
+                confirmed = False
+                try:
+                    ramp_ok = True
+                    ramp_msg = ""
+                    if self._source_enabled or self._current_voltage != 0.0:
+                        print("  Ramping voltage source down to 0 V...")
+                        ramp_ok, ramp_msg = self.ramp_down_to_zero(on_step=on_step)
+                    print("  Shutting down voltage source...")
+                    k.shutdown()
+                    readback_ok = self._readback_output_off(k)
+                    if ramp_ok and readback_ok:
+                        confirmed = True
+                        message = "Voltage ramped to 0 V and OFF. Instrument connection closed."
+                        print("  Voltage source OFF. Instrument is safe.")
+                    else:
+                        confirmed = False
+                        message = (
+                            ramp_msg or
+                            "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                            "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!"
+                        )
+                        print(f"  {message}")
+                except Exception as e:
+                    print(
+                        f"  Warning: Could not gracefully shut down instrument. "
+                        f"Error: {e}. Sending raw emergency HV-OFF fallback.")
+                    lev_ok = False
+                    off_ok = False
+                    fallback_errs = [str(e)]
+                    try:
+                        k.write(":SOUR:VOLT:LEV 0")
+                        lev_ok = True
+                    except Exception as fe:
+                        fallback_errs.append(f":SOUR:VOLT:LEV 0 failed: {fe}")
+                    try:
+                        k.write(":OUTP OFF")
+                        off_ok = True
+                    except Exception as fe:
+                        fallback_errs.append(f":OUTP OFF failed: {fe}")
+                    if lev_ok and off_ok and self._readback_output_off(k):
+                        confirmed = True
+                        message = (
+                            "Graceful shutdown failed, but emergency raw "
+                            ":SOUR:VOLT:LEV 0 and :OUTP OFF succeeded."
+                        )
+                    else:
+                        confirmed = False
+                        message = (
+                            "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                            "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL! "
+                            f"({'; '.join(fallback_errs)})"
+                        )
+                        print(f"  {message}")
+                finally:
+                    try:
+                        k.adapter.close()
+                    except Exception:
+                        pass
+                    self._current_voltage = 0.0
+                    self._source_enabled = False
+                    self.is_connected = False
+                    self.keithley = None
+            self.last_shutdown_confirmed = confirmed
+            self.last_shutdown_message = message
+        return confirmed, message
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -189,8 +445,18 @@ class VoltagePolling_GUI:
         self.root.minsize(600, 800)
 
         self.is_running = False
+        self._stopping = False
+        self._close_after_stop = False
+        self._stop_from_user = True
+        self._stop_deadline = 0.0
+        self._shutdown_result = None
         self.start_time = None
         self.timer_job = None
+        self._queue_job = None
+        self._stop_poll_job = None
+        self.stop_event = threading.Event()
+        self.ui_queue = queue.Queue()
+        self.ramp_thread = None
         self.logo_image = None  # Attribute to hold the logo image reference
         try:
             self.backend = Keithley6517B_Backend()
@@ -605,23 +871,27 @@ class VoltagePolling_GUI:
                 "Backend Error",
                 "Backend is not available. Cannot start polling.")
             return
+        if getattr(self, '_stopping', False):
+            self.log("Shutdown still in progress; please wait before restarting.")
+            return
         try:
             params = {}
-            voltage = float(self.voltage_entry.get())
+            voltage = validate_source_voltage(self.voltage_entry.get())
+            params['voltage'] = voltage
             params['keithley_visa'] = self.keithley_combobox.get()
 
             if not params['keithley_visa']:
                 raise ValueError(
                     "A voltage value and VISA address are required.")
-            if abs(voltage) > 1000:
-                raise ValueError(
-                    "Voltage out of range. The 6517B source is limited to ±1000 V.")
 
             self.backend.initialize_instruments(params)
             self.log("Backend initialized.")
 
-            self.backend.set_voltage(voltage)
-            self.log(f"Voltage source ON: {voltage:.3f} V applied to sample.")
+            self.stop_event = threading.Event()
+            self.ui_queue = queue.Queue()
+            self._stopping = False
+            self._close_after_stop = False
+            self._shutdown_result = None
 
             self.is_running = True
             self.start_time = time.time()
@@ -630,49 +900,309 @@ class VoltagePolling_GUI:
             self.voltage_entry.config(state='disabled')
             self.scan_button.config(state='disabled')
             self.keithley_combobox.config(state='disabled')
-
             self._set_indicator(on=True)
-            self.applied_v_label.config(text=f"Set Voltage: {voltage:.3f} V")
+            self.applied_v_label.config(text=f"Ramping to: {voltage:.3f} V...")
             self.timer_label.config(text="00:00:00")
             self._update_timer()
 
+            self.log(
+                f"Safely ramping voltage source to {voltage:.3f} V "
+                f"(step <= {DEFAULT_RAMP_STEP_V:g} V)...")
+
+            local_queue = self.ui_queue
+            local_stop = self.stop_event
+
+            def _ramp_worker():
+                # Strictly NO Tkinter calls inside this worker thread!
+                # All status/progress/error/shutdown events flow through
+                # local_queue and are applied on the Tk main thread.
+                try:
+                    def _step_cb(v):
+                        local_queue.put(("STEP", v, voltage))
+
+                    reached = self.backend.set_voltage(
+                        voltage, stop_event=local_stop, on_step=_step_cb)
+                    if reached and not local_stop.is_set():
+                        local_queue.put(("COMPLETE", voltage))
+                    else:
+                        confirmed, msg = self.backend.close_instruments(
+                            on_step=lambda v: local_queue.put(("STEP_DOWN", v)))
+                        local_queue.put(("STOPPED", confirmed, msg))
+                except Exception as exc:
+                    err_text = str(exc)
+                    confirmed, msg = self.backend.close_instruments()
+                    local_queue.put(("ERROR", err_text, confirmed, msg))
+
+            self.ramp_thread = threading.Thread(target=_ramp_worker, daemon=True)
+            self.ramp_thread.start()
+            self._schedule_queue_poll()
+
         except Exception as e:
+            self.is_running = False
             self.log(f"ERROR during startup: {traceback.format_exc()}")
-            if self.backend and self.backend.is_connected:
-                self.backend.close_instruments()
+            if self.backend is not None:
+                confirmed, msg = self.backend.close_instruments()
+                if not confirmed:
+                    self.log(msg)
             messagebox.showerror(
                 "Initialization Error",
                 f"Could not start polling.\n{e}")
 
-    def stop_polling(self, from_user=True):
+    def _schedule_queue_poll(self):
+        if getattr(self, '_queue_job', None) is not None:
+            try:
+                self.root.after_cancel(self._queue_job)
+            except Exception:
+                pass
+            self._queue_job = None
+        if self.is_running or getattr(self, '_stopping', False):
+            self._queue_job = self.root.after(100, self._process_queue)
+
+    def _process_queue(self):
+        """Main-thread poller draining all worker status/error/shutdown messages."""
+        self._queue_job = None
+        ui_q = getattr(self, 'ui_queue', None)
+        if ui_q is not None:
+            while True:
+                try:
+                    item = ui_q.get_nowait()
+                except queue.Empty:
+                    break
+                if not isinstance(item, tuple) or not item:
+                    continue
+                kind = item[0]
+                if kind == "STEP":
+                    _, val, target_v = item
+                    if self.is_running or getattr(self, '_stopping', False):
+                        self.applied_v_label.config(
+                            text=f"Ramping: {val:.3f} V / {target_v:.3f} V")
+                elif kind == "STEP_DOWN":
+                    _, val = item
+                    self.applied_v_label.config(
+                        text=f"Ramping down: {val:.3f} V -> 0.000 V")
+                elif kind == "COMPLETE":
+                    _, target_v = item
+                    self._on_ramp_complete(target_v)
+                elif kind == "STOPPED":
+                    _, confirmed, msg = item
+                    self._shutdown_result = (confirmed, msg)
+                elif kind == "ERROR":
+                    _, err_text, confirmed, msg = item
+                    self._shutdown_result = (confirmed, msg)
+                    self._on_ramp_error(err_text, confirmed=confirmed, shutdown_msg=msg)
+        if self.is_running or getattr(self, '_stopping', False):
+            self._queue_job = self.root.after(100, self._process_queue)
+
+    def _on_ramp_complete(self, voltage):
         if self.is_running:
-            self.is_running = False
-            if self.timer_job:
+            self.applied_v_label.config(text=f"Set Voltage: {voltage:.3f} V")
+            self.log(f"Voltage source ON: {voltage:.3f} V applied to sample.")
+
+    def _on_ramp_error(self, err_text, confirmed=None, shutdown_msg=""):
+        self.log(f"ERROR during voltage ramp: {err_text}")
+        if confirmed is None:
+            if self.backend is not None:
+                confirmed, shutdown_msg = self.backend.close_instruments()
+            else:
+                confirmed = False
+                shutdown_msg = "Backend unavailable."
+        self.is_running = False
+        self._stopping = False
+        if getattr(self, '_stop_poll_job', None) is not None:
+            try:
+                self.root.after_cancel(self._stop_poll_job)
+            except Exception:
+                pass
+            self._stop_poll_job = None
+        if self.timer_job:
+            try:
                 self.root.after_cancel(self.timer_job)
-                self.timer_job = None
+            except Exception:
+                pass
+            self.timer_job = None
+        self._apply_stopped_ui(confirmed, shutdown_msg)
+        if confirmed:
+            messagebox.showerror(
+                "Ramp Error",
+                f"Voltage ramp aborted; output confirmed OFF.\n{err_text}")
+        else:
+            crit_msg = (
+                "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!"
+            )
+            self.log(crit_msg)
+            if shutdown_msg:
+                self.log(f"Shutdown details: {shutdown_msg}")
+            messagebox.showerror(
+                "CRITICAL: Ramp Error — HV OFF UNCONFIRMED",
+                f"{crit_msg}\n\nRamp error: {err_text}\n{shutdown_msg}")
 
-            elapsed = int(time.time() - self.start_time)
-            h, rem = divmod(elapsed, 3600)
-            m, s = divmod(rem, 60)
-            self.log(
-                f"Voltage applied for a total of {h:02d}:{m:02d}:{s:02d}.")
-
-            if self.backend:
-                self.backend.close_instruments()
-            self.log("Voltage source OFF. Instrument connection closed.")
-
+    def _apply_stopped_ui(self, confirmed, shutdown_msg=""):
+        """Update status widgets honestly after shutdown completes."""
+        if confirmed:
             self._set_indicator(on=False)
             self.applied_v_label.config(text="Set Voltage: --- V")
-            self.start_button.config(state='normal')
-            self.stop_button.config(state='disabled')
-            self.voltage_entry.config(state='normal')
-            self.scan_button.config(state='normal')
-            self.keithley_combobox.config(state='readonly')
+        else:
+            self.indicator_canvas.itemconfig(
+                self.indicator_circle, fill=self.CLR_ACCENT_RED)
+            self.indicator_label.config(
+                text="HV OFF UNCONFIRMED!", fg=self.CLR_ACCENT_RED)
+            self.applied_v_label.config(
+                text="HV OFF UNCONFIRMED — CHECK FRONT PANEL!")
+        self.start_button.config(state='normal')
+        self.stop_button.config(state='disabled')
+        self.voltage_entry.config(state='normal')
+        self.scan_button.config(state='normal')
+        self.keithley_combobox.config(state='readonly')
 
-            if from_user:
-                messagebox.showinfo(
-                    "Info",
-                    "Voltage turned OFF and instrument disconnected.")
+    def stop_polling(self, from_user=True):
+        """Non-blocking stop: signals worker to ramp down & close, then polls completion."""
+        if not self.is_running:
+            return
+        self.is_running = False
+        self._stopping = True
+        self._stop_from_user = from_user
+        self._shutdown_result = None
+
+        stop_ev = getattr(self, 'stop_event', None)
+        if stop_ev is not None:
+            stop_ev.set()
+        if self.timer_job:
+            try:
+                self.root.after_cancel(self.timer_job)
+            except Exception:
+                pass
+            self.timer_job = None
+
+        self.stop_button.config(state='disabled')
+        self.indicator_label.config(text="STOPPING...", fg=self.CLR_ACCENT_GOLD)
+        self.applied_v_label.config(text="Stopping (ramping to 0 V)...")
+        self.log("Stop requested — ramping voltage safely to 0 V...")
+
+        ramp_t = getattr(self, 'ramp_thread', None)
+        if ramp_t is None or not ramp_t.is_alive():
+            # Ramp already finished (holding steady bias): perform ramp-down
+            # and close in a background thread so Tk stays responsive.
+            local_queue = getattr(self, 'ui_queue', None)
+            if local_queue is None:
+                local_queue = queue.Queue()
+                self.ui_queue = local_queue
+
+            def _shutdown_worker():
+                if self.backend is not None:
+                    confirmed, msg = self.backend.close_instruments(
+                        on_step=lambda v: local_queue.put(("STEP_DOWN", v)))
+                else:
+                    confirmed, msg = True, "No backend connected."
+                local_queue.put(("STOPPED", confirmed, msg))
+
+            self.ramp_thread = threading.Thread(
+                target=_shutdown_worker, daemon=True)
+            self.ramp_thread.start()
+
+        self._stop_deadline = time.time() + 20.0
+        self._schedule_queue_poll()
+        self._stop_poll_job = self.root.after(100, self._poll_worker_stopped)
+
+    def _poll_worker_stopped(self):
+        """Main-thread poller waiting for ramp/shutdown worker without blocking Tk."""
+        self._stop_poll_job = None
+        self._process_queue()
+        if not getattr(self, '_stopping', False):
+            return
+        ramp_t = getattr(self, 'ramp_thread', None)
+        if (ramp_t is not None and ramp_t.is_alive()
+                and time.time() < self._stop_deadline):
+            self._stop_poll_job = self.root.after(100, self._poll_worker_stopped)
+            return
+        if (ramp_t is None or not ramp_t.is_alive()) and self._shutdown_result is None:
+            if self.backend is not None and (
+                    self.backend.is_connected or self.backend.keithley is not None):
+                # Rare race: ramp worker finished right as Stop was pressed.
+                local_queue = self.ui_queue
+
+                def _late_shutdown_worker():
+                    confirmed, msg = self.backend.close_instruments(
+                        on_step=lambda v: local_queue.put(("STEP_DOWN", v)))
+                    local_queue.put(("STOPPED", confirmed, msg))
+
+                self.ramp_thread = threading.Thread(
+                    target=_late_shutdown_worker, daemon=True)
+                self.ramp_thread.start()
+                self._stop_poll_job = self.root.after(100, self._poll_worker_stopped)
+                return
+        if ramp_t is not None and ramp_t.is_alive():
+            self.log(
+                "CRITICAL: Ramp/shutdown worker did not exit within timeout! "
+                "HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — TURN OFF KEITHLEY 6517B MANUALLY!")
+            self._shutdown_result = (
+                False,
+                "Worker timed out before shutdown completed; HV OFF UNCONFIRMED.",
+            )
+        self._finalize_stop()
+
+    def _finalize_stop(self):
+        """Finalize UI on Tk main thread after worker has finished shutting down."""
+        # Drain any last queue messages from the worker before reading result.
+        self._process_queue()
+        self._stopping = False
+        if getattr(self, '_queue_job', None) is not None:
+            try:
+                self.root.after_cancel(self._queue_job)
+            except Exception:
+                pass
+            self._queue_job = None
+
+        elapsed = int(time.time() - self.start_time) if self.start_time else 0
+        h, rem = divmod(elapsed, 3600)
+        m, s = divmod(rem, 60)
+        self.log(
+            f"Voltage applied for a total of {h:02d}:{m:02d}:{s:02d}.")
+
+        if self._shutdown_result is not None:
+            confirmed, shutdown_msg = self._shutdown_result
+        elif self.backend is not None and (
+                self.backend.is_connected or self.backend.keithley is not None):
+            confirmed, shutdown_msg = self.backend.close_instruments()
+        elif self.backend is not None:
+            confirmed = getattr(self.backend, 'last_shutdown_confirmed', False)
+            shutdown_msg = getattr(self.backend, 'last_shutdown_message', '')
+        else:
+            confirmed, shutdown_msg = True, "No instrument connected."
+
+        if confirmed:
+            self.log("Voltage ramped to 0 V and OFF. Instrument connection closed.")
+        else:
+            crit_msg = (
+                "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!"
+            )
+            self.log(crit_msg)
+            if shutdown_msg:
+                self.log(f"Shutdown details: {shutdown_msg}")
+
+        self._apply_stopped_ui(confirmed, shutdown_msg)
+
+        if self._close_after_stop:
+            if not confirmed:
+                messagebox.showerror(
+                    "CRITICAL: High Voltage Warning",
+                    "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                    "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!\n\n"
+                    f"{shutdown_msg}")
+            self.root.destroy()
+            return
+
+        if not confirmed:
+            messagebox.showerror(
+                "CRITICAL: High Voltage Warning",
+                "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!\n\n"
+                f"{shutdown_msg}")
+        elif self._stop_from_user:
+            messagebox.showinfo(
+                "Info",
+                "Voltage ramped to 0 V, turned OFF, and instrument disconnected.")
 
     def _scan_for_visa_instruments(self):
         if not pyvisa:
@@ -703,11 +1233,21 @@ class VoltagePolling_GUI:
         if self.is_running:
             if messagebox.askyesno(
                     "Exit", "Voltage is currently ON. Turn it OFF and exit?"):
+                # Defer destroy to _finalize_stop so the worker ramps down
+                # cleanly without deadlocking the Tk main thread.
+                self._close_after_stop = True
                 self.stop_polling(from_user=False)
-                self.root.destroy()
+        elif getattr(self, '_stopping', False):
+            self._close_after_stop = True
         else:
-            if self.backend and self.backend.is_connected:
-                self.backend.close_instruments()
+            if self.backend and (self.backend.is_connected or self.backend.keithley):
+                confirmed, msg = self.backend.close_instruments()
+                if not confirmed:
+                    messagebox.showerror(
+                        "CRITICAL: High Voltage Warning",
+                        "CRITICAL: HIGH VOLTAGE OUTPUT OFF NOT CONFIRMED — "
+                        "TURN OFF KEITHLEY 6517B MANUALLY AT THE FRONT PANEL!\n\n"
+                        f"{msg}")
             self.root.destroy()
 
 

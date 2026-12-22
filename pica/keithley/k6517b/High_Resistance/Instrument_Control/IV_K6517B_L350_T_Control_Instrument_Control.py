@@ -13,6 +13,7 @@
  LAST EDITED:  19/09/2025
 ===============================================================================
 '''
+import math
 import pyvisa
 import time
 import csv
@@ -20,6 +21,72 @@ import matplotlib.pyplot as plt
 import tkinter as tk
 from tkinter import filedialog
 from datetime import datetime
+
+K6517B_OVERFLOW = 9.9e37
+K6517B_LOW_RANGE_V = 100.0
+K6517B_MAX_VOLTAGE_V = 1000.0
+HV_RAMP_STEP_V = 10.0
+HV_RAMP_DWELL_S = 0.05
+MAX_CONSECUTIVE_INVALID_READINGS = 10
+
+
+def validate_source_voltage(voltage):
+    """Validate finite Keithley 6517B source voltage within +/-1000 V."""
+    v = float(voltage)
+    if not math.isfinite(v):
+        raise ValueError(f"Source voltage must be finite, got {voltage!r}.")
+    if abs(v) > K6517B_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Source voltage {v} V exceeds Keithley 6517B limit (±{K6517B_MAX_VOLTAGE_V:g} V).")
+    return v
+
+
+def source_range_for(voltage):
+    """100 V range when |V| <= 100 V, else 1000 V range (*RST leaves 100 V)."""
+    v = validate_source_voltage(voltage)
+    return K6517B_LOW_RANGE_V if abs(v) <= K6517B_LOW_RANGE_V else K6517B_MAX_VOLTAGE_V
+
+
+def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
+    """Build a safe stepped voltage trajectory from start_v to target_v (<= step_v/step)."""
+    start_v = validate_source_voltage(start_v)
+    target_v = validate_source_voltage(target_v)
+    step_v = float(step_v)
+    if not math.isfinite(step_v) or step_v <= 0:
+        raise ValueError(f"Ramp step must be positive and finite, got {step_v!r}.")
+    delta = target_v - start_v
+    if delta == 0.0:
+        return [target_v]
+    n_steps = max(1, int(math.ceil(abs(delta) / step_v)))
+    steps = [start_v + delta * (k / n_steps) for k in range(1, n_steps)]
+    steps.append(target_v)
+    return steps
+
+
+def ramp_keithley_voltage(keithley, start_v, target_v,
+                          step_v=HV_RAMP_STEP_V, dwell_s=HV_RAMP_DWELL_S,
+                          tracker=None):
+    """Step the Keithley 6517B voltage source safely from start_v to target_v."""
+    steps = compute_voltage_ramp(start_v, target_v, step_v=step_v)
+    last_v = start_v
+    for v in steps:
+        keithley.source_voltage = v
+        last_v = v
+        if tracker is not None:
+            tracker[0] = v
+        if dwell_s > 0 and v != target_v:
+            time.sleep(dwell_s)
+    return last_v
+
+
+def compute_current_from_resistance(source_voltage, raw_resistance):
+    """Parse raw 6517B resistance, filter None/overflow to NaN, and preserve signed I = V/R."""
+    resistance = float(raw_resistance) if raw_resistance is not None else float('nan')
+    if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
+        return float('nan'), float('nan')
+    if resistance == 0.0:
+        return 0.0, float('nan')
+    return resistance, float(source_voltage) / resistance
 
 try:
     from pymeasure.instruments.keithley import Keithley6517B
@@ -70,6 +137,8 @@ class Lakeshore350:
         command = f'HTRSET {output},{resistance_code},{max_current_code},0,1'
         print(f"Setting up Lakeshore heater: {command}")
         self.instrument.write(command)
+        # Closed-loop PID on Input A (verified LS350 command).
+        self.instrument.write(f'OUTMODE {output},1,1,0')
         time.sleep(0.5)
 
     def setup_ramp(self, output, rate_k_per_min, ramp_on=True):
@@ -78,6 +147,24 @@ class Lakeshore350:
         print(f"Setting ramp parameters: {command}")
         self.instrument.write(command)
         time.sleep(0.5)
+
+    def start_ramp(self, output, target_k, rate_k_per_min, heater_range='medium',
+                   current_temperature=None):
+        """Verified LS350 ramp order: RAMP off -> pin SETP to T now -> RAMP on -> SETP target -> RANGE."""
+        rate = abs(float(rate_k_per_min))
+        if not math.isfinite(rate) or not (0.001 <= rate <= 100):
+            raise ValueError(
+                f"Ramp rate must be 0.001-100 K/min on a Model 350, got {rate_k_per_min}")
+        t_now = float(self.get_temperature(SENSOR_INPUT)
+                      if current_temperature is None else current_temperature)
+        if not math.isfinite(t_now) or not (0 < t_now < 1000):
+            raise RuntimeError(f"Cannot start ramp from invalid temperature {t_now} K.")
+        self.instrument.write(f'RAMP {output},0,0')
+        self.instrument.write(f'SETP {output},{t_now:.3f}')
+        time.sleep(0.15)
+        self.instrument.write(f'RAMP {output},1,{rate:g}')
+        self.instrument.write(f'SETP {output},{target_k}')
+        self.set_heater_range(output, heater_range)
 
     def set_setpoint(self, output, temperature_k):
         command = f'SETP {output},{temperature_k}'
@@ -104,6 +191,15 @@ class Lakeshore350:
                 f"Warning: Could not read temperature from sensor {sensor}. Error: {e}")
             return float('nan')
 
+    def get_reading_status(self, sensor=SENSOR_INPUT):
+        """RDGST? <sensor> -> bit-weighted reading status (0 = good)."""
+        if not self.instrument:
+            return 0
+        try:
+            return int(float(self.instrument.query(f'RDGST? {sensor}').strip()))
+        except (pyvisa.errors.VisaIOError, ValueError):
+            return 1
+
     def get_heater_output(self, output):
         try:
             output_str = self.instrument.query(f'HTR? {output}').strip()
@@ -113,16 +209,32 @@ class Lakeshore350:
                 f"Warning: Could not read heater output {output}. Error: {e}")
             return float('nan')
 
+    def get_heater_status(self, output=HEATER_OUTPUT):
+        """HTRST? <output> -> integer heater error code (0 = no error)."""
+        if not self.instrument:
+            return 0
+        try:
+            return int(float(self.instrument.query(f'HTRST? {output}').strip()))
+        except (pyvisa.errors.VisaIOError, ValueError):
+            return -1
+
     def close(self):
         if self.instrument:
             print("\n--- Safely shutting down Lakeshore ---")
             try:
                 print("Turning off heater...")
-                self.set_heater_range(HEATER_OUTPUT, 'off')
+                try:
+                    self.set_heater_range(HEATER_OUTPUT, 'off')
+                except Exception as e:
+                    print(f"Warning: Lakeshore RANGE {HEATER_OUTPUT},0 failed: {e}")
+                try:
+                    self.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
+                except Exception as e:
+                    print(f"Warning: Lakeshore RAMP {HEATER_OUTPUT},0,0 failed: {e}")
                 time.sleep(0.5)
                 self.instrument.close()
                 print("Lakeshore VISA connection closed.")
-            except pyvisa.errors.VisaIOError as e:
+            except Exception as e:
                 print(f"Error during Lakeshore shutdown: {e}")
             finally:
                 self.instrument = None
@@ -144,12 +256,19 @@ def get_user_parameters():
             delay = float(
                 input("Enter Keithley settling delay between points (s): "))
 
+            if not all(math.isfinite(x) for x in (
+                    start_temp, end_temp, rate, safety_cutoff, source_voltage, delay)):
+                print("\nError: All parameters must be finite numbers. Please try again.")
+                continue
             if not (start_temp < end_temp < safety_cutoff):
                 print(
                     "\nError: Temperatures must be in ascending order (start < end < cutoff). Please try again.")
                 continue
-            if rate <= 0:
-                print("\nError: Ramp rate must be positive. Please try again.")
+            if not (0.001 <= rate <= 100):
+                print("\nError: Ramp rate must be 0.001-100 K/min. Please try again.")
+                continue
+            if abs(source_voltage) > K6517B_MAX_VOLTAGE_V:
+                print(f"\nError: Source voltage must be within ±{K6517B_MAX_VOLTAGE_V:g} V. Please try again.")
                 continue
             if delay < 0:
                 print("\nError: Settling delay cannot be negative. Please try again.")
@@ -182,11 +301,49 @@ def perform_keithley_zero_check(keithley):
 # --- Main Program Execution ---
 
 
-def stabilize_temperature(lakeshore, target_temp):
+def stabilize_temperature(lakeshore, target_temp, safety_cutoff=None):
     """Actively controls the heater to reach and stabilize at the target temperature."""
     print(f"\nMoving to start temperature of {target_temp} K using active control...")
+    consecutive_invalid = 0
     while True:
         current_temp = lakeshore.get_temperature(SENSOR_INPUT)
+        rd_status = lakeshore.get_reading_status(SENSOR_INPUT)
+        temp_finite = (current_temp is not None and math.isfinite(current_temp))
+
+        if (safety_cutoff is not None and temp_finite
+                and current_temp >= safety_cutoff):
+            print(
+                f"\nCRITICAL: Safety cutoff reached during stabilization at "
+                f"{current_temp:.4f} K (RDGST={rd_status})! Turning heater OFF.")
+            try:
+                lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
+                if getattr(lakeshore, 'instrument', None) is not None:
+                    lakeshore.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Safety cutoff reached during stabilization at {current_temp:.4f} K")
+
+        if rd_status != 0 or not temp_finite:
+            consecutive_invalid += 1
+            print(
+                f"Warning: Invalid temperature reading ({current_temp} K, "
+                f"RDGST={rd_status}, {consecutive_invalid}/{MAX_CONSECUTIVE_INVALID_READINGS}); "
+                "holding heater OFF.", end='\r')
+            lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
+            if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
+                try:
+                    if getattr(lakeshore, 'instrument', None) is not None:
+                        lakeshore.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"CRITICAL: {consecutive_invalid} consecutive invalid temperature "
+                    f"readings during stabilization (last RDGST={rd_status}, "
+                    f"T={current_temp}). Heater turned OFF.")
+            time.sleep(2)
+            continue
+        consecutive_invalid = 0
 
         if current_temp > target_temp + 0.2:  # System is too warm
             print(f"Cooling... Current: {current_temp:.4f} K > Target: {target_temp} K", end='\r')
@@ -229,14 +386,16 @@ def run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff,
         writer.writerow(["Timestamp", "Elapsed Time (s)", "Temperature (K)", "Heater Output (%)",
                          "Applied Voltage (V)", "Measured Current (A)", "Resistance (Ohm)"])
 
+    consecutive_invalid = 0
     while True:
         elapsed_time = time.time() - start_time
         current_temp = lakeshore.get_temperature(SENSOR_INPUT)
+        rd_status = lakeshore.get_reading_status(SENSOR_INPUT)
         heater_output = lakeshore.get_heater_output(HEATER_OUTPUT)
 
         time.sleep(delay)
-        resistance = keithley.resistance
-        current = abs(source_voltage / resistance) if resistance != 0 else float('inf')
+        resistance, current = compute_current_from_resistance(
+            source_voltage, keithley.resistance)
 
         status_str = (
             f"Time: {elapsed_time:7.2f}s | "
@@ -266,12 +425,40 @@ def run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff,
         fig.canvas.draw()
         fig.canvas.flush_events()
 
-        if current_temp >= safety_cutoff:
-            print(f"\n\n!!! SAFETY CUTOFF REACHED at {current_temp:.4f} K (Limit: {safety_cutoff} K) !!!")
+        temp_finite = (current_temp is not None and math.isfinite(current_temp))
+        # Always enforce safety cutoff for ANY finite temperature reading,
+        # even if RDGST? has an overrange bit set.
+        if temp_finite and current_temp >= safety_cutoff:
+            print(
+                f"\n\n!!! CRITICAL: SAFETY CUTOFF REACHED at {current_temp:.4f} K "
+                f"(RDGST={rd_status}, Limit: {safety_cutoff} K) !!!")
+            try:
+                lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
+                if getattr(lakeshore, 'instrument', None) is not None:
+                    lakeshore.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
+            except Exception:
+                pass
             break
-        if current_temp >= end_temp:
-            print(f"\n\nTarget temperature of {end_temp} K reached.")
-            break
+
+        if rd_status != 0 or not temp_finite:
+            consecutive_invalid += 1
+            if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
+                print(
+                    f"\n\n!!! CRITICAL: {consecutive_invalid} consecutive invalid "
+                    f"temperature readings (last RDGST={rd_status}, T={current_temp}). "
+                    "Turning heater OFF and aborting measurement! !!!")
+                try:
+                    lakeshore.set_heater_range(HEATER_OUTPUT, 'off')
+                    if getattr(lakeshore, 'instrument', None) is not None:
+                        lakeshore.instrument.write(f'RAMP {HEATER_OUTPUT},0,0')
+                except Exception:
+                    pass
+                break
+        else:
+            consecutive_invalid = 0
+            if current_temp >= end_temp:
+                print(f"\n\nTarget temperature of {end_temp} K reached.")
+                break
 
         time.sleep(2)
 
@@ -294,6 +481,7 @@ def main():
 
     lakeshore = None
     keithley = None
+    applied_voltage = [0.0]
     try:
         # --- Initialize Instruments ---
         lakeshore = Lakeshore350(LAKESHORE_VISA)
@@ -307,19 +495,24 @@ def main():
         keithley = Keithley6517B(KEITHLEY_VISA)
         print(f"Successfully connected to: {keithley.id}")
         perform_keithley_zero_check(keithley)
-        keithley.source_voltage = source_voltage
-        keithley.current_nplc = 1
+        source_voltage = validate_source_voltage(source_voltage)
+        rng = source_range_for(source_voltage)
+        keithley.write(f':SOURce:VOLTage:RANGe {rng:g}')
+        keithley.source_voltage = 0.0
+        applied_voltage[0] = 0.0
+        keithley.resistance_nplc = 1
         keithley.enable_source()
-        print(f"\nKeithley source enabled and set to {source_voltage} V.")
+        if source_voltage != 0.0:
+            ramp_keithley_voltage(
+                keithley, 0.0, source_voltage, tracker=applied_voltage)
+        print(f"\nKeithley source enabled and ramped to {source_voltage} V (range {rng:g} V).")
 
         # --- Setup Live Plot ---
         plt.ion()
         stabilize_temperature(lakeshore, start_temp)
 
         # --- Start Ramp and Data Logging ---
-        lakeshore.setup_ramp(HEATER_OUTPUT, rate)
-        lakeshore.set_setpoint(HEATER_OUTPUT, end_temp)
-        lakeshore.set_heater_range(HEATER_OUTPUT, 'medium')
+        lakeshore.start_ramp(HEATER_OUTPUT, end_temp, rate, heater_range='medium')
         print(f"Ramp started towards {end_temp} K at {rate} K/min.")
         run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff, source_voltage, delay)
 
@@ -333,10 +526,32 @@ def main():
         # --- Guaranteed Safe Shutdown ---
         print("\n--- Initiating Safe Shutdown of All Instruments ---")
         if keithley:
-            keithley.shutdown()
-            print("Keithley voltage source is OFF and connection is closed.")
+            try:
+                if applied_voltage[0] != 0.0:
+                    ramp_keithley_voltage(
+                        keithley, applied_voltage[0], 0.0, tracker=applied_voltage)
+                keithley.shutdown()
+                print("Keithley voltage source is OFF and connection is closed.")
+            except Exception as e:
+                print(f"Warning: Keithley shutdown failed: {e}")
+                try:
+                    keithley.write(":SOUR:VOLT:LEV 0")
+                except Exception:
+                    pass
+                try:
+                    keithley.write(":OUTP OFF")
+                except Exception:
+                    pass
+            finally:
+                try:
+                    keithley.adapter.close()
+                except Exception:
+                    pass
         if lakeshore:
-            lakeshore.close()
+            try:
+                lakeshore.close()
+            except Exception as e:
+                print(f"Warning: Lakeshore shutdown failed: {e}")
 
         plt.ioff()
         print(f"\nExperiment finished. Data saved to '{filename}'.")

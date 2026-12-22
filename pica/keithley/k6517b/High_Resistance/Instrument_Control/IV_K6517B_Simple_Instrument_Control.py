@@ -14,11 +14,77 @@
 ===============================================================================
 '''
 
+import math
 import time
 import csv
 import numpy as np
 import matplotlib.pyplot as plt
 from datetime import datetime
+
+K6517B_OVERFLOW = 9.9e37
+K6517B_LOW_RANGE_V = 100.0
+K6517B_MAX_VOLTAGE_V = 1000.0
+HV_RAMP_STEP_V = 10.0
+HV_RAMP_DWELL_S = 0.05
+
+
+def validate_source_voltage(voltage):
+    """Validate finite Keithley 6517B source voltage within +/-1000 V."""
+    v = float(voltage)
+    if not math.isfinite(v):
+        raise ValueError(f"Voltage must be finite, got {voltage!r}.")
+    if abs(v) > K6517B_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Voltage {v} V exceeds Keithley 6517B limit (±{K6517B_MAX_VOLTAGE_V:g} V).")
+    return v
+
+
+def source_range_for(max_abs_voltage):
+    """100 V range when |V| <= 100 V, else 1000 V range (*RST leaves 100 V)."""
+    v = validate_source_voltage(max_abs_voltage)
+    return K6517B_LOW_RANGE_V if abs(v) <= K6517B_LOW_RANGE_V else K6517B_MAX_VOLTAGE_V
+
+
+def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
+    """Build a safe stepped voltage trajectory from start_v to target_v (<= step_v/step)."""
+    start_v = validate_source_voltage(start_v)
+    target_v = validate_source_voltage(target_v)
+    step_v = float(step_v)
+    if not math.isfinite(step_v) or step_v <= 0:
+        raise ValueError(f"Ramp step must be positive and finite, got {step_v!r}.")
+    delta = target_v - start_v
+    if delta == 0.0:
+        return [target_v]
+    n_steps = max(1, int(math.ceil(abs(delta) / step_v)))
+    steps = [start_v + delta * (k / n_steps) for k in range(1, n_steps)]
+    steps.append(target_v)
+    return steps
+
+
+def ramp_keithley_voltage(keithley, start_v, target_v,
+                          step_v=HV_RAMP_STEP_V, dwell_s=HV_RAMP_DWELL_S,
+                          tracker=None):
+    """Step the Keithley 6517B voltage source safely from start_v to target_v."""
+    steps = compute_voltage_ramp(start_v, target_v, step_v=step_v)
+    last_v = start_v
+    for v in steps:
+        keithley.source_voltage = v
+        last_v = v
+        if tracker is not None:
+            tracker[0] = v
+        if dwell_s > 0 and v != target_v:
+            time.sleep(dwell_s)
+    return last_v
+
+
+def compute_current_from_resistance(voltage, raw_resistance):
+    """Parse raw 6517B resistance, filter None/overflow to NaN, and compute signed I = V/R."""
+    resistance = float(raw_resistance) if raw_resistance is not None else float('nan')
+    if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
+        return float('nan'), float('nan')
+    if resistance == 0.0:
+        return 0.0, float('nan')
+    return resistance, float(voltage) / resistance
 
 try:
     from pymeasure.instruments.keithley import Keithley6517B
@@ -36,10 +102,14 @@ VISA_ADDRESS = "GPIB1::27::INSTR"
 def get_sweep_parameters():
     """Gets I-V sweep parameters from the user."""
     print("--- I-V Sweep Configuration ---")
-    start_v = float(input("Enter Start Voltage (V): "))
-    stop_v = float(input("Enter Stop Voltage (V): "))
+    start_v = validate_source_voltage(float(input("Enter Start Voltage (V): ")))
+    stop_v = validate_source_voltage(float(input("Enter Stop Voltage (V): ")))
     steps = int(input("Enter Number of Steps: "))
     delay = float(input("Enter Settling Delay between points (s): "))
+    if steps < 1:
+        raise ValueError("Number of steps must be at least 1.")
+    if not math.isfinite(delay) or delay < 0:
+        raise ValueError("Settling delay must be a non-negative finite number.")
     filename = input(
         "Enter the filename to save data (e.g., SampleA_IV.csv): ")
 
@@ -74,6 +144,7 @@ def main():
     """Main function to run the I-V experiment."""
     keithley = None
     results = []
+    applied_voltage = [0.0]
 
     try:
         print("DEBUG: Calling get_sweep_parameters()")
@@ -117,7 +188,11 @@ def main():
 
         # --- 5. SETUP AND PERFORM I-V SWEEP ---
         print(f"\nStarting I-V sweep from {start_v}V to {stop_v}V...")
-        keithley.current_nplc = 1  # Set integration rate for noise reduction
+        keithley.resistance_nplc = 1  # Set resistance integration rate for noise reduction
+        rng = source_range_for(max(abs(start_v), abs(stop_v)))
+        keithley.write(f':SOURce:VOLTage:RANGe {rng:g}')
+        keithley.source_voltage = 0.0
+        applied_voltage[0] = 0.0
 
         keithley.enable_source()
 
@@ -126,28 +201,34 @@ def main():
             writer.writerow(
                 [f"# Measurement Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"])
             writer.writerow(
-                [f"# Sweep Parameters: Start={start_v}V, Stop={stop_v}V, Steps={steps}, Delay={delay}s"])
+                [f"# Sweep Parameters: Start={start_v}V, Stop={stop_v}V, Steps={steps}, Delay={delay}s, Range={rng:g}V"])
             writer.writerow(["Timestamp (s)", "Applied Voltage (V)",
                             "Measured Current (A)", "Resistance (Ohm)"])
 
             start_time = time.time()
             for i, voltage in enumerate(voltage_sweep):
-                keithley.source_voltage = voltage
+                target_v = float(voltage)
+                # Ramp safely in <= 10 V steps from current voltage to target_v
+                # (including 0 V -> start_v and any large step interval).
+                ramp_keithley_voltage(
+                    keithley, applied_voltage[0], target_v,
+                    tracker=applied_voltage)
                 time.sleep(delay)
-                resistance = keithley.resistance
+                resistance, current = compute_current_from_resistance(
+                    target_v, keithley.resistance)
                 timestamp = time.time() - start_time
-                current = voltage / resistance if resistance != 0 else float('inf')
 
                 print(
-                    f"Step {i+1}/{steps}: V={voltage:.3f} V, I={current:.4e} A, R={resistance:.4e} Ω")
+                    f"Step {i+1}/{steps}: V={target_v:.3f} V, I={current:.4e} A, R={resistance:.4e} Ω")
 
                 data_point = [
                     f"{timestamp:.3f}",
-                    f"{voltage:.4e}",
+                    f"{target_v:.4e}",
                     f"{current:.4e}",
                     f"{resistance:.4e}"]
                 results.append(data_point)
                 writer.writerow(data_point)
+                f.flush()
 
         print("\n--- I-V Sweep Complete ---")
         print(f"Data saved successfully to '{filename}'")
@@ -162,11 +243,31 @@ def main():
         print(f"\n[An Unexpected Error Occurred] Details: {e}")
 
     finally:
-        # --- 7. SAFELY SHUT DOWN (V5 Logic) ---
+        # --- 7. SAFELY SHUT DOWN (V5 Logic + Stepped HV Ramp-Down) ---
         if keithley:
             print("\nShutting down instrument...")
-            keithley.shutdown()
-            print("Voltage source OFF and instrument is safe.")
+            try:
+                if applied_voltage[0] != 0.0:
+                    ramp_keithley_voltage(
+                        keithley, applied_voltage[0], 0.0,
+                        tracker=applied_voltage)
+                keithley.shutdown()
+                print("Voltage source OFF and instrument is safe.")
+            except Exception as e:
+                print(f"Warning: Keithley shutdown failed: {e}")
+                try:
+                    keithley.write(":SOUR:VOLT:LEV 0")
+                except Exception:
+                    pass
+                try:
+                    keithley.write(":OUTP OFF")
+                except Exception:
+                    pass
+            finally:
+                try:
+                    keithley.adapter.close()
+                except Exception:
+                    pass
 
     # --- 8. PLOT RESULTS ---
     plot_results(results)

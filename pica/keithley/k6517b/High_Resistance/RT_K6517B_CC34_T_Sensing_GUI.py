@@ -629,6 +629,45 @@ class Cryocon34_Backend:
                 print(f"Warning: Issue during Cryocon shutdown: {e}")
 
 
+K6517B_LOW_RANGE_V = 100.0
+K6517B_MAX_VOLTAGE_V = 1000.0
+HV_RAMP_STEP_V = 10.0
+HV_RAMP_DWELL_S = 0.05
+
+
+def validate_source_voltage(voltage):
+    """Validate finite Keithley 6517B source voltage within +/-1000 V."""
+    v = float(voltage)
+    if not math.isfinite(v):
+        raise ValueError(f"Source voltage must be finite, got {voltage!r}.")
+    if abs(v) > K6517B_MAX_VOLTAGE_V:
+        raise ValueError(
+            f"Source voltage {v} V exceeds Keithley 6517B limit (±{K6517B_MAX_VOLTAGE_V:g} V).")
+    return v
+
+
+def source_range_for(voltage):
+    """100 V range when |V| <= 100 V, else 1000 V range (*RST leaves 100 V)."""
+    v = validate_source_voltage(voltage)
+    return K6517B_LOW_RANGE_V if abs(v) <= K6517B_LOW_RANGE_V else K6517B_MAX_VOLTAGE_V
+
+
+def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
+    """Build a safe stepped voltage trajectory from start_v to target_v (<= step_v/step)."""
+    start_v = validate_source_voltage(start_v)
+    target_v = validate_source_voltage(target_v)
+    step_v = float(step_v)
+    if not math.isfinite(step_v) or step_v <= 0:
+        raise ValueError(f"Ramp step must be positive and finite, got {step_v!r}.")
+    delta = target_v - start_v
+    if delta == 0.0:
+        return [target_v]
+    n_steps = max(1, int(math.ceil(abs(delta) / step_v)))
+    steps = [start_v + delta * (k / n_steps) for k in range(1, n_steps)]
+    steps.append(target_v)
+    return steps
+
+
 class Combined_Backend:
     """Manages both the Cryocon 34 and Keithley 6517B."""
 
@@ -640,17 +679,41 @@ class Combined_Backend:
         self.cryocon = None
         self.keithley = None
         self.params = {}
+        self._current_source_voltage = 0.0
 
-    def initialize_instruments(self, parameters):
+    def _ramp_keithley_voltage(self, target_v, step_v=HV_RAMP_STEP_V,
+                               dwell_s=HV_RAMP_DWELL_S, stop_event=None):
+        """Step the Keithley 6517B source from _current_source_voltage to target_v."""
+        steps = compute_voltage_ramp(
+            self._current_source_voltage, target_v, step_v=step_v)
+        for v in steps:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Stopped during Keithley 6517B voltage ramp.")
+            self.keithley.source_voltage = v
+            self._current_source_voltage = v
+            if dwell_s > 0 and v != target_v:
+                if stop_event is not None:
+                    if stop_event.wait(dwell_s):
+                        raise InterruptedError(
+                            "Stopped during Keithley 6517B voltage ramp.")
+                else:
+                    time.sleep(dwell_s)
+
+    def initialize_instruments(self, parameters, stop_event=None):
+        validate_source_voltage(parameters['source_voltage'])
         self.params = parameters
         print("\n--- [Backend] Initializing Instruments ---")
-        self.cryocon = Cryocon34_Backend(self.params['cryocon_visa'])
-        self.cryocon.verify_units(self.CC_CHANNEL)
-        # Settle the heater read-back here, while Start is still attended.
-        self.cryocon.probe_heater_command(1)
-        print("Cryocon 34 connection is passive. No settings will be changed.")
+        try:
+            self.cryocon = Cryocon34_Backend(self.params['cryocon_visa'])
+            self.cryocon.verify_units(self.CC_CHANNEL)
+            # Settle the heater read-back here, while Start is still attended.
+            self.cryocon.probe_heater_command(1)
+            print("Cryocon 34 connection is passive. No settings will be changed.")
 
-        self._open_keithley()
+            self._open_keithley(stop_event=stop_event)
+        except Exception:
+            self.close_instruments()
+            raise
 
     def _perform_keithley_zero_check(self):
         print("  --- Starting Keithley Zero Correction ---")
@@ -670,23 +733,29 @@ class Combined_Backend:
         time.sleep(1)
         print("  Zero Correction Complete.")
 
-    def _open_keithley(self):
+    def _open_keithley(self, stop_event=None):
         """Open the 6517B and configure it as Start always has.
 
         One path for Start and for reconnect(), so a power-cycled
-        electrometer comes back reset, zero-corrected and sourcing exactly
-        as it did at Start.
+        electrometer comes back reset, zero-corrected and sourcing safely
+        via stepped HV ramping (<= 10 V/step from 0 V).
         """
+        source_v = validate_source_voltage(self.params['source_voltage'])
         self.keithley = Keithley6517B(self.params['keithley_visa'])
         print(f"Keithley Connected: {self.keithley.id}")
         self._perform_keithley_zero_check()
 
-        self.keithley.source_voltage = self.params['source_voltage']
-        self.keithley.current_nplc = 1
+        rng = source_range_for(source_v)
+        self.keithley.write(f':SOURce:VOLTage:RANGe {rng:g}')
+        self.keithley.source_voltage = 0.0
+        self._current_source_voltage = 0.0
+        self.keithley.resistance_nplc = 1
         self.keithley.enable_source()
-        print(f"Keithley source enabled: {self.params['source_voltage']} V")
+        if source_v != 0.0:
+            self._ramp_keithley_voltage(source_v, stop_event=stop_event)
+        print(f"Keithley source enabled: {source_v} V (range {rng:g} V)")
 
-    def reconnect(self):
+    def reconnect(self, stop_event=None):
         """Close both sessions and re-open them from the stored params.
 
         Used by the worker's retry-forever loop after a comm failure. The
@@ -709,7 +778,7 @@ class Combined_Backend:
         cryocon.heater_probed = True
         self.cryocon = cryocon
         self.cryocon.verify_units(self.CC_CHANNEL)
-        self._open_keithley()
+        self._open_keithley(stop_event=stop_event)
 
     def get_measurement(self):
         time.sleep(self.params['delay'])
@@ -733,20 +802,38 @@ class Combined_Backend:
         # instrument (the reconnect case) raises, and that must not leave
         # the other one open.
         if self.keithley:
+            k = self.keithley
             try:
-                self.keithley.shutdown()
+                if abs(self._current_source_voltage) > HV_RAMP_STEP_V:
+                    self._ramp_keithley_voltage(0.0)
+                k.shutdown()
                 print("  Keithley connection closed and source OFF.")
             except Exception as e:
                 print(f"  Warning: Keithley shutdown did not complete: {e}")
+                try:
+                    k.write(":SOUR:VOLT:LEV 0")
+                except Exception:
+                    pass
+                try:
+                    k.write(":OUTP OFF")
+                except Exception:
+                    pass
             try:
                 # shutdown() turns the source off but leaves the VISA
                 # session open, and a reconnect opens a fresh one.
-                self.keithley.adapter.close()
+                k.adapter.close()
             except Exception:
                 pass
+            self._current_source_voltage = 0.0
+            self.keithley = None
         if self.cryocon:
-            self.cryocon.close()
-            print("  Cryocon connection closed (heater state unchanged).")
+            try:
+                self.cryocon.close()
+                print("  Cryocon connection closed (heater state unchanged).")
+            except Exception as e:
+                print(f"  Warning: Cryocon close did not complete: {e}")
+            finally:
+                self.cryocon = None
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
@@ -1431,9 +1518,19 @@ class Integrated_RT_GUI:
                 'cryocon_visa': self.cryocon_cb.get(),
                 'keithley_visa': self.keithley_cb.get()
             }
-            if not all(params.values()) or not self.file_location_path:
+            if not all([params['sample_name'],
+                        params['cryocon_visa'],
+                        params['keithley_visa'],
+                        self.file_location_path]):
                 raise ValueError(
                     "All fields, VISA addresses, and save location are required.")
+            if not (math.isfinite(params['source_voltage'])
+                    and math.isfinite(params['delay'])):
+                raise ValueError(
+                    "Source voltage and delay must be finite numbers.")
+            if params['delay'] < 0:
+                raise ValueError("Delay must be non-negative.")
+            validate_source_voltage(params['source_voltage'])
 
             self.backend.initialize_instruments(params)
             self.log(
@@ -1499,6 +1596,18 @@ class Integrated_RT_GUI:
             self.root.after(250, self._refresh_plot)
 
         except Exception as e:
+            self.is_running = False
+            try:
+                self._set_keep_awake(False)
+            except Exception:
+                pass
+            try:
+                self.start_button.config(state='normal')
+                self.stop_button.config(state='disabled')
+            except Exception:
+                pass
+            if getattr(self, 'backend', None) is not None:
+                self.backend.close_instruments()
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             messagebox.showerror(
                 "Initialization Error",
