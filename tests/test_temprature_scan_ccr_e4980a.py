@@ -11,6 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as S  # noqa: E402
 
 REL = "pica/keysight/Temprature_Scan_CCR_E4980A_GUI.py"
@@ -199,6 +200,84 @@ def test_ls340_dropout_writes_nan_rows_and_recovers():
     msgs, ls340 = S.run_dropout(M, "DielectricCCRHeatingGUI",
                                 S.FakeLS350(t0=4.0, goal=12.0, step=0.25), cfg)
     S.check_dropout(M, cfg, msgs, ls340)
+
+
+# ---- safety and data-quality audit, 22 Dec 2026
+
+def test_window_close_waits_for_the_worker():
+    safety.check_window_close(M, safety.HEATING)
+
+
+def test_ls350_range_off_ends_the_run():
+    safety.check_range_off_ends_run(M, safety.HEATING)
+
+
+def test_single_zero_range_reply_is_not_a_trip():
+    safety.check_single_zero_range_reply_is_not_a_trip(M, safety.HEATING)
+
+
+def test_partial_ls350_failure_and_cutoff():
+    safety.check_partial_read_failure(M, safety.HEATING)
+
+
+def test_cutoff_reason_in_metadata():
+    safety.check_cutoff_reason_in_metadata(M)
+
+
+def test_invalid_ls350_reading_is_nan_in_data_files():
+    safety.check_invalid_reading_is_nan(M, safety.HEATING)
+
+
+def test_point_kept_when_ls350_read_after_it_fails():
+    safety.check_post_read_miss_keeps_point(M, safety.HEATING)
+
+
+def test_long_delay_watches_stop_and_cutoff():
+    safety.check_delay_watches_stop_and_cutoff(M, safety.HEATING)
+
+
+def test_zone_gain_after_auto_upshift():
+    safety.check_zone_gain_after_upshift(M, safety.HEATING)
+
+
+def test_handover_while_lag_paused_keeps_setpoint():
+    safety.check_heating_handover_while_lag_paused(M)
+
+
+def test_identify_tints_only_the_matching_selection():
+    safety.check_identify_tint(M, safety.HEATING, safety.E4980A_IDN)
+
+
+def test_backend_init_display_page_and_option_001():
+    safety.check_backend_init(M)
+
+
+def test_backend_warns_about_stored_corrections():
+    safety.check_backend_correction_warnings(M)
+
+
+def test_backend_close_always_turns_bias_off():
+    safety.check_backend_close_isolated(M)
+
+
+def test_backend_delay_and_reconnect_obey_stop():
+    safety.check_backend_stop_aware(M)
+
+
+def test_status_codes_text_and_masking():
+    safety.check_status_codes(M, safety.HEATING)
+
+
+def test_heating_miss_clears_bus_then_reconnects():
+    safety.check_heating_miss_recovery(M)
+
+
+def test_heater_state_unknown_is_shown_in_red():
+    safety.check_heater_unknown_banner(M, safety.HEATING)
+
+
+def test_hardware_tlimit_is_only_read_when_the_box_is_off():
+    safety.check_tlimit_read_only(M, safety.HEATING)
 
 
 if __name__ == "__main__":

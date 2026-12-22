@@ -11,6 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as S  # noqa: E402
 
 REL = "pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py"
@@ -259,6 +260,60 @@ def test_reconnect_and_connect_on_ncic_never_assert_ifc():
     out = M.AlphaDielectric.identify(rm, ["GPIB0::10::INSTR"])
     assert "IFC suppressed" in out["GPIB0::10::INSTR"]
     assert ifc_calls == []
+
+
+# ---- safety and data-quality audit, 22 Dec 2026
+
+def test_window_close_waits_for_the_worker():
+    safety.check_window_close(M, safety.HEATING)
+
+
+def test_ls350_range_off_ends_the_run():
+    safety.check_range_off_ends_run(M, safety.HEATING)
+
+
+def test_single_zero_range_reply_is_not_a_trip():
+    safety.check_single_zero_range_reply_is_not_a_trip(M, safety.HEATING)
+
+
+def test_partial_ls350_failure_and_cutoff():
+    safety.check_partial_read_failure(M, safety.HEATING)
+
+
+def test_cutoff_reason_in_metadata():
+    safety.check_cutoff_reason_in_metadata(M)
+
+
+def test_invalid_ls350_reading_is_nan_in_data_files():
+    safety.check_invalid_reading_is_nan(M, safety.HEATING)
+
+
+def test_point_kept_when_ls350_read_after_it_fails():
+    safety.check_post_read_miss_keeps_point(M, safety.HEATING)
+
+
+def test_long_delay_watches_stop_and_cutoff():
+    safety.check_delay_watches_stop_and_cutoff(M, safety.HEATING)
+
+
+def test_zone_gain_after_auto_upshift():
+    safety.check_zone_gain_after_upshift(M, safety.HEATING)
+
+
+def test_handover_while_lag_paused_keeps_setpoint():
+    safety.check_heating_handover_while_lag_paused(M)
+
+
+def test_identify_tints_only_the_matching_selection():
+    safety.check_identify_tint(M, safety.HEATING, "NOVOCONTROL,ALPHA-AN,1,1")
+
+
+def test_heater_state_unknown_is_shown_in_red():
+    safety.check_heater_unknown_banner(M, safety.HEATING)
+
+
+def test_hardware_tlimit_is_only_read_when_the_box_is_off():
+    safety.check_tlimit_read_only(M, safety.HEATING)
 
 
 if __name__ == "__main__":

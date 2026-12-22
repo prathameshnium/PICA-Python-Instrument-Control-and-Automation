@@ -405,7 +405,7 @@ def test_banner_reports_an_unconfirmed_heater_off(rel):
         assert ("HEATERS OFF" in shown) is (not problems), shown
 
 
-def test_safe_off_retries_once_and_reports():
+def test_safe_off_retries_and_reports():
     M = S.load(CCR_CTRL[0])
     fails = {"n": 1}
 
@@ -418,8 +418,8 @@ def test_safe_off_retries_once_and_reports():
     ctl = M.LS350Control(resource_manager=object(), sleep_fn=lambda s: None)
     ctl.lakeshore = Inst(S.LS350_IDN)
     assert ctl.safe_off() == []
-    assert ctl.lakeshore.writes[:3] == ["RANGE 1,0", "RANGE 1,0", "RANGE 2,0"]
-    fails["n"] = 2
+    assert ctl.lakeshore.writes[:3] == ["RANGE 1,0", "RANGE 2,0", "RANGE 1,0"]
+    fails["n"] = 3        # direct, after the clear, after the (failed) reopen
     probs = ctl.safe_off()
     assert len(probs) == 1 and probs[0].startswith("RANGE 1,0 failed")
 

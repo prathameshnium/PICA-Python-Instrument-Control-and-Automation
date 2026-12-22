@@ -1714,6 +1714,221 @@ def test_passive_stop_rule_t_sensing_tick():
         assert any(f"{op} {stop_at:g} K. {mode} run complete." in m for m in g.logged), g.logged
 
 
+# ------------------------------------------- shared-block changes, 22 Dec 2026
+
+class OffInst(FakeInst):
+    """LS350 whose RANGE n,0 only works once `works()` is True."""
+
+    def __init__(self, works):
+        super().__init__("LSCI,MODEL350,1234,1.0", {"RANGE? 1": "5", "RANGE? 2": "3"})
+        self.works = works
+
+    def write(self, cmd):
+        if cmd.startswith("RANGE ") and not self.works(self):
+            self.writes.append(cmd)
+            return                                  # sent, but it did not take
+        super().write(cmd)
+
+
+def _off_ctl(*insts):
+    """Controller on insts[0]; each reopen gives the next one."""
+    queue = list(insts)
+
+    class RM:
+        def open_resource(self, addr):
+            assert addr == "GPIB0::12::INSTR"
+            if not queue:
+                raise RuntimeError("VI_ERROR_RSRC_NFOUND")
+            return queue.pop(0)
+
+    ctl = M.LS350Control(resource_manager=RM(), sleep_fn=lambda s: None)
+    ctl.connect("GPIB0::12::INSTR", timeout_ms=5000)
+    return ctl
+
+
+def test_safe_off_first_round_needs_no_clear_or_reopen():
+    inst = OffInst(lambda i: True)
+    ctl = _off_ctl(inst)
+    assert ctl.safe_off() == []
+    assert inst.clears == 0 and [w for w in inst.writes if w.startswith("RANGE ")] == ["RANGE 1,0", "RANGE 2,0"]
+    assert inst.timeout == 5000                     # shortened only during safe_off()
+
+
+def test_safe_off_works_after_device_clear():
+    inst = OffInst(lambda i: i.clears > 0)
+    assert _off_ctl(inst).safe_off() == []
+    assert inst.clears == 1 and not inst.closed
+    assert inst.state["RANGE? 1"] == inst.state["RANGE? 2"] == "0"
+
+
+def test_safe_off_reopens_the_session_as_a_last_resort():
+    dead, fresh = OffInst(lambda i: False), OffInst(lambda i: True)
+    ctl = _off_ctl(dead, fresh)
+    assert ctl.safe_off() == []
+    assert dead.closed and ctl.lakeshore is fresh and fresh.timeout == 5000
+    assert dead.writes.count("RANGE 1,0") == dead.writes.count("RANGE 2,0") == 2
+    assert "RAMP 1,0,0" in fresh.writes and "MOUT 2,0" in fresh.writes
+
+
+def test_safe_off_reports_a_heater_that_stays_on():
+    a, b = OffInst(lambda i: False), OffInst(lambda i: False)
+    probs = _off_ctl(a, b).safe_off()
+    assert [p.split()[1] for p in probs] == ["1", "2"] and all(p.startswith("RANGE") for p in probs)
+    # reopen refused: the old session stays in use and gets the last try
+    a = OffInst(lambda i: False)
+    ctl = _off_ctl(a)
+    assert len(ctl.safe_off()) == 2
+    assert ctl.lakeshore is a and not a.closed and a.writes.count("RANGE 1,0") == 3
+
+
+def test_select_zone_hysteresis_is_optional():
+    zones = M.ZONES_CCR_DUAL
+    b = zones[1][0]
+    for t in (b - 0.4, b, b + 0.4, b + 0.6):          # no cur_idx: as before
+        assert M.select_zone(zones, t) == (1 if t <= b else 2)
+    assert M.select_zone(zones, b + 0.5, cur_idx=1) == 1
+    assert M.select_zone(zones, b + 0.51, cur_idx=1) == 2
+    assert M.select_zone(zones, b - 0.49, cur_idx=2) == 2
+    assert M.select_zone(zones, b - 0.5, cur_idx=2) == 1
+    assert M.select_zone(zones, 300.0, cur_idx=0) == len(zones) - 1
+    assert M.select_zone(zones, b + 0.1, cur_idx=99) == 2
+
+
+def test_no_zone_chatter_with_3_mk_noise_on_a_bound():
+    o1, o2 = (1.0, 4.0, 0.0, 0.0, 4), (10.0, 2.0, 0.0, 0.0, 5)
+    zones = ((8.0, 1, o1, o2), (18.0, 1, o1, o2), (100.0, 1, o1, o2), (355.0, 1, o1, o2))
+    kw = dict(out1_full_w=75.0, out2_full_w=0.25, now=0.0)
+
+    def drive(st, temps, sp):
+        n = 0
+        for t in temps:
+            act = M.handover_decision(st, zones, t, sp, {1: 20.0, 2: 0.0}, **kw)
+            if act is not None:
+                assert act["action"] == "zone"
+                st.active_zone = act["zone_idx"]
+                n += 1
+        return n
+
+    for low, bound in ((0, 8.0), (1, 18.0), (2, 100.0)):
+        noise = [bound + (0.003 if k % 2 else -0.003) for k in range(200)]
+        for start in (low, low + 1):                   # reached from below, from above
+            st = M.HandoverState(active_zone=start, active_output=1, active_range={1: 4, 2: 0})
+            assert drive(st, noise, bound) == 0 and st.active_zone == start
+        # a real crossing still changes the zone, once each way
+        st = M.HandoverState(active_zone=low, active_output=1, active_range={1: 4, 2: 0})
+        up = [bound - 1 + 0.05 * k for k in range(41)]
+        assert drive(st, up, bound + 1) == 1 and st.active_zone == low + 1
+        assert drive(st, up[::-1], bound - 1) == 1 and st.active_zone == low
+
+
+def test_handover_bound_is_not_moved_by_the_zone_hysteresis():
+    st = M.HandoverState(active_zone=0, active_output=2, active_range={1: 0, 2: 5})
+    act = M.handover_decision(st, M.ZONES_CCR_DUAL, M.ZONES_CCR_DUAL[0][0], 6.0, {1: 0.0, 2: 40.0},
+                              out1_full_w=75.0, out2_full_w=0.25, now=0.0)
+    assert act["action"] == "handover" and act["to_output"] == 1
+
+
+class _Clock:
+    """Virtual time for the pacing tests: only sleep() and I/O advance it."""
+
+    def __init__(self, mod):
+        self.mod, self.real, self.now, self.naps = mod, mod.time, 1000.0, []
+
+    def __enter__(self):
+        self.mod.time = self
+        return self
+
+    def __exit__(self, *exc):
+        self.mod.time = self.real
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.naps.append(s)
+        self.now += s
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def test_lakeshore_commands_are_paced_50_ms():
+    with _Clock(M) as clk:
+        i350 = FakeInst("LSCI,MODEL350,1,1", {"KRDG? A": "10"})
+        ctl = M.LS350Control(resource_manager=FakeRM(i350), sleep_fn=clk.sleep)
+        ctl.connect("GPIB0::12::INSTR")
+        assert clk.naps == []                            # nothing before the first command
+        ctl.get_temperature("A")
+        ctl.set_mout(1, 0.0)
+        ctl.get_setpoint(1)
+        assert len(clk.naps) == 3 and all(math.isclose(n, 0.05) for n in clk.naps)
+        clk.naps.clear()
+        clk.now += 0.03                                  # only the rest is waited
+        ctl.get_setpoint(1)
+        assert len(clk.naps) == 1 and math.isclose(clk.naps[0], 0.02, abs_tol=1e-9)
+        clk.naps.clear()
+        clk.now += 1.0
+        ctl.get_setpoint(1)
+        assert clk.naps == []
+
+        i340 = FakeInst("LSCI,MODEL340,1,1", {"KRDG? A": "45", "KRDG? B": "47"})
+        rd = M.LS340Reader(resource_manager=FakeRM(i340), sleep_fn=clk.sleep)
+        rd.connect("GPIB0::19::INSTR")
+        clk.now += 1.0
+        assert rd.read_ab()[:2] == (45.0, 47.0)          # 4 queries, 3 gaps
+        assert len(clk.naps) == 3 and all(math.isclose(n, 0.05) for n in clk.naps)
+        # a query that times out counts as traffic as well
+        i340.fail_queries = True
+        clk.naps.clear()
+        rd.read_ab()
+        rd.read_ab()
+        assert len(clk.naps) == 2
+
+
+def test_no_unpaced_lakeshore_io_in_the_common_block():
+    import re
+    block = _block(CCR_FILES[0])
+    body = block[block.index("class LS350Control:"):block.index("# --- SAFE MULTI-INSTRUMENT SHUTDOWN")]
+    direct = re.findall(r"(?:lakeshore|instrument|inst)\.(?:query|write|clear)\([^\n]*", body)
+    # identify_resources() opens each address for one *IDN? only
+    assert all("IDN" in d for d in direct) and len(direct) <= 1, direct
+
+
+def test_unconfirmed_heater_off_never_shows_heaters_off():
+    """K6517B heating (end of a run) and the T-control window (Stop)."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import queue
+    import threading
+    alarm = "HEATER STATE UNKNOWN: CHECK LS350"
+
+    def gui_of(rel):
+        mod = _load(rel)
+        cls = next(v for v in vars(mod).values() if isinstance(v, type) and v.__module__ == mod.__name__
+                   and hasattr(v, "_on_closing"))
+        g = object.__new__(cls)
+        for name in ("root", "lbl_heater_pill", "lbl_status", "log", "_beep", "_redraw_plots",
+                     "_refresh_states", "_cancel_poll", "_close_data_file", "_set_status", "_schedule_poll"):
+            setattr(g, name, MagicMock())
+        return g
+
+    for problems, want in (([], "IDLE / HEATERS OFF"), (["RANGE? 1 read back 5"], alarm)):
+        g = gui_of("pica/keithley/k6517b/High_Resistance/RT_K6517B_CCR_T_Control_GUI.py")
+        g.data_queue = queue.Queue()
+        g.data_queue.put(("done", None))
+        g.is_running, g._closing_pending, g._terminal_status = True, False, None
+        g.worker_done, g._heater_problems = threading.Event(), problems
+        g._process_data_queue()
+        assert g.lbl_heater_pill.config.call_args.kwargs["text"] == want
+        assert ("HEATERS OFF" in g.lbl_status.config.call_args.kwargs["text"]) is (not problems)
+
+        g = gui_of("pica/lakeshore/T_Control_L350_L340_CCR_GUI.py")
+        g.is_running = False
+        g.ls350 = SimpleNamespace(is_connected=True, safe_off=lambda **_k: list(problems))
+        g.stop_ramp()
+        assert g.lbl_heater_pill.config.call_args.kwargs["text"] == want
+
+
 if __name__ == "__main__":
     failures = 0
     for _name, _fn in sorted(globals().items()):

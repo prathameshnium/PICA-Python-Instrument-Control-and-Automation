@@ -11,6 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as S  # noqa: E402
 
 REL = "pica/keysight/Temprature_Scan_Passive_CCR_E4980A_GUI.py"
@@ -132,6 +133,44 @@ def test_ls340_dropout_writes_nan_rows_and_recovers():
                                 S.FakeLS350(t0=300.0, goal=290.0, step=0.25), cfg,
                                 backoff_attr="RECONNECT_BACKOFF_S")
     S.check_dropout(M, cfg, msgs, ls340)
+
+
+# ---- safety and data-quality audit, 22 Dec 2026
+
+def test_window_close_waits_for_the_worker():
+    safety.check_window_close(M, safety.PASSIVE)
+
+
+def test_invalid_ls350_reading_is_nan_in_data_files():
+    safety.check_invalid_reading_is_nan(M, safety.PASSIVE)
+
+
+def test_point_kept_when_ls350_read_after_it_fails():
+    safety.check_post_read_miss_keeps_point(M, safety.PASSIVE)
+
+
+def test_identify_tints_only_the_matching_selection():
+    safety.check_identify_tint(M, safety.PASSIVE, safety.E4980A_IDN)
+
+
+def test_backend_init_display_page_and_option_001():
+    safety.check_backend_init(M)
+
+
+def test_backend_warns_about_stored_corrections():
+    safety.check_backend_correction_warnings(M)
+
+
+def test_backend_close_always_turns_bias_off():
+    safety.check_backend_close_isolated(M)
+
+
+def test_backend_delay_and_reconnect_obey_stop():
+    safety.check_backend_stop_aware(M)
+
+
+def test_status_codes_text_and_masking():
+    safety.check_status_codes(M, safety.PASSIVE)
 
 
 if __name__ == "__main__":

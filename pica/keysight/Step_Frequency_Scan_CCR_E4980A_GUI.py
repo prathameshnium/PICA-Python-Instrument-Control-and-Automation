@@ -97,6 +97,15 @@ overwritten; Issue #53 L and M):
   <sample>_<stamp>_CCR_Step_S<step>_<T>K_FreqScan.txt   one per setpoint,
       the 20-column layout of Step_Frequency_Scan_E4980A_GUI.py
       (Frequency, 18 derived columns, T_set(K)), so the Plotter reads it.
+
+Changes 22 Dec 2026 (not yet run on hardware):
+  * Closing the window waits for the worker's own shutdown (heaters off).
+  * The run ends when the LS350 turns an active heater range off by itself
+    (TLIMIT, sensor over/under-range, ALL OFF key).
+  * A handover during a pause keeps the held setpoint; the cutoff is also
+    checked on the reading before each point and inside long delays.
+  * E4980A: bias OFF is sent even if the bias ramp fails, status 3 is NaN in
+    the .txt files, correction settings found at Start go into the header.
 """
 
 import csv
@@ -210,6 +219,7 @@ OUT2_SAT_HANDOVER_S = 30.0          # auto-handover if Out2 >= 98 % below SP
 OUT1_SAT_UPSHIFT_S = 30.0           # auto-upshift Out1 range if < R5 & >= 98 %
 SATURATION_WARN_S = 120.0           # warning threshold (matches v9.1)
 HANDOVER_HYSTERESIS_K = 0.5         # setpoint-led up & return hysteresis
+ZONE_HYSTERESIS_K = 0.5             # same-output zone change, each side of the bound
 OUT1_TO_OUT2_POWER_FRAC = 0.6       # return to Out2 only if W1 <= 0.6 * Pfs2
 MOUT_SEED_MAX_PCT = 60.0            # leave PID at least 40 % headroom
 # The LS350 ADDS MOUT to the PID output, so a seeded MOUT left in place acts
@@ -661,13 +671,29 @@ def rate_cap_for(coldest_k: float, caps: Sequence[Tuple[float, float]], default:
     return default
 
 
-def select_zone(zones: Sequence[tuple], temperature: float) -> int:
+def select_zone(
+    zones: Sequence[tuple],
+    temperature: float,
+    cur_idx: Optional[int] = None,
+    hyst_k: float = ZONE_HYSTERESIS_K,
+) -> int:
+    """Zone index for a temperature. With cur_idx (the zone in use) that zone
+    is kept until T is more than hyst_k past its bound, on either side, so a
+    setpoint on a bound does not switch zones back and forth on noise."""
     if not zones:
         raise ValueError("zone table is empty")
+    want = len(zones) - 1
     for idx, zone in enumerate(zones):
         if temperature <= zone[0]:
-            return idx
-    return len(zones) - 1
+            want = idx
+            break
+    if cur_idx is None or not 0 <= cur_idx < len(zones) or want == cur_idx:
+        return want
+    if want > cur_idx:
+        keep = temperature <= zones[cur_idx][0] + hyst_k
+    else:
+        keep = temperature > zones[cur_idx - 1][0] - hyst_k
+    return cur_idx if keep else want
 
 
 def generate_equal_zones(
@@ -896,6 +922,10 @@ def handover_decision(
         cur_idx = len(zones) - 1
     cur_zone = zones[cur_idx]
     cur_outs = HEATER_OUTPUTS[cur_zone[1]]
+    # Zone changes that keep the output: with hysteresis. The Out2 <-> Out1
+    # handovers below have their own bounds and use desired_idx.
+    held_idx = select_zone(zones, temp, cur_idx=cur_idx)
+    held_outs = HEATER_OUTPUTS[zones[held_idx][1]]
 
     # --- Case A: Currently running on Output 2 only ---
     if cur_outs == (2,):
@@ -943,8 +973,8 @@ def handover_decision(
             }
 
         # Still inside Output 2 zone (or no Out1 zone exists); check same-output zone change
-        if desired_idx != cur_idx and desired_outs == (2,):
-            return {"action": "zone", "zone_idx": desired_idx, "reason": f"T={temp:.3f} K"}
+        if held_idx != cur_idx and held_outs == (2,):
+            return {"action": "zone", "zone_idx": held_idx, "reason": f"T={temp:.3f} K"}
         return None
 
     # --- Case B: Currently running on Output 1 only ---
@@ -1002,19 +1032,24 @@ def handover_decision(
             state.out1_sat_since = None
 
         # Standard Output 1 zone transition
-        if desired_idx != cur_idx:
-            return {"action": "zone", "zone_idx": desired_idx, "reason": f"T={temp:.3f} K"}
+        if held_idx != cur_idx:
+            return {"action": "zone", "zone_idx": held_idx, "reason": f"T={temp:.3f} K"}
         return None
 
     # --- Case C: Both outputs active simultaneously ---
-    if desired_idx != cur_idx:
-        return {"action": "zone", "zone_idx": desired_idx, "reason": f"T={temp:.3f} K"}
+    if held_idx != cur_idx:
+        return {"action": "zone", "zone_idx": held_idx, "reason": f"T={temp:.3f} K"}
     return None
 
 
 # -----------------------------------------------------------------------------
 # --- LAKE SHORE 350 CONTROL BACKEND (v9.1 + BUMPLESS HANDOVER)             ---
 # -----------------------------------------------------------------------------
+
+# Lake Shore manuals (IEEE-488 / serial interface): start no communication for
+# 50 ms after the last one completes, at most 20 per second.
+LS_COMMAND_GAP_S = 0.05
+
 
 class LS350Control:
     """Verified Lake Shore Model 350 backend with dual-heater handover.
@@ -1064,11 +1099,15 @@ class LS350Control:
     CUSTOM_FIELDS = {0: "2 large", 1: "4 large", 2: "8 small"}
     FIELD_UNITS = {1: "Kelvin", 2: "Celsius", 3: "Sensor units", 4: "Minimum", 5: "Maximum"}
     CURVE_NUMBERS = range(1, 60)
+    OFF_TIMEOUT_MS = 2000         # safe_off() on a dead bus must not hang for minutes
 
     def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
         self.lakeshore = None
         self.idn = ""
+        self.address = ""
+        self.timeout_ms = 5000
         self._sleep = sleep_fn
+        self._last_io = 0.0               # time.monotonic() when the last I/O ended
         if resource_manager is not None:
             self.rm = resource_manager
         else:
@@ -1093,7 +1132,7 @@ class LS350Control:
         inst.read_termination = '\n'
         inst.write_termination = '\n'
         try:
-            idn = inst.query('*IDN?').strip()
+            idn = self._paced(inst.query, '*IDN?').strip()
         except Exception:
             try:
                 inst.close()
@@ -1102,6 +1141,7 @@ class LS350Control:
             raise
         self.lakeshore = inst
         self.idn = idn
+        self.address, self.timeout_ms = visa_address, timeout_ms
         if not self.is_model_350():
             self.close()
             raise RuntimeError(
@@ -1114,24 +1154,34 @@ class LS350Control:
         idn = self.idn.upper().replace(" ", "")
         return any(tok.replace(" ", "") in idn for tok in self.MODEL_TOKENS)
 
+    def _paced(self, io: Callable[..., Any], *args: Any) -> Any:
+        """Run one bus call, LS_COMMAND_GAP_S or more after the last one ended."""
+        wait = LS_COMMAND_GAP_S - (time.monotonic() - self._last_io)
+        if wait > 0:
+            self._sleep(wait)
+        try:
+            return io(*args)
+        finally:
+            self._last_io = time.monotonic()
+
     def _write(self, cmd: str) -> None:
         if not self.lakeshore:
             raise ConnectionError("Not connected to Lake Shore 350.")
-        self.lakeshore.write(cmd)
+        self._paced(self.lakeshore.write, cmd)
 
     def _query(self, cmd: str) -> str:
         if not self.lakeshore:
             raise ConnectionError("Not connected to Lake Shore 350.")
         try:
-            return self.lakeshore.query(cmd).strip()
+            return self._paced(self.lakeshore.query, cmd).strip()
         except Exception:
             # Retry once after clearing bus buffers on transient timeout
             try:
                 if hasattr(self.lakeshore, "clear"):
-                    self.lakeshore.clear()
+                    self._paced(self.lakeshore.clear)
             except Exception:
                 pass
-            return self.lakeshore.query(cmd).strip()
+            return self._paced(self.lakeshore.query, cmd).strip()
 
     def _fields(self, cmd: str, n: int) -> List[str]:
         parts = [p.strip() for p in self._query(cmd).split(",")]
@@ -1527,40 +1577,65 @@ class LS350Control:
 
     # -- Safe stop & shutdown --
 
+    def _reopen(self) -> None:
+        """Open the same address again and drop the old session. If it cannot
+        be opened the old session stays in use."""
+        old = self.lakeshore
+        inst = self.rm.open_resource(self.address)
+        inst.timeout = self.timeout_ms
+        inst.read_termination = '\n'
+        inst.write_termination = '\n'
+        self.lakeshore = inst
+        if old is not inst:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def _set_timeout(self, timeout_ms: int) -> None:
+        try:
+            self.lakeshore.timeout = timeout_ms
+        except Exception:
+            pass
+
+    def _range_off(self, output: int, verify: bool) -> str:
+        """RANGE n,0 once, read back if asked. -> problem text or ''."""
+        try:
+            self._write(f"RANGE {output},0")
+            if verify:
+                back = int(float(self._paced(self.lakeshore.query, f"RANGE? {output}").strip()))
+                if back != 0:
+                    return f"RANGE? {output} read back {back} after RANGE {output},0"
+        except Exception as e:
+            return f"RANGE {output},0 failed: {e}"
+        return ""
+
     def safe_off(self, outputs: Sequence[int] = (1, 2), verify: bool = True) -> List[str]:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
-        Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  A RANGE n,0 that fails or does
-        not read back 0 is sent once more after a device clear.  Returns the
-        list of problem strings; one starting with "RANGE" or "LS350" means
-        that the heater state is not known to be off.
+        Up to 3 rounds: as is, after a device clear, after reopening the VISA
+        session.  Every round tries each output that is not yet confirmed off,
+        so a fault on one never delays the other.  Later steps run in their
+        own try blocks.  Returns the list of problem strings; one starting
+        with "RANGE" or "LS350" means that the heater state is not known to
+        be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
-        problems: List[str] = []
-        for n in outputs:
-            problem = ""
-            for attempt in range(2):
-                if attempt:
-                    try:
-                        self.lakeshore.clear()
-                    except Exception:
-                        pass
-                problem = ""
+        self._set_timeout(min(int(self.timeout_ms), self.OFF_TIMEOUT_MS))
+        failed: Dict[int, str] = {n: "" for n in outputs}
+        for prepare in (None, lambda: self._paced(self.lakeshore.clear), self._reopen):
+            if prepare is not None:
                 try:
-                    self._write(f"RANGE {n},0")
-                    if verify:
-                        self._sleep(0.03)
-                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                        if rb != 0:
-                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
-                except Exception as e:
-                    problem = f"RANGE {n},0 failed: {e}"
-                if not problem:
-                    break
-            if problem:
-                problems.append(problem)
+                    prepare()
+                except Exception:
+                    pass                      # still try RANGE 0 on what is there
+                self._set_timeout(min(int(self.timeout_ms), self.OFF_TIMEOUT_MS))
+            failed = {n: self._range_off(n, verify) for n in failed}
+            failed = {n: text for n, text in failed.items() if text}
+            if not failed:
+                break
+        problems: List[str] = list(failed.values())
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -1571,6 +1646,7 @@ class LS350Control:
                 self._write(f"MOUT {n},0")
             except Exception as e:
                 problems.append(f"MOUT {n},0 failed: {e}")
+        self._set_timeout(self.timeout_ms)
         return problems
 
     def close(self) -> None:
@@ -1648,6 +1724,8 @@ class LS340Reader:
         self.address = ""
         self.timeout_ms = 2000
         self._sleep = sleep_fn
+        self._last_io = 0.0               # time.monotonic() when the last I/O ended
+        self._io_lock = _ccr_threading.Lock()   # innermost: nothing is locked inside
         self._async_recovery = bool(async_recovery)
         self._recover_lock = _ccr_threading.Lock()
         self._state_lock = _ccr_threading.Lock()
@@ -1672,6 +1750,18 @@ class LS340Reader:
                     self.rm = None
             else:
                 self.rm = None
+
+    def _paced(self, io: Callable[..., Any], *args: Any) -> Any:
+        """Run one bus call, LS_COMMAND_GAP_S or more after the last one ended
+        (one at a time: recovery may run on its own thread)."""
+        with self._io_lock:
+            wait = LS_COMMAND_GAP_S - (time.monotonic() - self._last_io)
+            if wait > 0:
+                self._sleep(wait)
+            try:
+                return io(*args)
+            finally:
+                self._last_io = time.monotonic()
 
     @property
     def is_connected(self) -> bool:
@@ -1718,7 +1808,7 @@ class LS340Reader:
         inst.read_termination = '\n'
         inst.write_termination = '\n'
         try:
-            idn = inst.query("*IDN?").strip()
+            idn = self._paced(inst.query, "*IDN?").strip()
         except Exception:
             try:
                 inst.close()
@@ -1753,25 +1843,25 @@ class LS340Reader:
 
     def clear_status(self) -> None:
         if self.instrument:
-            self.instrument.write("*CLS")
+            self._paced(self.instrument.write, "*CLS")
 
     def get_heater_range(self) -> int:
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        return int(float(self.instrument.query("RANGE?").strip()))
+        return int(float(self._paced(self.instrument.query, "RANGE?").strip()))
 
     def get_heater_output(self) -> float:
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        return float(self.instrument.query("HTR?").strip())
+        return float(self._paced(self.instrument.query, "HTR?").strip())
 
     def ensure_heater_off(self) -> int:
         """Send 340-dialect RANGE 0 and verify RANGE? == 0."""
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        self.instrument.write("*CLS")
+        self._paced(self.instrument.write, "*CLS")
         self._sleep(0.1)
-        self.instrument.write("RANGE 0")
+        self._paced(self.instrument.write, "RANGE 0")
         self._sleep(0.2)
         rb = self.get_heater_range()
         if rb != 0:
@@ -1851,12 +1941,12 @@ class LS340Reader:
                 steps.append(f"open failed ({type(e).__name__})")
         if inst is not None:
             try:
-                inst.clear()
+                self._paced(inst.clear)
                 steps.append("device clear")
             except Exception as e:
                 steps.append(f"device clear failed ({type(e).__name__})")
             try:
-                inst.write("*CLS")
+                self._paced(inst.write, "*CLS")
                 steps.append("*CLS")
             except Exception as e:
                 steps.append(f"*CLS failed ({type(e).__name__})")
@@ -1908,10 +1998,10 @@ class LS340Reader:
             if not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
-            ta = float(self.instrument.query("KRDG? A").strip())
-            tb = float(self.instrument.query("KRDG? B").strip())
-            sa_code = int(float(self.instrument.query("RDGST? A").strip()))
-            sb_code = int(float(self.instrument.query("RDGST? B").strip()))
+            ta = float(self._paced(self.instrument.query, "KRDG? A").strip())
+            tb = float(self._paced(self.instrument.query, "KRDG? B").strip())
+            sa_code = int(float(self._paced(self.instrument.query, "RDGST? A").strip()))
+            sb_code = int(float(self._paced(self.instrument.query, "RDGST? B").strip()))
             self.consecutive_errors = 0
             self.last_error = ""
             self.dropout = False
@@ -2327,14 +2417,33 @@ class CCRRunMetadata:
 
 
 # =============================================================================
-# BACKEND: KEYSIGHT E4980A LCR  (verbatim from
-# keysight/Temprature_Scan_Passive_L340_E4980A_GUI.py - keep the two in step)
+# BACKEND: KEYSIGHT E4980A LCR  (from
+# keysight/Temprature_Scan_Passive_L340_E4980A_GUI.py; since 22 Dec 2026 the
+# three _CCR modules add the Stop-aware delay, the isolated bias shutdown and
+# the correction read-back - keep those three identical)
 # =============================================================================
+
+class StopRequested(Exception):
+    """Stop was pressed during a delay or before a reconnect."""
+
 
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
-    def __init__(self):
+    SETUP_TIMEOUT_MS = 15000
+    # One 20 Hz + LONG point with autorange and ALC iterations can take more
+    # than 15 s.
+    MEAS_TIMEOUT_MS = 60000
+    # Shutdown sends only short commands: do not hang on a dead bus.
+    CLOSE_TIMEOUT_MS = 3000
+    CORR_QUERIES = (("cable_m", ":CORR:LENG?"), ("mode", ":CORR:METH?"),
+                    ("open", ":CORR:OPEN:STAT?"), ("short", ":CORR:SHOR:STAT?"),
+                    ("load", ":CORR:LOAD:STAT?"))
+
+    def __init__(self, stop_event=None):
+        self.stop_event = stop_event
+        self.corr_found = {}
+        self.corr_warnings = []
         self.instrument = None
         self.params = {}
         self.has_opt001 = False
@@ -2371,6 +2480,42 @@ class LCR_Backend:
             self.instrument.write(f":BIAS:VOLT {v:.3f}")
             time.sleep(dwell)
 
+    def _read_correction_state(self, p):
+        """Correction settings the E4980A holds now. *RST keeps them (User
+        Guide Table C-1), so a MULTI mode, a LOAD correction or another cable
+        length left by someone else would silently act on this run. Reports
+        only: MULTI and LOAD are never changed here."""
+        found, warns = {}, []
+        try:
+            for key, cmd in self.CORR_QUERIES:
+                found[key] = self.instrument.query(cmd).strip()
+        except Exception as e:
+            warns.append(f"E4980A correction settings could not be read ({e}).")
+            for recover in (lambda: self.instrument.clear(),
+                            lambda: self.instrument.write("*CLS")):
+                try:
+                    recover()
+                except Exception:
+                    pass
+
+        def num(key):
+            try:
+                return float(found[key])
+            except (KeyError, ValueError):
+                return None
+
+        cable = num("cable_m")
+        if cable is not None and cable != float(p["cable_len"]):
+            warns.append(f"E4980A was set to a {cable:g} m cable, this run uses {p['cable_len']} m. "
+                         "Repeat the open/short correction if it was taken at the old length.")
+        if found.get("mode", "").upper().startswith("MULT"):
+            warns.append("E4980A correction mode is MULTI (scanner channels): the usual SINGLE "
+                         "open/short data is not used. Set CORRECTION - MODE - SINGLE.")
+        if num("load") == 1:
+            warns.append("E4980A LOAD correction is ON and changes every reading. "
+                         "Turn it off on the CORRECTION page if that is not wanted.")
+        self.corr_found, self.corr_warnings = found, warns
+
     def initialize_instrument(self, p):
         """Configures the instrument for a multi-frequency R-X measurement."""
         print("\n--- [Backend] Initializing Keysight E4980A ---")
@@ -2379,9 +2524,7 @@ class LCR_Backend:
             raise ConnectionError("VISA Resource Manager unavailable.")
 
         inst = self.rm.open_resource(p["lcr_visa"])
-        # 15 s: LONG-aperture point time is < 1 s, so this is generous
-        # while letting the retry-forever loop detect a hung bus quickly.
-        inst.timeout = 15000
+        inst.timeout = self.SETUP_TIMEOUT_MS      # raised below, for the points
         inst.read_termination = "\n"
         inst.write_termination = "\n"
 
@@ -2416,7 +2559,10 @@ class LCR_Backend:
         inst.write("*RST; *CLS")
         time.sleep(1.0)
         inst.write(":DISP:ENAB ON")
+        # In remote the E4980A measures only on a [Display Format] page.
+        inst.write(":DISP:PAGE MEAS")
         time.sleep(0.2)
+        self._read_correction_state(p)
 
         inst.write(":FUNC:IMP RX")
         inst.write(f":APER {p['aper']}")
@@ -2428,8 +2574,10 @@ class LCR_Backend:
         inst.write(":FUNC:SMON:VAC ON")
         inst.write(":FUNC:SMON:IAC ON")
         # NOTE: VDC/IDC monitors require Option 001 on standard E4980A units (lab unit has Option 001).
-        inst.write(":FUNC:SMON:VDC OFF")
-        inst.write(":FUNC:SMON:IDC OFF")
+        # Without it these two writes give error 18 (DC bias opt not installed).
+        if self.has_opt001:
+            inst.write(":FUNC:SMON:VDC OFF")
+            inst.write(":FUNC:SMON:IDC OFF")
         time.sleep(0.2)
 
         if p["alc_enabled"]:
@@ -2470,14 +2618,25 @@ class LCR_Backend:
                 time.sleep(1.0)
 
         self._check_errors("configuration")
+        inst.timeout = self.MEAS_TIMEOUT_MS
         print(f"  Connected & configured (RX mode): {idn}")
 
-    def perform_measurement(self, freq, delay):
-        """Set frequency, settle, trigger one measurement, fetch R, X, status."""
+    def _wait_or_stop(self, seconds):
+        """Delay that ends at once on Stop. -> True if Stop was pressed."""
+        if self.stop_event is None:
+            time.sleep(max(0.0, seconds))
+            return False
+        return self.stop_event.wait(max(0.0, seconds))
+
+    def perform_measurement(self, freq, delay, wait=None):
+        """Set frequency, settle, trigger one measurement, fetch R, X, status.
+        `wait(seconds)` -> True on Stop replaces the plain delay (the heating
+        workers pass one that also watches the safety cutoff)."""
         if not self.instrument:
             raise ConnectionError("Instrument is not connected.")
         self.instrument.write(f":FREQ {freq}")
-        time.sleep(delay)
+        if (wait or self._wait_or_stop)(delay):
+            raise StopRequested("Stop pressed during the per-frequency delay.")
         self.instrument.write(":TRIG:IMM")
         self.instrument.query("*OPC?")  # Wait for operation complete
         vals = self.instrument.query_ascii_values(":FETC?")
@@ -2486,27 +2645,46 @@ class LCR_Backend:
         return R, X, status
 
     def close_instrument(self):
+        """Bias to 0 V and OFF, then close. Every step has its own try block:
+        a timeout or error 230 on :BIAS:VOLT? must not skip :BIAS:STAT OFF.
+        -> list of problems (empty = clean)."""
         print("--- [Backend] Closing LCR instrument connection. ---")
-        if not self.instrument:
-            return
-        try:
-            if self.has_opt001:
-                print("  Ramping bias to zero and turning off...")
-                self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
-                time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
-            time.sleep(0.2)
-        except Exception as e:
-            print(f"  Warning during LCR shutdown: {e}")
-        finally:
+        inst = self.instrument
+        if not inst:
+            return []
+        problems = []
+
+        def attempt(what, action, report=True):
             try:
-                self.instrument.close()
-                print("  E4980A connection closed.")
-            finally:
-                self.instrument = None
+                action()
+                return True
+            except Exception as e:
+                print(f"  Warning during LCR shutdown: {what} failed: {e}")
+                if report:
+                    problems.append(f"E4980A {what} failed: {e}")
+                return False
+
+        attempt("timeout change", lambda: setattr(inst, "timeout", self.CLOSE_TIMEOUT_MS), False)
+        attempt("device clear", lambda: inst.clear(), False)
+        attempt(":ABOR", lambda: inst.write(":ABOR"), False)
+        ramped = False
+        if self.has_opt001:
+            print("  Ramping bias to zero and turning off...")
+            ramped = attempt("DC bias ramp to 0", lambda: self.safe_ramp_dc_bias(0.0), False)
+        if not ramped:
+            attempt(":BIAS:VOLT 0", lambda: inst.write(":BIAS:VOLT 0"))
+            time.sleep(0.5)
+        attempt(":BIAS:STAT OFF", lambda: inst.write(":BIAS:STAT OFF"))
+        attempt(":DISP:PAGE MEAS", lambda: inst.write(":DISP:PAGE MEAS"), False)
+        time.sleep(0.2)
+        try:
+            inst.close()
+            print("  E4980A connection closed.")
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
+        finally:
+            self.instrument = None
+        return problems
 
 
 # =============================================================================
@@ -2643,8 +2821,26 @@ class E4980ADielectric:
     ADDRESS_HINT = None           # no fixed lab address: *IDN? decides
     OK_STATUS = 0                 # :FETC? status 0 = normal measurement
     IDN_KEYS = ("E4980",)
+    # :FETC? status codes (E4980A User Guide, Data Transfer + Warning Messages).
+    STATUS_TEXT = {
+        -1: "no data in the buffer",
+        0: "normal",
+        1: "overload, no value",
+        2: "not defined for the E4980A, treated as invalid",
+        3: "signal source overloaded, value not guaranteed valid; NaN in the .txt file, "
+           "value kept in the main CSV",
+        4: "ALC unable to regulate, measured as with ALC off",
+    }
+    # The .txt files have no status column, so a point that may be wrong is
+    # NaN there. The main CSV keeps the status 3 value next to its status.
+    TXT_INVALID_STATUS = (-1, 1, 2, 3)
+
+    stop_event = None
+    delay_wait = None             # optional wait(seconds) -> True on Stop
+    open_warnings = ()            # for the console, after open()
 
     def __init__(self, stop_event=None):
+        self.stop_event = stop_event
         self.backend = None
         self.params = {}
         self.idn = ""
@@ -2654,8 +2850,8 @@ class E4980ADielectric:
     # -- identification (read only) --
     @classmethod
     def is_mine(cls, idn):
-        up = str(idn).upper()
-        return any(k in up for k in cls.IDN_KEYS)
+        model = _idn_model_field(idn)
+        return any(k in model for k in cls.IDN_KEYS)
 
     @staticmethod
     def identify(rm, addresses, timeout_ms=PROBE_IDN_TIMEOUT_MS,
@@ -2710,8 +2906,12 @@ class E4980ADielectric:
     def open(self, params):
         """Connect, verify *IDN?, reset and configure (LCR_Backend)."""
         self.params = params
-        self.backend = LCR_Backend()
+        self.backend = LCR_Backend(stop_event=self.stop_event)
         self.backend.initialize_instrument(params)
+        # As found at Start (a reconnect reads back this run's own settings).
+        if 'corrections_found' not in params:
+            params['corrections_found'] = dict(self.backend.corr_found)
+            self.open_warnings = tuple(self.backend.corr_warnings)
         try:
             self.idn = self.backend.instrument.query("*IDN?").strip()
         except Exception:
@@ -2723,27 +2923,41 @@ class E4980ADielectric:
 
     def measure(self, freq):
         """-> (R, X, status, f_actual)."""
-        R, X, status = self.backend.perform_measurement(freq, self.params['delay'])
+        R, X, status = self.backend.perform_measurement(
+            freq, self.params['delay'], wait=self.delay_wait)
         return R, X, int(status), float(freq)
 
     @staticmethod
     def keeps_point(status):
         return True               # every point is written; non-zero is logged
 
-    @staticmethod
-    def describe_status(status):
-        return f"status {status} (non-zero = overload / ALC issue)"
+    @classmethod
+    def describe_status(cls, status):
+        return f"status {status} ({cls.STATUS_TEXT.get(status, 'unknown code')})"
+
+    def abort_pending(self):
+        """Device clear + :ABOR after a failed point; all settings are kept."""
+        inst = getattr(getattr(self, 'backend', None), 'instrument', None)
+        if inst is None:
+            raise ConnectionError("no open E4980A session")
+        inst.clear()
+        inst.write(":ABOR")
 
     def reconnect(self):
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise StopRequested("Stop pressed: no reconnect.")
         self.close()
         self.open(self.params)
 
     def close(self):
-        if self.backend is not None:
-            try:
-                self.backend.close_instrument()
-            except Exception as e:
-                print(f"  E4980A close warning: {e}")
+        """-> list of shutdown problems (empty = DC bias known to be off)."""
+        if self.backend is None:
+            return []
+        try:
+            return self.backend.close_instrument()
+        except Exception as e:
+            print(f"  E4980A close warning: {e}")
+            return [f"E4980A close failed: {e}"]
 
     # -- files --
     def open_files(self, folder, base, freqs, params):
@@ -2760,7 +2974,7 @@ class E4980ADielectric:
     def write_point(self, f, temp, R, X, status, f_act):
         """Write one row (T + 18 columns, %.6E). Returns a warning or None."""
         if (
-            status in (-1, 1, 2)
+            status in self.TXT_INVALID_STATUS
             or not (math.isfinite(R) and math.isfinite(X))
             or abs(R) >= 9.0e37
             or abs(X) >= 9.0e37
@@ -2796,7 +3010,7 @@ class E4980ADielectric:
     def write_sweep_point(self, R, X, status, f_act, t_set):
         """One sweep row (f, 18 columns, T_set; %.6E). -> warning or None."""
         if (
-            status in (-1, 1, 2)
+            status in self.TXT_INVALID_STATUS
             or not (math.isfinite(R) and math.isfinite(X))
             or abs(R) >= 9.0e37
             or abs(X) >= 9.0e37
@@ -2816,7 +3030,7 @@ class AnalyzerPanel:
 
     ADAPTER = E4980ADielectric
     ANALYZER_NAME = ANALYZER_NAME
-    CLOSE_WAIT_S = 15.0           # window close waits this long for the worker
+    CLOSE_WAIT_S = 15.0           # window close: warn if the worker needs longer
 
     def _create_analyzer_panel(self, parent, grid_row):
         frame = ttk.LabelFrame(parent, text='2. Sample & E4980A Settings')
@@ -2899,7 +3113,16 @@ class AnalyzerPanel:
     def _analyzer_summary(self, p):
         return (f"E4980A: AC {p['ac_bias']} V, DC {p['dc_bias']} V, APER {p['aper']}, "
                 f"cable {p['cable_len']} m, ALC {'on' if p['alc_enabled'] else 'off'}, "
-                f"corr {'on' if p['corr_enabled'] else 'off'}, delay {p['delay']} s")
+                f"corr {'on' if p['corr_enabled'] else 'off'}, delay {p['delay']} s"
+                + self._corrections_text(p.get('corrections_found')))
+
+    @staticmethod
+    def _corrections_text(found):
+        """Correction settings found in the E4980A at Start, for the header."""
+        if not found:
+            return ""
+        return ("; stored corrections at start: "
+                + ", ".join(f"{k} {v}" for k, v in found.items()))
 
 
 # =============================================================================
@@ -3025,6 +3248,14 @@ class _ToolTip:
             self._tip = None
 
 
+class RunGuardError(RuntimeError):
+    """The LS350 side ends the run (never an analyzer miss: no retry)."""
+
+
+class SafetyCutoffReached(RunGuardError):
+    """The LS350 sample T reached the safety cutoff: the run ends, heaters off."""
+
+
 class DielectricCCRBase(AnalyzerPanel):
     """Window, styles, instrument box, VISA scan / identify / check, plot
     frame and console shared by the CCR heating and cooling GUIs."""
@@ -3032,6 +3263,12 @@ class DielectricCCRBase(AnalyzerPanel):
     LEFT_PANEL_WIDTH = 600
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
+    HEATER_UNKNOWN = "HEATER STATE UNKNOWN: CHECK LS350"
+    _heater_problems = ()         # set by the worker when RANGE 0 is not confirmed
+    CLOSE_WAIT_TEXT = "CLOSING: WAITING FOR HEATERS OFF"
+    FORCE_EXIT_QUESTION = ("The run is still shutting down. If you exit now the LS350 HEATERS "
+                           "may stay ON.\n\nExit anyway? Then press ALL OFF on the LS350.")
+    WAIT_CHECK_S = 5.0            # cutoff check interval inside a long delay
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -3971,11 +4208,23 @@ class DielectricCCRBase(AnalyzerPanel):
     def _finalize_identify(self, matches, req_slots):
         missing = [s for s in req_slots if not matches.get(s)]
         if not missing:
+            # Green only where the box holds the address that was identified
+            # (a hand-picked address is kept, and may be another device).
+            cbs = self._addr_slot_cbs()
+            confirmed = set()
             for slot in req_slots:
-                self._set_addr_slot_confirmed(slot, True)
+                cb = cbs.get(slot)
+                found = self.resource_labels.get(matches[slot], matches[slot])
+                same = cb is not None and self._selected_addr(cb) == found
+                self._set_addr_slot_confirmed(slot, same)
+                if same:
+                    confirmed.add(slot)
+                else:
+                    self.log(f"WARN: {slot} was identified at {found}, but another address is selected.")
             if hasattr(self, '_confirmed_slots'):
-                self._confirmed_slots = set(req_slots)
-            self.log(f"Identify CHECK OK: all required instruments confirmed ({', '.join(req_slots)})")
+                self._confirmed_slots = confirmed
+            if len(confirmed) == len(req_slots):
+                self.log(f"Identify CHECK OK: all required instruments confirmed ({', '.join(req_slots)})")
         else:
             self._reset_addr_tints()
             self.log(f"WARN: Required instrument(s) NOT found during Identify: {', '.join(missing)}")
@@ -4170,6 +4419,11 @@ class DielectricCCRBase(AnalyzerPanel):
                     self._auto_pick(self.ls340_cb, p340, prev)
                 else:
                     self.log("No VISA instruments found.")
+                    prev = self._picked_addrs()
+                    self.resource_labels = {}
+                    for cb in (self.lcr_cb, self.ls350_cb, self.ls340_cb):
+                        cb['values'] = []
+                        self._auto_pick(cb, None, prev)       # clears a stale address
             elif kind in ("idn_done", "idn"):
                 self._set_identify_btn_text("Identify (*IDN?)")
                 use_340 = bool(self.use_ls340_var.get()) if hasattr(self, 'use_ls340_var') else True
@@ -4211,12 +4465,12 @@ class DielectricCCRBase(AnalyzerPanel):
                     labeled = list(live_items)
                     self.resource_labels = {lbl: lbl.split("  [", 1)[0] for lbl in labeled}
                 labeled = self._append_unprobed_labels(labeled, scanned)
-                if labeled:
-                    for cb in (self.lcr_cb, self.ls350_cb, self.ls340_cb):
-                        cb['values'] = labeled
-                    self._auto_pick(self.lcr_cb, matches.get(self.ANALYZER_NAME), prev)
-                    self._auto_pick(self.ls350_cb, matches.get('LS350'), prev)
-                    self._auto_pick(self.ls340_cb, matches.get('LS340'), prev)
+                # Also when nothing was found: a stale address is cleared.
+                for cb in (self.lcr_cb, self.ls350_cb, self.ls340_cb):
+                    cb['values'] = labeled
+                self._auto_pick(self.lcr_cb, matches.get(self.ANALYZER_NAME), prev)
+                self._auto_pick(self.ls350_cb, matches.get('LS350'), prev)
+                self._auto_pick(self.ls340_cb, matches.get('LS340'), prev)
                 self._finalize_identify(matches, req_slots)
             elif kind == "check":
                 self._show_temp('350', payload['temp'])
@@ -4269,6 +4523,7 @@ class DielectricCCRBase(AnalyzerPanel):
         self._clear_plot_for_new_run()
         self.stop_event.clear()
         self.worker_done.clear()
+        self._heater_problems = []
         for q in (self.cmd_queue, self.data_queue):
             while not q.empty():
                 q.get_nowait()
@@ -4291,16 +4546,107 @@ class DielectricCCRBase(AnalyzerPanel):
         return self.stop_event.wait(max(0.0, seconds))
 
     def _read_ls350_t(self, ls350, inp, misses):
-        """KRDG? with the consecutive-miss rule. -> (T or None, misses)."""
+        """KRDG? with the consecutive-miss rule. -> (T or None, misses).
+        A good KRDG? alone does not clear the count: the caller does that once
+        its whole read block is good, else a query that always fails after
+        KRDG? would stay at "miss 1/3" forever."""
         try:
-            return ls350.get_temperature(inp), 0
+            return ls350.get_temperature(inp), misses
         except Exception as le:
             misses += 1
             self._put("log", f"WARN LS350 read miss {misses}/{self.MAX_LS350_MISSES}: {le}")
             if misses >= self.MAX_LS350_MISSES:
                 raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
-            time.sleep(0.5)
+            self._wait_or_stop(0.5)
             return None, misses
+
+    def _check_cutoff(self, ls350, inp, t, cutoff):
+        """Safety cutoff on a single KRDG?. Raises SafetyCutoffReached. If
+        RDGST? cannot be read the temperature is taken as real."""
+        if not (math.isfinite(t) and t >= cutoff):
+            return
+        try:
+            bad = ls350.get_reading_status(inp)
+        except Exception:
+            bad = ""
+        if not bad:
+            raise SafetyCutoffReached(f"LS350 sample at {t:.3f} K >= {cutoff:g} K.")
+
+    def _wait_watching_cutoff(self, seconds, ls350, inp, cutoff):
+        """Per-frequency delay with the heaters on: ends at once on Stop and
+        checks the safety cutoff every WAIT_CHECK_S. -> True on Stop."""
+        end = time.monotonic() + max(0.0, seconds)
+        misses = 0
+        while True:
+            left = max(0.0, end - time.monotonic())
+            if self.stop_event.wait(min(left, self.WAIT_CHECK_S)):
+                return True
+            if left <= self.WAIT_CHECK_S:
+                return False
+            try:
+                t = ls350.get_temperature(inp)
+                misses = 0
+            except Exception as e:
+                misses += 1
+                self._put("log", f"WARN LS350 read miss {misses}/{self.MAX_LS350_MISSES} (delay): {e}")
+                if misses >= self.MAX_LS350_MISSES:
+                    raise RunGuardError(
+                        f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {e}") from e
+                continue
+            self._check_cutoff(ls350, inp, t, cutoff)
+
+    def _unexpected_range_off(self, ls350, hstate, rng):
+        """Outputs this run turned on whose RANGE? now reads 0, confirmed by a
+        second read (which also corrects `rng`). The LS350 sets the range to 0
+        by itself on TLIMIT, sensor over/under-range, a change of the control
+        input or the ALL OFF key (Model 350 manual 4.5.1.5.8 / 4.5.1.5.9)."""
+        off = []
+        for n in (1, 2):
+            if hstate.active_range.get(n, 0) > 0 and rng.get(n) == 0:
+                try:
+                    rng[n] = ls350.get_heater_range(n)
+                except Exception:
+                    continue                  # the next reading decides
+                if rng[n] == 0:
+                    off.append(n)
+        return off
+
+    def _log_hardware_tlimit(self, ls350, inp, target_k, cutoff):
+        """Read-only TLIMIT? at Start when the TLIMIT box is not ticked."""
+        try:
+            lim = ls350.get_tlimit(inp)
+        except Exception as e:
+            self._put("log", f"LS350 TLIMIT {inp} could not be read ({e}); not changed.")
+            return
+        if lim <= 0:
+            self._put("log", f"WARN: LS350 TLIMIT {inp} is 0 (off): no hardware temperature limit. "
+                             "Only the software safety cutoff protects this run.")
+        elif lim <= target_k:
+            self._put("log", f"WARN: LS350 TLIMIT {inp} = {lim:g} K is not above this run's highest "
+                             f"target {target_k:g} K: the LS350 will turn the heaters off on the way.")
+        else:
+            self._put("log", f"LS350 TLIMIT {inp} = {lim:g} K (hardware limit, not changed)"
+                      + (f"; it trips before the {cutoff:g} K safety cutoff." if lim < cutoff else "."))
+
+    @staticmethod
+    def _range_off_text(off, hstate, t, rdgst):
+        outs = " and ".join(f"Out {n} (was R{hstate.active_range[n]})" for n in off)
+        return (f"LS350 heater went OFF by itself: {outs}, T={t:.3f} K, reading {rdgst or 'OK'}. "
+                "Check TLIMIT, the ALL OFF key and the sensor. Run ended, heaters off.")
+
+    @staticmethod
+    def _zone_settings(zcfg, r_new, full_w, display_is_power):
+        """(P, fixed MOUT) of a zone at the range really used. An auto-upshift
+        can keep a higher range than the zone asks for; P and a fixed MOUT are
+        then rescaled so the heater power for the same error is unchanged."""
+        p = zcfg[0]
+        mout = 0.0 if zcfg[3] == MOUT_AUTO else float(zcfg[3])
+        r_cfg = int(zcfg[4])
+        if r_new != r_cfg:
+            p = round(bumpless_p(p, r_cfg, r_new, display_is_power=display_is_power), 2)
+            mout = rescale_mout(mout, range_power(r_cfg, full_w), range_power(r_new, full_w),
+                                display_is_power=display_is_power)
+        return p, mout
 
     def _note_ls340(self, ls340, state):
         """Console note on LS340 trouble / recovery (never raises)."""
@@ -4396,22 +4742,47 @@ class DielectricCCRBase(AnalyzerPanel):
         except Exception:
             return math.nan, math.nan
 
+    def _destroy_window(self):
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass                              # already gone
+
+    def _close_after_run(self):
+        """End of a run the user closed: the window goes, unless the heaters
+        are not confirmed off - then it stays, so that the alarm is seen."""
+        if self._heater_problems:
+            self._closing_pending = False     # the next close leaves at once
+            return
+        self._destroy_window()
+
     def _on_closing(self):
-        if self.is_running or not self.worker_done.is_set():
-            if not messagebox.askyesno("Exit", self.CLOSE_QUESTION):
-                return
+        """First close: stop the run and wait for its shutdown. The worker is
+        a daemon thread, so destroying the window before it is done would kill
+        it before the instruments are made safe; only a second close, with its
+        own warning, does that."""
+        if not self.is_running and self.worker_done.is_set():
+            self._destroy_window()
+        elif self._closing_pending:
+            if messagebox.askyesno("Force exit", self.FORCE_EXIT_QUESTION, icon='warning', default='no'):
+                self._destroy_window()
+        elif messagebox.askyesno("Exit", self.CLOSE_QUESTION):
             self._closing_pending = True
             self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+            self.lbl_status.config(text=self.CLOSE_WAIT_TEXT, bg=self.CLR_STABLE_WAIT)
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
-        else:
-            self.root.destroy()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
-            self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        if self.worker_done.is_set():
+            self._close_after_run()
+            return
+        if self._close_deadline is not None and time.monotonic() >= self._close_deadline:
+            self._close_deadline = None       # say it once
+            self.log(f"WARN: still shutting down after {self.CLOSE_WAIT_S:g} s. The window closes "
+                     "by itself when it is done; close it again to force an exit.")
+        self.lbl_status.config(text=self.CLOSE_WAIT_TEXT, bg=self.CLR_STABLE_WAIT)
+        self.root.after(100, self._poll_close_ready)
 
 
 # =============================================================================
@@ -4561,10 +4932,6 @@ def window_stability(window, target, p):
         hdrift = linear_slope_per_min([(w[0], w[2]) for w in window]) if span > 1e-6 else 0.0
         ok = ok and abs(hdrift) <= p["heater_drift"]
     return ok, max_dev, drift, hdrift
-
-
-class SafetyCutoffReached(RuntimeError):
-    """The LS350 sample T reached the safety cutoff: the run ends, heaters off."""
 
 
 # Module columns appended to the COMMON BLOCK diagnostics file (user decision
@@ -5198,6 +5565,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             idns[self.ANALYZER_NAME] = a_idn
             self._put("log", f"{self.ANALYZER_NAME} connected and configured: {a_idn}")
             self._put("log", self._analyzer_summary(cfg['params']))
+            for w in getattr(analyzer, 'open_warnings', ()):
+                self._put("log", f"WARN: {w}")
             if self.stop_event.is_set():
                 outcome = "stopped before the first setpoint"
                 self._put("log", "Stopped before the first setpoint; heaters were never turned on.")
@@ -5223,9 +5592,13 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             t0 = ls350.get_temperature(inp)
             if t0 >= cfg['cutoff']:
                 raise RuntimeError(f"Current temperature {t0:.2f} K is already >= safety cutoff {cfg['cutoff']:g} K.")
+            # The E4980A adapter waits after :FREQ itself (pre_point_wait_s = 0).
+            analyzer.delay_wait = lambda s: self._wait_watching_cutoff(s, ls350, inp, cfg['cutoff'])
             if cfg['tlimit']:
                 old_tl = ls350.set_tlimit(inp, cfg['cutoff'])
                 self._put("log", f"LS350 TLIMIT {inp} set to {cfg['cutoff']:g} K (was {old_tl:g} K).")
+            else:
+                self._log_hardware_tlimit(ls350, inp, max(cfg['setpoints']), cfg['cutoff'])
 
             # Files before heaters (Issue #53 L + M: main file with LS340 A/B,
             # diagnostics CSV, metadata JSON; plus the stabilisation summary).
@@ -5309,8 +5682,9 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             set_keep_awake(False)
             probs = safe_shutdown(ls350=ls350, ls340=ls340, keithley=None,
                                   turn_off_ls350=True, turn_off_ls340=False, close_sessions=True)
+            self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
             if analyzer is not None:
-                analyzer.close()
+                probs = probs + list(analyzer.close() or ())
                 try:
                     warn = analyzer.flush()
                     if warn:
@@ -5402,6 +5776,12 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 self.stop_event.set()
             elif ctype == "skip":
                 run.skip = True
+                if run.paused:                # else the next setpoint starts "paused"
+                    run.paused = False
+                    self._put("pause_state", False)
+                    self._put("log", "Skip while paused: the pause is cleared.")
+            elif ctype == "pause" and run.skip:
+                self._put("log", "Pause ignored: a skip is being carried out. Press Pause again.")
             elif ctype == "apply_zones":
                 run.zones = list(payload)
                 run.run_outputs = tuple(sorted({n for z in run.zones for n in HEATER_OUTPUTS[z[1]]}))
@@ -5429,14 +5809,15 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
 
     def _hold_setpoint(self, run, hold):
         """Pause: pin the active setpoint where the ramp has it. Resume: ramp
-        on from there to the current goal at the current rate."""
+        on from there to the current goal at the current rate, also in a sweep
+        when the setpoint had not arrived yet (stabilisation timeout)."""
         try:
             outs = self._active_outputs(run)
             sp = run.ls350.get_setpoint(outs[0])
             if hold:
                 run.held_sp = sp
                 run.ls350.pin_setpoints(outs, sp)
-            elif run.ramping:
+            elif run.ramping or abs(sp - run.ramp_goal) > 0.001:
                 run.held_sp = None
                 for n in outs:
                     run.ls350.start_ramp_single(n, run.ramp_goal, run.ramp_rate, sp)
@@ -5463,8 +5844,10 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         """One controller reading: LS350 + LS340, the dual-heater logic, one
         row in the main file and one in the diagnostics file, a 'tpoint' for
         the plot. -> (T, heater % of the active output) or None on a read
-        miss. Raises after MAX_LS350_MISSES misses or at the safety cutoff."""
+        miss. Raises after MAX_LS350_MISSES misses, at the safety cutoff or
+        when the LS350 turned an active heater range off by itself."""
         ls350, inp, hs, cfg = run.ls350, run.inp, run.hstate, run.cfg
+        t = math.nan
         try:
             t = ls350.get_temperature(inp)
             rdgst = ls350.get_reading_status(inp)
@@ -5476,6 +5859,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         except Exception as le:
             run.ls350_misses += 1
             self._put("log", f"WARN LS350 read miss {run.ls350_misses}/{self.MAX_LS350_MISSES}: {le}")
+            self._check_cutoff(ls350, inp, t, cfg['cutoff'])     # KRDG? itself may have been good
             if run.ls350_misses >= self.MAX_LS350_MISSES:
                 raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
             self._wait_or_stop(0.5)
@@ -5503,10 +5887,14 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             except Exception:
                 pass
         t_valid = (not rdgst) and math.isfinite(t)
+        range_off = self._unexpected_range_off(ls350, hs, rng)
+        if range_off:
+            events.append("heater_range_off_" + "_".join(f"out{n}" for n in range_off))
         if t_valid:
             run.ls350_invalid = 0
+        if t_valid and not range_off:
             self._heater_logic(run, t, sp, htr, rng, events)
-        else:
+        elif not t_valid:
             run.ls350_invalid = getattr(run, "ls350_invalid", 0) + 1
             events.append(f"ls350_invalid_{run.ls350_invalid}")
         dropout = run.ls340.dropout            # Issue #53 I: NaN + flag, run goes on
@@ -5520,15 +5908,18 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         phase = "PAUSED" if run.paused else run.phase
         p = point or {}
-        t_main = 0.5 * (p['t_before'] + t) if 't_before' in p else t
+        # The main file has no RDGST column: an invalid reading is NaN, not 0 K
+        # (the diagnostics file keeps the raw value with its status).
+        t_ok = t if t_valid else math.nan
+        t_main = 0.5 * (p['t_before'] + t_ok) if 't_before' in p else t_ok
         f_txt = freq_tag(p['f']) if 'f' in p else ""
         cp_txt = fmt_or_nan(p['cp'], ".6e") if 'cp' in p else ""
         d_txt = fmt_or_nan(p['d'], ".6e") if 'd' in p else ""
         st_txt = str(p['status']) if 'status' in p else ""
         warn = run.main.write([
             stamp, f"{elapsed:.2f}", run.step_idx, f"{run.target:.4f}", phase,
-            f"{t_main:.4f}", f"{sp:.4f}", 1 if point else 0, f_txt,
-            f"{t - p['t_before']:.4f}" if 't_before' in p else "",
+            fmt_or_nan(t_main, ".4f"), f"{sp:.4f}", 1 if point else 0, f_txt,
+            fmt_or_nan(t_ok - p['t_before'], ".4f") if 't_before' in p else "",
             cp_txt, d_txt, st_txt,
             *ccr_main_values(ta, tb, dropout),
         ])
@@ -5555,6 +5946,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         })
         if t_valid and t >= cfg['cutoff']:
             raise SafetyCutoffReached(f"LS350 sample at {t:.3f} K >= {cfg['cutoff']:g} K.")
+        if range_off:
+            raise RuntimeError(self._range_off_text(range_off, hs, t, rdgst))
         if not t_valid and getattr(run, "ls350_invalid", 0) >= 10:
             raise SafetyCutoffReached(
                 f"LS350 invalid reading limit ({run.ls350_invalid} consecutive: "
@@ -5597,11 +5990,14 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         zones = run.zones
         if kind == "handover":
             f_out, t_out = action["from_output"], action["to_output"]
+            ramping = run.ramping and not run.paused
+            # Paused or in a sweep: the setpoint stays where it is.
+            held = run.held_sp if run.paused and run.held_sp is not None else sp
             ls350.handover(
                 from_output=f_out, to_output=t_out, control_input=inp,
                 pid=action["pid"], mout_to=action["mout"], range_to=action["range"],
-                target_k=run.ramp_goal, rate_k_min=run.ramp_rate,
-                current_temp=t_after, carry_sp=sp, ramping=(run.ramping and not run.paused),
+                target_k=run.ramp_goal if ramping else held, rate_k_min=run.ramp_rate,
+                current_temp=t_after, carry_sp=sp, ramping=ramping,
             )
             hs.active_zone = action["zone_idx"]
             hs.active_output = t_out
@@ -5655,15 +6051,16 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 zcfg = z[2] if n == 1 else z[3]
                 r_old = rng.get(n, hs.active_range.get(n, zcfg[4]))
                 r_new = max(int(zcfg[4]), hs.forced_range_override.get(n, 0))
+                fw = run.out1_full_w if n == 1 else run.out2_full_w
+                p_new, m_fixed = self._zone_settings(zcfg, r_new, fw, run.disp1 if n == 1 else run.disp2)
                 if zcfg[3] == MOUT_AUTO:
-                    fw = run.out1_full_w if n == 1 else run.out2_full_w
                     m_new = rescale_mout(hs.active_mout.get(n, 0.0),
                                          range_power(r_old, fw), range_power(r_new, fw),
                                          display_is_power=(run.disp1 if n == 1 else run.disp2))
                 else:
-                    m_new = float(zcfg[3])
+                    m_new = m_fixed
                 ls350.prepare_output(n, inp)
-                ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], m_new, r_new)
+                ls350.send_output_settings(n, p_new, zcfg[1], zcfg[2], m_new, r_new)
                 if r_old == 0:
                     if run.ramping and not run.paused:
                         ls350.start_ramp_single(n, run.ramp_goal, run.ramp_rate, sp)
@@ -5694,6 +6091,9 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         reading = None
         while reading is None and not self.stop_event.is_set():
             reading = self._tick(run)
+            if reading is not None and reading[2]:      # invalid: never plan a ramp on it
+                reading = None
+                self._wait_or_stop(cfg['poll'])
         if reading is None:
             return "stopped", 0.0, 0.0
         temp = reading[0]
@@ -5709,22 +6109,31 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         if msg:
             self._put("log", msg)
         pre = choose_pre_target(temp, target, cfg['app_band'], cfg['approach_side'])
-        if pre is not None and pre >= cfg['cutoff']:
+        if pre is not None and not (0 < pre < cfg['cutoff']):
+            self._put("log", f"WARN: pre-target {pre:.3f} K is not usable; direct slow approach instead.")
             pre = None
+        banner = None
+
+        def show(text, colour):
+            nonlocal banner
+            banner = (text, colour)           # shown again after a pause
+            self._put("status", banner)
+
         if pre is not None:
             run.phase = "PRE_RAMP"
             self._set_ramp(run, pre, rate)
             pre_heating = pre > temp
             self._put("log", f"Stage 1: ramp {rate:g} K/min to pre-target {pre:.3f} K "
                              f"({cfg['app_band']:g} K short of {target:g} K).")
-            self._put("status", (f"RAMPING TO {target:g} K (pre-target {pre:.2f} K)", self.CLR_ACCENT_RED))
+            show(f"RAMPING TO {target:g} K (pre-target {pre:.2f} K)", self.CLR_ACCENT_RED)
         else:
             run.phase = "FINAL_APPROACH"
             pre_heating = False
             self._set_ramp(run, target, app_rate)
             self._put("log", f"Within the approach band: slow approach {app_rate:g} K/min to {target:g} K.")
-            self._put("status", (f"APPROACHING {target:g} K", self.CLR_STABLE_WAIT))
+            show(f"APPROACHING {target:g} K", self.CLR_STABLE_WAIT)
 
+        was_paused = False
         window = deque()
         t_begin = time.monotonic()
         paused_s = 0.0
@@ -5737,7 +6146,11 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 run.skip = False
                 return "skipped", time.monotonic() - t_begin, rate
             now_m = time.monotonic()
+            if was_paused and not run.paused:
+                was_paused = False
+                self._put("status", banner)
             if run.paused:
+                was_paused = True
                 paused_s += now_m - last
                 last = now_m
                 window.clear()
@@ -5754,7 +6167,9 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 if run.window_reset:
                     run.window_reset = False
                     window.clear()
-                if run.phase == "PRE_RAMP":
+                if bad:
+                    pass                      # an invalid 0 K would end a cooling pre-ramp
+                elif run.phase == "PRE_RAMP":
                     reached = (temp >= pre - cfg['tol']) if pre_heating else (temp <= pre + cfg['tol'])
                     if reached:
                         app_rate, msg = capped_step_rate(cfg['app_rate'], temp, target, cfg, "Approach")
@@ -5765,8 +6180,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                         window.clear()
                         self._put("log", f"Pre-target reached ({temp:.3f} K). Stage 2: slow approach "
                                          f"{app_rate:g} K/min to {target:g} K.")
-                        self._put("status", (f"APPROACHING {target:g} K", self.CLR_STABLE_WAIT))
-                elif not bad:
+                        show(f"APPROACHING {target:g} K", self.CLR_STABLE_WAIT)
+                else:
                     now_s = time.time()
                     window.append((now_s, temp, htr_act))
                     while window and (now_s - window[0][0]) > cfg['soak']:
@@ -5787,7 +6202,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                         if hdrift is not None:
                             txt += f" | htr {hdrift:+.2f} %/min"
                         self._put("stability", txt)
-                        self._put("status", (f"STABILISING {target:g} K | {txt}", self.CLR_STABLE_WAIT))
+                        show(f"STABILISING {target:g} K | {txt}", self.CLR_STABLE_WAIT)
             if cfg['stab_timeout'] > 0 and (time.monotonic() - t_begin - paused_s) > cfg['stab_timeout'] * 60.0:
                 return "timeout", time.monotonic() - t_begin, rate
             self._wait_or_stop(cfg['poll'])
@@ -5809,6 +6224,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         self._put("log", f"Stable. Sweep at {target:g} K -> {', '.join(names)}")
         misses = 0
         idx = 0
+        was_paused = False
         freqs = cfg['freqs']
         while idx < len(freqs):
             self._drain_commands(run)
@@ -5822,27 +6238,36 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 self._tick(run)
                 self._put("status", (f"PAUSED (sweep at {target:g} K)", self.CLR_ACCENT_GOLD))
                 self._wait_or_stop(cfg['poll'])
-                if not run.paused:
-                    self._put("status", (f"MEASURING AT {target:g} K", self.CLR_ACCENT_GREEN))
+                was_paused = True
                 continue
+            if was_paused:
+                was_paused = False
+                self._put("status", (f"MEASURING AT {target:g} K", self.CLR_ACCENT_GREEN))
             f = freqs[idx]
             wait_s = analyzer.pre_point_wait_s()
-            if wait_s > 0 and self._wait_or_stop(wait_s):
+            if wait_s > 0 and self._wait_watching_cutoff(wait_s, run.ls350, run.inp, cfg['cutoff']):
                 break
             t_before, run.ls350_misses = self._read_ls350_t(run.ls350, run.inp, run.ls350_misses)
             if t_before is None:
                 continue
+            self._check_cutoff(run.ls350, run.inp, t_before, cfg['cutoff'])
             try:
                 R, X, status, f_act = analyzer.measure(f)
                 misses = 0
+            except RunGuardError:
+                raise
             except Exception as ae:
-                if type(ae).__name__ in ("AlphaFatalStatusError", "StopRequested"):
+                if type(ae).__name__ == "StopRequested":
+                    break                     # Stop during the delay
+                if type(ae).__name__ == "AlphaFatalStatusError":
                     raise
                 misses += 1
                 self._put("log", f"WARN {self.ANALYZER_NAME} miss {misses}/{self.MAX_ANALYZER_MISSES} "
                                  f"at {freq_tag(f)} Hz: {ae}")
                 if misses >= self.MAX_ANALYZER_MISSES:
                     raise RuntimeError(f"{self.ANALYZER_NAME} failed {misses} consecutive points: {ae}")
+                if self.stop_event.is_set():
+                    break
                 try:
                     analyzer.reconnect()
                     self._put("log", f"{self.ANALYZER_NAME} reconnected; retrying {freq_tag(f)} Hz.")
@@ -5860,7 +6285,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                  f"{target:g} K" + ("" if kept else " (point discarded)"))
             reading = self._tick(run, point={'f': f, 'cp': cp, 'd': dval, 'status': status,
                                              't_before': t_before})
-            t_mean = t_before if reading is None else 0.5 * (t_before + reading[0])
+            t_mean = t_before if reading is None or reading[2] else 0.5 * (t_before + reading[0])
             if kept:
                 run.n_points += 1
                 self._put("spoint", {'f': f, 'f_act': f_act, 'cp': cp, 'd': dval, 'temp': t_mean,
@@ -5927,12 +6352,20 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             except Exception:
                 pass
             self._redraw_plots()
-            self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
-            if final_status is None and not str(self.lbl_status.cget('text')).startswith(("COMPLETE", "SAFETY", "ERROR")):
+            if self._heater_problems:
+                self.log(f"CRITICAL: {self.HEATER_UNKNOWN} ({'; '.join(self._heater_problems)})")
+                self._beep()
+                self.lbl_heater_pill.config(text=self.HEATER_UNKNOWN, bg=self.CLR_ACCENT_RED)
+                self.lbl_status.config(text=self.HEATER_UNKNOWN, bg=self.CLR_ACCENT_RED)
+            else:
+                self.lbl_heater_pill.config(text="IDLE / HEATERS OFF", bg=self.CLR_MUTED)
+            if self._heater_problems:
+                pass                          # the alarm stays on the banner
+            elif final_status is None and not str(self.lbl_status.cget('text')).startswith(("COMPLETE", "SAFETY", "ERROR")):
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
             self._refresh_states()
             if self._closing_pending:
-                self.root.destroy()
+                self._close_after_run()
             return
         if self.is_running or not self.worker_done.is_set():
             self.root.after(100, self._process_data_queue)
@@ -6072,6 +6505,11 @@ def validate_step_config(step):
         if bad:
             raise ValueError(f"'Always from above' needs setpoint + band below the cutoff; "
                              f"{bad[0]:g} K + {step['app_band']:g} K is not.")
+    if step['approach_side'] == "below":
+        bad = [t for t in step['setpoints'] if t - step['app_band'] <= 0]
+        if bad:
+            raise ValueError(f"'Always from below' needs setpoint - band above 0 K; "
+                             f"{bad[0]:g} K - {step['app_band']:g} K is not. Use a smaller Approach band.")
 
 
 

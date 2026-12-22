@@ -13,6 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import step_freq_ccr_test_support as st  # noqa: E402
+import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as sup  # noqa: E402
 
 REL = "pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py"
@@ -236,6 +237,64 @@ def test_reconnect_and_connect_on_ncic_never_assert_ifc():
     out = MOD.AlphaDielectric.identify(rm, ["GPIB0::10::INSTR"])
     assert "IFC suppressed" in out["GPIB0::10::INSTR"]
     assert ifc_calls == []
+
+
+# ---- safety and data-quality audit, 22 Dec 2026
+
+def test_window_close_waits_for_the_worker():
+    safety.check_window_close(MOD, safety.STEP)
+
+
+def test_ls350_range_off_ends_the_run():
+    safety.check_range_off_ends_run(MOD, safety.STEP)
+
+
+def test_single_zero_range_reply_is_not_a_trip():
+    safety.check_single_zero_range_reply_is_not_a_trip(MOD, safety.STEP)
+
+
+def test_partial_ls350_failure_and_cutoff():
+    safety.check_partial_read_failure(MOD, safety.STEP)
+
+
+def test_long_delay_watches_stop_and_cutoff():
+    safety.check_delay_watches_stop_and_cutoff(MOD, safety.STEP)
+
+
+def test_zone_gain_after_auto_upshift():
+    safety.check_zone_gain_after_upshift(MOD, safety.STEP)
+
+
+def test_handover_while_paused_keeps_setpoint():
+    safety.check_step_handover_while_paused(MOD)
+
+
+def test_always_from_below_never_sends_setp_below_zero():
+    safety.check_step_below_zero_guard(MOD)
+
+
+def test_resume_restores_the_measuring_banner():
+    safety.check_step_resume_banner(MOD)
+
+
+def test_skip_while_paused_clears_the_pause():
+    safety.check_step_skip_while_paused(MOD)
+
+
+def test_invalid_reading_does_not_end_the_pre_ramp():
+    safety.check_step_invalid_reading_in_pre_ramp(MOD)
+
+
+def test_identify_tints_only_the_matching_selection():
+    safety.check_identify_tint(MOD, safety.STEP, "NOVOCONTROL,ALPHA-AN,1,1")
+
+
+def test_heater_state_unknown_is_shown_in_red():
+    safety.check_heater_unknown_banner(MOD, safety.STEP)
+
+
+def test_hardware_tlimit_is_only_read_when_the_box_is_off():
+    safety.check_tlimit_read_only(MOD, safety.STEP)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as S  # noqa: E402
 
 REL = "pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py"
@@ -222,6 +223,24 @@ def test_reconnect_and_connect_on_ncic_never_assert_ifc():
     out = M.AlphaDielectric.identify(rm, ["GPIB0::10::INSTR"])
     assert "IFC suppressed" in out["GPIB0::10::INSTR"]
     assert ifc_calls == []
+
+
+# ---- safety and data-quality audit, 22 Dec 2026
+
+def test_window_close_waits_for_the_worker():
+    safety.check_window_close(M, safety.PASSIVE)
+
+
+def test_invalid_ls350_reading_is_nan_in_data_files():
+    safety.check_invalid_reading_is_nan(M, safety.PASSIVE)
+
+
+def test_point_kept_when_ls350_read_after_it_fails():
+    safety.check_post_read_miss_keeps_point(M, safety.PASSIVE)
+
+
+def test_identify_tints_only_the_matching_selection():
+    safety.check_identify_tint(M, safety.PASSIVE, "NOVOCONTROL,ALPHA-AN,1,1")
 
 
 if __name__ == "__main__":

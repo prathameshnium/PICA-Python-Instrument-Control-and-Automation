@@ -139,6 +139,7 @@ OUT2_SAT_HANDOVER_S = 30.0          # auto-handover if Out2 >= 98 % below SP
 OUT1_SAT_UPSHIFT_S = 30.0           # auto-upshift Out1 range if < R5 & >= 98 %
 SATURATION_WARN_S = 120.0           # warning threshold (matches v9.1)
 HANDOVER_HYSTERESIS_K = 0.5         # setpoint-led up & return hysteresis
+ZONE_HYSTERESIS_K = 0.5             # same-output zone change, each side of the bound
 OUT1_TO_OUT2_POWER_FRAC = 0.6       # return to Out2 only if W1 <= 0.6 * Pfs2
 MOUT_SEED_MAX_PCT = 60.0            # leave PID at least 40 % headroom
 # The LS350 ADDS MOUT to the PID output, so a seeded MOUT left in place acts
@@ -590,13 +591,29 @@ def rate_cap_for(coldest_k: float, caps: Sequence[Tuple[float, float]], default:
     return default
 
 
-def select_zone(zones: Sequence[tuple], temperature: float) -> int:
+def select_zone(
+    zones: Sequence[tuple],
+    temperature: float,
+    cur_idx: Optional[int] = None,
+    hyst_k: float = ZONE_HYSTERESIS_K,
+) -> int:
+    """Zone index for a temperature. With cur_idx (the zone in use) that zone
+    is kept until T is more than hyst_k past its bound, on either side, so a
+    setpoint on a bound does not switch zones back and forth on noise."""
     if not zones:
         raise ValueError("zone table is empty")
+    want = len(zones) - 1
     for idx, zone in enumerate(zones):
         if temperature <= zone[0]:
-            return idx
-    return len(zones) - 1
+            want = idx
+            break
+    if cur_idx is None or not 0 <= cur_idx < len(zones) or want == cur_idx:
+        return want
+    if want > cur_idx:
+        keep = temperature <= zones[cur_idx][0] + hyst_k
+    else:
+        keep = temperature > zones[cur_idx - 1][0] - hyst_k
+    return cur_idx if keep else want
 
 
 def generate_equal_zones(
@@ -825,6 +842,10 @@ def handover_decision(
         cur_idx = len(zones) - 1
     cur_zone = zones[cur_idx]
     cur_outs = HEATER_OUTPUTS[cur_zone[1]]
+    # Zone changes that keep the output: with hysteresis. The Out2 <-> Out1
+    # handovers below have their own bounds and use desired_idx.
+    held_idx = select_zone(zones, temp, cur_idx=cur_idx)
+    held_outs = HEATER_OUTPUTS[zones[held_idx][1]]
 
     # --- Case A: Currently running on Output 2 only ---
     if cur_outs == (2,):
@@ -872,8 +893,8 @@ def handover_decision(
             }
 
         # Still inside Output 2 zone (or no Out1 zone exists); check same-output zone change
-        if desired_idx != cur_idx and desired_outs == (2,):
-            return {"action": "zone", "zone_idx": desired_idx, "reason": f"T={temp:.3f} K"}
+        if held_idx != cur_idx and held_outs == (2,):
+            return {"action": "zone", "zone_idx": held_idx, "reason": f"T={temp:.3f} K"}
         return None
 
     # --- Case B: Currently running on Output 1 only ---
@@ -931,19 +952,24 @@ def handover_decision(
             state.out1_sat_since = None
 
         # Standard Output 1 zone transition
-        if desired_idx != cur_idx:
-            return {"action": "zone", "zone_idx": desired_idx, "reason": f"T={temp:.3f} K"}
+        if held_idx != cur_idx:
+            return {"action": "zone", "zone_idx": held_idx, "reason": f"T={temp:.3f} K"}
         return None
 
     # --- Case C: Both outputs active simultaneously ---
-    if desired_idx != cur_idx:
-        return {"action": "zone", "zone_idx": desired_idx, "reason": f"T={temp:.3f} K"}
+    if held_idx != cur_idx:
+        return {"action": "zone", "zone_idx": held_idx, "reason": f"T={temp:.3f} K"}
     return None
 
 
 # -----------------------------------------------------------------------------
 # --- LAKE SHORE 350 CONTROL BACKEND (v9.1 + BUMPLESS HANDOVER)             ---
 # -----------------------------------------------------------------------------
+
+# Lake Shore manuals (IEEE-488 / serial interface): start no communication for
+# 50 ms after the last one completes, at most 20 per second.
+LS_COMMAND_GAP_S = 0.05
+
 
 class LS350Control:
     """Verified Lake Shore Model 350 backend with dual-heater handover.
@@ -993,11 +1019,15 @@ class LS350Control:
     CUSTOM_FIELDS = {0: "2 large", 1: "4 large", 2: "8 small"}
     FIELD_UNITS = {1: "Kelvin", 2: "Celsius", 3: "Sensor units", 4: "Minimum", 5: "Maximum"}
     CURVE_NUMBERS = range(1, 60)
+    OFF_TIMEOUT_MS = 2000         # safe_off() on a dead bus must not hang for minutes
 
     def __init__(self, resource_manager=None, sleep_fn: Callable[[float], None] = time.sleep):
         self.lakeshore = None
         self.idn = ""
+        self.address = ""
+        self.timeout_ms = 5000
         self._sleep = sleep_fn
+        self._last_io = 0.0               # time.monotonic() when the last I/O ended
         if resource_manager is not None:
             self.rm = resource_manager
         else:
@@ -1022,7 +1052,7 @@ class LS350Control:
         inst.read_termination = '\n'
         inst.write_termination = '\n'
         try:
-            idn = inst.query('*IDN?').strip()
+            idn = self._paced(inst.query, '*IDN?').strip()
         except Exception:
             try:
                 inst.close()
@@ -1031,6 +1061,7 @@ class LS350Control:
             raise
         self.lakeshore = inst
         self.idn = idn
+        self.address, self.timeout_ms = visa_address, timeout_ms
         if not self.is_model_350():
             self.close()
             raise RuntimeError(
@@ -1043,24 +1074,34 @@ class LS350Control:
         idn = self.idn.upper().replace(" ", "")
         return any(tok.replace(" ", "") in idn for tok in self.MODEL_TOKENS)
 
+    def _paced(self, io: Callable[..., Any], *args: Any) -> Any:
+        """Run one bus call, LS_COMMAND_GAP_S or more after the last one ended."""
+        wait = LS_COMMAND_GAP_S - (time.monotonic() - self._last_io)
+        if wait > 0:
+            self._sleep(wait)
+        try:
+            return io(*args)
+        finally:
+            self._last_io = time.monotonic()
+
     def _write(self, cmd: str) -> None:
         if not self.lakeshore:
             raise ConnectionError("Not connected to Lake Shore 350.")
-        self.lakeshore.write(cmd)
+        self._paced(self.lakeshore.write, cmd)
 
     def _query(self, cmd: str) -> str:
         if not self.lakeshore:
             raise ConnectionError("Not connected to Lake Shore 350.")
         try:
-            return self.lakeshore.query(cmd).strip()
+            return self._paced(self.lakeshore.query, cmd).strip()
         except Exception:
             # Retry once after clearing bus buffers on transient timeout
             try:
                 if hasattr(self.lakeshore, "clear"):
-                    self.lakeshore.clear()
+                    self._paced(self.lakeshore.clear)
             except Exception:
                 pass
-            return self.lakeshore.query(cmd).strip()
+            return self._paced(self.lakeshore.query, cmd).strip()
 
     def _fields(self, cmd: str, n: int) -> List[str]:
         parts = [p.strip() for p in self._query(cmd).split(",")]
@@ -1456,40 +1497,65 @@ class LS350Control:
 
     # -- Safe stop & shutdown --
 
+    def _reopen(self) -> None:
+        """Open the same address again and drop the old session. If it cannot
+        be opened the old session stays in use."""
+        old = self.lakeshore
+        inst = self.rm.open_resource(self.address)
+        inst.timeout = self.timeout_ms
+        inst.read_termination = '\n'
+        inst.write_termination = '\n'
+        self.lakeshore = inst
+        if old is not inst:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def _set_timeout(self, timeout_ms: int) -> None:
+        try:
+            self.lakeshore.timeout = timeout_ms
+        except Exception:
+            pass
+
+    def _range_off(self, output: int, verify: bool) -> str:
+        """RANGE n,0 once, read back if asked. -> problem text or ''."""
+        try:
+            self._write(f"RANGE {output},0")
+            if verify:
+                back = int(float(self._paced(self.lakeshore.query, f"RANGE? {output}").strip()))
+                if back != 0:
+                    return f"RANGE? {output} read back {back} after RANGE {output},0"
+        except Exception as e:
+            return f"RANGE {output},0 failed: {e}"
+        return ""
+
     def safe_off(self, outputs: Sequence[int] = (1, 2), verify: bool = True) -> List[str]:
         """Turn off heaters (RANGE n,0 verified), stop ramps, and clear MOUT n,0.
 
-        Each write runs in its own try block so a failure on one command never
-        blocks turning off the other output.  A RANGE n,0 that fails or does
-        not read back 0 is sent once more after a device clear.  Returns the
-        list of problem strings; one starting with "RANGE" or "LS350" means
-        that the heater state is not known to be off.
+        Up to 3 rounds: as is, after a device clear, after reopening the VISA
+        session.  Every round tries each output that is not yet confirmed off,
+        so a fault on one never delays the other.  Later steps run in their
+        own try blocks.  Returns the list of problem strings; one starting
+        with "RANGE" or "LS350" means that the heater state is not known to
+        be off.
         """
         if not self.lakeshore:
             return [f"LS350 not connected: RANGE 0 not sent to {list(outputs)}"]
-        problems: List[str] = []
-        for n in outputs:
-            problem = ""
-            for attempt in range(2):
-                if attempt:
-                    try:
-                        self.lakeshore.clear()
-                    except Exception:
-                        pass
-                problem = ""
+        self._set_timeout(min(int(self.timeout_ms), self.OFF_TIMEOUT_MS))
+        failed: Dict[int, str] = {n: "" for n in outputs}
+        for prepare in (None, lambda: self._paced(self.lakeshore.clear), self._reopen):
+            if prepare is not None:
                 try:
-                    self._write(f"RANGE {n},0")
-                    if verify:
-                        self._sleep(0.03)
-                        rb = int(float(self.lakeshore.query(f"RANGE? {n}").strip()))
-                        if rb != 0:
-                            problem = f"RANGE? {n} read back {rb} after RANGE {n},0"
-                except Exception as e:
-                    problem = f"RANGE {n},0 failed: {e}"
-                if not problem:
-                    break
-            if problem:
-                problems.append(problem)
+                    prepare()
+                except Exception:
+                    pass                      # still try RANGE 0 on what is there
+                self._set_timeout(min(int(self.timeout_ms), self.OFF_TIMEOUT_MS))
+            failed = {n: self._range_off(n, verify) for n in failed}
+            failed = {n: text for n, text in failed.items() if text}
+            if not failed:
+                break
+        problems: List[str] = list(failed.values())
         for n in outputs:
             try:
                 self._write(f"RAMP {n},0,0")
@@ -1500,6 +1566,7 @@ class LS350Control:
                 self._write(f"MOUT {n},0")
             except Exception as e:
                 problems.append(f"MOUT {n},0 failed: {e}")
+        self._set_timeout(self.timeout_ms)
         return problems
 
     def close(self) -> None:
@@ -1577,6 +1644,8 @@ class LS340Reader:
         self.address = ""
         self.timeout_ms = 2000
         self._sleep = sleep_fn
+        self._last_io = 0.0               # time.monotonic() when the last I/O ended
+        self._io_lock = _ccr_threading.Lock()   # innermost: nothing is locked inside
         self._async_recovery = bool(async_recovery)
         self._recover_lock = _ccr_threading.Lock()
         self._state_lock = _ccr_threading.Lock()
@@ -1601,6 +1670,18 @@ class LS340Reader:
                     self.rm = None
             else:
                 self.rm = None
+
+    def _paced(self, io: Callable[..., Any], *args: Any) -> Any:
+        """Run one bus call, LS_COMMAND_GAP_S or more after the last one ended
+        (one at a time: recovery may run on its own thread)."""
+        with self._io_lock:
+            wait = LS_COMMAND_GAP_S - (time.monotonic() - self._last_io)
+            if wait > 0:
+                self._sleep(wait)
+            try:
+                return io(*args)
+            finally:
+                self._last_io = time.monotonic()
 
     @property
     def is_connected(self) -> bool:
@@ -1647,7 +1728,7 @@ class LS340Reader:
         inst.read_termination = '\n'
         inst.write_termination = '\n'
         try:
-            idn = inst.query("*IDN?").strip()
+            idn = self._paced(inst.query, "*IDN?").strip()
         except Exception:
             try:
                 inst.close()
@@ -1682,25 +1763,25 @@ class LS340Reader:
 
     def clear_status(self) -> None:
         if self.instrument:
-            self.instrument.write("*CLS")
+            self._paced(self.instrument.write, "*CLS")
 
     def get_heater_range(self) -> int:
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        return int(float(self.instrument.query("RANGE?").strip()))
+        return int(float(self._paced(self.instrument.query, "RANGE?").strip()))
 
     def get_heater_output(self) -> float:
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        return float(self.instrument.query("HTR?").strip())
+        return float(self._paced(self.instrument.query, "HTR?").strip())
 
     def ensure_heater_off(self) -> int:
         """Send 340-dialect RANGE 0 and verify RANGE? == 0."""
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        self.instrument.write("*CLS")
+        self._paced(self.instrument.write, "*CLS")
         self._sleep(0.1)
-        self.instrument.write("RANGE 0")
+        self._paced(self.instrument.write, "RANGE 0")
         self._sleep(0.2)
         rb = self.get_heater_range()
         if rb != 0:
@@ -1780,12 +1861,12 @@ class LS340Reader:
                 steps.append(f"open failed ({type(e).__name__})")
         if inst is not None:
             try:
-                inst.clear()
+                self._paced(inst.clear)
                 steps.append("device clear")
             except Exception as e:
                 steps.append(f"device clear failed ({type(e).__name__})")
             try:
-                inst.write("*CLS")
+                self._paced(inst.write, "*CLS")
                 steps.append("*CLS")
             except Exception as e:
                 steps.append(f"*CLS failed ({type(e).__name__})")
@@ -1837,10 +1918,10 @@ class LS340Reader:
             if not self.recover(now):
                 return math.nan, math.nan, "no response", "no response"
         try:
-            ta = float(self.instrument.query("KRDG? A").strip())
-            tb = float(self.instrument.query("KRDG? B").strip())
-            sa_code = int(float(self.instrument.query("RDGST? A").strip()))
-            sb_code = int(float(self.instrument.query("RDGST? B").strip()))
+            ta = float(self._paced(self.instrument.query, "KRDG? A").strip())
+            tb = float(self._paced(self.instrument.query, "KRDG? B").strip())
+            sa_code = int(float(self._paced(self.instrument.query, "RDGST? A").strip()))
+            sb_code = int(float(self._paced(self.instrument.query, "RDGST? B").strip()))
             self.consecutive_errors = 0
             self.last_error = ""
             self.dropout = False

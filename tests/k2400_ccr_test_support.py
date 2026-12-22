@@ -74,6 +74,8 @@ def load(rel):
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
+    if hasattr(mod, "LS_COMMAND_GAP_S"):
+        mod.LS_COMMAND_GAP_S = 0.0      # no real 50 ms waits; pacing: test_ccr_modules.py
     return mod
 
 
