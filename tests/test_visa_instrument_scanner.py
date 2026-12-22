@@ -325,7 +325,7 @@ def test_scan_skips_protected_asrl_and_secondary_and_streams_queue(tmp_path):
         assert inst.timeouts == [900]
     assert ls350.closed is True
     assert ls350.timeouts == [900, scanner.TEMP_TIMEOUT_MS]
-    assert ls350.queries == ["*IDN?", "KRDG? A"]
+    assert ls350.queries == ["*IDN?", "KRDG? A", "RDGST? A"]
 
     # Counts & results
     assert result["error"] is None
@@ -695,3 +695,471 @@ def test_resolve_main_argv_preserves_needed_in_run_script_process(monkeypatch):
     # Legacy Process(target=main) where sys.argv[0] is parent script -> clear argv
     monkeypatch.setattr(scanner.sys, "argv", ["run_pica.py", "--advanced"])
     assert scanner._resolve_main_argv(None) == []
+
+
+# ------------------------------------------- H2/H3/H4/M1-M5/Low regression tests
+
+def test_alpha_an_gpib10_uses_eoi_framing_and_strips_nul(tmp_path):
+    """H3: GPIB 10 (Alpha-AN) gets EOI-only framing and trailing NUL bytes stripped."""
+    prot_file = tmp_path / "empty.json"
+    alpha = FakeInstrument(
+        "ALPHA Analyzer, Novocontrol Technologies, 6.25_200_40\x00"
+    )
+    alpha.send_end = False
+    rm = FakeResourceManager({"GPIB0::10::INSTR": alpha})
+    res = scanner.scan_instruments(
+        gauge=False,
+        read_tp=False,
+        protected_path=str(prot_file),
+        rm_factory=lambda: rm,
+    )
+    assert alpha.read_termination == ""
+    assert alpha.write_termination == ""
+    assert alpha.send_end is True
+    assert res["detected"]["Novocontrol Alpha-AN"] == "GPIB0::10::INSTR"
+    assert "\x00" not in res["idns"]["GPIB0::10::INSTR"]
+
+
+def test_mid_scan_protect_blocks_unopened_address(tmp_path):
+    """H4: Protecting an address mid-scan stops it from being opened."""
+    prot_file = tmp_path / "empty.json"
+    live_prot = set()
+    first = FakeInstrument("KEITHLEY INSTRUMENTS INC.,MODEL 2400,111,C32")
+    second = FakeInstrument("KEITHLEY INSTRUMENTS INC.,MODEL 2182,222,C02")
+    rm = FakeResourceManager({
+        "GPIB1::24::INSTR": first,
+        "GPIB1::7::INSTR": second,
+    })
+
+    def on_progress(ev):
+        if ev.get("type") == "row" and ev.get("resource") == "GPIB1::24::INSTR":
+            live_prot.add(7)
+
+    res = scanner.scan_instruments(
+        gauge=False,
+        read_tp=False,
+        progress=on_progress,
+        protected_path=str(prot_file),
+        protected_provider=lambda: set(live_prot),
+        rm_factory=lambda: rm,
+    )
+    assert "GPIB1::24::INSTR" in rm.opened
+    assert "GPIB1::7::INSTR" not in rm.opened
+    assert "GPIB1::7::INSTR" in res["skipped"]
+    assert res["protected_skipped"] == 1
+
+
+def test_session_only_unprotect_overrides_disk_protected(tmp_path):
+    """Low: session-only unprotect actually probes the address."""
+    prot_file = tmp_path / "protected.json"
+    scanner.save_protected_addresses({24}, path=str(prot_file))
+    k2400 = FakeInstrument("KEITHLEY INSTRUMENTS INC.,MODEL 2400,111,C32")
+    rm = FakeResourceManager({"GPIB1::24::INSTR": k2400})
+    res = scanner.scan_instruments(
+        unprotected_addresses={24},
+        gauge=False,
+        read_tp=False,
+        protected_path=str(prot_file),
+        rm_factory=lambda: rm,
+    )
+    assert "GPIB1::24::INSTR" in rm.opened
+    assert res["detected"]["Keithley 2400"] == "GPIB1::24::INSTR"
+
+
+def test_lakeshore_zero_or_faulted_rdgst_rejected(tmp_path):
+    """M3: 0.00 K or non-zero RDGST? A must not report a valid temperature."""
+    prot_file = tmp_path / "empty.json"
+    ls_zero = FakeInstrument(
+        "LSCI,MODEL350,LSA1,1.5",
+        extra={"KRDG? A": "+0.00000E+0", "RDGST? A": "0"},
+    )
+    rm1 = FakeResourceManager({"GPIB1::12::INSTR": ls_zero})
+    r1 = scanner.scan_instruments(
+        gauge=False, protected_path=str(prot_file), rm_factory=lambda: rm1
+    )
+    assert r1["temperature"] is None
+
+    ls_fault = FakeInstrument(
+        "LSCI,MODEL350,LSA1,1.5",
+        extra={"KRDG? A": "295.0", "RDGST? A": "16"},
+    )
+    rm2 = FakeResourceManager({"GPIB1::12::INSTR": ls_fault})
+    r2 = scanner.scan_instruments(
+        gauge=False, protected_path=str(prot_file), rm_factory=lambda: rm2
+    )
+    assert r2["temperature"] is None
+
+
+def test_non_timeout_errors_surface_brief_reason_and_non_ascii_raw_fallback(tmp_path):
+    """M4: Non-timeout VISA errors show concise code; UnicodeDecodeError falls back to read_raw."""
+    prot_file = tmp_path / "empty.json"
+
+    class NonAsciiInstrument(FakeInstrument):
+        def query(self, cmd):
+            self.queries.append(cmd)
+            raise UnicodeDecodeError("ascii", b"Lab\xff,Meter\xb0", 3, 4, "ordinal not in range")
+
+        def write(self, cmd):
+            self.writes.append(cmd)
+
+        def read_raw(self):
+            return b"LabCo,Meter\xb0X,SN1,v1\r\n"
+
+    class NcicInstrument(FakeInstrument):
+        def query(self, cmd):
+            raise IOError("VI_ERROR_NCIC (-1073807264): Not controller in charge")
+
+    rm = FakeResourceManager({
+        "GPIB1::14::INSTR": NonAsciiInstrument(None),
+        "GPIB1::15::INSTR": NcicInstrument(None),
+    })
+    res = scanner.scan_instruments(
+        gauge=False, read_tp=False, protected_path=str(prot_file), rm_factory=lambda: rm
+    )
+    by_res = {r["resource"]: r for r in res["rows"]}
+    assert by_res["GPIB1::14::INSTR"]["status"] == "new"
+    assert "LabCo" in by_res["GPIB1::14::INSTR"]["reply"]
+    assert by_res["GPIB1::15::INSTR"]["status"] == "no_reply"
+    assert "VI_ERROR_NCIC" in by_res["GPIB1::15::INSTR"]["reply"]
+
+
+def test_autoloaded_asrl_gauge_skipped_when_skip_asrl_true(tmp_path, monkeypatch):
+    """M5: Auto-loaded serial TPG 361 is NOT opened when skip_asrl=True."""
+    prot_file = tmp_path / "empty.json"
+    gauge_cfg = tmp_path / "launcher_pressure_gauge.json"
+    gauge_cfg.write_text(json.dumps({"resource": "ASRL3::INSTR", "baud": 9600}), encoding="utf-8")
+    monkeypatch.setattr(scanner, "PRESSURE_GAUGE_FILE", str(gauge_cfg))
+    monkeypatch.setattr(scanner, "LEGACY_PRESSURE_GAUGE_FILE", str(gauge_cfg))
+
+    tpg = FakeInstrument(None, raise_on_idn=True)
+    rm = FakeResourceManager({"ASRL3::INSTR": tpg})
+    res = scanner.scan_instruments(
+        skip_asrl=True,
+        protected_path=str(prot_file),
+        rm_factory=lambda: rm,
+    )
+    assert "ASRL3::INSTR" not in rm.opened
+    assert res["pressure"] is None
+    assert "Skip ASRL" in (res["pressure_error"] or "")
+
+
+def test_duplicate_unknown_instruments_do_not_collapse(tmp_path):
+    """Low: Two unknown instruments with identical short names both stay in result['unknown']."""
+    prot_file = tmp_path / "empty.json"
+    rm = FakeResourceManager({
+        "USB0::1::INSTR": FakeInstrument("Acme,Flux,SN1,1.0"),
+        "USB0::2::INSTR": FakeInstrument("Acme,Flux,SN2,1.0"),
+    })
+    res = scanner.scan_instruments(
+        gauge=False, read_tp=False, protected_path=str(prot_file), rm_factory=lambda: rm
+    )
+    assert len(res["unknown"]) == 2
+
+
+def test_find_window_icon_resolves_real_pica_icon():
+    """Low: Window icon resolves to pica/assets/LOGO/PICA_LOGO_ICON.ico."""
+    icon = scanner._find_window_icon()
+    assert icon is not None
+    assert os.path.isfile(icon)
+    assert os.path.basename(icon).startswith("PICA_LOGO")
+
+
+def test_cli_measurement_active_flag():
+    """H2: --measurement-active flag parses cleanly."""
+    args = scanner.parse_cli_args(["--measurement-active"])
+    assert args.measurement_active is True
+    assert scanner.parse_cli_args([]).measurement_active is False
+
+
+def test_gui_toggle_protected_merges_concurrent_edits_and_process_queue_survives_error(
+    tmp_path, monkeypatch
+):
+    """M1 & M2: Concurrent protected file edits merge cleanly; _process_queue reschedules on error."""
+    import threading
+    from unittest.mock import MagicMock
+
+    local_cfg = tmp_path / "local_data" / "launcher_protected_gpib.json"
+    legacy_cfg = tmp_path / "launcher_protected_gpib.json"
+    monkeypatch.setattr(scanner, "PROTECTED_ADDRESS_FILE", str(local_cfg))
+    monkeypatch.setattr(scanner, "LEGACY_PROTECTED_ADDRESS_FILE", str(legacy_cfg))
+
+    app = scanner.VISAInstrumentScannerGUI.__new__(scanner.VISAInstrumentScannerGUI)
+    app._protected_lock = threading.Lock()
+    app._session_protected_add = set()
+    app._session_protected_remove = set()
+    app._protected = set()
+    app._protected_refill = None
+    app._refresh_protected_badge = MagicMock()
+    app._set_progress = MagicMock()
+
+    # Another window writes {10} to disk after this window started with empty set
+    assert scanner.save_protected_addresses({10}) is True
+    # This window protects 20 -> disk must contain BOTH {10, 20}
+    assert app._toggle_protected(20, True) is True
+    assert scanner.load_protected_addresses() == {10, 20}
+    assert app._protected == {10, 20}
+
+    # M2: _process_queue must still reschedule via root.after even if _handle_scan_event raises
+    app._closing = False
+    app.root = MagicMock()
+    app.root.winfo_exists.return_value = True
+    app.event_queue = queue.Queue()
+    app.event_queue.put({"type": "row"})
+    app._handle_scan_event = MagicMock(side_effect=ValueError("bad row"))
+    app._process_queue()
+    app.root.after.assert_called_once_with(50, app._process_queue)
+
+
+def test_ccr_identify_workers_never_close_shared_resource_manager():
+    """H1: No CCR module calls probe.rm.close() on the shared PyVISA singleton."""
+    import glob
+
+    ccr_files = glob.glob(os.path.join(REPO_ROOT, "pica", "**", "*CCR*.py"), recursive=True)
+    assert len(ccr_files) == 18
+    for path in ccr_files:
+        tree = ast.parse(open(path, "r", encoding="utf-8").read(), filename=path)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "close"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "rm"
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id == "probe"
+            ):
+                raise AssertionError(f"H1 regression: probe.rm.close() in {path}:{node.lineno}")
+
+
+def test_all_pyvisa_measurement_modules_have_visa_scanner_button():
+    """Every PyVISA measurement GUI with a GPIB scanner button also has the VISA scanner button
+    and flags all active run/stabilizing/polling/live-output/busy/experiment_state states."""
+    import glob
+    from types import SimpleNamespace
+
+    pica_dir = os.path.join(REPO_ROOT, "pica")
+    files = sorted(
+        glob.glob(os.path.join(pica_dir, "**", "*_GUI.py"), recursive=True)
+        + glob.glob(os.path.join(pica_dir, "lakeshore", "*_advanced.py"))
+    )
+    checked = 0
+    non_ccr_checked = 0
+    for path in files:
+        rel = os.path.relpath(path, REPO_ROOT).replace("\\", "/")
+        if rel.startswith(("pica/utils/", "pica/PPMS/", "pica/staging/")):
+            continue
+        txt = open(path, "r", encoding="utf-8").read()
+        if "GPIB_Instrument_Scanner_GUI" not in txt:
+            continue
+        checked += 1
+        assert "def launch_visa_scanner(" in txt, f"Missing launch_visa_scanner in {rel}"
+        assert "btn_visa_scanner" in txt, f"Missing btn_visa_scanner in {rel}"
+        assert "VISA_Instrument_Scanner_GUI.py" in txt, f"Missing scanner target in {rel}"
+        if "CCR" not in os.path.basename(path):
+            non_ccr_checked += 1
+            tree = ast.parse(txt, filename=path)
+            helper_node = next(
+                (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_is_visa_measurement_active"),
+                None,
+            )
+            if helper_node is not None:
+                ns = {}
+                exec(compile(ast.Module(body=[helper_node], type_ignores=[]), path, "exec"), ns)
+                fn = ns["_is_visa_measurement_active"]
+                assert fn(SimpleNamespace()) is False, rel
+                assert fn(SimpleNamespace(experiment_state="idle")) is False, rel
+                for flag in (
+                    "is_running", "running", "is_stabilizing", "_stopping",
+                    "polling_active", "output_live", "busy",
+                    "is_calibrating", "is_monitoring",
+                ):
+                    assert fn(SimpleNamespace(**{flag: True})) is True, (rel, flag)
+                for st in ("stabilizing", "ramping_setup", "ramping"):
+                    assert fn(SimpleNamespace(experiment_state=st)) is True, (rel, st)
+            else:
+                # Memristor class-method variant checks all active flags inline
+                for token in ("is_stabilizing", "polling_active", "output_live", "experiment_state"):
+                    assert token in txt, (rel, token)
+    assert checked >= 119 and non_ccr_checked >= 101
+
+
+def test_mid_scan_protect_blocks_tp_reopen_of_lakeshore_and_cryocon(tmp_path):
+    """M-A: Protecting a Lakeshore or Cryocon after its *IDN? row prevents T/P reopen."""
+    prot_file = tmp_path / "empty.json"
+    live_prot = set()
+    ls350 = FakeInstrument(
+        "LSCI,MODEL350,LSA1234,1.5",
+        extra={"KRDG? A": "295.0", "RDGST? A": "0"},
+    )
+    cryo = FakeInstrument(
+        "Cryocon,34,204683,3.18A",
+        extra={"INPUT? A": "77.3", "INPUT A:UNITS?": "K"},
+    )
+    rm = FakeResourceManager({
+        "GPIB1::12::INSTR": ls350,
+        "GPIB1::23::INSTR": cryo,
+    })
+
+    def on_progress(ev):
+        if ev.get("type") == "row" and ev.get("resource") == "GPIB1::12::INSTR":
+            live_prot.add(12)
+        if ev.get("type") == "row" and ev.get("resource") == "GPIB1::23::INSTR":
+            live_prot.add(23)
+
+    res = scanner.scan_instruments(
+        gauge=False,
+        read_tp=True,
+        progress=on_progress,
+        protected_path=str(prot_file),
+        protected_provider=lambda: set(live_prot),
+        rm_factory=lambda: rm,
+    )
+    assert rm.opened == ["GPIB1::12::INSTR", "GPIB1::23::INSTR"]
+    assert res["temperature"] is None
+
+
+def test_process_queue_survives_tclerror_when_window_still_exists():
+    """M2: A display TclError on a live window must NOT stop the queue pump."""
+    import tkinter as tk
+    from unittest.mock import MagicMock
+
+    app = scanner.VISAInstrumentScannerGUI.__new__(scanner.VISAInstrumentScannerGUI)
+    app._closing = False
+    app.root = MagicMock()
+    app.root.winfo_exists.return_value = True
+    app.event_queue = queue.Queue()
+    app.event_queue.put({"type": "row"})
+    app._handle_scan_event = MagicMock(side_effect=tk.TclError("bad item"))
+    app._set_progress = MagicMock()
+    app._process_queue()
+    assert app._closing is False
+    app.root.after.assert_called_once_with(50, app._process_queue)
+
+
+def test_afg3022b_scan_does_not_close_shared_resource_manager():
+    """Low (H1): Function_Gen_AFG3022B_GUI._scan_for_instruments must not call rm.close()."""
+    path = os.path.join(REPO_ROOT, "pica", "tektronix", "Function_Gen_AFG3022B_GUI.py")
+    tree = ast.parse(open(path, "r", encoding="utf-8").read(), filename=path)
+    scan_fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_scan_for_instruments"
+    )
+    for node in ast.walk(scan_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "close"
+        ):
+            raise AssertionError(f"AFG3022B scan still calls close() at line {node.lineno}")
+
+
+def test_main_v2_launch_script_routes_visa_scanner_through_h2_guard():
+    """H-B: launch_script('VISA Instrument Scanner') must guard active measurements."""
+    from unittest import mock
+    import pica.main_v2 as v2
+
+    class _FakeProc:
+        def __init__(self, alive=True, is_utility=False):
+            self._alive = alive
+            self.pica_is_utility = is_utility
+
+        def is_alive(self):
+            return self._alive
+
+    app = object.__new__(v2.PICALauncherV2)
+    app.launched_processes = [_FakeProc(alive=True, is_utility=False)]
+    app._remember_launch = mock.MagicMock()
+    fake_scanner = _FakeProc(alive=True, is_utility=True)
+
+    # User declines -> scanner not launched
+    with mock.patch.object(v2, "PYVISA_AVAILABLE", True), \
+            mock.patch.object(v2.messagebox, "askyesno", return_value=False) as ask, \
+            mock.patch.object(v2, "launch_visa_scanner", return_value=fake_scanner) as lvs:
+        app.launch_script("VISA Instrument Scanner")
+    ask.assert_called_once()
+    lvs.assert_not_called()
+
+    # User confirms -> launched with --measurement-active
+    with mock.patch.object(v2, "PYVISA_AVAILABLE", True), \
+            mock.patch.object(v2.messagebox, "askyesno", return_value=True) as ask, \
+            mock.patch.object(v2, "launch_visa_scanner", return_value=fake_scanner) as lvs:
+        app.launch_script("VISA Instrument Scanner")
+    assert ask.call_count == 1
+    lvs.assert_called_once_with(argv=["--measurement-active"])
+    app._remember_launch.assert_called_once_with("VISA Instrument Scanner")
+
+
+def test_real_modules_calibrating_monitoring_and_afg_output_live():
+    """Verify real Frequency_Scan_AlphaAN_GUI (is_calibrating), Comms_SR830_GUI
+    (is_monitoring), and Function_Gen_AFG3022B_GUI (output_live property)."""
+    import pica.novocontrol.Frequency_Scan_AlphaAN_GUI as alpha_mod
+    import pica.lockin.sr830.Comms_SR830_GUI as sr830_mod
+    import pica.tektronix.Function_Gen_AFG3022B_GUI as afg_mod
+
+    # Frequency_Scan_AlphaAN_GUI: is_calibrating=True -> busy
+    alpha_stub = object.__new__(alpha_mod.AlphaAN_FreqScan_GUI)
+    alpha_stub.is_running = False
+    alpha_stub.is_calibrating = False
+    assert alpha_mod._is_visa_measurement_active(alpha_stub) is False
+    alpha_stub.is_calibrating = True
+    assert alpha_mod._is_visa_measurement_active(alpha_stub) is True
+
+    # Comms_SR830_GUI: is_monitoring=True -> busy
+    sr_stub = object.__new__(sr830_mod.SR830CommsGUI)
+    sr_stub.is_monitoring = False
+    assert sr830_mod._is_visa_measurement_active(sr_stub) is False
+    sr_stub.is_monitoring = True
+    assert sr830_mod._is_visa_measurement_active(sr_stub) is True
+
+    # Function_Gen_AFG3022B_GUI: connected + channel output ON -> output_live -> busy
+    afg_stub = object.__new__(afg_mod.AFG3022BControlGUI)
+    afg_stub.connected = False
+    afg_stub.channel_state = {1: {"output": True}, 2: {"output": False}}
+    assert afg_stub.output_live is False
+    assert afg_mod._is_visa_measurement_active(afg_stub) is False
+    afg_stub.connected = True
+    assert afg_stub.output_live is True
+    assert afg_mod._is_visa_measurement_active(afg_stub) is True
+    afg_stub.channel_state = {1: {"output": False}, 2: {"output": False}}
+    assert afg_stub.output_live is False
+    assert afg_mod._is_visa_measurement_active(afg_stub) is False
+
+
+def test_main_v1_launch_script_guards_visa_scanner_during_active_measurement():
+    """Medium: legacy pica/main.py launch_script passes --measurement-active when busy."""
+    from unittest import mock
+    import pica.main as v1
+
+    class _FakeProc:
+        def __init__(self, alive=True, path=""):
+            self._alive = alive
+            self.pica_script_path = path
+
+        def is_alive(self):
+            return self._alive
+
+    app = object.__new__(v1.PICALauncherApp)
+    app.root = mock.MagicMock()
+    app.log = mock.MagicMock()
+    app._confirm_second_copy = lambda _p: True
+    app.launched_processes = [
+        _FakeProc(alive=True, path="F:/repo/pica/keithley/k2400/IV_K2400_GUI.py")
+    ]
+
+    # Decline -> Process never started
+    with mock.patch.object(v1.messagebox, "askyesno", return_value=False) as ask, \
+            mock.patch.object(v1, "Process") as proc_cls:
+        app.launch_script(v1.VISA_SCANNER_PATH)
+    ask.assert_called_once()
+    proc_cls.assert_not_called()
+
+    # Confirm -> Process started with --measurement-active
+    fake_proc = _FakeProc(alive=True, path=v1.VISA_SCANNER_PATH)
+    with mock.patch.object(v1.messagebox, "askyesno", return_value=True) as ask, \
+            mock.patch.object(v1, "Process", return_value=fake_proc) as proc_cls, \
+            mock.patch.object(v1, "_start_in_front", side_effect=lambda p: p):
+        app.launch_script(v1.VISA_SCANNER_PATH)
+    ask.assert_called_once()
+    call_args = proc_cls.call_args.kwargs["args"]
+    assert call_args[0] == os.path.abspath(v1.VISA_SCANNER_PATH)
+    assert call_args[1] == ["--measurement-active"]

@@ -22,6 +22,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import math
 import multiprocessing
 import os
 import queue
@@ -148,6 +149,76 @@ PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
 IDN_TIMEOUT_MS = 900
 TEMP_TIMEOUT_MS = 1500
 GAUGE_TIMEOUT_MS = 1500
+
+# Alpha-AN at GPIB 10 uses EOI-only framing (no newline terminators) and
+# terminates replies with a NUL byte; proven read-only safe on *IDN? (Oct 2026).
+ALPHA_EOI_GPIB_ADDRESSES = frozenset({10})
+
+
+def _brief_visa_error(exc):
+    """Return a concise, ASCII-safe reason for a non-timeout VISA probe error."""
+    msg = str(exc or "").strip()
+    up = msg.upper()
+    if "TMO" in up or "TIMEOUT" in up or "TIMED OUT" in up:
+        return None
+    m = re.search(r"(VI_ERROR_[A-Z0-9_]+)", up)
+    if m:
+        return m.group(1)
+    if not msg:
+        return exc.__class__.__name__
+    first = " ".join(msg.splitlines()[0].split())
+    return first[:48]
+
+
+def _query_idn_safe(inst, addr=None):
+    """Send read-only *IDN? with instrument-appropriate framing and safe decode.
+
+    Returns (idn_or_none, error_brief_or_none). Never raises.
+    """
+    if addr in ALPHA_EOI_GPIB_ADDRESSES:
+        try:
+            inst.read_termination = ""
+            inst.write_termination = ""
+            inst.send_end = True
+        except Exception:
+            pass
+    try:
+        raw_reply = inst.query("*IDN?")
+        cleaned = str(raw_reply).strip("\x00 \r\n\t") if raw_reply is not None else ""
+        return (cleaned or None), None
+    except UnicodeDecodeError:
+        # Real PyVISA decodes replies as strict ASCII; fall back to raw bytes
+        # decoded with replacement so non-ASCII vendor strings still surface.
+        try:
+            if hasattr(inst, "write") and hasattr(inst, "read_raw"):
+                inst.write("*IDN?")
+                raw_bytes = inst.read_raw()
+                if isinstance(raw_bytes, (bytes, bytearray)):
+                    cleaned = raw_bytes.decode("latin-1", errors="replace").strip("\x00 \r\n\t")
+                    return (cleaned or None), None
+        except Exception as inner:
+            return None, _brief_visa_error(inner)
+        return None, "non-ASCII reply"
+    except Exception as exc:
+        return None, _brief_visa_error(exc)
+
+
+def _read_lakeshore_temp_k(inst):
+    """Read Input A temperature in Kelvin, rejecting sensor-fault 0.00 K / RDGST != 0."""
+    raw = str(inst.query("KRDG? A")).strip("\x00 \r\n\t")
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"invalid Kelvin reading: {val!r}")
+    try:
+        rdgst = str(inst.query("RDGST? A")).strip("\x00 \r\n\t")
+        if rdgst and int(rdgst) != 0:
+            raise ValueError(f"sensor fault RDGST? A={rdgst}")
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    return val
+
 
 # Status text used for unresponsive addresses (neutral, non-alarming).
 NO_REPLY_TEXT = "[no reply]"
@@ -648,6 +719,12 @@ def parse_cli_args(argv=None):
         help="Open the window without immediately running a scan.",
     )
     parser.add_argument(
+        "--measurement-active",
+        action="store_true",
+        help="Indicate a measurement is running: disables auto-scan and asks "
+             "for confirmation before every Rescan.",
+    )
+    parser.add_argument(
         "--include-secondary",
         action="store_true",
         help="Start with secondary GPIB address filtering disabled.",
@@ -698,6 +775,8 @@ def scan_instruments(
     protected_path=None,
     rm_factory=None,
     cancel_event=None,
+    protected_provider=None,
+    unprotected_addresses=None,
 ):
     """Perform one read-only VISA bus scan. Safe to run in a worker thread.
 
@@ -729,6 +808,15 @@ def scan_instruments(
     def is_cancelled():
         return cancel_event is not None and cancel_event.is_set()
 
+    unprotected = set()
+    for item in (unprotected_addresses or ()):
+        try:
+            addr = int(item)
+            if 0 <= addr <= 30:
+                unprotected.add(addr)
+        except (TypeError, ValueError):
+            continue
+
     protected = set(SKIP_GPIB_ADDRESSES)
     protected |= load_protected_addresses(protected_path)
     for item in (skip_addresses or ()):
@@ -738,6 +826,16 @@ def scan_instruments(
                 protected.add(addr)
         except (TypeError, ValueError):
             continue
+    protected -= unprotected
+
+    def current_protected():
+        if protected_provider is not None:
+            try:
+                live = set(protected_provider())
+                return live | set(SKIP_GPIB_ADDRESSES)
+            except Exception:
+                pass
+        return protected
 
     result = {
         "available": PYVISA_AVAILABLE or (rm_factory is not None),
@@ -786,6 +884,7 @@ def scan_instruments(
             return result
         rm_factory = visa_mod.ResourceManager
 
+    gauge_auto_loaded = gauge is None
     if gauge is None:
         gauge = load_pressure_gauge()
     elif gauge is False:
@@ -857,7 +956,8 @@ def scan_instruments(
 
             upper_res = res.strip().upper()
             addr = gpib_address_of(res)
-            if addr is not None and addr in protected:
+            live_protected = current_protected()
+            if addr is not None and addr in live_protected:
                 reason = "protected - never probed"
                 result["skipped"].append(res)
                 result["skip_reason"][res] = reason
@@ -895,17 +995,16 @@ def scan_instruments(
                 continue
 
             idn = None
+            err_brief = None
             inst = None
             t0 = time.perf_counter()
             try:
                 inst = rm.open_resource(res)
                 inst.timeout = timeout_ms
-                raw_reply = inst.query("*IDN?")
-                idn = str(raw_reply).strip() if raw_reply is not None else ""
-                if not idn:
-                    idn = None
-            except Exception:
+                idn, err_brief = _query_idn_safe(inst, addr=addr)
+            except Exception as exc:
                 idn = None
+                err_brief = _brief_visa_error(exc)
             finally:
                 if inst is not None:
                     try:
@@ -917,7 +1016,10 @@ def scan_instruments(
             result["probe_s"][res] = probe_s
 
             if not idn:
-                record_row(res, "-", None, "no_reply", NO_REPLY_TEXT, elapsed_s=probe_s)
+                reply_txt = (
+                    f"{NO_REPLY_TEXT} ({err_brief})" if err_brief else NO_REPLY_TEXT
+                )
+                record_row(res, "-", None, "no_reply", reply_txt, elapsed_s=probe_s)
                 continue
 
             matched, is_known = identify_instrument(idn)
@@ -936,9 +1038,12 @@ def scan_instruments(
                     elapsed_s=probe_s, is_known=True,
                 )
             else:
-                result["unknown"][matched] = res
+                unk_key = matched
+                if unk_key in result["unknown"] and result["unknown"][unk_key] != res:
+                    unk_key = f"{matched} ({res})"
+                result["unknown"][unk_key] = res
                 record_row(
-                    res, f"{matched} (new)", matched, "new", idn,
+                    res, f"{matched} (new)", unk_key, "new", idn,
                     elapsed_s=probe_s, is_known=False,
                 )
 
@@ -957,12 +1062,14 @@ def scan_instruments(
                     break
                 if not ls_res:
                     continue
+                ls_addr = gpib_address_of(ls_res)
+                if ls_addr is not None and ls_addr in current_protected():
+                    continue
                 inst = None
                 try:
                     inst = rm.open_resource(ls_res)
                     inst.timeout = TEMP_TIMEOUT_MS
-                    temp = str(inst.query("KRDG? A")).strip()
-                    result["temperature"] = float(temp)
+                    result["temperature"] = _read_lakeshore_temp_k(inst)
                     result["temp_source"] = f"{ls_name} - Input A"
                     break
                 except Exception:
@@ -976,6 +1083,16 @@ def scan_instruments(
 
             if is_cancelled():
                 result["cancelled"] = True
+
+        if (
+            not result["cancelled"]
+            and read_tp
+            and result["temperature"] is None
+            and cryocon_resource
+        ):
+            cc_addr = gpib_address_of(cryocon_resource)
+            if cc_addr is not None and cc_addr in current_protected():
+                cryocon_resource = None
 
         if (
             not result["cancelled"]
@@ -1004,6 +1121,8 @@ def scan_instruments(
         if not result["cancelled"] and read_tp and gauge:
             if is_cancelled():
                 result["cancelled"] = True
+            elif gauge_auto_loaded and skip_asrl and is_asrl_resource(gauge["resource"]):
+                result["pressure_error"] = "serial skipped (Skip ASRL on)"
             else:
                 reading = read_pressure_gauge(rm, gauge)
                 result["pressure"] = reading["pressure"]
@@ -1013,6 +1132,7 @@ def scan_instruments(
     except Exception as e:
         result["error"] = f"Scan error: {e}"
     finally:
+        result["protected_addresses"] = sorted(current_protected())
         if rm is not None:
             try:
                 rm.close()
@@ -1041,7 +1161,7 @@ ADDRESS_BOOK = [
     (8, "In use", "SRS SR830 lock-in", "GPIB1", ADDRESS_BOOK_SEEN, ""),
     (9, "Avoid", "", "", "", "Agilent 34970A factory default"),
     (10, "In use", "Novocontrol Alpha-AN", "BDS GPIB0", "22 Oct 2026",
-     "BDS PC bus, not the rack. Not SCPI: never probe"),
+     "BDS PC bus, not the rack. Answers *IDN? (EOI-only); never probe mid-run"),
     (11, "In use", "Tektronix AFG3022B", "GPIB1", ADDRESS_BOOK_SEEN,
      "Switched on/off at the rack"),
     (12, "In use", "Lakeshore 350", "GPIB1", ADDRESS_BOOK_SEEN,
@@ -1200,12 +1320,15 @@ def show_address_book(parent):
 
 def _find_window_icon():
     """Return path to a PICA icon/logo file if present, else None."""
-    logo_dir = os.path.join(REPO_ROOT, "assets", "LOGO")
-    for name in ("PICA_LOGO_ICON.ico", "PICA_LOGO.ico", "PICA_LOGO_ICON.png",
-                 "UGC_DAE_CSR_NBG_64.png"):
-        candidate = os.path.join(logo_dir, name)
-        if os.path.isfile(candidate):
-            return candidate
+    for logo_dir in (
+        os.path.join(REPO_ROOT, "pica", "assets", "LOGO"),
+        os.path.join(REPO_ROOT, "assets", "LOGO"),
+    ):
+        for name in ("PICA_LOGO_ICON.ico", "PICA_LOGO.ico", "PICA_LOGO_ICON.png",
+                     "UGC_DAE_CSR_NBG_64.png"):
+            candidate = os.path.join(logo_dir, name)
+            if os.path.isfile(candidate):
+                return candidate
     return None
 
 
@@ -1258,10 +1381,14 @@ class VISAInstrumentScannerGUI:
         skip_secondary=True,
         skip_asrl=True,
         timeout_ms=IDN_TIMEOUT_MS,
+        measurement_active=False,
     ):
         self.root = root
         self.needed = normalize_needed_list(needed)
         self.needed_set = set(self.needed)
+        self._measurement_active = bool(measurement_active)
+        if self._measurement_active:
+            autostart = False
         self.custom_title = title or f"PICA - VISA Instrument Scanner v{PROGRAM_VERSION}"
         self.root.title(self.custom_title)
         self.root.configure(bg=self.CLR_APP)
@@ -1287,6 +1414,7 @@ class VISAInstrumentScannerGUI:
         self._timeout_ms = tk.IntVar(value=int(timeout_ms))
         self._session_protected_add = set()
         self._session_protected_remove = set()
+        self._protected_lock = threading.Lock()
         self._protected = self._effective_protected()
         self._address_book_win = None
         self._protected_win = None
@@ -1308,6 +1436,10 @@ class VISAInstrumentScannerGUI:
             self._autostart_after = self.root.after(120, self.start_scan)
         elif not PYVISA_AVAILABLE:
             self._set_progress("PyVISA not installed (pip install pyvisa pyvisa-py)")
+        elif self._measurement_active:
+            self._set_progress(
+                "Measurement active - standby mode (press Rescan only when bus is idle)."
+            )
         else:
             self._set_progress("Ready - press Rescan to probe the VISA bus.")
 
@@ -1713,6 +1845,15 @@ class VISAInstrumentScannerGUI:
             | set(self._session_protected_add)
         ) - set(self._session_protected_remove)
 
+    def _live_protected_snapshot(self):
+        disk = load_protected_addresses()
+        with self._protected_lock:
+            return (
+                set(SKIP_GPIB_ADDRESSES)
+                | disk
+                | set(self._session_protected_add)
+            ) - set(self._session_protected_remove)
+
     def _on_skip_asrl_toggle(self):
         if self._skip_asrl.get():
             return
@@ -1816,13 +1957,30 @@ class VISAInstrumentScannerGUI:
         """Launch a one-shot background VISA scan streaming into event_queue."""
         if self._closing or self._scanning or not PYVISA_AVAILABLE:
             return
+        if self._measurement_active:
+            proceed = messagebox.askyesno(
+                "Measurement in Progress",
+                "A measurement was active when this scanner opened.\n\n"
+                "Scanning sends *IDN? queries over the VISA/GPIB bus and can "
+                "disturb a running measurement.\n\n"
+                "Proceed with scan anyway?",
+                icon="warning",
+                default="no",
+                parent=self.root,
+            )
+            if not proceed:
+                self._set_progress("Scan cancelled - measurement active.")
+                return
         try:
             timeout_ms = max(100, min(30000, int(self._timeout_ms.get())))
         except Exception:
             timeout_ms = IDN_TIMEOUT_MS
             self._timeout_ms.set(timeout_ms)
 
-        self._protected = self._effective_protected()
+        with self._protected_lock:
+            self._protected = self._effective_protected()
+            protected_snapshot = set(self._protected)
+            unprotected_snapshot = set(self._session_protected_remove)
         self._refresh_protected_badge()
 
         self._cancel_event = threading.Event()
@@ -1847,13 +2005,14 @@ class VISAInstrumentScannerGUI:
 
         skip_sec = bool(self._skip_secondary.get())
         skip_asrl = bool(self._skip_asrl.get())
-        protected_snapshot = set(self._protected)
         cancel_ev = self._cancel_event
 
         worker = threading.Thread(
             target=scan_instruments,
             kwargs={
                 "skip_addresses": protected_snapshot,
+                "unprotected_addresses": unprotected_snapshot,
+                "protected_provider": self._live_protected_snapshot,
                 "progress": self.event_queue.put,
                 "skip_secondary": skip_sec,
                 "skip_asrl": skip_asrl,
@@ -1867,23 +2026,41 @@ class VISAInstrumentScannerGUI:
         self._worker = worker
         worker.start()
 
+    def _root_exists(self):
+        try:
+            return bool(self.root.winfo_exists())
+        except Exception:
+            return False
+
     def _process_queue(self):
         try:
-            if self._closing or not self.root.winfo_exists():
+            if self._closing or not self._root_exists():
+                self._closing = True
                 return
             while True:
                 event = self.event_queue.get_nowait()
-                self._handle_scan_event(event)
+                try:
+                    self._handle_scan_event(event)
+                except tk.TclError as exc:
+                    if not self._root_exists():
+                        self._closing = True
+                        return
+                    self._set_progress(f"Display warning: {exc}")
+                except Exception as exc:
+                    self._set_progress(f"Display warning: {exc}")
         except queue.Empty:
             pass
-        except tk.TclError:
-            self._closing = True
-            return
-        if not self._closing:
-            try:
-                self._queue_after = self.root.after(50, self._process_queue)
-            except tk.TclError:
+        except tk.TclError as exc:
+            if not self._root_exists():
                 self._closing = True
+                return
+            self._set_progress(f"Display warning: {exc}")
+        finally:
+            if not self._closing:
+                try:
+                    self._queue_after = self.root.after(50, self._process_queue)
+                except tk.TclError:
+                    self._closing = True
 
     def _handle_scan_event(self, event):
         etype = event.get("type")
@@ -2017,13 +2194,19 @@ class VISAInstrumentScannerGUI:
         res, _name, reply, _t = vals
         addr = gpib_address_of(res)
 
+        row_meta = self._rows_by_resource.get(res, {})
+        reply_label = (
+            "Copy *IDN? Reply"
+            if row_meta.get("status") in ("ok", "new")
+            else "Copy Status"
+        )
         self._ctx_menu.delete(0, "end")
         self._ctx_menu.add_command(
             label="Copy Resource",
             command=lambda: self._copy_text(res, "Resource copied."),
         )
         self._ctx_menu.add_command(
-            label="Copy *IDN? Reply",
+            label=reply_label,
             command=lambda: self._copy_text(reply, "Reply copied."),
         )
         self._ctx_menu.add_command(
@@ -2056,21 +2239,29 @@ class VISAInstrumentScannerGUI:
 
     def _toggle_protected(self, addr, add):
         addr = int(addr)
-        if add:
-            self._protected.add(addr)
-        else:
-            self._protected.discard(addr)
-        saved = save_protected_addresses(self._protected)
-        if saved:
-            self._session_protected_add.discard(addr)
-            self._session_protected_remove.discard(addr)
-        else:
+        with self._protected_lock:
+            # Re-read disk first so edits from another open window are preserved.
+            merged = (
+                load_protected_addresses()
+                | set(self._session_protected_add)
+            ) - set(self._session_protected_remove)
             if add:
-                self._session_protected_add.add(addr)
-                self._session_protected_remove.discard(addr)
+                merged.add(addr)
             else:
-                self._session_protected_remove.add(addr)
+                merged.discard(addr)
+            saved = save_protected_addresses(merged)
+            if saved:
                 self._session_protected_add.discard(addr)
+                self._session_protected_remove.discard(addr)
+                self._protected = set(SKIP_GPIB_ADDRESSES) | merged
+            else:
+                if add:
+                    self._session_protected_add.add(addr)
+                    self._session_protected_remove.discard(addr)
+                else:
+                    self._session_protected_remove.add(addr)
+                    self._session_protected_add.discard(addr)
+                self._protected = set(SKIP_GPIB_ADDRESSES) | merged
         self._refresh_protected_badge()
         if self._protected_refill is not None:
             try:
@@ -2282,6 +2473,7 @@ def main(argv=None):
         skip_secondary=not args.include_secondary,
         skip_asrl=not args.include_asrl,
         timeout_ms=args.timeout,
+        measurement_active=args.measurement_active,
     )
     root.mainloop()
 

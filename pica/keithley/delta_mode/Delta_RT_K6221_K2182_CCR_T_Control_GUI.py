@@ -4294,9 +4294,9 @@ class DeltaCCRTControlGUI:
         except Exception as e:
             self.visa_queue.put(("err", str(e)))
         finally:
-            if probe is not None and probe.rm is not None:
-                try: probe.rm.close()
-                except Exception: pass
+            # Never call probe.rm.close(): PyVISA's ResourceManager is a shared
+            # process-wide singleton, so closing it invalidates active sessions.
+            pass
 
     def start_preflight_check(self):
         if self._visa_busy or self.is_running:

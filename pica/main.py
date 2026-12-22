@@ -1526,9 +1526,34 @@ class PICALauncherApp:
             return
         if not self._confirm_second_copy(abs_path):
             return
+        launch_args = (abs_path,)
+        if os.path.basename(abs_path) == "VISA_Instrument_Scanner_GUI.py":
+            procs = getattr(self, 'launched_processes', [])
+            alive_meas = []
+            for p in procs:
+                try:
+                    alive = p.is_alive()
+                except Exception:
+                    alive = False
+                if not alive:
+                    continue
+                p_path = str(getattr(p, 'pica_script_path', '')).replace('\\', '/')
+                if '/utils/' not in p_path and '/PPMS/' not in p_path:
+                    alive_meas.append(p)
+            if alive_meas:
+                proceed = messagebox.askyesno(
+                    "Measurement in progress",
+                    "A measurement launched from this window is still running.\n\n"
+                    "Open VISA Instrument Scanner in standby mode (auto-scan disabled "
+                    "so it will not probe the bus until you click Rescan)?",
+                    icon='warning', default='no')
+                if not proceed:
+                    self.log("VISA Instrument Scanner launch cancelled — measurement running.")
+                    return
+                launch_args = (abs_path, ["--measurement-active"])
         try:
             proc = _start_in_front(
-                Process(target=run_script_process, args=(abs_path,)))
+                Process(target=run_script_process, args=launch_args))
             proc.pica_script_path = abs_path     # for the double-click guard
             self.launched_processes = getattr(self, 'launched_processes', [])
             self.launched_processes.append(proc)

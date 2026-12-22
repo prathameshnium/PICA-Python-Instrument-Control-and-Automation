@@ -821,8 +821,9 @@ for _key, _bits in (("Alpha-AN Freq. Scan", ""),
          "and thickness (mm); ZG4 wire mode; AC voltage (Vrms); frequency "
          "list (one of two presets, or your own comma-separated list "
          "in Hz); initial delay (s); Alpha-AN GPIB address",
-         "Experimental. The launcher never probes the Alpha-AN; see the "
-         "Novocontrol GPIB runbook before the first run.")
+         "Experimental. The launcher probes the Alpha-AN once on startup or "
+         "Reload using EOI-only framing (never mid-run); see the Novocontrol "
+         "GPIB runbook before the first run.")
 
 # Alpha-AN ports of the E4980A modules: the same temperature side, the
 # Alpha-AN in place of the LCR meter. Written 22 Oct 2026, not yet run on
@@ -1073,6 +1074,7 @@ UTILITY_TOOLS = [
     ("MD Ratio Calculator", "MD Ratio Calculator", "PPMS Utilities"),
     ("GPIB / VISA Scanner", "GPIB Scanner", "Communication"),
     ("GPIB Address Book", "GPIB Address Book", "Communication"),
+    ("VISA Instrument Scanner", "VISA Instrument Scanner", "Communication"),
     ("GPIB Scanner (32-bit)", "GPIB Scanner (32-bit)", "Communication"),
     ("SCPI Console", "SCPI Console", "Communication"),
     ("PICA Console (CCR commands)", "PICA Console", "Communication"),

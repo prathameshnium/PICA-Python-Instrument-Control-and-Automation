@@ -67,7 +67,9 @@ def _load_pyvisa():
 #   * K2182 (7) has not been seen on recent scans; keep 7 for it.
 #   * 4 was the K2400's old address. On 21 Oct 2026 every K2400 module was
 #     moved to default to GPIB1::24, so 4 is free again.
-#   * Novocontrol Alpha-AN (10) answers *IDN? but is not SCPI; never probe it.
+#   * Novocontrol Alpha-AN (10) answers *IDN? with EOI-only framing (verified
+#     23 Oct 2026); this legacy scanner skips addr 10, while Launcher v2 and
+#     VISA_Instrument_Scanner_GUI probe it once on startup/Reload (never mid-run).
 #     It sits on the BDS PC's own GPIB0 bus, not the rack's GPIB1: WinALPHA's
 #     auto-detect found it at 10 on 22 Oct 2026. 5 was only ever a guess in
 #     the code, never its real address; keep 5 unused.
@@ -105,7 +107,7 @@ ADDRESS_BOOK = [
     (8, "In use", "SRS SR830 lock-in", "GPIB1", ADDRESS_BOOK_SEEN, ""),
     (9, "Avoid", "", "", "", "Agilent 34970A factory default"),
     (10, "In use", "Novocontrol Alpha-AN", "BDS GPIB0", "22 Oct 2026",
-     "BDS PC bus, not the rack. Not SCPI: never probe"),
+     "BDS PC bus, not the rack. Answers *IDN? (EOI-only); never probe mid-run"),
     (11, "In use", "Tektronix AFG3022B", "GPIB1", ADDRESS_BOOK_SEEN,
      "Switched on/off at the rack"),
     (12, "In use", "Lakeshore 350", "GPIB1", ADDRESS_BOOK_SEEN,
@@ -285,10 +287,10 @@ def show_address_book(parent):
     return win
 
 
-# Known GPIB primary addresses that must never be auto-probed with *IDN?.
-# (Novocontrol Alpha-AN is not SCPI; probing it is explicitly forbidden.)
+# GPIB primary addresses skipped by this legacy scanner's default \r\n auto-probe
+# (use VISA_Instrument_Scanner_GUI for EOI-only *IDN? on the Novocontrol Alpha-AN).
 _NON_SCPI_SKIP_ADDRESSES = {
-    10: "Novocontrol Alpha-AN (not SCPI; never probe)",
+    10: "Novocontrol Alpha-AN (EOI-only; skipped by legacy scanner)",
 }
 
 _GPIB_SECONDARY_RE = re.compile(r"^GPIB\d*::\d+::\d+(?:::|$)", re.IGNORECASE)

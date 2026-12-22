@@ -56,10 +56,12 @@ except ImportError:
 # UTILITY LAUNCH FUNCTIONS  (verbatim from source programs)
 # ===============================================================================
 
-def run_script_process(script_path):
+def run_script_process(script_path, argv=None):
     """Wrapper to execute a script using runpy in its own directory."""
     try:
         os.chdir(os.path.dirname(script_path))
+        import sys
+        sys.argv = [script_path] + list(argv or [])
         runpy.run_path(script_path, run_name="__main__")
     except Exception as e:
         print(f"--- Sub-process Error in {os.path.basename(script_path)} ---")
@@ -99,6 +101,35 @@ def launch_gpib_scanner():
     except Exception as e:
         messagebox.showerror(
             "Launch Error", f"Failed to launch GPIB Scanner: {e}")
+
+
+def _is_visa_measurement_active(app):
+    """True when any measurement, stabilization, polling, live output, or busy op is active."""
+    if any(bool(getattr(app, attr, False)) for attr in (
+        "is_running", "running", "is_stabilizing", "_stopping",
+        "polling_active", "output_live", "busy", "is_calibrating", "is_monitoring",
+    )):
+        return True
+    state = getattr(app, "experiment_state", None)
+    return state is not None and str(state).strip().lower() not in ("", "idle", "none")
+
+
+def launch_visa_scanner(needed=None, measurement_active=False):
+    """Launch the standalone VISA Instrument Scanner utility."""
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        scanner_path = os.path.join(script_dir, "..", "utils", "VISA_Instrument_Scanner_GUI.py")
+        if not os.path.exists(scanner_path):
+            messagebox.showerror(
+                "File Not Found",
+                f"VISA Instrument Scanner not found:\n{scanner_path}")
+            return
+        argv = ["--needed", ",".join(needed)] if needed else []
+        if measurement_active:
+            argv.append("--measurement-active")
+        Process(target=run_script_process, args=(scanner_path, argv)).start()
+    except Exception as e:
+        messagebox.showerror("Launch Error", f"Failed to launch VISA Instrument Scanner: {e}")
 
 
 # AUDIT-FIX-2026-12-22: FINAL-C-01/02/03/04/05 + scroll-bleed unbind
@@ -740,6 +771,18 @@ class Integrated_CT_GUI:
         ttk.Button(header_frame, text="📟",
                    command=launch_gpib_scanner,
                    width=3).pack(side='right', padx=(0, 5), pady=5)
+        _vs_icon, _vs_style = '\u26A1', 'TButton'
+        try:
+            from tkinter import font as _tkfont
+            if "Segoe MDL2 Assets" in _tkfont.families():
+                ttk.Style().configure('VisaScanner.TButton', font=('Segoe MDL2 Assets', 11))
+                _vs_icon, _vs_style = '\uE950', 'VisaScanner.TButton'
+        except Exception:
+            pass
+        self.btn_visa_scanner = ttk.Button(
+            header_frame, text=_vs_icon, style=_vs_style,
+            command=lambda: launch_visa_scanner(needed=('Keysight E4980A', 'Lakeshore 350'), measurement_active=_is_visa_measurement_active(self)), width=3)
+        self.btn_visa_scanner.pack(side='right', padx=(0, 5), pady=5)
 
         Label(header_frame, text=f"Version: {self.PROGRAM_VERSION}",
               bg=self.CLR_HEADER, fg=self.CLR_FG_LIGHT,

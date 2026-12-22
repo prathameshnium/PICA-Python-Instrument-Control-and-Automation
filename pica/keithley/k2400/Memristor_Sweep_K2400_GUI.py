@@ -1414,6 +1414,18 @@ class MemristorGuiBase:
         font_title_main = ('Segoe UI', self.FONT_SIZE_BASE + 4, 'bold')
         ttk.Button(header, text="\U0001F4C8", command=self.launch_plotter, width=3).pack(side='right', padx=10, pady=5)
         ttk.Button(header, text="\U0001F4DF", command=self.launch_gpib_scanner, width=3).pack(side='right', padx=(0, 5), pady=5)
+        _vs_icon, _vs_style = '\u26A1', 'TButton'
+        try:
+            from tkinter import font as _tkfont
+            if "Segoe MDL2 Assets" in _tkfont.families():
+                ttk.Style().configure('VisaScanner.TButton', font=('Segoe MDL2 Assets', 11))
+                _vs_icon, _vs_style = '\uE950', 'VisaScanner.TButton'
+        except Exception:
+            pass
+        self.btn_visa_scanner = ttk.Button(
+            header, text=_vs_icon, style=_vs_style,
+            command=lambda: self.launch_visa_scanner(needed=('Keithley 2400',)), width=3)
+        self.btn_visa_scanner.pack(side='right', padx=(0, 5), pady=5)
         Label(header, text=f"Keithley 2400: Memristor {self.MODULE_TITLE}", bg=self.CLR_HEADER,
               fg=self.CLR_ACCENT_GOLD, font=font_title_main).pack(side='left', padx=20, pady=10)
         Label(header, text=f"Version: {self.PROGRAM_VERSION} | protocol v{PROTOCOL_VERSION}", bg=self.CLR_HEADER,
@@ -1962,6 +1974,23 @@ class MemristorGuiBase:
             return
         Process(target=run_script_process, args=(path, [])).start()
 
+    def launch_visa_scanner(self, needed=None):
+        """Launch the standalone VISA Instrument Scanner utility."""
+        try:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            scanner_path = os.path.join(script_dir, "..", "..", "utils", "VISA_Instrument_Scanner_GUI.py")
+            if not os.path.exists(scanner_path):
+                messagebox.showerror(
+                    "File Not Found",
+                    f"VISA Instrument Scanner not found:\n{scanner_path}")
+                return
+            argv = ["--needed", ",".join(needed)] if needed else []
+            if any(bool(getattr(self, _a, False)) for _a in ("is_running", "running", "is_stabilizing", "_stopping", "polling_active", "output_live", "busy", "is_calibrating", "is_monitoring")) or (getattr(self, "experiment_state", None) is not None and str(getattr(self, "experiment_state")).strip().lower() not in ("", "idle", "none")):
+                argv.append("--measurement-active")
+            Process(target=run_script_process, args=(scanner_path, argv)).start()
+        except Exception as e:
+            messagebox.showerror("Launch Error", f"Failed to launch VISA Instrument Scanner: {e}")
+
     def launch_plotter(self):
         path = plotter_path()
         if not os.path.exists(path):
@@ -2493,6 +2522,7 @@ class SweepGUI(MemristorGuiBase):
         self.points.append(row)
 
     def redraw(self):
+        from matplotlib.lines import Line2D
         p = self.params or {}
         for ax in (self.ax_lin, self.ax_log):
             ax.clear()
@@ -2503,26 +2533,51 @@ class SweepGUI(MemristorGuiBase):
         self.ax_log.set_yscale("log")
         self.ax_lin.set_title("I vs. V (Linear)", fontsize=10.5, fontweight='bold', pad=8)
         self.ax_log.set_title("|I| vs. V (Log)", fontsize=10.5, fontweight='bold', pad=8)
-        loops = sorted({r["loop"] for r in self.points})
-        for loop in loops:
-            for seg in (1, 2, 3, 4):
-                rows = [r for r in self.points if r["loop"] == loop and r["segment"] == seg]
+        by_ls = {}
+        loop_set = set()
+        for r in self.points:
+            lp = r["loop"]
+            loop_set.add(lp)
+            by_ls.setdefault((lp, r["segment"]), []).append(r)
+        loops = sorted(loop_set)
+        nan = float('nan')
+        for seg in (1, 2, 3, 4):
+            colour = SEGMENT_COLOURS[(seg - 1) % 4]
+            lv, li, li_abs = [], [], []
+            fv, fi, fi_abs = [], [], []
+            hv, hi, hi_abs = [], [], []
+            for loop in loops:
+                rows = by_ls.get((loop, seg))
                 if not rows:
                     continue
-                v = [r["V_meas_V"] for r in rows]
-                i = [r["I_A"] for r in rows]
-                colour = SEGMENT_COLOURS[(seg - 1) % 4]
-                label = f"loop {loop}" if seg == 1 else None
-                self.ax_lin.plot(v, i, '-', color=colour, lw=1.0, label=label)
-                self.ax_log.plot(v, [abs(x) if x else float('nan') for x in i], '-', color=colour, lw=1.0)
-                full = [(a, b) for a, b, r in zip(v, i, rows) if not r["compliance_flag"]]
-                hollow = [(a, b) for a, b, r in zip(v, i, rows) if r["compliance_flag"]]
-                if full:
-                    self.ax_lin.plot([a for a, _ in full], [b for _, b in full], 'o', ms=3, color=colour)
-                    self.ax_log.plot([a for a, _ in full], [abs(b) if b else float('nan') for _, b in full], 'o', ms=3, color=colour)
-                if hollow:
-                    self.ax_lin.plot([a for a, _ in hollow], [b for _, b in hollow], 'o', ms=5, mfc='none', color=colour)
-                    self.ax_log.plot([a for a, _ in hollow], [abs(b) if b else float('nan') for _, b in hollow], 'o', ms=5, mfc='none', color=colour)
+                if lv:
+                    lv.append(nan)
+                    li.append(nan)
+                    li_abs.append(nan)
+                for r in rows:
+                    vv = r["V_meas_V"]
+                    ii = r["I_A"]
+                    ia = abs(ii) if ii else nan
+                    lv.append(vv)
+                    li.append(ii)
+                    li_abs.append(ia)
+                    if r["compliance_flag"]:
+                        hv.append(vv)
+                        hi.append(ii)
+                        hi_abs.append(ia)
+                    else:
+                        fv.append(vv)
+                        fi.append(ii)
+                        fi_abs.append(ia)
+            if lv:
+                self.ax_lin.plot(lv, li, '-', color=colour, lw=1.0)
+                self.ax_log.plot(lv, li_abs, '-', color=colour, lw=1.0)
+            if fv:
+                self.ax_lin.plot(fv, fi, 'o', ms=3, color=colour)
+                self.ax_log.plot(fv, fi_abs, 'o', ms=3, color=colour)
+            if hv:
+                self.ax_lin.plot(hv, hi, 'o', ms=5, mfc='none', color=colour)
+                self.ax_log.plot(hv, hi_abs, 'o', ms=5, mfc='none', color=colour)
         if p.get("i_cc_plus"):
             self.ax_lin.axhline(p["i_cc_plus"], ls='--', lw=0.8, color='#777777')
             self.ax_lin.axhline(-p["i_cc_minus"], ls='--', lw=0.8, color='#777777')
@@ -2533,7 +2588,13 @@ class SweepGUI(MemristorGuiBase):
             # One more column per 25 loops so many loops never outgrow the
             # axes; 'best' placement is O(lines) per redraw, so pin it once long.
             n = len(loops)
-            leg = self.ax_lin.legend(fontsize=8 if n <= 10 else 7,
+            seg1_colour = SEGMENT_COLOURS[0]
+            handles = [
+                Line2D([], [], color=seg1_colour, lw=1.0, label=f"loop {loop}")
+                for loop in loops if (loop, 1) in by_ls
+            ]
+            leg = self.ax_lin.legend(handles=handles,
+                                     fontsize=8 if n <= 10 else 7,
                                      loc='best' if n <= 10 else 'upper left',
                                      ncol=-(-n // 25), columnspacing=0.8,
                                      handlelength=1.2, handletextpad=0.4,

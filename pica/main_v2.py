@@ -189,14 +189,14 @@ def launch_gpib_scanner():
         return None
 
 
-def launch_visa_scanner():
+def launch_visa_scanner(argv=None):
     """The standalone live-status VISA Instrument Scanner in its own process."""
     if not os.path.exists(VISA_SCANNER_PATH):
         messagebox.showerror("File Not Found",
                              f"VISA Instrument Scanner not found at:\n{VISA_SCANNER_PATH}")
         return None
     try:
-        return _spawn_by_key("VISA Instrument Scanner", VISA_SCANNER_PATH)
+        return _spawn_by_key("VISA Instrument Scanner", VISA_SCANNER_PATH, argv=argv)
     except Exception as e:
         messagebox.showerror("Launch Error",
                              f"Failed to launch VISA Instrument Scanner: {e}")
@@ -445,15 +445,17 @@ def _gpib_address_of(resource):
     return int(m.group(1)) if m else None
 
 
+_GPIB_SECONDARY_RE = re.compile(r"^GPIB\d*::\d+::\d+(?:::|$)", re.IGNORECASE)
+
+
 def _is_secondary_gpib(resource):
-    """True for a GPIB secondary-address resource (GPIB1::12::5::INSTR).
+    """True for a GPIB secondary-address resource (GPIB1::12::5::INSTR or GPIB1::12::5).
 
     The Lakeshore 340 and 350 answer on every secondary address of their
     primary one, so each is listed 31 more times; nothing in the lab uses
     secondary addresses. Skipping them is the Instrument Status toggle.
     """
-    parts = resource.split("::")
-    return len(parts) == 4 and parts[0].upper().startswith("GPIB")
+    return bool(_GPIB_SECONDARY_RE.match(str(resource or "").strip()))
 
 
 def _is_probeable(resource):
@@ -1117,7 +1119,14 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
             try:
                 inst = rm.open_resource(res)
                 inst.timeout = IDN_TIMEOUT_MS
-                idn = inst.query("*IDN?").strip()
+                if addr == 10:
+                    try:
+                        inst.read_termination = ""
+                        inst.write_termination = ""
+                        inst.send_end = True
+                    except Exception:
+                        pass
+                idn = inst.query("*IDN?").strip("\x00 \r\n\t")
             except Exception:
                 idn = None
             finally:
@@ -1160,15 +1169,32 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
         # One temperature snapshot: the Lakeshore if present, otherwise the
         # Cryocon. Both are single read-only queries; nothing is configured.
         if lakeshore_resource:
+            inst = None
             try:
                 inst = rm.open_resource(lakeshore_resource)
                 inst.timeout = TEMP_TIMEOUT_MS
-                temp = inst.query("KRDG? A").strip()
-                result['temperature'] = float(temp)
+                temp = inst.query("KRDG? A").strip("\x00 \r\n\t")
+                t_val = float(temp)
+                if not (t_val == t_val and t_val > 0.0 and t_val < 1e9):
+                    raise ValueError(f"invalid Kelvin reading {t_val!r}")
+                try:
+                    rdgst = str(inst.query("RDGST? A")).strip("\x00 \r\n\t")
+                    if rdgst and int(rdgst) != 0:
+                        raise ValueError(f"sensor status RDGST? A = {rdgst}")
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+                result['temperature'] = t_val
                 result['temp_source'] = f"{lakeshore_name} · Input A"
-                inst.close()
             except Exception:
                 result['temperature'] = None
+            finally:
+                if inst is not None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
 
         if result['temperature'] is None and cryocon_resource:
             try:
@@ -3840,8 +3866,8 @@ class PICALauncherV2:
         # hand-edited file (PROTECTED_ADDRESS_FILE) so they are skipped from
         # the very first scan.
         self._session_protected = load_protected_addresses()
-        # Instrument Status toggle; off by default, read at each scan's start.
-        self._skip_secondary = tk.BooleanVar(master=self.root, value=False)
+        # Instrument Status toggle; hide secondary GPIB addresses by default.
+        self._skip_secondary = tk.BooleanVar(master=self.root, value=True)
         # System Under Use & temperature controller: Quick Select is narrowed
         # to the active rig (default CCR, Lake Shore 350 & 340). Read once
         # here; written back only when the user changes a selector.
@@ -9079,6 +9105,11 @@ class PICALauncherV2:
 
     def launch_script(self, script_key, argv=None):
         script_key = canonical_key(script_key)   # old names of renamed modules
+        if script_key == "VISA Instrument Scanner":
+            proc = self._launch_visa_scanner(argv=argv)
+            if proc is not None:
+                self._remember_launch(script_key)
+            return
         script_path = self.SCRIPT_PATHS.get(script_key)
         if not script_path:
             self.log(f"ERROR: Unknown module key '{script_key}'.")
@@ -9537,15 +9568,35 @@ class PICALauncherV2:
         self._track_process(proc, "GPIB / VISA Scanner", is_utility=True,
                             script_key="GPIB Scanner")
 
-    def _launch_visa_scanner(self):
+    def _launch_visa_scanner(self, argv=None):
         if not PYVISA_AVAILABLE:
             messagebox.showerror("Dependency Missing",
                                  "The 'pyvisa' library is required.\n\npip install pyvisa pyvisa-py")
-            return
-        proc = launch_visa_scanner()
+            return None
+        self.launched_processes = [
+            p for p in self.launched_processes if _is_proc_alive(p)]
+        active_measurements = [
+            p for p in self.launched_processes
+            if not getattr(p, 'pica_is_utility', False)]
+        launch_argv = list(argv) if argv else None
+        if active_measurements:
+            proceed = messagebox.askyesno(
+                "Measurement in progress",
+                "A measurement launched from this window is still running.\n\n"
+                "Open VISA Instrument Scanner in standby mode (auto-scan disabled "
+                "so it will not probe the bus until you click Rescan)?",
+                icon='warning', default='no')
+            if not proceed:
+                return None
+            launch_argv = list(launch_argv or [])
+            if "--measurement-active" not in launch_argv:
+                launch_argv.append("--measurement-active")
+        proc = (launch_visa_scanner(argv=launch_argv)
+                if launch_argv is not None else launch_visa_scanner())
         self._track_process(proc, "VISA Instrument Scanner (Live Status)",
                             is_utility=True,
                             script_key="VISA Instrument Scanner")
+        return proc
 
     def _launch_plotter_utility(self):
         proc = launch_plotter_utility()

@@ -47,7 +47,7 @@ ADDRESS_BOOK = [
     (8, "In use", "SRS SR830 lock-in", "GPIB1", ADDRESS_BOOK_SEEN, ""),
     (9, "Avoid", "", "", "", "Agilent 34970A factory default"),
     (10, "In use", "Novocontrol Alpha-AN", "BDS GPIB0", "22 Oct 2026",
-     "BDS PC bus, not the rack. Not SCPI: never probe"),
+     "BDS PC bus, not the rack. Answers *IDN? (EOI-only); never probe mid-run"),
     (11, "In use", "Tektronix AFG3022B", "GPIB1", ADDRESS_BOOK_SEEN,
      "Switched on/off at the rack"),
     (12, "In use", "Lakeshore 350", "GPIB1", ADDRESS_BOOK_SEEN,

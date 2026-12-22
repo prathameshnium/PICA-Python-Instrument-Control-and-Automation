@@ -4543,9 +4543,10 @@ class CCRTempControlGUI:
         except Exception as e:
             self._visa_queue.put(("err", str(e)))
         finally:
-            if probe is not None and probe.rm is not None:
-                try: probe.rm.close()
-                except Exception: pass
+            # Never call probe.rm.close(): PyVISA's ResourceManager is a shared
+            # process-wide singleton, so closing it invalidates self.ls350.rm
+            # and breaks subsequent Connect calls with InvalidSession.
+            pass
 
     def _poll_visa_queue(self):
         try:

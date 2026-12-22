@@ -104,6 +104,8 @@ pica/CONTRIBUTING.md
 gpib_lifeline_report_*.txt
 # launcher v2 "System Under Use" choice, written per lab PC
 pica/launcher_system.json
+# protected GPIB address list, written per lab PC by launcher v2 & VISA scanner
+pica/launcher_protected_gpib.json
 # per-PC launcher data (Recently used list, future state and diagnostic
 # scratch files); never part of the repository
 pica/local_data/
