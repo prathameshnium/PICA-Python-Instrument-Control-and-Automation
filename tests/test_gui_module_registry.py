@@ -24,6 +24,7 @@ import pytest
 matplotlib.use("Agg")
 
 from pica import cli
+from tests.gui_mock_test_support import preserve_pica_pkg_submodules  # noqa: E402
 
 PICA_ROOT = pathlib.Path(__file__).resolve().parent.parent / "pica"
 
@@ -107,15 +108,16 @@ def deep_mock_gui_env():
         "PIL.Image": MagicMock(),
         "PIL.ImageTk": MagicMock(),
     }
-    with patch.dict(
-        "sys.modules",
-        {
-            **mocked_modules,
-            "sys": sys.modules["sys"],
-            "warnings": sys.modules["warnings"],
-        },
-    ):
-        yield
+    with preserve_pica_pkg_submodules():
+        with patch.dict(
+            "sys.modules",
+            {
+                **mocked_modules,
+                "sys": sys.modules["sys"],
+                "warnings": sys.modules["warnings"],
+            },
+        ):
+            yield
 
 
 def test_gui_modules_are_discoverable():

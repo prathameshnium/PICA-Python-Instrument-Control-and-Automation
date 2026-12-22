@@ -526,6 +526,11 @@ def _parse_ppms(path_or_text, is_path=False, init_T=300.0, init_H=0.0):
 
 def test_ppms_sweep_mode_executes_body_and_tracks_final_field_on_sequence1():
     seq1 = os.path.join(REPO_ROOT, "pica", "PPMS", "data_file_for_ref", "Sequence1.seq")
+    if not os.path.exists(seq1):
+        pytest.skip(
+            "PPMS reference sequences not present (gitignored lab data) - "
+            "skipping reference check."
+        )
     segs = _parse_ppms(seq1, is_path=True)
     lpt = [s for s in segs if s["cmd"] == "LPT"]
     assert len(lpt) == 1
@@ -543,6 +548,29 @@ def test_ppms_sweep_mode_executes_body_and_tracks_final_field_on_sequence1():
     assert post_flds[0]["H0"] == 3000.0
     assert post_flds[0]["H1"] == 0.0
     assert abs((post_flds[0]["t1"] - post_flds[0]["t0"]) - 60.0) < 1e-6
+
+
+def test_ppms_scant_sweep_mode_executes_body_and_tracks_final_field():
+    seq = "\n".join([
+        "LPT SCANT 50 200 5.0 10 0 2",   # ramp_s = 150/5*60 = 1800 s
+        "FLD FIELD 0 50 0 1",            # iter 1: 0 s; iters 2..10: 2000->0 = 40 s
+        "WAI WAITFOR 100 0 0 0 0 0",     # 100 s/iter
+        "FLD FIELD 2000 50 0 1",         # 0->2000 = 40 s/iter
+        "WAI WAITFOR 100 0 0 0 0 0",     # 100 s/iter
+        "ENT EOS",
+        "FLD FIELD 0 50 2 0",            # post-loop: 2000->0 @ 50 Oe/s = 40 s
+    ])
+    segs = _parse_ppms(seq, init_T=50.0, init_H=0.0)
+    assert len(segs) == 2
+    scan, post_fld = segs[0], segs[1]
+    # Iter 1: 0 + 100 + 40 + 100 = 240 s; iters 2..10: 9 * (40 + 100 + 40 + 100) = 2520 s
+    # Total body = 2760 s > ramp_s (1800 s)
+    assert abs((scan["t1"] - scan["t0"]) - 2760.0) < 1e-6
+    assert scan["T1"] == 200.0
+    assert scan["H1"] == 2000.0
+    assert post_fld["cmd"] == "FLD"
+    assert post_fld["H0"] == 2000.0 and post_fld["H1"] == 0.0
+    assert abs((post_fld["t1"] - post_fld["t0"]) - 40.0) < 1e-6
 
 
 def test_ppms_scanh_sweep_mode_executes_body_and_tracks_final_temp():

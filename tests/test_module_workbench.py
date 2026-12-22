@@ -631,7 +631,12 @@ def test_neutral_wording():
 @pytest.fixture
 def bench(staging, monkeypatch):
     import tkinter as tk
+    from unittest.mock import NonCallableMock
     from pica.utils import Module_Workbench_GUI as wb
+    assert not isinstance(wb.tk, NonCallableMock), (
+        "Module_Workbench_GUI was imported with a mocked tkinter; an earlier "
+        "test leaked a mocked submodule onto pica.utils"
+    )
     root = tk.Tk()              # skips here unless PICA_REAL_WINDOWS=1
     asked = []
     answers = {"askyesno": True, "askokcancel": True, "askyesnocancel": True}

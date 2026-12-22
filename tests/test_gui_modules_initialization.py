@@ -12,17 +12,14 @@ from pica.cli import ALL_GUI_MODULES
 def test_gui_module_initialization(module_path, safe_matplotlib):
 
     try:
-        # 1. Import the module.
-        # If an earlier test already imported it without the tkinter mock in
-        # place, its module-level `import tkinter as tk` is bound to the REAL
-        # module and the mock_tkinter sys.modules patch cannot rebind it -- the
-        # module then hits real Tk and fails with "no default root window".
-        # Reloading re-executes the module body so `tk` picks up the mock,
-        # making this test independent of test execution order.
-        if module_path in sys.modules:
-            gui_module = importlib.reload(sys.modules[module_path])
-        else:
-            gui_module = importlib.import_module(module_path)
+        # 1. Import a fresh copy of the module under mock_tkinter.
+        # Pop from the patched sys.modules copy rather than calling
+        # importlib.reload(), which would mutate a pre-existing real module
+        # object in place and poison later tests that hold a reference to it.
+        # On fixture teardown, patch.dict restores sys.modules and
+        # preserve_pica_pkg_submodules() restores parent package attributes.
+        sys.modules.pop(module_path, None)
+        gui_module = importlib.import_module(module_path)
 
         # 2. Find the GUI class
         gui_class = None

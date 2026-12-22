@@ -4,6 +4,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 import sys
 import matplotlib
+from tests.gui_mock_test_support import preserve_pica_pkg_submodules
 
 # Force Agg backend immediately when tests start
 matplotlib.use('Agg')
@@ -150,10 +151,11 @@ def mock_tkinter():
         'PIL.Image': MagicMock(),
         'PIL.ImageTk': MagicMock(),
     }
-    with patch.dict('sys.modules', {
-        **mocked_modules,
-        # Keep real sys and warnings
-        'sys': sys.modules['sys'], 
-        'warnings': sys.modules['warnings'],
-    }):
-        yield
+    with preserve_pica_pkg_submodules():
+        with patch.dict('sys.modules', {
+            **mocked_modules,
+            # Keep real sys and warnings
+            'sys': sys.modules['sys'],
+            'warnings': sys.modules['warnings'],
+        }):
+            yield

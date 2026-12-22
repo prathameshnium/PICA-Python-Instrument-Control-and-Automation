@@ -13,6 +13,8 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
+from tests.gui_mock_test_support import preserve_pica_pkg_submodules  # noqa: E402
+
 GUI_TARGETS = [
     "pica.keithley.k6517b.High_Resistance.IV_K6517B_GUI",
     "pica.keithley.k6517b.High_Resistance.RT_K6517B_L350_T_Control_GUI",
@@ -55,19 +57,20 @@ def safe_gui_environment():
         mock_canvas_instance.get_tk_widget.return_value = MagicMock()
 
         # Also mock other heavy libs just in case
-        with patch.dict('sys.modules', {
-            'tkinter': MagicMock(),
-            'tkinter.ttk': MagicMock(),
-            'tkinter.filedialog': MagicMock(),
-            'tkinter.messagebox': MagicMock(),
-            'tkinter.simpledialog': MagicMock(),
-            'pyvisa': MagicMock(),
-            'pymeasure': MagicMock(),
-            'PIL': MagicMock(),
-            'PIL.Image': MagicMock(),
-            'PIL.ImageTk': MagicMock()
-        }):
-            yield
+        with preserve_pica_pkg_submodules():
+            with patch.dict('sys.modules', {
+                'tkinter': MagicMock(),
+                'tkinter.ttk': MagicMock(),
+                'tkinter.filedialog': MagicMock(),
+                'tkinter.messagebox': MagicMock(),
+                'tkinter.simpledialog': MagicMock(),
+                'pyvisa': MagicMock(),
+                'pymeasure': MagicMock(),
+                'PIL': MagicMock(),
+                'PIL.Image': MagicMock(),
+                'PIL.ImageTk': MagicMock()
+            }):
+                yield
 
 @pytest.mark.parametrize("module_name", GUI_TARGETS)
 def test_instantiate_gui_layout(module_name, safe_gui_environment):

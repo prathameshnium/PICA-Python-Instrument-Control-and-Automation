@@ -166,10 +166,25 @@ def test_k6221_compliance_diagnostics_registered_and_excluded_from_readonly_diag
 # 3. FINAL-A-011: tests/test_full_stack_simulation.py guards
 # ---------------------------------------------------------------------------
 
+def _only_import(real_import_module, target_name, fake_mod):
+    """Return fake_mod only for target_name; delegate all other imports.
+
+    On Python 3.11+, unittest.mock.patch resolves dotted targets through
+    pkgutil.resolve_name -> importlib.import_module, so an unconditional
+    return_value patch hijacks inner patch('pyvisa.ResourceManager') calls.
+    """
+    def _import(name, *args, **kwargs):
+        if name == target_name:
+            return fake_mod
+        return real_import_module(name, *args, **kwargs)
+    return _import
+
+
 def test_full_stack_run_module_safely_propagates_unexpected_exceptions():
     from tests import test_full_stack_simulation as fss
 
     case = fss.TestDeepSimulation()
+    real_import_module = fss.importlib.import_module
 
     # Unexpected exception must NOT be swallowed.
     bad_mod = types.ModuleType("_fake_crashing_mod")
@@ -178,7 +193,11 @@ def test_full_stack_run_module_safely_propagates_unexpected_exceptions():
         raise RuntimeError("unexpected instrument crash")
 
     bad_mod.main = _boom
-    with patch.object(fss.importlib, "import_module", return_value=bad_mod):
+    with patch.object(
+        fss.importlib,
+        "import_module",
+        side_effect=_only_import(real_import_module, "_fake_crashing_mod", bad_mod),
+    ):
         with pytest.raises(RuntimeError, match="unexpected instrument crash"):
             case.run_module_safely("_fake_crashing_mod")
 
@@ -189,10 +208,15 @@ def test_full_stack_run_module_safely_propagates_unexpected_exceptions():
         raise RuntimeError("Force Test Exit")
 
     breaker_mod.main = _break
-    with patch.object(fss.importlib, "import_module", return_value=breaker_mod):
+    with patch.object(
+        fss.importlib,
+        "import_module",
+        side_effect=_only_import(real_import_module, "_fake_breaker_mod", breaker_mod),
+    ):
         case.run_module_safely("_fake_breaker_mod")
 
 
+@pytest.mark.usefixtures("mock_tkinter")
 def test_full_stack_lakeshore_test_strictly_requires_range_1_0():
     from tests import test_full_stack_simulation as fss
 
@@ -216,7 +240,13 @@ def test_full_stack_lakeshore_test_strictly_requires_range_1_0():
 
     fake_mod.main = _main_without_heater_off
 
-    with patch.object(fss.importlib, "import_module", return_value=fake_mod):
+    real_import_module = fss.importlib.import_module
+    target = "pica.lakeshore.Instrument_Control.T_Control_L350_Simple_Instrument_Control"
+    with patch.object(
+        fss.importlib,
+        "import_module",
+        side_effect=_only_import(real_import_module, target, fake_mod),
+    ):
         with pytest.raises(AssertionError, match="RANGE 1,0"):
             case.test_lakeshore_visa_communication()
 
