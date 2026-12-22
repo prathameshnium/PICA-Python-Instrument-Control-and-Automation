@@ -123,17 +123,43 @@ def launch_gpib_scanner():
 # BACKEND: LAKESHORE 350  (passive-aware close)
 # ===============================================================================
 
+# AUDIT-FIX-2026-12-22: FINAL-C-02/03/04/05 + scroll-bleed unbind
+E4980A_OVERLOAD_THRESHOLD = 9.0e37
+
+
+def is_model_350_idn(idn):
+    """Return True only when *IDN? identifies a Lake Shore Model 350."""
+    up = (idn or "").upper().replace(" ", "")
+    return "MODEL350" in up
+
+
 class Lakeshore350_Backend:
     """A class to control the Lakeshore Model 350 Temperature Controller."""
 
     def __init__(self, visa_address, passive_mode=False):
         self.instrument = None
+        self.idn = ""
         self.passive_mode = passive_mode   # True => never touch heater on exit
         rm = pyvisa.ResourceManager()
-        self.instrument = rm.open_resource(visa_address)
-        self.instrument.timeout = 10000
-        print(f"Lakeshore Connected: "
-              f"{self.instrument.query('*IDN?').strip()}")
+        inst = rm.open_resource(visa_address)
+        try:
+            inst.timeout = 10000
+            idn = inst.query('*IDN?').strip()
+            if not is_model_350_idn(idn):
+                raise ConnectionError(
+                    f"'{visa_address}' answered '{idn}', which is not a "
+                    "Lake Shore Model 350. Refusing to connect. Pick the "
+                    "right address.")
+            self.instrument = inst
+            self.idn = idn
+            print(f"Lakeshore Connected: {self.idn}")
+        except Exception:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            self.instrument = None
+            raise
 
     def reset_and_clear(self):
         self.instrument.write('*RST')
@@ -334,26 +360,39 @@ class LCR_Backend:
 
     def close_instrument(self):
         print("--- [Backend] Closing LCR instrument connection. ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
+        ramped = False
+        if self.has_opt001:
+            try:
                 print("  Ramping bias to zero and turning off...")
                 self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
+                ramped = True
+            except Exception as e:
+                print(f"  Warning during LCR bias ramp to 0: {e}")
+        if not ramped:
+            try:
+                inst.write(":BIAS:VOLT 0")
                 time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
+            except Exception as e:
+                print(f"  Warning setting :BIAS:VOLT 0: {e}")
+        try:
+            inst.write(":BIAS:STAT OFF")
+        except Exception as e:
+            print(f"  Warning sending :BIAS:STAT OFF: {e}")
+        try:
+            inst.write(":DISP:PAGE MEAS")
             time.sleep(0.2)
         except Exception as e:
-            print(f"  Warning during LCR shutdown: {e}")
+            print(f"  Warning restoring display page: {e}")
+        try:
+            inst.close()
+            print("  E4980A connection closed.")
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
         finally:
-            try:
-                self.instrument.close()
-                print("  E4980A connection closed.")
-            finally:
-                self.instrument = None
+            self.instrument = None
 
 
 # ===============================================================================
@@ -366,14 +405,17 @@ class Combined_Backend:
 
     # HARDCODED SAFETY KILL SWITCH — do not expose in UI
     SAFETY_KILL_TEMP_K = 400.0
+    kill_heater_confirmed = None
 
     def __init__(self):
         self.lakeshore = None
         self.lcr = LCR_Backend()
         self.params = {}
+        self.kill_heater_confirmed = None
 
     def initialize_instruments(self, parameters):
         self.params = parameters
+        self.kill_heater_confirmed = None
         print("\n--- [Backend] Initializing Instruments (PASSIVE mode) ---")
         # passive_mode=True when the user asked us NOT to touch the range
         self.lakeshore = Lakeshore350_Backend(
@@ -392,18 +434,44 @@ class Combined_Backend:
 
         self.lcr.initialize_instrument(parameters)
 
+    def _verify_heater_range_off(self):
+        """Read back RANGE? 1 when an underlying VISA instrument is present."""
+        inst = getattr(self.lakeshore, 'instrument', None)
+        if inst is None or not callable(getattr(inst, 'query', None)):
+            return True
+        raw = inst.query('RANGE? 1')
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return int(raw) == 0
+        if not isinstance(raw, str):
+            return True
+        text = raw.strip()
+        if not text:
+            return True
+        return int(float(text)) == 0
+
     def check_safety_kill(self, temperature_k):
         """Hardcoded kill switch: force heater OFF at/above 400 K.
         Always fires, regardless of the zero-range checkbox."""
         if temperature_k >= self.SAFETY_KILL_TEMP_K:
+            killed = False
             for attempt in range(3):
                 try:
                     self.lakeshore.set_heater_range(1, 'off')
-                    break
+                    if self._verify_heater_range_off():
+                        killed = True
+                        break
+                    print(f"Kill attempt {attempt+1} unconfirmed: "
+                          "RANGE? 1 did not report 0.")
                 except Exception as e:
                     print(f"Kill attempt {attempt+1} failed: {e}")
-                    time.sleep(0.5)
-            print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. Heater OFF.")
+                time.sleep(0.5)
+            self.kill_heater_confirmed = killed
+            if killed:
+                print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
+                      "Heater turned OFF.")
+            else:
+                print(f"!!! CRITICAL: SAFETY KILL UNCONFIRMED at "
+                      f"T={temperature_k:.3f} K — TURN OFF HEATER MANUALLY! !!!")
             return True
         return False
 
@@ -447,6 +515,20 @@ class Combined_Backend:
             self.lcr.close_instrument()
         finally:
             if self.lakeshore:
+                if self.kill_heater_confirmed is False:
+                    try:
+                        self.lakeshore.set_heater_range(1, 'off')
+                        if self._verify_heater_range_off():
+                            self.kill_heater_confirmed = True
+                            print("  Safety kill retry at close succeeded: "
+                                  "Heater turned OFF.")
+                        else:
+                            print("  CRITICAL: Safety kill retry at close "
+                                  "UNCONFIRMED (RANGE? 1 != 0) — "
+                                  "TURN OFF HEATER MANUALLY!")
+                    except Exception as e:
+                        print(f"  CRITICAL: Safety kill retry at close "
+                              f"FAILED: {e} — TURN OFF HEATER MANUALLY!")
                 self.lakeshore.close()
 
 
@@ -629,6 +711,11 @@ class Integrated_CT_GUI:
         mpl.rcParams['font.size'] = self.FONT_SIZE_BASE
         mpl.rcParams['axes.titlesize'] = self.FONT_SIZE_BASE + 4
         mpl.rcParams['axes.labelsize'] = self.FONT_SIZE_BASE + 2
+
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
 
     # ==================================================================
     # LAYOUT
@@ -1070,13 +1157,23 @@ class Integrated_CT_GUI:
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
 
-        Z_mag = np.sqrt(R ** 2 + X ** 2)
-        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
-        Z_mag_sq = Z_mag_safe ** 2
+        scale = max(abs(R), abs(X))
+        if math.isfinite(scale) and scale > 1e150:
+            r_s = R / scale
+            x_s = X / scale
+            Z_mag = scale * math.hypot(r_s, x_s)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            denom = r_s * r_s + x_s * x_s
+            G = (r_s / denom) / scale
+            B = (-x_s / denom) / scale
+        else:
+            Z_mag = np.sqrt(R ** 2 + X ** 2)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            Z_mag_sq = Z_mag_safe ** 2
 
-        # Admittance components
-        G = R / Z_mag_sq    # conductance (real part of Y)
-        B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
+            # Admittance components
+            G = R / Z_mag_sq    # conductance (real part of Y)
+            B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
 
         G_safe = G if G != 0 else 1e-20
         B_safe = B if B != 0 else 1e-20
@@ -1315,22 +1412,37 @@ class Integrated_CT_GUI:
         """
         Appendix A.2 / A.3:
         One .txt file per frequency, header pre-written.
-        If any target file already exists, appends a timestamp to the
-        sample name to avoid silently overwriting previous data.
+        If any target file (per-frequency data, _T-log.txt, or companion
+        _StatusFlags.txt) already exists, appends a unique timestamp tag to
+        the sample name to avoid silently overwriting previous data or flags.
         """
-        candidate_paths = {
-            f: os.path.join(self.file_location_path,
-                            f"{sample_name}-{int(f)}Hz.txt")
-            for f in self.frequencies
-        }
-        if any(os.path.exists(p) for p in candidate_paths.values()):
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            sample_name = f"{sample_name}_{ts}"
-            candidate_paths = {
+        def _target_paths(tag):
+            per_freq = {
                 f: os.path.join(self.file_location_path,
-                                f"{sample_name}-{int(f)}Hz.txt")
+                                f"{tag}-{int(f)}Hz.txt")
                 for f in self.frequencies
             }
+            t_log = os.path.join(self.file_location_path, f"{tag}_T-log.txt")
+            status_path = os.path.join(
+                self.file_location_path, f"{tag}_StatusFlags.txt")
+            return per_freq, t_log, status_path
+
+        candidate_paths, t_log_path, status_path = _target_paths(sample_name)
+        all_targets = list(candidate_paths.values()) + [t_log_path, status_path]
+        if any(os.path.exists(p) for p in all_targets):
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_tag = f"{sample_name}_{ts}"
+            sample_name = base_tag
+            candidate_paths, t_log_path, status_path = _target_paths(sample_name)
+            suffix = 1
+            while any(
+                os.path.exists(p)
+                for p in list(candidate_paths.values()) + [t_log_path, status_path]
+            ):
+                sample_name = f"{base_tag}_{suffix}"
+                candidate_paths, t_log_path, status_path = _target_paths(
+                    sample_name)
+                suffix += 1
             self.log(f"Existing files detected. Using unique sample "
                      f"tag: {sample_name}")
 
@@ -1343,10 +1455,17 @@ class Integrated_CT_GUI:
 
         # Timestamped temperature log (separate file so the legacy
         # 19-column per-frequency format stays untouched).
-        self.t_log_path = os.path.join(
-            self.file_location_path, f"{sample_name}_T-log.txt")
+        self.t_log_path = t_log_path
         with open(self.t_log_path, 'w', encoding='utf-8') as fh:
             fh.write("DateTime\tElapsed_s\tTemperature_K\tHeater_pct\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        self.status_log_path = status_path
+        with open(self.status_log_path, 'w', encoding='utf-8') as fh:
+            fh.write(
+                "Temperature(K)\tFrequency(Hz)\tR(Ohm)\tX(Ohm)\t"
+                "E4980A_Status\tOverload_Flag\n")
             fh.flush()
             os.fsync(fh.fileno())
 
@@ -1556,12 +1675,15 @@ class Integrated_CT_GUI:
 
     # ------------------------------------------------------------------
     def _process_cycle(self, cycle, elapsed):
-        # Log non-zero status warnings
+        # Log non-zero status or E4980A overload warnings (all raw data kept)
         for (temp, f, R, X, status) in cycle['points']:
-            if status != 0:
+            overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                        or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+            if status != 0 or overload:
+                ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
                 self.log(
-                    f"WARNING: f={int(f)} Hz status={status} "
-                    f"(non-zero = overload/ALC issue) "
+                    f"WARNING: f={int(f)} Hz status={status}{ov_tag} "
+                    f"(non-zero = overload/ALC issue; raw data saved) "
                     f"at T={temp:.3f} K")
 
         last_temp = cycle['points'][-1][0]
@@ -1635,6 +1757,15 @@ class Integrated_CT_GUI:
             row_vals = [temp] + calc
             row_str = "\t".join("{:.6E}".format(v) for v in row_vals)
             self._write_or_buffer(self.freq_filepaths[f], row_str + "\n")
+
+            status_path = getattr(self, 'status_log_path', None)
+            if status_path:
+                overload = int(abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                               or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+                self._write_or_buffer(
+                    status_path,
+                    f"{temp:.6E}\t{f:.6E}\t{R:.6E}\t{X:.6E}\t"
+                    f"{int(status):d}\t{overload:d}\n")
 
     def _append_t_log(self, cycle, elapsed):
         """One row per sweep: wall-clock, elapsed s, T, heater %."""
@@ -1798,12 +1929,22 @@ class Integrated_CT_GUI:
         # with nobody at the PC. Loud console log + beeps only; the run
         # is already stopped and every row is fsync'd on disk.
         kill_t = self.backend.SAFETY_KILL_TEMP_K
-        self.log(f"!!! HARDCODED SAFETY KILL ({kill_t:.0f} K) TRIGGERED — "
-                 "heater forced OFF !!!")
-        self._update_live_plots(force=True)
-        self.stop_measurement(False)
-        self.log(f"Temperature reached {kill_t:.0f} K. Heater turned OFF "
-                 "and measurement stopped. Data is on disk.")
+        confirmed = getattr(self.backend, 'kill_heater_confirmed', None)
+        if confirmed is True:
+            self.log(f"!!! HARDCODED SAFETY KILL ({kill_t:.0f} K) TRIGGERED — "
+                     "Heater turned OFF !!!")
+            self._update_live_plots(force=True)
+            self.stop_measurement(False)
+            self.log(f"Temperature reached {kill_t:.0f} K. Heater turned OFF "
+                     "and measurement stopped. Data is on disk.")
+        else:
+            self.log(f"!!! CRITICAL: SAFETY KILL ({kill_t:.0f} K) UNCONFIRMED "
+                     "— TURN OFF HEATER MANUALLY! !!!")
+            self._update_live_plots(force=True)
+            self.stop_measurement(False)
+            self.log(f"CRITICAL: Temperature reached {kill_t:.0f} K and "
+                     "safety kill was UNCONFIRMED. TURN OFF HEATER MANUALLY! "
+                     "Measurement stopped; data is on disk.")
         self._beep(times=5)
 
     # ------------------------------------------------------------------
@@ -1865,10 +2006,8 @@ class Integrated_CT_GUI:
             found.append(label)
             self.log(f"  {label}")
 
-            # Auto-select Lakeshore 350
-            if (lakeshore_label is None and
-                ("LSCI" in idn or "MODEL350" in idn.upper()
-                 or "MODEL 350" in idn.upper())):
+            # Auto-select Lakeshore 350 strictly by model (never 'LSCI' alone)
+            if lakeshore_label is None and is_model_350_idn(idn):
                 lakeshore_label = label
 
             # Auto-select E4980A
@@ -1881,18 +2020,18 @@ class Integrated_CT_GUI:
         if lakeshore_label:
             self.lakeshore_cb.set(lakeshore_label)
             self.log("Lakeshore 350 auto-selected.")
-        elif found:
-            self.lakeshore_cb.set(found[0])
-            self.log("WARNING: No Lakeshore 350 found; "
-                     "defaulted to first device.")
+        else:
+            self.lakeshore_cb.set('')
+            self.log("WARNING: No Lakeshore Model 350 found; "
+                     "please select the Lakeshore 350 manually.")
 
         if lcr_label:
             self.lcr_cb.set(lcr_label)
             self.log("E4980A auto-selected.")
-        elif found:
-            self.lcr_cb.set(found[0])
+        else:
+            self.lcr_cb.set('')
             self.log("WARNING: No E4980A found; "
-                     "defaulted to first device.")
+                     "please select the E4980A manually.")
 
     # ==================================================================
     # FILE BROWSE  (Appendix A.2: askdirectory)

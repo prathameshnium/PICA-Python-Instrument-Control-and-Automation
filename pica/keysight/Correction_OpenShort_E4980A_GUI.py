@@ -235,7 +235,10 @@ class E4980A_CorrectionBackend:
     # ------------------------------------------------------------ settings
     def apply_settings(self, length_m, level_v, alc_on, aper="LONG"):
         """Settings only. Changes no correction data, but the cable length
-        redefines the calibration plane [133]."""
+        redefines the calibration plane [133]. Ensures DC bias is 0 V / OFF
+        so open/short calibration never runs with a leftover bias active."""
+        self._w(":BIAS:VOLT 0")
+        self._w(":BIAS:STAT OFF")
         self._w(f":CORR:LENG {int(length_m)}")
         self._w(f":VOLT {float(level_v)}")
         self._w(":AMPL:ALC ON" if alc_on else ":AMPL:ALC OFF")
@@ -431,6 +434,7 @@ class CorrectionGUI:
         self._console_buffer = []          # records before the file exists
         self.worker = None
         self.busy = False
+        self._force_close_armed = False
         self.queue = queue.Queue()
         self._poll_id = None
         self._live_id = None
@@ -468,6 +472,11 @@ class CorrectionGUI:
                     foreground=self.CLR_FG_LIGHT)
         s.configure('TCombobox', font=self.FONT_BASE)
         s.configure('TNotebook', background=self.CLR_BG_DARK)
+
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
 
     # ------------------------------------------------------------ layout
     def _build(self):
@@ -969,6 +978,7 @@ class CorrectionGUI:
             self.log("Busy: wait for the current step to finish.")
             return
         self.busy = True
+        self._force_close_armed = False
         self._stop_live()
 
         def target():
@@ -1016,6 +1026,7 @@ class CorrectionGUI:
                         pass
                 elif kind == "idle":
                     self.busy = False
+                    self._force_close_armed = False
                     if self.step in (2, 3) and self.connected:
                         self._start_live(self.live_open if self.step == 2 else self.live_short)
         except queue.Empty:
@@ -1437,17 +1448,18 @@ class CorrectionGUI:
             self.log(f"Cannot open folder: {e}")
 
     def _on_closing(self):
+        if self.busy and not getattr(self, "_force_close_armed", False):
+            self._force_close_armed = True
+            self.log("A step is still running on the meter; closing anyway after it "
+                     "finishes would be safer. Close again to force.")
+            return
         self._stop_live()
         if self._poll_id is not None:
             try:
                 self.root.after_cancel(self._poll_id)
             except Exception:
                 pass
-        if self.busy:
-            self.log("A step is still running on the meter; closing anyway after it "
-                     "finishes would be safer. Close again to force.")
-            self.busy = False   # second click closes
-            return
+            self._poll_id = None
         try:
             self.backend.close()
         finally:

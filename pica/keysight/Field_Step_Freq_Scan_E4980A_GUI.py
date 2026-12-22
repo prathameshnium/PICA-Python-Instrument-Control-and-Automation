@@ -465,6 +465,12 @@ THERMO_DEFAULT_ADDR = {THERMO_LS350: "GPIB1::12::INSTR",
                        THERMO_CC34: "GPIB1::23::INSTR"}
 
 
+def is_lakeshore350_idn(idn):
+    """True when *IDN? identifies a Lake Shore Model 350 (not 340/336/etc.)."""
+    compact = str(idn or "").upper().replace(" ", "")
+    return "MODEL350" in compact
+
+
 class Lakeshore350_Link:
     """Passive Lake Shore 350 session: *IDN? once, then KRDG? only.
 
@@ -483,16 +489,25 @@ class Lakeshore350_Link:
         self.instrument = None
         self.idn = ""
         self.rm = pyvisa.ResourceManager()
-        self._open()
+        self._open(strict=True)
 
-    def _open(self):
+    def _open(self, strict=False):
         self.instrument = self.rm.open_resource(self.address)
-        self.instrument.timeout = 10000
-        self.idn = self.instrument.query("*IDN?").strip()
-        if "350" not in self.idn:
+        try:
+            self.instrument.timeout = 10000
+            self.idn = self.instrument.query("*IDN?").strip()
+        except Exception:
+            self.close()
+            raise
+        if not is_lakeshore350_idn(self.idn):
             self._log(
-                f"WARNING: {self.address} IDN does not contain '350': "
-                f"'{self.idn}'.")
+                f"WARNING: {self.address} IDN does not identify Lake Shore "
+                f"Model 350: '{self.idn}'.")
+            if strict:
+                self.close()
+                raise ConnectionError(
+                    f"{self.address} is not a Lake Shore Model 350: it "
+                    f"identifies itself as '{self.idn}'.")
 
     def read_temperature(self):
         """-> (kelvin or None, raw reply)."""
@@ -510,7 +525,7 @@ class Lakeshore350_Link:
     def reconnect(self):
         self.close()
         time.sleep(1.0)
-        self._open()
+        self._open(strict=True)
         return self.idn
 
     def close(self):
@@ -839,26 +854,35 @@ class LCR_Backend:
         return True
 
     def close_instrument(self):
-        if not self.instrument:
+        """Bias to 0 V and OFF, then close. Every step has its own try block:
+        a timeout or ramp error on :BIAS:VOLT? must never skip :BIAS:STAT OFF."""
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
-                self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
-                time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
-            time.sleep(0.2)
-        except Exception as e:
-            print(f"  Warning during E4980A shutdown: {e}")
-        finally:
+
+        def attempt(what, action):
             try:
-                self.instrument.close()
-            except Exception:
-                pass
-            finally:
-                self.instrument = None
+                action()
+                return True
+            except Exception as e:
+                print(f"  Warning during E4980A shutdown ({what}): {e}")
+                return False
+
+        ramped = False
+        if self.has_opt001:
+            ramped = attempt("DC bias ramp to 0", lambda: self.safe_ramp_dc_bias(0.0))
+        if not ramped:
+            if attempt(":BIAS:VOLT 0", lambda: inst.write(":BIAS:VOLT 0")):
+                time.sleep(0.5)
+        attempt(":BIAS:STAT OFF", lambda: inst.write(":BIAS:STAT OFF"))
+        attempt(":DISP:PAGE MEAS", lambda: inst.write(":DISP:PAGE MEAS"))
+        time.sleep(0.2)
+        try:
+            inst.close()
+        except Exception as e:
+            print(f"  Warning closing E4980A VISA session: {e}")
+        finally:
+            self.instrument = None
 
 
 # ===============================================================================
@@ -1042,6 +1066,9 @@ class FieldStepFreqScanGUI:
         self.left_scrollable_frame = sf
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        for cls in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(cls, seq)
 
         self._create_info_frame(sf).pack(fill="x", padx=10, pady=5)
         self._create_sample_frame(sf).pack(fill="x", padx=10, pady=5)
@@ -2172,7 +2199,9 @@ class FieldStepFreqScanGUI:
             self.log(f"ERROR during scan: {e}")
         if e4980_label:
             self.log("E4980A auto-selected.")
-        elif not found:
+        elif found:
+            self.log("No E4980A answered *IDN?; LCR address not auto-selected.")
+        else:
             self.log("No VISA instruments found.")
         self._post("visa_list", found, e4980_label)
 

@@ -1076,7 +1076,7 @@ def dat_metadata_lines(params, c0_farads, freq_hz, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{str(params['wire_mode']).strip()} Wire"
     return [
         f"# Sample: {params['sample_name']} | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -1754,6 +1754,7 @@ class Combined_Backend:
 
     # HARDCODED SAFETY KILL SWITCH — do not expose in UI
     SAFETY_KILL_TEMP_K = 400.0
+    kill_heater_confirmed = None
 
     def __init__(self, log=None):
         self.cryocon = None
@@ -1761,6 +1762,7 @@ class Combined_Backend:
         self.params = {}
         self.log = log if callable(log) else (lambda msg: print(msg))
         self.stop_event = None
+        self.kill_heater_confirmed = None
 
     def _check_stop(self):
         """Raise StopRequested once Stop is pressed during initialise."""
@@ -1782,6 +1784,8 @@ class Combined_Backend:
         raises StopRequested. Nothing in here starts a measurement, and
         the Cryocon is only read (plus the opt-in Start-time STOP)."""
         self.params = parameters
+        if not reconnecting:
+            self.kill_heater_confirmed = None
         self.stop_event = stop_event
         self.lcr.stop_event = stop_event
         print("\n--- [Backend] Initializing Instruments (PASSIVE mode) ---")
@@ -1829,15 +1833,23 @@ class Combined_Backend:
         so the worker still stops the run and the data stays on disk.
         """
         if temperature_k >= self.SAFETY_KILL_TEMP_K:
+            killed = False
             for attempt in range(3):
                 try:
                     self.cryocon.stop_control_loops()
+                    killed = True
                     break
                 except Exception as e:
                     print(f"Kill attempt {attempt+1} failed: {e}")
                     time.sleep(0.5)
-            print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
-                  "Cryocon STOP sent (loops disengaged, heaters off).")
+            self.kill_heater_confirmed = killed
+            if killed:
+                print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
+                      "Cryocon STOP sent (loops disengaged, heaters off).")
+            else:
+                print(f"!!! CRITICAL: SAFETY KILL UNCONFIRMED at "
+                      f"T={temperature_k:.3f} K — Cryocon STOP FAILED! "
+                      "TURN OFF HEATER MANUALLY! !!!")
             return True
         return False
 
@@ -1927,6 +1939,15 @@ class Combined_Backend:
             self.lcr.close_instrument()
         finally:
             if self.cryocon:
+                if getattr(self, 'kill_heater_confirmed', None) is False:
+                    try:
+                        self.cryocon.stop_control_loops()
+                        self.kill_heater_confirmed = True
+                        print("  Close-time retry: Cryocon STOP sent "
+                              "(loops disengaged, heaters off).")
+                    except Exception as e:
+                        print(f"  CRITICAL: Close-time Cryocon STOP retry "
+                              f"failed ({e}) — STOP CRYO-CON MANUALLY!")
                 self.cryocon.close()
 
 
@@ -2183,6 +2204,9 @@ class Integrated_CT_GUI:
         canvas.bind("<Enter>",
                     lambda e: canvas.bind_all("<MouseWheel>", _wheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for _cls in ('TCombobox', 'TSpinbox'):
+            for _seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(_cls, _seq)
 
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
@@ -3776,14 +3800,27 @@ class Integrated_CT_GUI:
         # with nobody at the PC. Loud console log + beeps only; the run
         # is already stopped and every row is fsync'd on disk.
         kill_t = self.backend.SAFETY_KILL_TEMP_K
-        self.log(f"!!! HARDCODED SAFETY KILL ({kill_t:.0f} K) TRIGGERED — "
-                 "Cryocon STOP sent, control loops disengaged !!!")
+        confirmed = getattr(self.backend, 'kill_heater_confirmed', None)
+        if confirmed is False:
+            self.log(f"!!! CRITICAL: SAFETY KILL UNCONFIRMED ({kill_t:.0f} K) "
+                     "— STOP CRYO-CON MANUALLY! !!!")
+        else:
+            self.log(f"!!! HARDCODED SAFETY KILL ({kill_t:.0f} K) TRIGGERED — "
+                     "Cryocon STOP sent, control loops disengaged !!!")
         self._update_live_plots(force=True)
         self.stop_measurement(False)
-        self._set_status(f"SAFETY KILL ({kill_t:.0f} K) - see console")
-        self.log(f"Temperature reached {kill_t:.0f} K. Cryocon loops "
-                 "disengaged (STOP) and measurement stopped. Data is on "
-                 "disk. Check the controller before re-engaging CONTROL.")
+        if confirmed is False:
+            self._set_status(
+                f"SAFETY KILL UNCONFIRMED ({kill_t:.0f} K) - STOP CRYO-CON MANUALLY!")
+            self.log(f"CRITICAL: Temperature reached {kill_t:.0f} K, but all "
+                     "Cryocon STOP attempts failed. Close-time retry will be "
+                     "attempted; STOP CRYO-CON MANUALLY and verify heaters "
+                     "are off! Data is on disk.")
+        else:
+            self._set_status(f"SAFETY KILL ({kill_t:.0f} K) - see console")
+            self.log(f"Temperature reached {kill_t:.0f} K. Cryocon loops "
+                     "disengaged (STOP) and measurement stopped. Data is on "
+                     "disk. Check the controller before re-engaging CONTROL.")
         self._beep(times=5)
 
     # ------------------------------------------------------------------

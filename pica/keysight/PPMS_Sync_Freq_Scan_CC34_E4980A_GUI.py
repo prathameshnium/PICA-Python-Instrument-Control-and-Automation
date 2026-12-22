@@ -1557,25 +1557,36 @@ class LCR_Backend:
         self.initialize_instrument(self.params)
 
     def close_instrument(self):
+        """Bias to 0 V and OFF, then close. Every step has its own try block:
+        a timeout or ramp error on :BIAS:VOLT? must never skip :BIAS:STAT OFF."""
         print("--- [LCR] Closing ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
-                self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
-                time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
-            time.sleep(0.2)
-        except Exception as e:
-            print(f"  LCR shutdown warning: {e}")
-        finally:
+
+        def attempt(what, action):
             try:
-                self.instrument.close()
-            finally:
-                self.instrument = None
+                action()
+                return True
+            except Exception as e:
+                print(f"  LCR shutdown warning ({what}): {e}")
+                return False
+
+        ramped = False
+        if self.has_opt001:
+            ramped = attempt("DC bias ramp to 0", lambda: self.safe_ramp_dc_bias(0.0))
+        if not ramped:
+            if attempt(":BIAS:VOLT 0", lambda: inst.write(":BIAS:VOLT 0")):
+                time.sleep(0.5)
+        attempt(":BIAS:STAT OFF", lambda: inst.write(":BIAS:STAT OFF"))
+        attempt(":DISP:PAGE MEAS", lambda: inst.write(":DISP:PAGE MEAS"))
+        time.sleep(0.2)
+        try:
+            inst.close()
+        except Exception as e:
+            print(f"  LCR close warning: {e}")
+        finally:
+            self.instrument = None
 
 
 # ============================================================
@@ -1833,6 +1844,9 @@ class PPMSSyncGUI:
 
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        for cls in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(cls, seq)
         sf.grid_columnconfigure(0, weight=1)
         sf.grid_rowconfigure(6, weight=1)
 
@@ -2872,10 +2886,18 @@ class PPMSSyncGUI:
                 self.log(f"  {label}")
             self.ls_cb["values"] = found
             self.lcr_cb["values"] = found
-            if ls_pick: self.ls_cb.set(ls_pick); self.log(f"Cryocon auto-selected: {ls_pick}")
-            if lcr_pick: self.lcr_cb.set(lcr_pick); self.log(f"E4980A auto-selected: {lcr_pick}")
-            if not ls_pick and found: self.ls_cb.set(found[0])
-            if not lcr_pick and found: self.lcr_cb.set(found[0])
+            if ls_pick:
+                self.ls_cb.set(ls_pick)
+                self.log(f"Cryocon auto-selected: {ls_pick}")
+            else:
+                self.ls_cb.set("")
+                self.log("No Cryo-con answered *IDN?; thermometer left unselected.")
+            if lcr_pick:
+                self.lcr_cb.set(lcr_pick)
+                self.log(f"E4980A auto-selected: {lcr_pick}")
+            else:
+                self.lcr_cb.set("")
+                self.log("No E4980A answered *IDN?; LCR address left unselected.")
         except Exception as e:
             self.log(f"Scan error: {e}")
 

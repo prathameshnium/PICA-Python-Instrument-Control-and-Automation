@@ -690,7 +690,7 @@ def dat_metadata_lines(params, c0_farads, freq_hz, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{str(params['wire_mode']).strip()} Wire"
     return [
         f"# Sample: {params['sample_name']} | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -1330,14 +1330,21 @@ class AlphaAN_Backend:
 # BACKEND: COMBINED  (Appendix A.1 — per-point temperature binding)
 # ===============================================================================
 
+MAX_CONSECUTIVE_INVALID_READINGS = 10
+
+
 class Combined_Backend:
     """Manages the Lakeshore 340 and the Novocontrol Alpha-AN together."""
+
+    SAFETY_KILL_TEMP_K = 350.0  # Hard safety ceiling
+    kill_heater_confirmed = None
 
     def __init__(self):
         self.lakeshore = None
         self.lcr = AlphaAN_Backend()
         self.params = {}
         self.SAFETY_KILL_TEMP_K = 350.0  # Hard safety ceiling
+        self.kill_heater_confirmed = None
         self.limits = {}                 # CLIMIT? 1 readback at start
         self.startup_notes = []          # log lines for the GUI console
         self.stop_event = None
@@ -1358,6 +1365,7 @@ class Combined_Backend:
         (prepare_loop sends RANGE 0 and RAMP 1,0,0) or programs a ramp.
         """
         self.params = parameters
+        self.kill_heater_confirmed = None
         self.startup_notes = []
         self.stop_event = stop_event
         self.lcr.stop_event = stop_event
@@ -1438,6 +1446,7 @@ class Combined_Backend:
                 except Exception as e:
                     print(f"Kill attempt {attempt+1} failed: {e}")
                     time.sleep(0.5)
+            self.kill_heater_confirmed = heater_off
             if heater_off:
                 print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
                       "Heater OFF.")
@@ -1469,6 +1478,7 @@ class Combined_Backend:
         tstatus = []          # (RDGST? code, text) parallel to points
         last_valid_temp = None
         killed = False
+        consec_invalid = 0
         try:
             for f in frequencies:
                 if stop_event is not None and stop_event.is_set():
@@ -1490,6 +1500,34 @@ class Combined_Backend:
                         (temp, f, float('nan'), float('nan'), -1, f))
                     tstatus.append((rdg_code, rdg_text))
                     break
+
+                if rdg_code != 0:
+                    consec_invalid += 1
+                    if consec_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
+                        heater_turned_off = False
+                        try:
+                            self.lakeshore.heater_off()
+                            heater_turned_off = True
+                        except Exception as hof_err:
+                            print(
+                                f"CRITICAL: HEATER OFF NOT CONFIRMED — "
+                                f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                                f"(heater_off() failed during sensor-fault "
+                                f"abort: {hof_err})")
+                        heater_note = (
+                            "Heater turned OFF and sweep aborted."
+                            if heater_turned_off else
+                            "CRITICAL: HEATER OFF NOT CONFIRMED — "
+                            "TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                            "Sweep aborted."
+                        )
+                        raise RuntimeError(
+                            f"Lake Shore 340 sensor {sensor} returned "
+                            f"{consec_invalid} consecutive invalid readings "
+                            f"(RDGST? = {rdg_code}: {rdg_text}). "
+                            f"{heater_note}")
+                else:
+                    consec_invalid = 0
 
                 R, X, f_act, status, _ref = self.lcr.measure_point(f)
                 if status in STATUS_FATAL:
@@ -1756,6 +1794,9 @@ class Integrated_CT_GUI:
         canvas.bind("<Enter>",
                     lambda e: canvas.bind_all("<MouseWheel>", _wheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for _cls in ('TCombobox', 'TSpinbox'):
+            for _seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(_cls, _seq)
 
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
@@ -2445,10 +2486,14 @@ class Integrated_CT_GUI:
                 raise ValueError(
                     "Sample Name, both VISA addresses, and a destination "
                     "folder are required.")
-            if not (params['start_temp'] <
-                    params['end_temp'] < params['cutoff']):
+            kill_limit = getattr(
+                self.backend, 'SAFETY_KILL_TEMP_K',
+                Combined_Backend.SAFETY_KILL_TEMP_K)
+            if not (0.0 < params['start_temp'] <
+                    params['end_temp'] < params['cutoff'] <= kill_limit):
                 raise ValueError(
-                    "Temperatures must be in order: start < end < cutoff.")
+                    f"Temperatures must satisfy 0 < start < end < cutoff "
+                    f"<= {kill_limit:g} K (hard safety ceiling).")
             # Model 340 RAMP accepts 0.1-100 K/min (350: 0.001-100).
             if not (0.1 <= params['rate'] <= 100.0):
                 raise ValueError(
@@ -2774,20 +2819,61 @@ class Integrated_CT_GUI:
             # the start temperature is armed once with start_ramp(), which
             # pins the setpoint to the present temperature first.  It is
             # re-armed only after the heater was switched off (T too high).
+            kill_limit = getattr(
+                self.backend, 'SAFETY_KILL_TEMP_K',
+                Combined_Backend.SAFETY_KILL_TEMP_K)
             approach_armed = False
+            consec_invalid = 0
             while self.is_stabilizing and not self.stop_event.is_set():
                 current_temp = lakeshore.get_temperature(sensor)
                 rdg_code, rdg_text = lakeshore.get_reading_status(sensor)
                 self._check_heater_status()
+                if current_temp >= kill_limit:
+                    self.data_queue.put(
+                        f"LOG:!!! SAFETY KILL during stabilization: "
+                        f"T={current_temp:.4f} K >= {kill_limit:g} K !!!")
+                    self.backend.check_safety_kill(current_temp)
+                    self.is_stabilizing = False
+                    self.is_running = False
+                    self.data_queue.put("CUTOFF")
+                    return
                 if rdg_code:
                     # A flagged reading (RDGST? != 0) is logged and never
                     # used to decide that the sample has stabilized.
+                    consec_invalid += 1
                     self.data_queue.put(
                         f"LOG:Lakeshore 340 RDGST? {sensor} = {rdg_code} "
                         f"({rdg_text}) at {current_temp:.4f} K; sample "
-                        f"ignored for the stabilization test.")
+                        f"ignored for the stabilization test "
+                        f"({consec_invalid}/{MAX_CONSECUTIVE_INVALID_READINGS}).")
+                    if consec_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
+                        heater_turned_off = False
+                        try:
+                            lakeshore.heater_off()
+                            heater_turned_off = True
+                        except Exception as hof_err:
+                            self.data_queue.put(
+                                f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
+                                f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                                f"(heater_off() failed during sensor-fault "
+                                f"abort: {hof_err})")
+                        self.is_stabilizing = False
+                        self.is_running = False
+                        heater_note = (
+                            "Heater turned OFF and run aborted."
+                            if heater_turned_off else
+                            "CRITICAL: HEATER OFF NOT CONFIRMED — "
+                            "TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                            "Run aborted."
+                        )
+                        raise RuntimeError(
+                            f"Lake Shore 340 sensor {sensor} returned "
+                            f"{consec_invalid} consecutive invalid readings "
+                            f"(RDGST? = {rdg_code}: {rdg_text}) during "
+                            f"stabilization. {heater_note}")
                     self.stop_event.wait(2)
                     continue
+                consec_invalid = 0
                 self.data_queue.put(
                     f"LOG:Stabilizing... Current: {current_temp:.4f} K "
                     f"(Target: {params['start_temp']} K)")
@@ -2829,6 +2915,14 @@ class Integrated_CT_GUI:
                 # enables the ramp at the requested rate and sends the end
                 # temperature (a 340 ramps from the current setpoint).
                 current_temp = lakeshore.get_temperature(sensor)
+                if current_temp >= kill_limit:
+                    self.data_queue.put(
+                        f"LOG:!!! SAFETY KILL before ramp: "
+                        f"T={current_temp:.4f} K >= {kill_limit:g} K !!!")
+                    self.backend.check_safety_kill(current_temp)
+                    self.is_running = False
+                    self.data_queue.put("CUTOFF")
+                    return
                 lakeshore.set_heater_range('high')
                 lakeshore.start_ramp(
                     params['end_temp'], params['rate'], current_temp)
@@ -2842,6 +2936,7 @@ class Integrated_CT_GUI:
             # --- Measurement Loop ---
             # Appendix A.1: measure_frequency_sweep reads T inside the
             # frequency loop so every data point is bound to its own T.
+            consec_invalid = 0
             while self.is_running and not self.stop_event.is_set():
                 cycle = self.backend.measure_frequency_sweep(
                     self.frequencies, params['delay'], self.stop_event)
@@ -2860,8 +2955,43 @@ class Integrated_CT_GUI:
 
                 # Termination check uses the temperature of the LAST
                 # VALID (RDGST? = 0) point measured in this cycle; a cycle
-                # with only flagged readings never ends the run.
+                # with only flagged readings never ends the run, up to the
+                # consecutive-invalid safety abort limit.
                 last_temp = cycle['last_valid_temp']
+                tstatus_list = cycle.get('tstatus')
+                if tstatus_list:
+                    for _code, _text in tstatus_list:
+                        if _code:
+                            consec_invalid += 1
+                        else:
+                            consec_invalid = 0
+                elif last_temp is None:
+                    consec_invalid += 1
+                else:
+                    consec_invalid = 0
+                if consec_invalid >= MAX_CONSECUTIVE_INVALID_READINGS:
+                    heater_turned_off = False
+                    try:
+                        lakeshore.heater_off()
+                        heater_turned_off = True
+                    except Exception as hof_err:
+                        self.data_queue.put(
+                            f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
+                            f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                            f"(heater_off() failed during sensor-fault abort: "
+                            f"{hof_err})")
+                    self.is_running = False
+                    heater_note = (
+                        "Heater turned OFF and run aborted."
+                        if heater_turned_off else
+                        "CRITICAL: HEATER OFF NOT CONFIRMED — "
+                        "TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                        "Run aborted."
+                    )
+                    raise RuntimeError(
+                        f"Lake Shore 340 sensor {sensor} returned "
+                        f"{consec_invalid} consecutive invalid readings "
+                        f"(RDGST? != 0). {heater_note}")
                 if last_temp is None:
                     continue
                 if last_temp >= params['cutoff']:
@@ -3228,8 +3358,16 @@ class Integrated_CT_GUI:
         self.log("!!! SAFETY CUTOFF REACHED !!!")
         self._update_live_plots(force=True)
         self.stop_measurement(False)
-        self._banner("Safety cutoff temperature reached. Heater OFF "
-                     "(RAMP 1,0,0 + RANGE 0).", beep=True)
+        heater_confirmed = getattr(
+            getattr(self, 'backend', None), 'kill_heater_confirmed', None)
+        if heater_confirmed is False:
+            msg = ("CRITICAL: Safety cutoff reached — HEATER NOT CONFIRMED "
+                   "OFF! Check the Lakeshore 340 immediately.")
+            self.log(msg)
+            self._banner(msg, beep=True)
+        else:
+            self._banner("Safety cutoff temperature reached. Heater OFF "
+                         "(RAMP 1,0,0 + RANGE 0).", beep=True)
 
     # ------------------------------------------------------------------
     def _handle_complete_event(self):

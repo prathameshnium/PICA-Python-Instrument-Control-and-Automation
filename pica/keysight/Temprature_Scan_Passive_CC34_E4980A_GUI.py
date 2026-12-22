@@ -761,6 +761,9 @@ class Cryocon34_Backend:
 # BACKEND: KEYSIGHT E4980A LCR  (verbatim from freq-scan program)
 # ===============================================================================
 
+E4980A_OVERLOAD_THRESHOLD = 9.0e37
+
+
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
@@ -910,26 +913,39 @@ class LCR_Backend:
 
     def close_instrument(self):
         print("--- [Backend] Closing LCR instrument connection. ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
+        ramped = False
+        if self.has_opt001:
+            try:
                 print("  Ramping bias to zero and turning off...")
                 self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
+                ramped = True
+            except Exception as e:
+                print(f"  Warning during LCR bias ramp to 0: {e}")
+        if not ramped:
+            try:
+                inst.write(":BIAS:VOLT 0")
                 time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
+            except Exception as e:
+                print(f"  Warning setting :BIAS:VOLT 0: {e}")
+        try:
+            inst.write(":BIAS:STAT OFF")
+        except Exception as e:
+            print(f"  Warning sending :BIAS:STAT OFF: {e}")
+        try:
+            inst.write(":DISP:PAGE MEAS")
             time.sleep(0.2)
         except Exception as e:
-            print(f"  Warning during LCR shutdown: {e}")
+            print(f"  Warning restoring display page: {e}")
+        try:
+            inst.close()
+            print("  E4980A connection closed.")
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
         finally:
-            try:
-                self.instrument.close()
-                print("  E4980A connection closed.")
-            finally:
-                self.instrument = None
+            self.instrument = None
 
 
 # ===============================================================================
@@ -942,15 +958,18 @@ class Combined_Backend:
 
     # HARDCODED SAFETY KILL SWITCH — do not expose in UI
     SAFETY_KILL_TEMP_K = 400.0
+    kill_heater_confirmed = None
 
     def __init__(self, log=None):
         self.cryocon = None
         self.lcr = LCR_Backend()
         self.params = {}
         self.log = log if callable(log) else (lambda msg: print(msg))
+        self.kill_heater_confirmed = None
 
     def initialize_instruments(self, parameters):
         self.params = parameters
+        self.kill_heater_confirmed = None
         print("\n--- [Backend] Initializing Instruments (PASSIVE mode) ---")
         self.cryocon = Cryocon34_Backend(
             parameters['cryocon_visa'],
@@ -980,15 +999,23 @@ class Combined_Backend:
         so the worker still stops the run and the data stays on disk.
         """
         if temperature_k >= self.SAFETY_KILL_TEMP_K:
+            killed = False
             for attempt in range(3):
                 try:
                     self.cryocon.stop_control_loops()
+                    killed = True
                     break
                 except Exception as e:
                     print(f"Kill attempt {attempt+1} failed: {e}")
                     time.sleep(0.5)
-            print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
-                  "Cryocon STOP sent (loops disengaged, heaters off).")
+            self.kill_heater_confirmed = killed
+            if killed:
+                print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
+                      "Cryocon STOP sent (loops disengaged, heaters off).")
+            else:
+                print(f"!!! CRITICAL: SAFETY KILL UNCONFIRMED at "
+                      f"T={temperature_k:.3f} K — Cryocon STOP FAILED! "
+                      "TURN OFF HEATER MANUALLY! !!!")
             return True
         return False
 
@@ -1033,6 +1060,15 @@ class Combined_Backend:
             self.lcr.close_instrument()
         finally:
             if self.cryocon:
+                if self.kill_heater_confirmed is False:
+                    try:
+                        self.cryocon.stop_control_loops()
+                        self.kill_heater_confirmed = True
+                        print("  Safety kill retry at close succeeded: "
+                              "Cryocon STOP sent.")
+                    except Exception as e:
+                        print(f"  CRITICAL: Safety kill retry at close "
+                              f"FAILED: {e} — TURN OFF HEATER MANUALLY!")
                 self.cryocon.close()
 
 
@@ -1122,8 +1158,14 @@ class Integrated_CT_GUI:
         self._last_draw_time = 0.0
         self._redraw_interval = 1.0    # seconds; 1 Hz is ample at 1-2 K/min
 
+        # --- Threading (created before backend so worker logs route safely) ---
+        self._ui_thread_id = threading.get_ident()
+        self.data_queue = queue.Queue()
+        self.measurement_thread = None
+        self.stop_event = threading.Event()
+
         # --- Backend ---
-        self.backend = Combined_Backend(log=self.log)
+        self.backend = Combined_Backend(log=self._thread_safe_log)
         atexit.register(self.backend.close_instruments)
 
         # --- File / frequency state ---
@@ -1157,11 +1199,6 @@ class Integrated_CT_GUI:
         # Decade log autoscale state (LabVIEW-style): current snapped
         # y-limits per axis key ("cp" / "g")
         self._decade_ylims = {}
-
-        # --- Threading ---
-        self.data_queue = queue.Queue()
-        self.measurement_thread = None
-        self.stop_event = threading.Event()
 
         # --- Build the GUI ---
         self.setup_styles()
@@ -1212,6 +1249,11 @@ class Integrated_CT_GUI:
         mpl.rcParams['font.size'] = self.FONT_SIZE_BASE
         mpl.rcParams['axes.titlesize'] = self.FONT_SIZE_BASE + 4
         mpl.rcParams['axes.labelsize'] = self.FONT_SIZE_BASE + 2
+
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
 
     # ==================================================================
     # LAYOUT
@@ -1670,13 +1712,23 @@ class Integrated_CT_GUI:
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
 
-        Z_mag = np.sqrt(R ** 2 + X ** 2)
-        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
-        Z_mag_sq = Z_mag_safe ** 2
+        scale = max(abs(R), abs(X))
+        if math.isfinite(scale) and scale > 1e150:
+            r_s = R / scale
+            x_s = X / scale
+            Z_mag = scale * math.hypot(r_s, x_s)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            denom = r_s * r_s + x_s * x_s
+            G = (r_s / denom) / scale
+            B = (-x_s / denom) / scale
+        else:
+            Z_mag = np.sqrt(R ** 2 + X ** 2)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            Z_mag_sq = Z_mag_safe ** 2
 
-        # Admittance components
-        G = R / Z_mag_sq    # conductance (real part of Y)
-        B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
+            # Admittance components
+            G = R / Z_mag_sq    # conductance (real part of Y)
+            B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
 
         G_safe = G if G != 0 else 1e-20
         B_safe = B if B != 0 else 1e-20
@@ -1779,6 +1831,15 @@ class Integrated_CT_GUI:
             pass
         self.console_widget.see('end')
         self.console_widget.config(state='disabled')
+
+    def _thread_safe_log(self, message):
+        """Route backend log messages safely from any thread: main-thread
+        calls write directly to the console, while worker-thread calls
+        enqueue onto data_queue so Tk widgets are never mutated off-thread."""
+        if threading.get_ident() == getattr(self, "_ui_thread_id", None):
+            self.log(message)
+        else:
+            self.data_queue.put(f"LOG:{message}")
 
     def _set_keep_awake(self, enable):
         """Stop Windows from sleeping mid-run (display may still sleep).
@@ -1917,22 +1978,37 @@ class Integrated_CT_GUI:
         """
         Appendix A.2 / A.3:
         One .txt file per frequency, header pre-written.
-        If any target file already exists, appends a timestamp to the
-        sample name to avoid silently overwriting previous data.
+        If any target file (per-frequency data, _T-log.txt, or companion
+        _StatusFlags.txt) already exists, appends a unique timestamp tag to
+        the sample name to avoid silently overwriting previous data or flags.
         """
-        candidate_paths = {
-            f: os.path.join(self.file_location_path,
-                            f"{sample_name}-{int(f)}Hz.txt")
-            for f in self.frequencies
-        }
-        if any(os.path.exists(p) for p in candidate_paths.values()):
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            sample_name = f"{sample_name}_{ts}"
-            candidate_paths = {
+        def _target_paths(tag):
+            per_freq = {
                 f: os.path.join(self.file_location_path,
-                                f"{sample_name}-{int(f)}Hz.txt")
+                                f"{tag}-{int(f)}Hz.txt")
                 for f in self.frequencies
             }
+            t_log = os.path.join(self.file_location_path, f"{tag}_T-log.txt")
+            status_path = os.path.join(
+                self.file_location_path, f"{tag}_StatusFlags.txt")
+            return per_freq, t_log, status_path
+
+        candidate_paths, t_log_path, status_path = _target_paths(sample_name)
+        all_targets = list(candidate_paths.values()) + [t_log_path, status_path]
+        if any(os.path.exists(p) for p in all_targets):
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_tag = f"{sample_name}_{ts}"
+            sample_name = base_tag
+            candidate_paths, t_log_path, status_path = _target_paths(sample_name)
+            suffix = 1
+            while any(
+                os.path.exists(p)
+                for p in list(candidate_paths.values()) + [t_log_path, status_path]
+            ):
+                sample_name = f"{base_tag}_{suffix}"
+                candidate_paths, t_log_path, status_path = _target_paths(
+                    sample_name)
+                suffix += 1
             self.log(f"Existing files detected. Using unique sample "
                      f"tag: {sample_name}")
 
@@ -1945,8 +2021,7 @@ class Integrated_CT_GUI:
 
         # Timestamped temperature log (separate file so the legacy
         # 19-column per-frequency format stays untouched).
-        self.t_log_path = os.path.join(
-            self.file_location_path, f"{sample_name}_T-log.txt")
+        self.t_log_path = t_log_path
         # Name the heater query that this controller actually answered
         # at Start (probe_heater_command), so the file says what was
         # read rather than what the program hoped to read.
@@ -1964,6 +2039,14 @@ class Integrated_CT_GUI:
                      "Temperature_K is the reading taken before the last "
                      "frequency of each sweep\n")
             fh.write("DateTime\tElapsed_s\tTemperature_K\tHeater_pct\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        self.status_log_path = status_path
+        with open(self.status_log_path, 'w', encoding='utf-8') as fh:
+            fh.write(
+                "Temperature(K)\tFrequency(Hz)\tR(Ohm)\tX(Ohm)\t"
+                "E4980A_Status\tOverload_Flag\n")
             fh.flush()
             os.fsync(fh.fileno())
 
@@ -2177,12 +2260,15 @@ class Integrated_CT_GUI:
 
     # ------------------------------------------------------------------
     def _process_cycle(self, cycle, elapsed):
-        # Log non-zero status warnings
+        # Log non-zero status or E4980A overload warnings (all raw data kept)
         for (temp, f, R, X, status) in cycle['points']:
-            if status != 0:
+            overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                        or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+            if status != 0 or overload:
+                ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
                 self.log(
-                    f"WARNING: f={int(f)} Hz status={status} "
-                    f"(non-zero = overload/ALC issue) "
+                    f"WARNING: f={int(f)} Hz status={status}{ov_tag} "
+                    f"(non-zero = overload/ALC issue; raw data saved) "
                     f"at T={temp:.3f} K")
 
         last_temp = cycle['points'][-1][0]
@@ -2256,6 +2342,15 @@ class Integrated_CT_GUI:
             row_vals = [temp] + calc
             row_str = "\t".join("{:.6E}".format(v) for v in row_vals)
             self._write_or_buffer(self.freq_filepaths[f], row_str + "\n")
+
+            status_path = getattr(self, 'status_log_path', None)
+            if status_path:
+                overload = int(abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                               or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+                self._write_or_buffer(
+                    status_path,
+                    f"{temp:.6E}\t{f:.6E}\t{R:.6E}\t{X:.6E}\t"
+                    f"{int(status):d}\t{overload:d}\n")
 
     def _append_t_log(self, cycle, elapsed):
         """One row per sweep: wall-clock, elapsed s, T, heater %."""
@@ -2419,13 +2514,23 @@ class Integrated_CT_GUI:
         # with nobody at the PC. Loud console log + beeps only; the run
         # is already stopped and every row is fsync'd on disk.
         kill_t = self.backend.SAFETY_KILL_TEMP_K
-        self.log(f"!!! HARDCODED SAFETY KILL ({kill_t:.0f} K) TRIGGERED — "
-                 "Cryocon STOP sent, control loops disengaged !!!")
-        self._update_live_plots(force=True)
-        self.stop_measurement(False)
-        self.log(f"Temperature reached {kill_t:.0f} K. Cryocon loops "
-                 "disengaged (STOP) and measurement stopped. Data is on "
-                 "disk. Check the controller before re-engaging CONTROL.")
+        confirmed = getattr(self.backend, 'kill_heater_confirmed', None)
+        if confirmed is True:
+            self.log(f"!!! HARDCODED SAFETY KILL ({kill_t:.0f} K) TRIGGERED — "
+                     "Cryocon STOP sent, control loops disengaged !!!")
+            self._update_live_plots(force=True)
+            self.stop_measurement(False)
+            self.log(f"Temperature reached {kill_t:.0f} K. Cryocon loops "
+                     "disengaged (STOP) and measurement stopped. Data is on "
+                     "disk. Check the controller before re-engaging CONTROL.")
+        else:
+            self.log(f"!!! CRITICAL: SAFETY KILL ({kill_t:.0f} K) UNCONFIRMED "
+                     "— Cryocon STOP FAILED! TURN OFF HEATER MANUALLY! !!!")
+            self._update_live_plots(force=True)
+            self.stop_measurement(False)
+            self.log(f"CRITICAL: Temperature reached {kill_t:.0f} K and "
+                     "Cryocon STOP was UNCONFIRMED. TURN OFF HEATER MANUALLY! "
+                     "Measurement stopped; data is on disk.")
         self._beep(times=5)
 
     # ------------------------------------------------------------------
@@ -2504,19 +2609,19 @@ class Integrated_CT_GUI:
         if cryocon_label:
             self.cryocon_cb.set(cryocon_label)
             self.log("Cryocon 34 auto-selected.")
-        elif found:
-            self.cryocon_cb.set(found[0])
-            self.log("WARNING: No Cryo-con answered *IDN?; defaulted to the "
-                     "first device. Start will refuse it unless it really "
-                     "is a Cryo-con.")
+        else:
+            self.cryocon_cb.set('')
+            self.log("WARNING: No Cryo-con answered *IDN?; please select "
+                     "the Cryo-con manually. Start will refuse anything "
+                     "that is not a Cryo-con.")
 
         if lcr_label:
             self.lcr_cb.set(lcr_label)
             self.log("E4980A auto-selected.")
-        elif found:
-            self.lcr_cb.set(found[0])
+        else:
+            self.lcr_cb.set('')
             self.log("WARNING: No E4980A found; "
-                     "defaulted to first device.")
+                     "please select the E4980A manually.")
 
     # ==================================================================
     # FILE BROWSE  (Appendix A.2: askdirectory)

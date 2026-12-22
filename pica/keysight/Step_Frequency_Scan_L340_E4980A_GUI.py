@@ -793,10 +793,13 @@ class Lakeshore_Backend:
 # ============================================================
 # BACKEND: Keysight E4980A
 # ============================================================
+E4980A_OVERLOAD_THRESHOLD = 9.0e37
+
+
 class LCR_Backend:
     DATA_HEADER = (
         "Frequency\tQ\tD\tG(1/Rp)\tB\tCp\tLp\tCs\tLs\tlZl\ttheta\tchi\t"
-        "R(Rs)\ttheta(deg.)\tRp\t1/lZl\tOmega\tCp''\tCs''\tT_set(K)"
+        "R(Rs)\ttheta(deg.)\tRp\t1/lZl\tOmega\tCp''\tCs''\tT_set(K)\tStatus"
     )
 
     def __init__(self):
@@ -928,24 +931,37 @@ class LCR_Backend:
 
     def close_instrument(self):
         print("--- [LCR] Closing ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
+        ramped = False
+        if self.has_opt001:
+            try:
                 self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
+                ramped = True
+            except Exception as e:
+                print(f"  LCR bias ramp to 0 warning: {e}")
+        if not ramped:
+            try:
+                inst.write(":BIAS:VOLT 0")
                 time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
+            except Exception as e:
+                print(f"  LCR :BIAS:VOLT 0 warning: {e}")
+        try:
+            inst.write(":BIAS:STAT OFF")
+        except Exception as e:
+            print(f"  LCR :BIAS:STAT OFF warning: {e}")
+        try:
+            inst.write(":DISP:PAGE MEAS")
             time.sleep(0.2)
         except Exception as e:
-            print(f"  LCR shutdown warning: {e}")
+            print(f"  LCR display page warning: {e}")
+        try:
+            inst.close()
+        except Exception as e:
+            print(f"  LCR close warning: {e}")
         finally:
-            try:
-                self.instrument.close()
-            finally:
-                self.instrument = None
+            self.instrument = None
 
 
 # ============================================================
@@ -1148,6 +1164,11 @@ class CombinedGUI:
             "axes.labelsize": 11,
             "figure.facecolor": self.CLR_GRAPH_BG,
         })
+
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
 
     # ------------------------------------------------------------
     # Widget construction
@@ -1959,11 +1980,18 @@ class CombinedGUI:
                 self.log(f"  {label}")
             self.ls_cb["values"] = found
             self.lcr_cb["values"] = found
-            if ls_pick: self.ls_cb.set(ls_pick); self.log(f"Lakeshore 340 auto-selected: {ls_pick}")
-            else: self.log(f"No address answered as MODEL340 (the lab's 340 is at {LAKESHORE340_ADDRESS_HINT}).")
-            if lcr_pick: self.lcr_cb.set(lcr_pick); self.log(f"E4980A auto-selected: {lcr_pick}")
-            if not ls_pick and found: self.ls_cb.set(found[0])
-            if not lcr_pick and found: self.lcr_cb.set(found[0])
+            if ls_pick:
+                self.ls_cb.set(ls_pick)
+                self.log(f"Lakeshore 340 auto-selected: {ls_pick}")
+            else:
+                self.ls_cb.set("")
+                self.log(f"No address answered as MODEL340 (the lab's 340 is at {LAKESHORE340_ADDRESS_HINT}).")
+            if lcr_pick:
+                self.lcr_cb.set(lcr_pick)
+                self.log(f"E4980A auto-selected: {lcr_pick}")
+            else:
+                self.lcr_cb.set("")
+                self.log("WARNING: No E4980A found; select manually.")
         except Exception as e:
             self.log(f"Scan error: {e}")
 
@@ -2285,11 +2313,21 @@ class CombinedGUI:
     def calculate_impedance_parameters(self, f, R, X):
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
-        Z_mag = np.sqrt(R**2 + X**2)
-        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
-        Z_mag_sq = Z_mag_safe ** 2
-        G = R / Z_mag_sq
-        B = -X / Z_mag_sq
+        scale = max(abs(R), abs(X))
+        if math.isfinite(scale) and scale > 1e150:
+            r_s = R / scale
+            x_s = X / scale
+            Z_mag = scale * math.hypot(r_s, x_s)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            denom = r_s * r_s + x_s * x_s
+            G = (r_s / denom) / scale
+            B = (-x_s / denom) / scale
+        else:
+            Z_mag = np.sqrt(R**2 + X**2)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            Z_mag_sq = Z_mag_safe ** 2
+            G = R / Z_mag_sq
+            B = -X / Z_mag_sq
         G_safe = G if G != 0 else 1e-20
         B_safe = B if B != 0 else 1e-20
         X_safe = X if X != 0 else 1e-20
@@ -2993,14 +3031,17 @@ class CombinedGUI:
                             f"E4980A measurement @ {freq:g} Hz", e):
                         continue
                     break   # stop requested during recovery
-                # MIN-6: surface non-zero E4980A status words. Bits indicate
-                # overload/out-of-range/bridge warnings per the E4980A manual.
-                if status != 0:
+                # MIN-6 / FINAL-C-03: surface non-zero E4980A status words or
+                # overload (±9.9E37); keep all raw instrument data & save status.
+                overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                            or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+                if status != 0 or overload:
+                    ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
                     self._put_gui_msg("log",
-                        text=f"⚠️ E4980A status {status} @ {freq:.1f} Hz — row kept, check manual")
+                        text=f"⚠️ E4980A status {status}{ov_tag} @ {freq:.1f} Hz — row kept, status saved")
                 vals = self.calculate_impedance_parameters(freq, R, X)
                 row = [freq] + vals + [target_temp]
-                f.write("\t".join(f"{v:.6E}" for v in row) + "\n")
+                f.write("\t".join(f"{v:.6E}" for v in row) + f"\t{int(status):d}\n")
                 f.flush()
                 os.fsync(f.fileno())   # HARD-3: survive a power cut
                 # Interleaved temperature log (flag=1) — §3c/§3d

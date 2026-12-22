@@ -194,6 +194,9 @@ def launch_list_maker():
 # PURE HELPERS  (no Tk, no VISA — unit-testable)
 # ===============================================================================
 
+E4980A_OVERLOAD_THRESHOLD = 9.0e37
+
+
 def calculate_impedance_parameters(f, R, X):
     """
     VERBATIM copy of calculate_impedance_parameters() from
@@ -214,13 +217,23 @@ def calculate_impedance_parameters(f, R, X):
     omega = 2 * np.pi * f
     omega_safe = omega if omega != 0 else 1e-20
 
-    Z_mag = np.sqrt(R ** 2 + X ** 2)
-    Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
-    Z_mag_sq = Z_mag_safe ** 2
+    scale = max(abs(R), abs(X))
+    if math.isfinite(scale) and scale > 1e150:
+        r_s = R / scale
+        x_s = X / scale
+        Z_mag = scale * math.hypot(r_s, x_s)
+        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+        denom = r_s * r_s + x_s * x_s
+        G = (r_s / denom) / scale
+        B = (-x_s / denom) / scale
+    else:
+        Z_mag = np.sqrt(R ** 2 + X ** 2)
+        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+        Z_mag_sq = Z_mag_safe ** 2
 
-    # Admittance components
-    G = R / Z_mag_sq    # conductance (real part of Y)
-    B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
+        # Admittance components
+        G = R / Z_mag_sq    # conductance (real part of Y)
+        B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
 
     G_safe = G if G != 0 else 1e-20
     B_safe = B if B != 0 else 1e-20
@@ -755,28 +768,39 @@ class LCR_Backend:
 
     def close_instrument(self):
         print("--- [Backend] Closing LCR instrument connection. ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
+        ramped = False
+        if self.has_opt001:
+            try:
                 print("  Ramping bias to zero and turning off...")
                 self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
+                ramped = True
+            except Exception as e:
+                print(f"  Warning during LCR bias ramp to 0: {e}")
+        if not ramped:
+            try:
+                inst.write(":BIAS:VOLT 0")
                 time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
+            except Exception as e:
+                print(f"  Warning setting :BIAS:VOLT 0: {e}")
+        try:
+            inst.write(":BIAS:STAT OFF")
+        except Exception as e:
+            print(f"  Warning sending :BIAS:STAT OFF: {e}")
+        try:
+            inst.write(":DISP:PAGE MEAS")
             time.sleep(0.2)
         except Exception as e:
-            print(f"  Warning during LCR shutdown: {e}")
+            print(f"  Warning restoring display page: {e}")
+        try:
+            inst.close()
+            print("  E4980A connection closed.")
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
         finally:
-            try:
-                self.instrument.close()
-                print("  E4980A connection closed.")
-            except Exception as e:
-                print(f"  Warning closing VISA session: {e}")
-            finally:
-                self.instrument = None
+            self.instrument = None
 
 
 class TimeScan_Backend:
@@ -931,6 +955,15 @@ class TimeScanRunner:
                     break          # Stop arrived during the settle delay
                 R, X, status = result
                 failures = 0
+
+                overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                            or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+                if status != 0 or overload:
+                    ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
+                    self._log(
+                        f"WARNING: f={freq_tag(f)} Hz status={status}{ov_tag} "
+                        f"(non-zero = overload/ALC issue; raw data saved) "
+                        f"at t={mono - self.start_mono:.1f} s")
 
                 calc, err = safe_calc(f, R, X)
                 if err is not None:
@@ -1151,6 +1184,11 @@ class TimeScan_Dielectric_GUI:
         mpl.rcParams['font.size'] = self.FONT_SIZE_BASE
         mpl.rcParams['axes.titlesize'] = self.FONT_SIZE_BASE + 4
         mpl.rcParams['axes.labelsize'] = self.FONT_SIZE_BASE + 2
+
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
 
     # ==================================================================
     # LAYOUT
@@ -1900,10 +1938,8 @@ class TimeScan_Dielectric_GUI:
     def _process_point(self, rec, calc):
         self.points_done += 1
         f = rec['freq']
-        if rec['status'] != 0:
-            self.log(f"WARNING: {freq_tag(f)} Hz status={rec['status']} "
-                     "(non-zero = overload/ALC issue) "
-                     f"at t={rec['elapsed']:.1f} s")
+        # Non-zero :FETC? status and overload warnings are logged once in
+        # TimeScanRunner.run() so each flagged reading appears only once.
         store = self.data_storage.get(f)
         if store is not None:
             store['t'].append(rec['elapsed'] / 60.0)
@@ -2059,9 +2095,9 @@ class TimeScan_Dielectric_GUI:
         if lcr_label:
             self.lcr_cb.set(lcr_label)
             self.log("E4980A auto-selected.")
-        elif found:
-            self.lcr_cb.set(found[0])
-            self.log("WARNING: No E4980A found; defaulted to first device.")
+        else:
+            self.lcr_cb.set('')
+            self.log("WARNING: No E4980A found; please select the E4980A manually.")
 
     def _browse_file_location(self):
         path = filedialog.askdirectory()

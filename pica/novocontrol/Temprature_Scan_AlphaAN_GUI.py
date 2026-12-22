@@ -506,7 +506,7 @@ def dat_metadata_lines(params, c0_farads, freq_hz, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{str(params['wire_mode']).strip()} Wire"
     return [
         f"# Sample: {params['sample_name']} | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -1111,11 +1111,15 @@ class AlphaAN_Backend:
 class Combined_Backend:
     """Manages the Lakeshore 350 and the Novocontrol Alpha-AN together."""
 
+    SAFETY_KILL_TEMP_K = 350.0  # Hard safety ceiling
+    kill_heater_confirmed = None
+
     def __init__(self):
         self.lakeshore = None
         self.lcr = AlphaAN_Backend()
         self.params = {}
         self.SAFETY_KILL_TEMP_K = 350.0  # Hard safety ceiling
+        self.kill_heater_confirmed = None
         self.stop_event = None
 
     def _check_stop(self):
@@ -1134,6 +1138,7 @@ class Combined_Backend:
         only configures it; *RST leaves the range off) or programs a ramp.
         """
         self.params = parameters
+        self.kill_heater_confirmed = None
         self.stop_event = stop_event
         self.lcr.stop_event = stop_event
         print("\n--- [Backend] Initializing Instruments ---")
@@ -1170,24 +1175,44 @@ class Combined_Backend:
         self.lcr.initialize_instrument(parameters)
         self._check_stop()
 
+    def _verify_heater_range_off(self):
+        """Read back RANGE? 1 when an underlying VISA instrument is present."""
+        inst = getattr(self.lakeshore, 'instrument', None)
+        if inst is None or not callable(getattr(inst, 'query', None)):
+            return True
+        raw = inst.query('RANGE? 1')
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return int(raw) == 0
+        if not isinstance(raw, str):
+            return True
+        text = raw.strip()
+        if not text:
+            return True
+        return int(float(text)) == 0
+
     def check_safety_kill(self, temperature_k):
         if temperature_k >= self.SAFETY_KILL_TEMP_K:
             heater_off = False
             for attempt in range(3):
                 try:
                     self.lakeshore.set_heater_range(1, 'off')
-                    heater_off = True
-                    break
+                    if self._verify_heater_range_off():
+                        heater_off = True
+                        break
+                    print(f"Kill attempt {attempt+1} unconfirmed: "
+                          "RANGE? 1 did not report 0.")
                 except Exception as e:
                     print(f"Kill attempt {attempt+1} failed: {e}")
-                    time.sleep(0.5)
+                time.sleep(0.5)
+            self.kill_heater_confirmed = heater_off
             if heater_off:
                 print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
                       "Heater OFF.")
             else:
                 # The stop that follows sends RANGE 1,0 once more at close.
-                print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. KILL "
-                      "FAILED - heater state unknown; check the Lakeshore.")
+                print(f"!!! CRITICAL: SAFETY KILL: T={temperature_k:.3f} K. "
+                      "KILL FAILED - heater state unknown (RANGE? 1 not "
+                      "confirmed 0); TURN OFF HEATER MANUALLY! !!!")
             return True
         return False
 
@@ -1481,6 +1506,9 @@ class Integrated_CT_GUI:
         canvas.bind("<Enter>",
                     lambda e: canvas.bind_all("<MouseWheel>", _wheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for _cls in ('TCombobox', 'TSpinbox'):
+            for _seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(_cls, _seq)
 
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
@@ -2154,10 +2182,14 @@ class Integrated_CT_GUI:
                 raise ValueError(
                     "Sample Name, both VISA addresses, and a destination "
                     "folder are required.")
-            if not (params['start_temp'] <
-                    params['end_temp'] < params['cutoff']):
+            kill_limit = getattr(
+                self.backend, 'SAFETY_KILL_TEMP_K',
+                Combined_Backend.SAFETY_KILL_TEMP_K)
+            if not (0.0 < params['start_temp'] <
+                    params['end_temp'] < params['cutoff'] <= kill_limit):
                 raise ValueError(
-                    "Temperatures must be in order: start < end < cutoff.")
+                    f"Temperatures must satisfy 0 < start < end < cutoff "
+                    f"<= {kill_limit:g} K (hard safety ceiling).")
             if not (0 <= params['delay'] <= DELAY_MAX_S):
                 raise ValueError(
                     f"Delay per Freq (s) must be 0 - {DELAY_MAX_S:g} s.")
@@ -2454,11 +2486,24 @@ class Integrated_CT_GUI:
         params = self.backend.params
         try:
             # --- Stabilization Phase (verbatim from R-T template) ---
+            kill_limit = getattr(
+                self.backend, 'SAFETY_KILL_TEMP_K',
+                Combined_Backend.SAFETY_KILL_TEMP_K)
             while self.is_stabilizing and not self.stop_event.is_set():
                 current_temp = self.backend.lakeshore.get_temperature('A')
                 self.data_queue.put(
                     f"LOG:Stabilizing... Current: {current_temp:.4f} K "
                     f"(Target: {params['start_temp']} K)")
+
+                if current_temp >= kill_limit:
+                    self.data_queue.put(
+                        f"LOG:!!! SAFETY KILL during stabilization: "
+                        f"T={current_temp:.4f} K >= {kill_limit:g} K !!!")
+                    self.backend.check_safety_kill(current_temp)
+                    self.is_stabilizing = False
+                    self.is_running = False
+                    self.data_queue.put("CUTOFF")
+                    return
 
                 if current_temp > params['start_temp'] + 5.0:
                     self.backend.lakeshore.set_heater_range(1, 'off')
@@ -2820,9 +2865,20 @@ class Integrated_CT_GUI:
         self.log("!!! SAFETY CUTOFF REACHED !!!")
         self.stop_measurement(False)   # first: a plot error must not skip it
         self._update_live_plots(force=True)
-        self._banner("Safety cutoff temperature reached. Heater OFF.")
-        self._set_status("CUTOFF - safety cutoff reached. Heater OFF.",
-                         self.CLR_STATUS_BAD)
+        heater_confirmed = getattr(
+            getattr(self, 'backend', None), 'kill_heater_confirmed', None)
+        if heater_confirmed is False:
+            msg = ("CRITICAL: Safety cutoff reached — HEATER NOT CONFIRMED "
+                   "OFF! Check the Lakeshore 350 immediately.")
+            self.log(msg)
+            self._banner(msg)
+            self._set_status(
+                "CUTOFF - HEATER NOT CONFIRMED OFF! Check Lakeshore 350.",
+                self.CLR_STATUS_BAD)
+        else:
+            self._banner("Safety cutoff temperature reached. Heater OFF.")
+            self._set_status("CUTOFF - safety cutoff reached. Heater OFF.",
+                             self.CLR_STATUS_BAD)
 
     # ------------------------------------------------------------------
     def _handle_complete_event(self):

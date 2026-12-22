@@ -112,6 +112,9 @@ except ImportError:
 # BACKEND CLASS - Instrument Control Logic
 # ===============================================================================
 
+E4980A_OVERLOAD_THRESHOLD = 9.0e37
+
+
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
@@ -268,26 +271,39 @@ class LCR_Backend:
 
     def close_instrument(self):
         print("--- [Backend] Closing instrument connection. ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
+        ramped = False
+        if self.has_opt001:
+            try:
                 print("  Ramping bias to zero and turning off...")
                 self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
+                ramped = True
+            except Exception as e:
+                print(f"  Warning during LCR bias ramp to 0: {e}")
+        if not ramped:
+            try:
+                inst.write(":BIAS:VOLT 0")
                 time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
+            except Exception as e:
+                print(f"  Warning setting :BIAS:VOLT 0: {e}")
+        try:
+            inst.write(":BIAS:STAT OFF")
+        except Exception as e:
+            print(f"  Warning sending :BIAS:STAT OFF: {e}")
+        try:
+            inst.write(":DISP:PAGE MEAS")
             time.sleep(0.2)
         except Exception as e:
-            print(f"  Warning during shutdown: {e}")
+            print(f"  Warning restoring display page: {e}")
+        try:
+            inst.close()
+            print("  E4980A connection closed.")
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
         finally:
-            try:
-                self.instrument.close()
-                print("  E4980A connection closed.")
-            finally:
-                self.instrument = None
+            self.instrument = None
 
 
 # ===============================================================================
@@ -928,6 +944,11 @@ class LCR_Freq_GUI:
             }
         )
 
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
+
     def create_widgets(self):
         font_title_italic = (
             "Segoe UI",
@@ -1508,13 +1529,23 @@ class LCR_Freq_GUI:
         # Avoid division by zero
         omega_safe = omega if omega != 0 else 1e-20
 
-        Z_mag = np.sqrt(R ** 2 + X ** 2)
-        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
-        Z_mag_sq = Z_mag_safe ** 2
+        scale = max(abs(R), abs(X))
+        if math.isfinite(scale) and scale > 1e150:
+            r_s = R / scale
+            x_s = X / scale
+            Z_mag = scale * math.hypot(r_s, x_s)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            denom = r_s * r_s + x_s * x_s
+            G = (r_s / denom) / scale
+            B = (-x_s / denom) / scale
+        else:
+            Z_mag = np.sqrt(R ** 2 + X ** 2)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            Z_mag_sq = Z_mag_safe ** 2
 
-        # Admittance components
-        G = R / Z_mag_sq   # conductance (real part of Y)
-        B = -X / Z_mag_sq  # susceptance (imaginary part of Y)
+            # Admittance components
+            G = R / Z_mag_sq   # conductance (real part of Y)
+            B = -X / Z_mag_sq  # susceptance (imaginary part of Y)
 
         G_safe = G if G != 0 else 1e-20
         B_safe = B if B != 0 else 1e-20
@@ -1646,6 +1677,15 @@ class LCR_Freq_GUI:
                 f.write(f"# Sweep: {sweep_summary}\n")
                 f.write(self.DATA_HEADER + "\n")
 
+            self.status_filepath = (
+                os.path.splitext(self.data_filepath)[0] + "_StatusFlags.txt"
+            )
+            with open(self.status_filepath, "w", encoding="utf-8") as sf:
+                sf.write(
+                    "Frequency(Hz)\tR(Ohm)\tX(Ohm)\t"
+                    "E4980A_Status\tOverload_Flag\n"
+                )
+
             self.log(
                 f"Output file created: "
                 f"{os.path.basename(self.data_filepath)}"
@@ -1692,6 +1732,15 @@ class LCR_Freq_GUI:
                 # Read delay from Tk in the main thread before starting worker
                 self.sweep_delay = float(self.entries["delay"].get())
                 
+                # Drain any leftover items from a previous stopped sweep
+                dq = getattr(self, "data_queue", None)
+                if dq is not None:
+                    while not dq.empty():
+                        try:
+                            dq.get_nowait()
+                        except queue.Empty:
+                            break
+
                 # Start worker thread
                 self.stop_event.clear()
                 self.worker_thread = threading.Thread(
@@ -1870,9 +1919,9 @@ class LCR_Freq_GUI:
                 self.lcr_combobox.set(e4980_label)
                 self.log("E4980A auto-selected.")
             elif found:
-                self.lcr_combobox.set(found[0])
+                self.lcr_combobox.set("")
                 self.log(
-                    "WARNING: No E4980A found; defaulted to first device."
+                    "WARNING: No E4980A found; please select the E4980A manually."
                 )
             else:
                 self.log("No VISA instruments found.")
@@ -2163,10 +2212,13 @@ class LCR_Freq_GUI:
             self.root.destroy()
 
     def _process_sweep_point(self, f, R, X, status=0):
-        if status != 0:
+        overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                    or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+        if status != 0 or overload:
+            ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
             self.log(
-                f"WARNING: f={f} Hz returned status {status} "
-                f"(0=normal, non-zero=overload/ALC issue)."
+                f"WARNING: f={f} Hz returned status {status}{ov_tag} "
+                f"(0=normal, non-zero=overload/ALC issue; raw data saved)."
             )
 
         self.log(
@@ -2191,6 +2243,15 @@ class LCR_Freq_GUI:
         with open(self.data_filepath, "a", encoding="utf-8") as file:
             file.write(row_str + "\n")
             file.flush()
+
+        status_path = getattr(self, "status_filepath", None)
+        if status_path:
+            with open(status_path, "a", encoding="utf-8") as sf:
+                sf.write(
+                    f"{f:.6E}\t{R:.6E}\t{X:.6E}\t"
+                    f"{int(status):d}\t{int(overload):d}\n"
+                )
+                sf.flush()
 
         # Store all 18 columns in memory for plotting. The legacy keys
         # ("cp", "g", "rs", "rp") alias these lists, so append once only.

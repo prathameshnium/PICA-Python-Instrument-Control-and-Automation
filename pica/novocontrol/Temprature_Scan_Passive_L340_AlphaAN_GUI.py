@@ -650,7 +650,7 @@ def dat_metadata_lines(params, c0_farads, freq_hz, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{str(params['wire_mode']).strip()} Wire"
     return [
         f"# Sample: {params['sample_name']} | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -1316,6 +1316,7 @@ class Combined_Backend:
         loop; the only write to the 340 is *CLS and the optional RANGE 0.
         """
         self.params = parameters
+        self.kill_heater_confirmed = None
         self.stop_event = stop_event
         self.lcr.stop_event = stop_event
         self.heater_range_at_start = None
@@ -1743,6 +1744,9 @@ class Integrated_CT_GUI:
         canvas.bind("<Enter>",
                     lambda e: canvas.bind_all("<MouseWheel>", _wheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for _cls in ('TCombobox', 'TSpinbox'):
+            for _seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(_cls, _seq)
 
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")

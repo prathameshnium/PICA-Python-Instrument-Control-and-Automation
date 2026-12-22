@@ -451,6 +451,11 @@ class SoftLimitAbort(RuntimeError):
 # ============================================================
 # BACKEND: Lakeshore 350
 # ============================================================
+def is_model_350_idn(idn):
+    """True when an *IDN? reply names a Lake Shore Model 350."""
+    return "MODEL350" in str(idn).upper().replace(" ", "")
+
+
 class Lakeshore_Backend:
     HARD_TEMP_LIMIT_K = 340.0  # hardcoded kill switch (§3a) — not in GUI
 
@@ -923,7 +928,7 @@ def dat_metadata_lines(params, c0_farads, target_temp, frequencies, when):
     else:
         evaluation = "Round plate electrode"
         size = f"D = {params['diameter_mm']} mm"
-    wires = "4 Wire" if str(params["wire_mode"]) == "4" else "2 Wire"
+    wires = f"{str(params['wire_mode']).strip()} Wire"
     return [
         f"# Sample: {params['sample_name']} | T_set = {target_temp} K | "
         f"ACV: {params['acv']} Vrms | MTM: {params['mtm']} s | "
@@ -2014,6 +2019,9 @@ class CombinedGUI:
         canvas.bind("<Enter>",
                     lambda e: canvas.bind_all("<MouseWheel>", _wheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        for _cls in ('TCombobox', 'TSpinbox'):
+            for _seq in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+                self.root.unbind_class(_cls, _seq)
 
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -3019,7 +3027,7 @@ class CombinedGUI:
                 is_alpha = "NOVOCONTROL" in upper or "ALPHA" in upper
                 if is_alpha and lcr_pick is None:
                     lcr_pick = label
-                elif "350" in idn and ls_pick is None:
+                elif is_model_350_idn(idn) and ls_pick is None:
                     ls_pick = label
                 if (alpha_default is None and res.upper().startswith("GPIB")
                         and f"::{DEFAULT_ALPHA_PAD}::" in res):
@@ -3027,15 +3035,25 @@ class CombinedGUI:
                 self.log(f"  {label}")
             self.ls_cb["values"] = found
             self.lcr_cb["values"] = found
-            if ls_pick: self.ls_cb.set(ls_pick); self.log(f"Lakeshore auto-selected: {ls_pick}")
-            if lcr_pick: self.lcr_cb.set(lcr_pick); self.log(f"Alpha-AN auto-selected: {lcr_pick}")
+            if ls_pick:
+                self.ls_cb.set(ls_pick)
+                self.log(f"Lakeshore 350 auto-selected: {ls_pick}")
+            else:
+                self.ls_cb.set("")
+                self.log("WARNING: No Lake Shore Model 350 (MODEL350) found; "
+                         "select the controller address manually.")
+            if lcr_pick:
+                self.lcr_cb.set(lcr_pick)
+                self.log(f"Alpha-AN auto-selected: {lcr_pick}")
             elif alpha_default:
                 self.lcr_cb.set(alpha_default)
                 self.log(f"WARNING: no instrument identified itself as an "
                          f"Alpha; selected address {DEFAULT_ALPHA_PAD}. Start "
                          f"will confirm it is an Alpha with a ZG4.")
-            if not ls_pick and found: self.ls_cb.set(found[0])
-            if not lcr_pick and not alpha_default and found: self.lcr_cb.set(found[0])
+            else:
+                self.lcr_cb.set("")
+                self.log("WARNING: No Novocontrol Alpha-AN found; "
+                         "select the analyzer address manually.")
         except Exception as e:
             self.log(f"Scan error: {e}")
 

@@ -177,6 +177,9 @@ def is_model_340_idn(idn):
     return "MODEL340" in str(idn).upper().replace(' ', '')
 
 
+E4980A_OVERLOAD_THRESHOLD = 9.0e37
+
+
 class Lakeshore340_Backend:
     """A class to control the Lakeshore Model 340 Temperature Controller.
 
@@ -230,13 +233,15 @@ class Lakeshore340_Backend:
     # -- loop setup (CSET 9-31, CMODE 9-29, CLIMIT 9-28) --
 
     def prepare_loop(self, control_input):
-        """*CLS; enable Loop 1 on <input> in kelvin; Manual PID; ramp off.
+        """*CLS; RANGE 0; enable Loop 1 on <input> in kelvin; Manual PID;
+        ramp off; verify RANGE 0.
 
         Returns (CSET? dict, CMODE? code, CLIMIT? dict) for logging.
-        RAMP 1,0,0 replaces the ramp-off side effect the 350 version got
-        from *RST, so the stabilization setpoint is applied at once.
+        Turning heater RANGE 0 before CSET and verifying 'off' after CSET
+        prevents a stale setpoint + range from heating while LCR init runs.
         """
         self.clear_status()
+        self.instrument.write('RANGE 0')
         self.instrument.write(f'CSET 1,{control_input},1,1')
         self.instrument.write('CMODE 1,1')
         time.sleep(0.2)
@@ -250,6 +255,7 @@ class Lakeshore340_Backend:
         if cmode != 1:
             raise RuntimeError(f"CMODE 1,1 did not stick: CMODE? 1 = {cmode}.")
         self.instrument.write('RAMP 1,0,0')
+        self.set_heater_range('off')
         time.sleep(0.2)
         return cset, cmode, self.get_control_limits(1)
 
@@ -325,9 +331,11 @@ class Lakeshore340_Backend:
         return int(float(self._query('RANGE?')))
 
     def heater_off(self):
-        """RAMP off + RANGE 0: the 340 equivalent of the 350 'heater off'."""
-        self.instrument.write('RAMP 1,0,0')
-        self.set_heater_range('off')
+        """RAMP off + RANGE 0: the 340 equivalent of 'heater off'."""
+        try:
+            self.instrument.write('RAMP 1,0,0')
+        finally:
+            self.set_heater_range('off')
 
     # -- readings --
 
@@ -514,26 +522,39 @@ class LCR_Backend:
 
     def close_instrument(self):
         print("--- [Backend] Closing LCR instrument connection. ---")
-        if not self.instrument:
+        inst = self.instrument
+        if not inst:
             return
-        try:
-            if self.has_opt001:
+        ramped = False
+        if self.has_opt001:
+            try:
                 print("  Ramping bias to zero and turning off...")
                 self.safe_ramp_dc_bias(0.0)
-            else:
-                self.instrument.write(":BIAS:VOLT 0")
+                ramped = True
+            except Exception as e:
+                print(f"  Warning during LCR bias ramp to 0: {e}")
+        if not ramped:
+            try:
+                inst.write(":BIAS:VOLT 0")
                 time.sleep(0.5)
-            self.instrument.write(":BIAS:STAT OFF")
-            self.instrument.write(":DISP:PAGE MEAS")
+            except Exception as e:
+                print(f"  Warning setting :BIAS:VOLT 0: {e}")
+        try:
+            inst.write(":BIAS:STAT OFF")
+        except Exception as e:
+            print(f"  Warning sending :BIAS:STAT OFF: {e}")
+        try:
+            inst.write(":DISP:PAGE MEAS")
             time.sleep(0.2)
         except Exception as e:
-            print(f"  Warning during LCR shutdown: {e}")
+            print(f"  Warning restoring display page: {e}")
+        try:
+            inst.close()
+            print("  E4980A connection closed.")
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
         finally:
-            try:
-                self.instrument.close()
-                print("  E4980A connection closed.")
-            finally:
-                self.instrument = None
+            self.instrument = None
 
 
 # ===============================================================================
@@ -543,6 +564,8 @@ class LCR_Backend:
 class Combined_Backend:
     """Manages the Lakeshore 340 and the Keysight E4980A together."""
 
+    kill_heater_confirmed = None
+
     def __init__(self):
         self.lakeshore = None
         self.lcr = LCR_Backend()
@@ -550,10 +573,12 @@ class Combined_Backend:
         self.SAFETY_KILL_TEMP_K = 350.0  # Hard safety ceiling
         self.limits = {}                 # CLIMIT? 1 readback at start
         self.startup_notes = []          # log lines for the GUI console
+        self.kill_heater_confirmed = None
 
     def initialize_instruments(self, parameters):
         self.params = parameters
         self.startup_notes = []
+        self.kill_heater_confirmed = None
         print("\n--- [Backend] Initializing Instruments ---")
         self.lakeshore = Lakeshore340_Backend(parameters['lakeshore_visa'])
         if not self.lakeshore.is_model_340():
@@ -605,14 +630,22 @@ class Combined_Backend:
 
     def check_safety_kill(self, temperature_k):
         if temperature_k >= self.SAFETY_KILL_TEMP_K:
+            killed = False
             for attempt in range(3):
                 try:
                     self.lakeshore.heater_off()   # RAMP 1,0,0 + RANGE 0
+                    killed = True
                     break
                 except Exception as e:
                     print(f"Kill attempt {attempt+1} failed: {e}")
                     time.sleep(0.5)
-            print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. Heater OFF.")
+            self.kill_heater_confirmed = killed
+            if killed:
+                print(f"!!! SAFETY KILL: T={temperature_k:.3f} K. "
+                      "Heater turned OFF.")
+            else:
+                print(f"!!! CRITICAL: SAFETY KILL UNCONFIRMED at "
+                      f"T={temperature_k:.3f} K — TURN OFF HEATER MANUALLY! !!!")
             return True
         return False
 
@@ -674,6 +707,7 @@ class Integrated_CT_GUI:
 
     PROGRAM_VERSION = "1.1"
     LOGO_SIZE = 110
+    MAX_CONSECUTIVE_INVALID_READINGS = 10
 
     # --- Default frequency list (Section 4 of original instructions) ---
     DEFAULT_FREQS = (
@@ -822,6 +856,11 @@ class Integrated_CT_GUI:
         mpl.rcParams['font.size'] = self.FONT_SIZE_BASE
         mpl.rcParams['axes.titlesize'] = self.FONT_SIZE_BASE + 4
         mpl.rcParams['axes.labelsize'] = self.FONT_SIZE_BASE + 2
+
+        # Prevent mousewheel scroll bleed from accidentally changing dropdown/spinbox values
+        for _cls in ("TCombobox", "TSpinbox"):
+            for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.unbind_class(_cls, _seq)
 
     # ==================================================================
     # LAYOUT
@@ -1290,13 +1329,23 @@ class Integrated_CT_GUI:
         omega = 2 * np.pi * f
         omega_safe = omega if omega != 0 else 1e-20
 
-        Z_mag = np.sqrt(R ** 2 + X ** 2)
-        Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
-        Z_mag_sq = Z_mag_safe ** 2
+        scale = max(abs(R), abs(X))
+        if math.isfinite(scale) and scale > 1e150:
+            r_s = R / scale
+            x_s = X / scale
+            Z_mag = scale * math.hypot(r_s, x_s)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            denom = r_s * r_s + x_s * x_s
+            G = (r_s / denom) / scale
+            B = (-x_s / denom) / scale
+        else:
+            Z_mag = np.sqrt(R ** 2 + X ** 2)
+            Z_mag_safe = Z_mag if Z_mag != 0 else 1e-20
+            Z_mag_sq = Z_mag_safe ** 2
 
-        # Admittance components
-        G = R / Z_mag_sq    # conductance (real part of Y)
-        B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
+            # Admittance components
+            G = R / Z_mag_sq    # conductance (real part of Y)
+            B = -X / Z_mag_sq   # susceptance (imaginary part of Y)
 
         G_safe = G if G != 0 else 1e-20
         B_safe = B if B != 0 else 1e-20
@@ -1440,10 +1489,17 @@ class Integrated_CT_GUI:
                 raise ValueError(
                     "Sample Name, both VISA addresses, and a destination "
                     "folder are required.")
-            if not (params['start_temp'] <
-                    params['end_temp'] < params['cutoff']):
+            kill_limit = self.backend.SAFETY_KILL_TEMP_K
+            if not all(math.isfinite(params[k])
+                       for k in ('start_temp', 'end_temp', 'cutoff')):
                 raise ValueError(
-                    "Temperatures must be in order: start < end < cutoff.")
+                    "Start, End, and Cutoff temperatures must be finite "
+                    "numbers.")
+            if not (0 < params['start_temp'] < params['end_temp']
+                    < params['cutoff'] <= kill_limit):
+                raise ValueError(
+                    f"Temperatures must satisfy 0 < start < end < cutoff "
+                    f"<= {kill_limit:g} K (hard safety ceiling).")
             # Model 340 RAMP accepts 0.1-100 K/min (350: 0.001-100).
             if not (0.1 <= params['rate'] <= 100.0):
                 raise ValueError(
@@ -1521,22 +1577,35 @@ class Integrated_CT_GUI:
         """
         Appendix A.2 / A.3:
         One .txt file per frequency, header pre-written.
-        If any target file already exists, appends a timestamp to the
-        sample name to avoid silently overwriting previous data.
+        If any target file (per-frequency data or companion _StatusFlags.txt)
+        already exists, appends a unique timestamp tag to the sample name to
+        avoid silently overwriting previous data or status flags.
         """
-        candidate_paths = {
-            f: os.path.join(self.file_location_path,
-                            f"{sample_name}-{int(f)}Hz.txt")
-            for f in self.frequencies
-        }
-        if any(os.path.exists(p) for p in candidate_paths.values()):
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            sample_name = f"{sample_name}_{ts}"
-            candidate_paths = {
+        def _target_paths(tag):
+            per_freq = {
                 f: os.path.join(self.file_location_path,
-                                f"{sample_name}-{int(f)}Hz.txt")
+                                f"{tag}-{int(f)}Hz.txt")
                 for f in self.frequencies
             }
+            status_path = os.path.join(
+                self.file_location_path, f"{tag}_StatusFlags.txt")
+            return per_freq, status_path
+
+        candidate_paths, status_path = _target_paths(sample_name)
+        all_targets = list(candidate_paths.values()) + [status_path]
+        if any(os.path.exists(p) for p in all_targets):
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_tag = f"{sample_name}_{ts}"
+            sample_name = base_tag
+            candidate_paths, status_path = _target_paths(sample_name)
+            suffix = 1
+            while any(
+                os.path.exists(p)
+                for p in list(candidate_paths.values()) + [status_path]
+            ):
+                sample_name = f"{base_tag}_{suffix}"
+                candidate_paths, status_path = _target_paths(sample_name)
+                suffix += 1
             self.log(f"Existing files detected. Using unique sample "
                      f"tag: {sample_name}")
 
@@ -1544,6 +1613,12 @@ class Integrated_CT_GUI:
         for f, path in self.freq_filepaths.items():
             with open(path, 'w', encoding='utf-8') as fh:
                 fh.write(self.DATA_HEADER + "\n")
+
+        self.status_log_path = status_path
+        with open(self.status_log_path, 'w', encoding='utf-8') as fh:
+            fh.write(
+                "Temperature(K)\tFrequency(Hz)\tR(Ohm)\tX(Ohm)\t"
+                "E4980A_Status\tOverload_Flag\n")
 
     # ------------------------------------------------------------------
     def _populate_plot_freq_dropdown(self):
@@ -1663,19 +1738,55 @@ class Integrated_CT_GUI:
             # pins the setpoint to the present temperature first.  It is
             # re-armed only after the heater was switched off (T too high).
             approach_armed = False
+            consec_invalid = 0
             while self.is_stabilizing and not self.stop_event.is_set():
                 current_temp = lakeshore.get_temperature(sensor)
                 rdg_code, rdg_text = lakeshore.get_reading_status(sensor)
                 self._check_heater_status()
+                if current_temp >= self.backend.SAFETY_KILL_TEMP_K:
+                    self.backend.check_safety_kill(current_temp)
+                    self.data_queue.put("CUTOFF")
+                    self.is_stabilizing = False
+                    self.is_running = False
+                    return
                 if rdg_code:
                     # A flagged reading (RDGST? != 0) is logged and never
-                    # used to decide that the sample has stabilized.
+                    # used to decide that the sample has stabilized; too many
+                    # consecutive invalid readings while heating aborts safely.
+                    consec_invalid += 1
                     self.data_queue.put(
                         f"LOG:Lakeshore 340 RDGST? {sensor} = {rdg_code} "
-                        f"({rdg_text}) at {current_temp:.4f} K; sample "
+                        f"({rdg_text}) at {current_temp:.4f} K "
+                        f"({consec_invalid}/"
+                        f"{self.MAX_CONSECUTIVE_INVALID_READINGS}); sample "
                         f"ignored for the stabilization test.")
+                    if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
+                        heater_turned_off = False
+                        try:
+                            lakeshore.heater_off()
+                            heater_turned_off = True
+                        except Exception as h_err:
+                            self.data_queue.put(
+                                f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
+                                f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                                f"(heater_off() failed during RDGST abort: "
+                                f"{h_err})")
+                        self.is_stabilizing = False
+                        self.is_running = False
+                        heater_note = (
+                            "Heater turned OFF."
+                            if heater_turned_off else
+                            "CRITICAL: HEATER OFF NOT CONFIRMED — "
+                            "TURN OFF LAKE SHORE 340 HEATER MANUALLY!"
+                        )
+                        raise RuntimeError(
+                            f"Lakeshore 340 reported {consec_invalid} "
+                            f"consecutive invalid readings (RDGST? {sensor} "
+                            f"= {rdg_code}: {rdg_text}) during stabilization; "
+                            f"{heater_note}")
                     self.stop_event.wait(2)
                     continue
+                consec_invalid = 0
                 self.data_queue.put(
                     f"LOG:Stabilizing... Current: {current_temp:.4f} K "
                     f"(Target: {params['start_temp']} K)")
@@ -1726,6 +1837,7 @@ class Integrated_CT_GUI:
             # --- Measurement Loop ---
             # Appendix A.1: measure_frequency_sweep reads T inside the
             # frequency loop so every data point is bound to its own T.
+            consec_invalid = 0
             while self.is_running and not self.stop_event.is_set():
                 cycle = self.backend.measure_frequency_sweep(
                     self.frequencies, params['delay'], self.stop_event)
@@ -1741,6 +1853,35 @@ class Integrated_CT_GUI:
                 if cycle.get('killed', False):
                     self.data_queue.put("CUTOFF")
                     break
+
+                # Track consecutive invalid readings (RDGST? != 0) while
+                # heater is ON; single/transient flagged readings never end
+                # the ramp, but sustained sensor failure aborts safely.
+                for rdg_code, _rdg_text in cycle.get('tstatus', []):
+                    if rdg_code:
+                        consec_invalid += 1
+                    else:
+                        consec_invalid = 0
+                if consec_invalid >= self.MAX_CONSECUTIVE_INVALID_READINGS:
+                    heater_turned_off = False
+                    try:
+                        lakeshore.heater_off()
+                        heater_turned_off = True
+                    except Exception as h_err:
+                        self.data_queue.put(
+                            f"LOG:CRITICAL: HEATER OFF NOT CONFIRMED — "
+                            f"TURN OFF LAKE SHORE 340 HEATER MANUALLY! "
+                            f"(heater_off() failed during RDGST abort: {h_err})")
+                    heater_note = (
+                        "Heater turned OFF."
+                        if heater_turned_off else
+                        "CRITICAL: HEATER OFF NOT CONFIRMED — "
+                        "TURN OFF LAKE SHORE 340 HEATER MANUALLY!"
+                    )
+                    raise RuntimeError(
+                        f"Lakeshore 340 reported {consec_invalid} consecutive "
+                        f"invalid readings (RDGST? != 0) while heater was ON; "
+                        f"{heater_note}")
 
                 # Termination check uses the temperature of the LAST
                 # VALID (RDGST? = 0) point measured in this cycle; a cycle
@@ -1798,12 +1939,15 @@ class Integrated_CT_GUI:
 
     # ------------------------------------------------------------------
     def _process_cycle(self, cycle, elapsed):
-        # Log non-zero status warnings
+        # Log non-zero status or E4980A overload warnings (all raw data kept)
         for (temp, f, R, X, status) in cycle['points']:
-            if status != 0:
+            overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                        or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+            if status != 0 or overload:
+                ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
                 self.log(
-                    f"WARNING: f={int(f)} Hz status={status} "
-                    f"(non-zero = overload/ALC issue) "
+                    f"WARNING: f={int(f)} Hz status={status}{ov_tag} "
+                    f"(non-zero = overload/ALC issue; raw data saved) "
                     f"at T={temp:.3f} K")
 
         # Log flagged Lakeshore readings (RDGST? != 0), once per code
@@ -1853,6 +1997,15 @@ class Integrated_CT_GUI:
             with open(self.freq_filepaths[f], 'a',
                       encoding='utf-8') as fh:
                 fh.write(row_str + "\n")
+
+            status_path = getattr(self, 'status_log_path', None)
+            if status_path:
+                overload = int(abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                               or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+                with open(status_path, 'a', encoding='utf-8') as sfh:
+                    sfh.write(
+                        f"{temp:.6E}\t{f:.6E}\t{R:.6E}\t{X:.6E}\t"
+                        f"{int(status):d}\t{overload:d}\n")
 
     # ==================================================================
     # DATA STORAGE UPDATE (Appendix A.4: per-frequency keyed)
@@ -1983,11 +2136,17 @@ class Integrated_CT_GUI:
     # is console log + banner + beep.  Heater off (RAMP 1,0,0 + RANGE 0)
     # happens in stop_measurement -> close_instruments -> Lakeshore close.
     def _handle_cutoff_event(self):
-        self.log("!!! SAFETY CUTOFF REACHED !!!")
+        confirmed = getattr(self.backend, 'kill_heater_confirmed', None)
         self._update_live_plots(force=True)
         self.stop_measurement(False)
-        self._banner("Safety cutoff temperature reached. Heater OFF "
-                     "(RAMP 1,0,0 + RANGE 0).", beep=True)
+        if confirmed is False:
+            self._banner(
+                "CRITICAL: SAFETY KILL UNCONFIRMED — "
+                "TURN OFF HEATER MANUALLY!", beep=True)
+        else:
+            self.log("!!! SAFETY CUTOFF REACHED !!!")
+            self._banner("Safety cutoff temperature reached. Heater turned "
+                         "OFF (RAMP 1,0,0 + RANGE 0).", beep=True)
 
     # ------------------------------------------------------------------
     def _handle_complete_event(self):
@@ -2070,19 +2229,19 @@ class Integrated_CT_GUI:
         if lakeshore_label:
             self.lakeshore_cb.set(lakeshore_label)
             self.log("Lakeshore 340 auto-selected.")
-        elif found:
-            self.lakeshore_cb.set(found[0])
+        else:
+            self.lakeshore_cb.set('')
             self.log("WARNING: No Lakeshore 340 (MODEL340) found; "
-                     "defaulted to first device. Start will refuse a "
-                     "non-340 address.")
+                     "please select the Lakeshore 340 manually. Start will "
+                     "refuse a non-340 address.")
 
         if lcr_label:
             self.lcr_cb.set(lcr_label)
             self.log("E4980A auto-selected.")
-        elif found:
-            self.lcr_cb.set(found[0])
+        else:
+            self.lcr_cb.set('')
             self.log("WARNING: No E4980A found; "
-                     "defaulted to first device.")
+                     "please select the E4980A manually.")
 
     # ==================================================================
     # FILE BROWSE  (Appendix A.2: askdirectory)
