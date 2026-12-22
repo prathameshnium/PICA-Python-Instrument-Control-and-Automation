@@ -253,6 +253,7 @@ class Fake6221:
 
     def __init__(self):
         self.writes = []
+        self.armed = "0"
         self.closed = False
         self.dead = False
         self.timeout = None
@@ -264,11 +265,17 @@ class Fake6221:
     def write(self, command):
         self._check()
         self.writes.append(command)
+        if command == "SOUR:DELT:ARM":
+            self.armed = "1"
+        elif command == "SOUR:SWE:ABOR":
+            self.armed = "0"
 
     def query(self, command):
         self._check()
         if command == "*IDN?":
             return "KEITHLEY INSTRUMENTS INC.,MODEL 6221,4101234,D03"
+        if command == "SOUR:DELT:ARM?":
+            return self.armed
         if command == "SENSe:DATA:FRESh?":
             return "+1.000000E-03,+0.000000E+00"
         return "0"
@@ -723,8 +730,11 @@ def test_the_delta_backend_reconnect_rearms_exactly_as_start():
         backend.reconnect()
         res, volt, temp = backend.get_measurement()
     assert "SOUR:DELT:ARM" in start_sequence and "INIT:IMM" in start_sequence
-    assert len(bus.keithleys) == 2
-    assert bus.keithleys[1].writes == start_sequence, bus.keithleys[1].writes
+    # Start, the shutdown's reopen of the dead 6221, then the new Start.
+    assert len(bus.keithleys) == 3
+    assert bus.keithleys[1].writes == ["SOUR:SWE:ABOR", "SOUR:CLE:IMM"]
+    assert bus.keithleys[1].closed
+    assert bus.keithleys[2].writes == start_sequence, bus.keithleys[2].writes
     assert len(bus.cryocons) == 2
     assert bus.cryocons[0].closed, "the dead 6221 kept the Cryocon open"
     assert bus.cryocons[1].queries[:2] == ["*IDN?", "INPUT A:UNITS?"]

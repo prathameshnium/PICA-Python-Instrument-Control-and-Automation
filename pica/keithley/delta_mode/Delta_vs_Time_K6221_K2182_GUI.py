@@ -345,6 +345,255 @@ class _ToolTip:
             self._tip = None
 
 
+# -----------------------------------------------------------------------------
+# K6221 DELTA RECOVERY BLOCK (byte-identical in the 8 Delta Mode GUIs; checked
+# by tests/test_delta_k6221_recovery.py, so change it in all of them)
+#
+# An armed 6221 ignores ordinary commands, *IDN? included. A run that ended on
+# a bus error therefore left Delta Mode on, and the next Start failed on its
+# first *IDN?. Everything here starts with a Selected Device Clear, which is
+# addressed to the 6221 only: no interface clear, no rm.close(), because the
+# Lake Shore units share the bus.
+# -----------------------------------------------------------------------------
+
+K6221_ON_BANNER = "CRITICAL: K6221 MAY STILL BE ON - PRESS LOCAL->EXIT OR START"
+K6221_ON_TITLE = "K6221 MAY STILL BE ON"
+K6221_ON_HELP = (
+    "K6221 OFF was NOT confirmed: Delta Mode and its current may still be on. "
+    "On the 6221 front panel press LOCAL, then EXIT (or OUTPUT OFF), "
+    "or click Start to auto-recover (the 6221 is cleared before the new run)."
+)
+K6221_FATAL_ARM_ERRORS = (-221, -241, 419)
+_NO_TIMEOUT = object()
+
+
+class K6221StillOnError(RuntimeError):
+    """A verified 6221 still reports Delta Mode armed after the recovery."""
+
+
+def is_k6221_idn(idn):
+    """True for a Keithley 6221 *IDN? reply. The maker and the model field are
+    checked: '6221' alone also occurs in a stale reading (+1.662210E-03)."""
+    text = str(idn or "").upper().replace(" ", "")
+    fields = text.split(",")
+    return "KEITHLEY" in text and "6221" in (fields[1] if len(fields) > 1 else text)
+
+
+def _swap_k6221_timeout(inst, value):
+    """Set inst.timeout and return the old value (_NO_TIMEOUT if it has none)."""
+    if value is _NO_TIMEOUT:
+        return _NO_TIMEOUT
+    try:
+        old = inst.timeout
+        inst.timeout = value
+        return old
+    except Exception:          # no such attribute, or the session is dead
+        return _NO_TIMEOUT
+
+
+def _k6221_query(inst, command, timeout_ms=3000):
+    """One query under its own short timeout; the session timeout is put back."""
+    old = _swap_k6221_timeout(inst, timeout_ms)
+    try:
+        return str(inst.query(command)).strip()
+    finally:
+        _swap_k6221_timeout(inst, old)
+
+
+def _clear_k6221(inst):
+    """Selected Device Clear, if the session has one. Returns the error or None."""
+    clear = getattr(inst, "clear", None)
+    if callable(clear):
+        try:
+            clear()
+        except Exception as e:
+            return e
+    return None
+
+
+def _read_k6221_errors(inst, max_reads=8):
+    """Read SYST:ERR? until code 0. Returns ([(code, reply), ...], exception)."""
+    errors = []
+    for _ in range(max_reads):
+        try:
+            raw = _k6221_query(inst, "SYST:ERR?")
+        except Exception as e:
+            return errors, e
+        try:
+            code = int(float(raw.split(",")[0]))
+        except ValueError:
+            break              # not an error-queue reply
+        if code == 0:
+            break
+        errors.append((code, raw))
+    return errors, None
+
+
+def recover_k6221_delta(inst, log_fn=None, timeout_ms=3000, sleep_fn=None):
+    """Take a 6221 out of Delta Mode and check it: (ok, problems).
+
+    Device clear, SOUR:SWE:ABOR, SOUR:CLE:IMM, then SOUR:DELT:ARM? and OUTP?
+    must both read 0; two attempts. Only for a session that *IDN? has shown to
+    be a 6221, or one reopened on that same address in the same run.
+    """
+    sleep = sleep_fn if callable(sleep_fn) else time.sleep
+    problems = []
+
+    def note(text):
+        problems.append(text)
+        if callable(log_fn):
+            log_fn(f"WARN: {text}")
+
+    old_timeout = _swap_k6221_timeout(inst, timeout_ms)
+    try:
+        for attempt in (1, 2):
+            tag = f"K6221 recovery {attempt}/2"
+            error = _clear_k6221(inst)
+            if error is not None:
+                note(f"{tag}: device clear failed: {error}")
+            sleep(0.2)
+            for command in ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"):
+                try:
+                    inst.write(command)
+                except Exception as e:
+                    note(f"{tag}: {command} failed: {e}")
+                sleep(0.2)
+            try:
+                armed = str(inst.query("SOUR:DELT:ARM?")).strip()
+                output = str(inst.query("OUTP?")).strip()
+            except Exception as e:
+                note(f"{tag}: OFF check failed: {e}")
+                continue
+            if _parse_filter_bool(armed) is False and _parse_filter_bool(output) is False:
+                return True, problems
+            note(f"{tag}: still armed={armed}, output={output}")
+    finally:
+        _swap_k6221_timeout(inst, old_timeout)
+    return False, problems
+
+
+def shutdown_k6221_delta(inst, rm=None, visa_addr=None, close_session=True,
+                         log_fn=None, timeout_ms=3000, sleep_fn=None):
+    """End Delta Mode and close the session: (status, problems). Never raises.
+
+    status is "never_connected", "verified_off" or "not_confirmed". If the
+    session is dead and rm / visa_addr are given, the 6221 is reopened on that
+    address and tried again; the reopened session is always closed here.
+    """
+    if inst is None:
+        return "never_connected", []
+    problems = []
+
+    def attempt(session):
+        try:
+            ok, found = recover_k6221_delta(session, log_fn, timeout_ms, sleep_fn)
+        except Exception as e:
+            ok, found = False, [f"K6221 recovery failed: {e}"]
+        problems.extend(found)
+        return ok
+
+    def close(session):
+        try:
+            session.close()
+        except Exception as e:
+            problems.append(f"K6221 close failed: {e}")
+
+    ok = attempt(inst)
+    reopen = not ok and rm is not None and bool(visa_addr)
+    if close_session or reopen:
+        close(inst)
+    if reopen:
+        try:
+            fresh = rm.open_resource(visa_addr)
+        except Exception as e:
+            problems.append(f"K6221 reopen failed: {e}")
+        else:
+            ok = attempt(fresh)
+            close(fresh)
+    return ("verified_off" if ok else "not_confirmed"), problems
+
+
+def k6221_shutdown_report(status, problems, others=(), unresolved=(),
+                          clean_prefix="", tag="SHUTDOWN WARNINGS"):
+    """Console lines for the end of a run. "Shutdown clean" appears only when
+    nothing went wrong and the 6221 is verified off (or was never connected).
+    unresolved: 6221 problems of an earlier run that were never cleared up."""
+    lines = []
+    if status == "not_confirmed":
+        lines.append(f"CRITICAL: {K6221_ON_HELP} Details: {'; '.join(problems)}")
+    elif status == "never_connected" and unresolved:
+        lines.append("CRITICAL: the K6221 was not reached in this run, and its last "
+                     f"shutdown was not confirmed. {K6221_ON_HELP}")
+    rest = list(others) + (list(problems) if status == "verified_off" else [])
+    if rest:
+        lines.append(f"{tag}: {'; '.join(rest)}")
+        if status == "verified_off":
+            lines.append("K6221 verified OFF.")
+    elif not lines:
+        lines.append(f"Shutdown clean: {clean_prefix}" + (
+            "K6221 verified OFF, sessions closed." if status == "verified_off"
+            else "sessions closed (K6221 was not connected)."))
+    return lines
+
+
+def connect_verified_k6221(rm, visa_addr, work_timeout_ms=25000, probe_timeout_ms=3000,
+                           log_fn=None, sleep_fn=None):
+    """Open the 6221, check *IDN?, end any Delta run left on it: (inst, idn).
+
+    A silent or garbled *IDN? is retried once after a device clear. Until
+    *IDN? names a 6221 nothing is written; a wrong instrument is closed.
+    """
+    say = log_fn if callable(log_fn) else print
+    sleep = sleep_fn if callable(sleep_fn) else time.sleep
+    inst = rm.open_resource(visa_addr)
+    try:
+        inst.timeout = probe_timeout_ms
+        idn, error = "", None
+        for attempt in (1, 2):
+            if attempt == 2:
+                say(f"WARN: no 6221 *IDN? at {visa_addr} ({error or repr(idn)}); "
+                    "sending a device clear and asking once more.")
+                _clear_k6221(inst)
+                sleep(0.2)
+            try:
+                idn, error = str(inst.query("*IDN?")).strip(), None
+            except Exception as e:
+                idn, error = "", e
+            if is_k6221_idn(idn):
+                break
+        else:
+            if error is not None:
+                raise RuntimeError(
+                    f"No *IDN? reply at {visa_addr} ({error}). If the Keithley 6221 is "
+                    "stuck in Delta Mode, press LOCAL, then EXIT (or OUTPUT OFF) on its "
+                    "front panel and click Start again.")
+            raise RuntimeError(
+                f"'{idn}' is not a Keithley Model 6221. Check that the Keithley and "
+                "temperature controller VISA addresses are not swapped.")
+        ok, problems = recover_k6221_delta(inst, log_fn=say, timeout_ms=probe_timeout_ms,
+                                           sleep_fn=sleep)
+        if not ok:
+            try:
+                armed = _parse_filter_bool(inst.query("SOUR:DELT:ARM?"))
+            except Exception:
+                armed = None
+            if armed:
+                raise K6221StillOnError(
+                    "The Keithley 6221 is still armed in Delta Mode after two recovery "
+                    "attempts. Press LOCAL, then EXIT (or OUTPUT OFF) on its front panel "
+                    f"and click Start again. ({'; '.join(problems)})")
+            say("WARN: the 6221 OFF state was not confirmed before setup; "
+                "going on with the reset.")
+        inst.timeout = work_timeout_ms
+        return inst, idn
+    except Exception:
+        try:
+            inst.close()
+        except Exception:
+            pass
+        raise
+
+
 def setup_keithley_delta(
     keithley,
     current_a,
@@ -355,15 +604,23 @@ def setup_keithley_delta(
     enable_2182_digital_filter=True,
     enable_6221_avg_filter=False,
 ):
-    """Arm a verified Keithley 6221 + 2182A for Delta Mode without addressing the 2182A."""
+    """Arm verified Keithley 6221 + 2182A for Delta Mode without addressing 2182A."""
+    say = log_fn if callable(log_fn) else print
     keithley.write("*rst; status:preset; *cls")
     nvpr = None
-    try:
-        nvpr = int(float(keithley.query("SOUR:DELT:NVPR?").strip()))
-        if nvpr != 1 and log_fn:
-            log_fn(f"WARN: SOUR:DELT:NVPR? returned {nvpr} (check 6221-2182A link).")
-    except Exception:
-        pass
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.3)
+        try:
+            nvpr = int(float(_k6221_query(keithley, "SOUR:DELT:NVPR?")))
+        except Exception as e:
+            say(f"WARN: SOUR:DELT:NVPR? failed: {e}")
+            _clear_k6221(keithley)      # a late reply must not answer the next query
+        if nvpr == 1:
+            break
+    else:
+        say(f"WARN: SOUR:DELT:NVPR? = {nvpr} after 4 tries "
+            "(check the 6221-2182A RS-232 / Trigger Link cables).")
     filter_results = None
     if check_filters:
         filter_results = configure_delta_filters(
@@ -374,53 +631,60 @@ def setup_keithley_delta(
             enable_6221_avg_filter=enable_6221_avg_filter,
             log_fn=log_fn,
         )
-    keithley.write(f"SOUR:DELT:HIGH {current_a}")
-    # BENCH CHECK PENDING: SOUR:DELT:PROT is what every existing Delta
-    # module sends for compliance. The 6221 manual documents the compliance
-    # command as SOUR:CURR:COMP; until a bench check confirms the 6221
-    # accepts SOUR:DELT:PROT, the compliance limit set here is unverified.
-    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
-    keithley.write("SOUR:DELT:ARM")
-    time.sleep(0.8)
+    # A leftover "1" here would pass for a successful arm further down.
     try:
-        armed = int(float(keithley.query("SOUR:DELT:ARM?").strip()))
-        if armed != 1:
-            raise RuntimeError(f"Keithley 6221 failed to arm Delta Mode (SOUR:DELT:ARM? = {armed}).")
-    except RuntimeError:
-        raise
-    except Exception:
-        pass
+        armed = _k6221_query(keithley, "SOUR:DELT:ARM?")
+    except Exception as e:
+        raise RuntimeError(f"Keithley 6221: SOUR:DELT:ARM? failed before arming: {e}")
+    if _parse_filter_bool(armed) is not False:
+        raise RuntimeError(
+            f"Keithley 6221 is not disarmed before setup (SOUR:DELT:ARM? = {armed}). "
+            "Press LOCAL, then EXIT on its front panel and click Start again.")
+    keithley.write(f"SOUR:DELT:HIGH {current_a}")
+    # BENCH CHECK PENDING: the 6221 manual documents compliance as
+    # SOUR:CURR:COMP. Until a bench check shows that SOUR:DELT:PROT is
+    # accepted, the compliance limit set here is unverified (a -113 logged
+    # just below means that it was refused).
+    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
+    errors, failure = _read_k6221_errors(keithley)
+    for _code, raw in errors:
+        say(f"WARN: K6221 SYST:ERR? before arming: {raw}")
+    if failure is not None:
+        say(f"WARN: K6221 SYST:ERR? failed before arming: {failure}")
+        _clear_k6221(keithley)
+    keithley.write("SOUR:DELT:ARM")
+    armed = None
+    for wait_s in (0.8, 0.5, 0.5, 0.5):
+        time.sleep(wait_s)
+        # Session timeout and no retry on an error: a late reply to this query
+        # would be taken for the first Delta reading.
+        try:
+            armed = str(keithley.query("SOUR:DELT:ARM?")).strip()
+        except Exception as e:
+            raise RuntimeError(f"Keithley 6221 did not confirm Delta Mode: {e}")
+        if _parse_filter_bool(armed) is True:
+            break
+    errors, failure = _read_k6221_errors(keithley)
+    for _code, raw in errors:
+        say(f"WARN: K6221 SYST:ERR? after arming: {raw}")
+    if failure is not None:
+        say(f"WARN: K6221 SYST:ERR? failed after arming: {failure}")
+    text = "; ".join(raw for _code, raw in errors)
+    if any(code in K6221_FATAL_ARM_ERRORS for code, _raw in errors):
+        recover_k6221_delta(keithley, log_fn=say)
+        raise RuntimeError(f"Keithley 6221 refused Delta Mode: {text}")
+    if _parse_filter_bool(armed) is not True:
+        raise RuntimeError(
+            f"Keithley 6221 failed to arm Delta Mode (SOUR:DELT:ARM? = {armed}"
+            + (f"; {text})." if text else ")."))
     keithley.write("INIT:IMM")
     return filter_results
+# END OF K6221 DELTA RECOVERY BLOCK
 
 
 def read_keithley_delta_voltage(keithley):
     raw = keithley.query("SENSe:DATA:FRESh?").strip()
     return float(raw.split(",")[0])
-
-
-def shutdown_keithley(keithley, close_session=True):
-    """SOUR:SWE:ABOR + SOUR:CLE:IMM, each in its own try block.
-
-    Only ever called with a session whose *IDN? was verified as a 6221;
-    an unverified session is closed without any write."""
-    problems = []
-    if keithley is None:
-        return problems
-    try:
-        keithley.write("SOUR:SWE:ABOR")
-    except Exception as e:
-        problems.append(f"K6221 SOUR:SWE:ABOR failed: {e}")
-    try:
-        keithley.write("SOUR:CLE:IMM")
-    except Exception as e:
-        problems.append(f"K6221 SOUR:CLE:IMM failed: {e}")
-    if close_session:
-        try:
-            keithley.close()
-        except Exception as e:
-            problems.append(f"K6221 close failed: {e}")
-    return problems
 
 
 class LS350Reader:
@@ -586,6 +850,10 @@ class DeltaVsTimeGUI:
     PROGRAM_VERSION = "1.0"
     LEFT_PANEL_WIDTH = 470
     CONSOLE_MAX_LINES = 2000
+    # Window close waits this long for the worker: longer than one 25 s Delta
+    # read plus the shutdown.
+    CLOSE_WAIT_S = 60.0
+    _k6221_problems = ()         # not empty: 6221 OFF not confirmed
     MAX_K_MISSES = 3
     MIN_DELAY_S = 0.2
 
@@ -911,7 +1179,10 @@ class DeltaVsTimeGUI:
         except Exception as e:
             # Before the run: no dialog anyway, log + banner only.
             self.log(f"ERROR starting Delta vs Time: {e}")
-            self._set_status(f"NOT STARTED: {str(e)[:80]}", self.CLR_ACCENT_RED)
+            msg = f"NOT STARTED: {str(e)[:80]}"
+            if self._k6221_problems:
+                msg = f"NOT STARTED: {str(e)[:50]} | {K6221_ON_TITLE}"
+            self._set_status(msg, self.CLR_ACCENT_RED)
             return
 
         for lst in self.data_storage.values():
@@ -950,8 +1221,11 @@ class DeltaVsTimeGUI:
 
     def _run_worker(self, cfg, q, stop_event):
         """Measurement thread. Talks to the GUI only through q."""
+        rm = None
         keithley = None
         ls350 = None
+        run_error = ""
+        k_stuck = False
         fh = None
         writer = None
         pending_rows = deque(maxlen=500)
@@ -966,19 +1240,10 @@ class DeltaVsTimeGUI:
             else:
                 idn350 = "not used"
 
-            k_inst = rm.open_resource(cfg['k_visa'])
-            try:
-                k_inst.timeout = max(25000, int(cfg['delay'] * 3000))
-                k_idn = k_inst.query("*IDN?").strip()
-                validate_keithley_idn(k_idn)
-            except Exception:
-                # Not a verified 6221: close it without sending anything.
-                try:
-                    k_inst.close()
-                except Exception:
-                    pass
-                raise
-            keithley = k_inst
+            keithley, k_idn = connect_verified_k6221(
+                rm, cfg['k_visa'],
+                work_timeout_ms=max(25000, int(cfg['delay'] * 3000)),
+                log_fn=lambda m: q.put(("log", m)))
             q.put(("log", f"K6221 connected: {k_idn}"))
             filter_results = setup_keithley_delta(
                 keithley, cfg['current'], cfg['compliance'],
@@ -1073,16 +1338,27 @@ class DeltaVsTimeGUI:
                     time.sleep(0.05)
 
         except Exception as exc:
-            q.put(("error", str(exc)))
+            run_error = str(exc)
+            k_stuck = isinstance(exc, K6221StillOnError)
+            q.put(("error", run_error))
         finally:
             set_keep_awake(False)
-            probs = shutdown_keithley(keithley)   # no-op unless the 6221 was verified
+            # No-op unless the 6221 was verified.
+            k_status, k_probs = shutdown_k6221_delta(
+                keithley, rm=rm, visa_addr=cfg['k_visa'])
+            if k_stuck:
+                k_status, k_probs = "not_confirmed", [run_error]
             if ls350 is not None:
                 ls350.close()
-            if probs:
-                q.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
-            elif keithley is not None:
-                q.put(("log", "Shutdown clean: K6221 cleared, sessions closed."))
+            # Read by the GUI thread once worker_done is set. "never_connected"
+            # says nothing new, so an earlier unconfirmed state is kept.
+            if k_status == "not_confirmed":
+                self._k6221_problems = k_probs
+            elif k_status == "verified_off":
+                self._k6221_problems = []
+            for line in k6221_shutdown_report(
+                    k_status, k_probs, unresolved=self._k6221_problems):
+                q.put(("log", line))
             if fh is not None:
                 try:
                     while pending_rows:
@@ -1129,7 +1405,11 @@ class DeltaVsTimeGUI:
                     pass
                 self._plot_id = None
             self._redraw_plots()
-            if self._terminal_status is None:
+            if self._k6221_problems:       # outranks any other end-of-run text
+                self._beep()
+                self._terminal_status = (K6221_ON_BANNER, self.CLR_ACCENT_RED)
+                self._set_status(*self._terminal_status)
+            elif self._terminal_status is None:
                 self._set_status("STOPPED", self.CLR_FRAME_BG)
             self.start_button.config(state='normal')
             self.stop_button.config(state='disabled')
@@ -1138,7 +1418,7 @@ class DeltaVsTimeGUI:
                 if _cb is not None:
                     _cb.config(state='normal')
             if self._closing_pending:
-                self.root.destroy()
+                self._finish_close()
             return
         self._pump_id = self.root.after(100, self._process_data_queue)
 
@@ -1289,17 +1569,45 @@ class DeltaVsTimeGUI:
             if not messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"):
                 return
             self._closing_pending = True
-            self._close_deadline = time.monotonic() + 10.0
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
-            self.root.destroy()
+            self._finish_close()
 
     def _poll_close_ready(self):
-        if self.worker_done.is_set() or time.monotonic() >= self._close_deadline:
+        if self.worker_done.is_set():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log(f"CRITICAL: {K6221_ON_TITLE}. "
+                     "The instrument thread has not finished its shutdown.")
+            self._beep()
+            leave = messagebox.askyesno(
+                K6221_ON_TITLE,
+                f"The instrument thread did not finish within {self.CLOSE_WAIT_S:g} s, "
+                "so K6221 OFF is NOT confirmed.\n\n"
+                "On the K6221 press LOCAL, then EXIT (or OUTPUT OFF).\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting for the shutdown.",
+                icon='warning', default='no')
+            if leave or self.worker_done.is_set():
+                self._finish_close(warned=leave)
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self, warned=False):
+        """Close the window; say so first if the K6221 may still be on."""
+        if getattr(self, '_close_done', False):
+            return
+        self._close_done = True
+        if self._k6221_problems and not warned:
+            messagebox.showwarning(
+                K6221_ON_TITLE, K6221_ON_HELP + "\n\n" + "\n".join(self._k6221_problems))
+        try:
             self.root.destroy()
-        else:
-            self.root.after(100, self._poll_close_ready)
+        except tk.TclError:
+            pass
 
 
 def main():

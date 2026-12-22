@@ -787,6 +787,14 @@ impedance analyzer enables the characterization of dielectric anomalies over the
   * **Separate-GPIB K6221 + 2182 (non-Delta):** 9 modules in `pica/keithley/k6221_2182/` (I-V, R vs. Time, L350/L340/CCR T-Control and T-Sensing, and CC34 T-Sensing) for instruments wired over separate GPIB addresses.
   * **Delta Mode filter controls:** pre-start check, logging, and checkboxes for 2182 Analog (`LPAS`, default OFF), 2182 Digital (`DFIL`, default ON), and 6221 Averaging (`SENS1:AVER`, default OFF). `Diagnostics_K6221_Compliance_GUI.py` probes these commands without enabling output.
 
+:::{tip}
+**If the 6221 stays in Delta Mode** (output on, front panel or GPIB not responding, or PICA shows *K6221 MAY STILL BE ON*):
+
+  * **By hand:** press **LOCAL**, then **EXIT** (or **OUTPUT OFF**) on the 6221. A power cycle is normally not needed.
+  * **By software:** click **Start** again. All 8 Delta Mode modules first clear the 6221 (GPIB device clear, abort, source off), check that it is disarmed with the output off, and only then set up the new run. If it is still armed, Start is refused.
+  * **On Stop, after an error, or on closing the window** the modules do the same and reopen the connection once if it is dead. *Shutdown clean: K6221 verified OFF* means that the 6221 itself reported Delta Mode disarmed and the output off. If it did not, a red warning stays on screen: check the 6221 before touching the sample leads.
+:::
+
 :::{note}
 **Understanding "Delta Mode":** The term "Delta Mode" refers specifically to a technique used by Keithley Models 6220 and 6221 Current Sources in conjunction with the Model 2182/2182A Nanovoltmeter for very low resistance measurements. This method is described in detail in the [Keithley Low Level Measurements Handbook](https://www.tek.com/en/documents/product-article/keithley-low-level-measurements-handbook---7th-edition). In this documentation, "Ultra Low Resistance Measurements" is used as the general scientific term, while "Delta Mode" may appear when specifically referencing the Keithley-specific method or program files.
 

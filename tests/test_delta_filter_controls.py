@@ -66,11 +66,16 @@ class FakeK6221:
         self.ser_empty = ser_empty
         self.aver_error = aver_error
         self._last_ser_reply = ""
+        self.armed = "0"
         self.events = []
 
     def write(self, cmd):
         self.events.append(("w", cmd))
         up = cmd.strip().upper()
+        if up == "SOUR:DELT:ARM":
+            self.armed = "1"
+        elif up == "SOUR:SWE:ABOR" or up.startswith("*RST"):
+            self.armed = "0"
         if up == "SENS1:AVER:STAT ON":
             self.aver = "1"
         elif up == "SENS1:AVER:STAT OFF":
@@ -93,10 +98,12 @@ class FakeK6221:
     def query(self, cmd):
         self.events.append(("q", cmd))
         up = cmd.strip().upper()
+        if up == "*IDN?":
+            return "KEITHLEY INSTRUMENTS INC.,MODEL 6221,1234567,D04"
         if up == "SOUR:DELT:NVPR?":
             return str(self.nvpr)
         if up == "SOUR:DELT:ARM?":
-            return "1"
+            return self.armed
         if up == "SYST:COMM:SER:ENT?":
             reply = self._last_ser_reply
             self._last_ser_reply = ""
@@ -253,7 +260,7 @@ def test_method_setup_keithley_delta_backward_compat_and_pre_arm(filename, cls_n
     k_legacy = FakeK6221(nvpr=1)
     backend.keithley = k_legacy
     assert backend.setup_keithley_delta(1e-6, 10.0) is None
-    assert not any("NVPR" in c or "SYST:COMM:SER" in c or "SENS1:AVER" in c for _t, c in k_legacy.events)
+    assert not any("SYST:COMM:SER" in c or "SENS1:AVER" in c for _t, c in k_legacy.events)
 
     k_flt = FakeK6221(nvpr=1, lpas="0", dfil="1", aver="0")
     backend.keithley = k_flt

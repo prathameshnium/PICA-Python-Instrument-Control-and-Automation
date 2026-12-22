@@ -76,11 +76,20 @@ class Fake6221:
         self.stop_event = stop_event
         self.log = []          # ("w"|"q", command) in order
         self.reads = 0
+        self.armed = "0"
+        self.clears = 0
         self.closed = False
         self.timeout = None
 
+    def clear(self):
+        self.clears += 1
+
     def write(self, cmd):
         self.log.append(("w", cmd))
+        if cmd == "SOUR:DELT:ARM":
+            self.armed = "1"
+        elif cmd == "SOUR:SWE:ABOR":
+            self.armed = "0"
 
     def query(self, cmd):
         self.log.append(("q", cmd))
@@ -89,7 +98,7 @@ class Fake6221:
         if cmd == "SOUR:DELT:NVPR?":
             return "1"
         if cmd == "SOUR:DELT:ARM?":
-            return "1"
+            return self.armed
         if cmd == "SENSe:DATA:FRESh?":
             self.reads += 1
             if self.stop_after is not None and self.reads >= self.stop_after:
@@ -356,7 +365,8 @@ def test_worker_happy_path_commands_csv_and_shutdown():
         # *IDN? is the very first exchange; nothing is written before it.
         assert k.log[0] == ("q", "*IDN?")
         w = k.writes
-        assert w[0] == "*rst; status:preset; *cls"
+        # Pre-flight: end any Delta run left on the 6221, check, then reset.
+        assert w[:3] == ["SOUR:SWE:ABOR", "SOUR:CLE:IMM", "*rst; status:preset; *cls"]
         assert "SOUR:DELT:HIGH 1e-06" in w
         assert "SOUR:DELT:PROT 10.0" in w
         assert w.index("SOUR:DELT:ARM") < w.index("INIT:IMM")
@@ -389,7 +399,9 @@ def test_wrong_instrument_at_keithley_address_gets_no_command():
         stop = threading.Event()
         impostor = Fake6221(idn=L_IDN)
         msgs, _rm = _run(_cfg(d), {K_ADDR: impostor}, stop)
-        assert impostor.log == [("q", "*IDN?")]   # no reset, no shutdown writes
+        # Asked again after one device clear; no reset, abort or other write.
+        assert impostor.log == [("q", "*IDN?"), ("q", "*IDN?")]
+        assert impostor.writes == [] and impostor.clears == 1
         assert impostor.closed
         errs = [p for kind, p in msgs if kind == "error"]
         assert errs and "not a Keithley Model 6221" in errs[0]
