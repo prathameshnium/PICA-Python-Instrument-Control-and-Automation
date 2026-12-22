@@ -3486,8 +3486,10 @@ class WrapDropdown(tk.Frame):
     def __init__(self, parent, textvariable, values=(), state='readonly',
                  font=None, colours=None):
         c = colours
+        self._highlight = False
+        self._hovered = False
         super().__init__(parent, bg=c['field'], takefocus=1,
-                         highlightthickness=2, highlightcolor=c['accent'],
+                         highlightthickness=1, highlightcolor=c['accent'],
                          highlightbackground=c['border'], cursor='hand2')
         self._var = textvariable
         self._values = list(values)
@@ -3553,10 +3555,30 @@ class WrapDropdown(tk.Frame):
         return super().cget(key)
 
     # --- internals ---------------------------------------------------------
+    def set_highlight(self, on):
+        """Subtly accent the border when this dropdown is the active next step."""
+        flag = bool(on)
+        if flag != getattr(self, '_highlight', False):
+            self._highlight = flag
+            self._paint()
+
     def _paint(self):
         on = self._state != 'disabled'
-        self._label.config(fg=self._c['text'] if on else self._c['faint'])
-        self._arrow.config(fg=self._c['dim'] if on else self._c['faint'])
+        c = self._c
+        field_bg = (c['field'] if on
+                    else c.get('field_disabled', c['field']))
+        if on and (getattr(self, '_hovered', False)
+                   or getattr(self, '_highlight', False)):
+            border = c['accent']
+        elif on:
+            border = c.get('border_active', c['border'])
+        else:
+            border = c.get('border_disabled', c['border'])
+        self.config(bg=field_bg, highlightbackground=border)
+        self._label.config(bg=field_bg,
+                           fg=c['text'] if on else c['faint'])
+        self._arrow.config(bg=field_bg,
+                           fg=c['dim'] if on else c['faint'])
         cursor = 'hand2' if on else ''
         for w in (self, self._label, self._arrow):
             w.config(cursor=cursor)
@@ -3568,9 +3590,8 @@ class WrapDropdown(tk.Frame):
             self._label.config(wraplength=wrap)
 
     def _hover(self, inside):
-        on = inside and self._state != 'disabled'
-        self.config(highlightbackground=self._c['accent'] if on
-                    else self._c['border'])
+        self._hovered = bool(inside) and self._state != 'disabled'
+        self._paint()
 
     def _open(self, _event=None):
         if self._state == 'disabled' or not self._values:
@@ -4213,6 +4234,25 @@ class PICALauncherV2:
     CLR_TEXT_DARK = '#1A1A1A'
     CLR_BORDER = '#C4B2A0'
     CLR_BORDER_STRONG = '#B8A392'
+    CLR_BORDER_CRISP = '#A89684'
+    CLR_RULE = '#D3C5B6'
+    CLR_TEXT_ON_APP = '#3B332C'
+    CLR_TILE_OFF_BG = '#EFE9E2'
+    CLR_TILE_OFF_BORDER = '#CFC0B0'
+    CLR_TILE_ON_BG = '#E8F3E5'
+    CLR_TILE_ON_BORDER = '#7FA367'
+    CLR_TILE_ON_FG = '#1F4E24'
+    CLR_SCAN_NEW_BG = '#F6EEE0'
+    CLR_SCAN_NEW_FG = '#6E4315'
+    CLR_SCAN_SKIP_BG = '#EAE3DC'
+    CLR_ERR_BG = '#FBECEB'
+    CLR_ERR_FG = '#9B2C2C'
+    CLR_FIELD_READY = '#F7F3EE'
+    CLR_FIELD_DISABLED = '#EAE2D9'
+    CLR_STEP_CARD_FILLED = '#F5F0EA'
+    CLR_STEP_CARD_PROTO = '#FAF6F1'
+    CLR_STEP_CARD_PROTO_BORDER = '#C9A99E'
+    CLR_META_FG = '#5C2B23'
     CLR_OK = '#5B7A3F'           # olive green = connected (semantic status)
     # Status dots need to read as "alive" from across the lab bench, which the
     # muted olive above cannot do at dot size. The pair below is the blink:
@@ -4247,7 +4287,7 @@ class PICALauncherV2:
         'plotter': ('', '∿'),   # area chart
         'scanner': ('', '⌁'),   # devices
         'visa_scanner': ('\uE950', '⚡'),   # Diagnostic pulse (live scanner)
-        'relaunch': ('\uE72C', '↻'),       # Refresh / Relaunch
+        'relaunch': ('\uE7E8', '⏻'),       # Power / Restart PICA Launcher
         'search': ('', '⌕'),    # magnifier
         'folder': ('', '▤'),    # open folder
         'home': ('', '⌂'),    # house
@@ -4591,6 +4631,10 @@ class PICALauncherV2:
                         foreground=self.CLR_TEXT_DIM, font=self.FONT_STRIP)
         style.configure('StripStat.TLabel', background=self.CLR_PANEL,
                         foreground=self.CLR_TEXT, font=self.FONT_STRIP_STAT)
+        style.configure('StripWellStat.TLabel', background=self.CLR_TILE_OFF_BG,
+                        foreground=self.CLR_TEXT, font=self.FONT_STRIP_STAT)
+        style.configure('StripWellDim.TLabel', background=self.CLR_TILE_OFF_BG,
+                        foreground=self.CLR_TEXT_DIM, font=self.FONT_STRIP)
         style.configure('CardTitle.TLabel', background=self.CLR_PANEL, foreground=self.CLR_TEXT,
                         font=self.FONT_CARD_TITLE)
         style.configure('Mono.TLabel', background=self.CLR_PANEL, foreground=self.CLR_TEXT_DIM,
@@ -4675,6 +4719,60 @@ class PICALauncherV2:
                         borderwidth=0, focusthickness=0, focuscolor=self.CLR_PANEL,
                         padding=(4, 2))
         style.map('Icon.TButton', background=[('active', self.CLR_ACCENT_SOFT)])
+
+        # Crisp v2.2 polished action buttons (Home Quick Select & Instrument Status)
+        style.configure('Action.TButton',
+                        font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2),
+                        foreground=self.CLR_TEXT, background='#FFFFFF',
+                        bordercolor='#9E8A78', lightcolor='#FFFFFF',
+                        darkcolor='#FFFFFF', borderwidth=1, focusthickness=0,
+                        focuscolor='#FFFFFF', padding=(10, 6))
+        style.map('Action.TButton',
+                  background=[('active', self.CLR_HOVER),
+                              ('disabled', self.CLR_PANEL)],
+                  foreground=[('active', self.CLR_TEXT_LIGHT),
+                              ('disabled', self.CLR_TEXT_FAINT)],
+                  lightcolor=[('active', self.CLR_HOVER)],
+                  darkcolor=[('active', self.CLR_HOVER)])
+
+        style.configure('Primary.TButton',
+                        font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2, 'bold'),
+                        foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
+                        bordercolor=self.CLR_HOVER, lightcolor=self.CLR_ACCENT,
+                        darkcolor=self.CLR_ACCENT, borderwidth=1, focusthickness=0,
+                        focuscolor=self.CLR_ACCENT, padding=(12, 6))
+        style.map('Primary.TButton',
+                  background=[('disabled', '#7B6E62'),
+                              ('active', self.CLR_HOVER)],
+                  foreground=[('disabled', '#FAF6F1'),
+                              ('active', self.CLR_TEXT_LIGHT)],
+                  lightcolor=[('active', self.CLR_HOVER)],
+                  darkcolor=[('active', self.CLR_HOVER)])
+
+        style.configure('StatusAccent.TButton',
+                        font=(self.SYMBOL_FAMILY, self.FONT_SIZE_BASE - 2, 'bold'),
+                        foreground=self.CLR_TEXT, background='#F4EFE9',
+                        bordercolor='#8D7A68', lightcolor='#F4EFE9',
+                        darkcolor='#F4EFE9', borderwidth=1, focusthickness=0,
+                        focuscolor='#F4EFE9', padding=(10, 6))
+        style.map('StatusAccent.TButton',
+                  background=[('active', self.CLR_ACCENT_SOFT)],
+                  foreground=[('active', self.CLR_HOVER)],
+                  lightcolor=[('active', self.CLR_ACCENT_SOFT)],
+                  darkcolor=[('active', self.CLR_ACCENT_SOFT)])
+
+        style.configure('ToolbarIcon.TButton',
+                        font=(self._icon_family, self.FONT_SIZE_BASE - 1),
+                        foreground=self.CLR_TEXT, background=self.CLR_PANEL2,
+                        bordercolor=self.CLR_TILE_OFF_BORDER,
+                        lightcolor=self.CLR_PANEL2, darkcolor=self.CLR_PANEL2,
+                        borderwidth=1, focusthickness=0,
+                        focuscolor=self.CLR_PANEL2, padding=(4, 2))
+        style.map('ToolbarIcon.TButton',
+                  background=[('active', self.CLR_ACCENT_SOFT)],
+                  foreground=[('active', self.CLR_HOVER)],
+                  lightcolor=[('active', self.CLR_ACCENT_SOFT)],
+                  darkcolor=[('active', self.CLR_ACCENT_SOFT)])
 
         style.configure('TButton', focusthickness=0, focuscolor=self.CLR_PANEL)
         style.configure('TCheckbutton', focusthickness=0, focuscolor=self.CLR_PANEL)
@@ -4879,7 +4977,7 @@ class PICALauncherV2:
         bar.pack(side='bottom', fill='x')
         inner = tk.Frame(bar, bg=self.CLR_PANEL)
         inner.pack(fill='x', padx=12 if compact else 10,
-                   pady=4 if compact else 5)
+                   pady=3 if selection_chips else (4 if compact else 5))
         strip = {'bar': bar, 'chips': {}, 'names': [], 'compact': compact}
 
         if compact:
@@ -4943,6 +5041,10 @@ class PICALauncherV2:
             strip['reload_btn'].bind('<ButtonRelease-1>', self._on_reload_release, add='+')
             strip['reload_btn'].bind('<Button-3>',
                                      lambda e: self.open_continuous_logging(), add='+')
+            self._add_tooltip(
+                strip['reload_btn'],
+                "Click: one-shot read-only VISA / GPIB rescan\n"
+                "Long-press or right-click: Continuous T & P Logging")
 
             strip['status_btn'] = ttk.Button(
                 inner, text="⚡ Instrument Status", style='Aux.TButton',
@@ -4971,26 +5073,41 @@ class PICALauncherV2:
         # "300.00 K" on every scan and an elastic tile would shove the rest of
         # the strip sideways each time. Clickable to reach temperature config /
         # logging / direct control without adding startup overhead.
-        temp_tile = tk.Frame(inner, bg=self.CLR_PANEL, cursor='hand2')
-        temp_tile.pack(side='left', padx=(0, 12))
-        temp_cap = tk.Label(temp_tile, text="TEMPERATURE ▾", bg=self.CLR_PANEL,
-                            fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP_CAP,
+        use_wells = bool(selection_chips)
+        tile_bg = self.CLR_TILE_OFF_BG if use_wells else self.CLR_PANEL
+        tile_stat_style = 'StripWellStat.TLabel' if use_wells else 'StripStat.TLabel'
+        tile_dim_style = 'StripWellDim.TLabel' if use_wells else 'StripDim.TLabel'
+        tile_cap_fg = self.CLR_TEXT_DIM if use_wells else self.CLR_TEXT_FAINT
+
+        temp_tile = tk.Frame(
+            inner, bg=tile_bg, cursor='hand2',
+            highlightthickness=1 if use_wells else 0,
+            highlightbackground=self.CLR_TILE_OFF_BORDER,
+            highlightcolor=self.CLR_TILE_OFF_BORDER,
+            padx=8 if use_wells else 0, pady=1 if use_wells else 0)
+        temp_tile.pack(side='left', padx=(0, 8 if use_wells else 12))
+        temp_cap = tk.Label(temp_tile, text="TEMPERATURE ▾", bg=tile_bg,
+                            fg=tile_cap_fg, font=self.FONT_STRIP_CAP,
                             cursor='hand2')
         temp_cap.pack(anchor='w')
-        strip['temp_value'] = ttk.Label(temp_tile, text="—", style='StripStat.TLabel',
+        strip['temp_value'] = ttk.Label(temp_tile, text="—", style=tile_stat_style,
                                         width=10, anchor='w', cursor='hand2')
         strip['temp_value'].pack(anchor='w', fill='x')
         strip['temp_sub'] = ttk.Label(temp_tile, text="not scanned yet",
-                                      style='StripDim.TLabel', cursor='hand2')
+                                      style=tile_dim_style, cursor='hand2')
         strip['temp_sub'].pack(anchor='w')
         strip['temp_tile'] = temp_tile
         self._wire_clickable_tile(
             temp_tile, (temp_tile, temp_cap, strip['temp_value'], strip['temp_sub']),
             temp_cap,
             lambda _e=None, a=temp_tile: self._open_temperature_menu(a),
-            "Click to configure or open Temperature controls & logging")
+            "Click to configure or open Temperature controls & logging",
+            rest_cap_fg=tile_cap_fg,
+            rest_border=self.CLR_TILE_OFF_BORDER if use_wells else None)
 
-        tk.Frame(inner, bg=self.CLR_BORDER, width=1).pack(side='left', fill='y', padx=(0, 12))
+        if not use_wells:
+            tk.Frame(inner, bg=self.CLR_BORDER, width=1).pack(
+                side='left', fill='y', padx=(0, 12))
 
         # Pressure tile, fed by the opt-in Pfeiffer TPG 361 on a serial
         # port. scan_instruments reads it in the same one-shot pass that
@@ -4999,24 +5116,31 @@ class PICALauncherV2:
         # configured the tile stays dashed -- it is drawn either way so the
         # strip does not change shape when one is added. Clickable to open
         # the Pressure Gauge configuration dialog.
-        pres_tile = tk.Frame(inner, bg=self.CLR_PANEL, cursor='hand2')
-        pres_tile.pack(side='left', padx=(0, 12))
-        pres_cap = tk.Label(pres_tile, text="PRESSURE ▾", bg=self.CLR_PANEL,
-                            fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP_CAP,
+        pres_tile = tk.Frame(
+            inner, bg=tile_bg, cursor='hand2',
+            highlightthickness=1 if use_wells else 0,
+            highlightbackground=self.CLR_TILE_OFF_BORDER,
+            highlightcolor=self.CLR_TILE_OFF_BORDER,
+            padx=8 if use_wells else 0, pady=1 if use_wells else 0)
+        pres_tile.pack(side='left', padx=(0, 10 if use_wells else 12))
+        pres_cap = tk.Label(pres_tile, text="PRESSURE ▾", bg=tile_bg,
+                            fg=tile_cap_fg, font=self.FONT_STRIP_CAP,
                             cursor='hand2')
         pres_cap.pack(anchor='w')
-        strip['pres_value'] = ttk.Label(pres_tile, text="—", style='StripStat.TLabel',
+        strip['pres_value'] = ttk.Label(pres_tile, text="—", style=tile_stat_style,
                                         width=10, anchor='w', cursor='hand2')
         strip['pres_value'].pack(anchor='w', fill='x')
         strip['pres_sub'] = ttk.Label(pres_tile, text="no gauge configured",
-                                      style='StripDim.TLabel', cursor='hand2')
+                                      style=tile_dim_style, cursor='hand2')
         strip['pres_sub'].pack(anchor='w')
         strip['pres_tile'] = pres_tile
         self._wire_clickable_tile(
             pres_tile, (pres_tile, pres_cap, strip['pres_value'], strip['pres_sub']),
             pres_cap,
             self._open_pressure_from_tile,
-            "Click to configure Pressure Gauge (Pfeiffer TPG 361)")
+            "Click to configure Pressure Gauge (Pfeiffer TPG 361)",
+            rest_cap_fg=tile_cap_fg,
+            rest_border=self.CLR_TILE_OFF_BORDER if use_wells else None)
 
         tk.Frame(inner, bg=self.CLR_BORDER, width=1).pack(side='left', fill='y', padx=(0, 12))
 
@@ -5024,28 +5148,37 @@ class PICALauncherV2:
         # reserves its width instead of letting the rest squeeze it out.
         # A click rescans the bus; a long press (or right-click) opens the
         # continuous temperature / pressure logging window instead.
+        btn_style = 'Action.TButton' if use_wells else 'Aux.TButton'
+        btn_gap = 6 if use_wells else 12
         strip['reload_btn'] = ttk.Button(inner, text=self._reload_text(),
-                                         style='Aux.TButton',
+                                         style=btn_style,
                                          command=self._on_reload_click)
-        strip['reload_btn'].pack(side='right', padx=(12, 0))
+        strip['reload_btn'].pack(side='right', padx=(btn_gap, 0))
         strip['reload_btn'].bind('<ButtonPress-1>', self._on_reload_press, add='+')
         strip['reload_btn'].bind('<ButtonRelease-1>', self._on_reload_release, add='+')
         strip['reload_btn'].bind('<Button-3>',
                                  lambda e: self.open_continuous_logging(), add='+')
+        self._add_tooltip(
+            strip['reload_btn'],
+            "Click: one-shot read-only VISA / GPIB rescan\n"
+            "Long-press or right-click: Continuous T & P Logging")
 
         if chip_names is None:
+            strip['status_btn_q3'] = bool(use_wells)
             strip['status_btn'] = ttk.Button(
-                inner, text="⚡ Instrument Status", style='Aux.TButton',
+                inner,
+                text="● Instrument Status" if use_wells else "⚡ Instrument Status",
+                style='StatusAccent.TButton' if use_wells else 'Aux.TButton',
                 command=self.open_instrument_status)
-            strip['status_btn'].pack(side='right', padx=(12, 0))
+            strip['status_btn'].pack(side='right', padx=(btn_gap, 0))
             if console_button:
                 # Quick Select reaches the console through a button rather
                 # than a panel: the log matters when something has gone wrong,
                 # and until then it is a wall of text on the screen a newcomer
                 # is trying to read. Advanced Options has one open inline.
-                ttk.Button(inner, text="Console", style='Aux.TButton',
+                ttk.Button(inner, text="Console", style=btn_style,
                            command=self.open_console).pack(side='right',
-                                                           padx=(12, 0))
+                                                           padx=(btn_gap, 0))
             if console:
                 # The console rides in the strip itself, in the gap between
                 # the readings and the buttons. That space was empty on the
@@ -5078,9 +5211,10 @@ class PICALauncherV2:
                                              style='StripCap.TLabel')
                 strip['caption'].pack(anchor='w')
                 strip['chips_frame'] = tk.Frame(chip_tile, bg=self.CLR_PANEL)
-                strip['chips_frame'].pack(anchor='w', fill='x')
+                strip['chips_frame'].pack(anchor='w', fill='x', pady=(2, 0))
                 strip['cols'] = 4
                 strip['big'] = True
+                strip['pill_chips'] = True
 
             self._strips.append(strip)
             self._render_strip(strip)
@@ -5094,7 +5228,7 @@ class PICALauncherV2:
         strip['link_value'] = ttk.Label(link_tile, text="—", style='StripStat.TLabel',
                                         width=4, anchor='w')
         strip['link_value'].pack(anchor='w', fill='x')
-        strip['link_sub'] = ttk.Label(link_tile, text="press Reload to scan",
+        strip['link_sub'] = ttk.Label(link_tile, text="press Rescan VISA",
                                       style='StripDim.TLabel')
         strip['link_sub'].pack(anchor='w')
 
@@ -5120,17 +5254,25 @@ class PICALauncherV2:
         return strip
 
     def _wire_clickable_tile(self, container, widgets, cap_label, on_click,
-                             tooltip_text):
+                             tooltip_text, rest_cap_fg=None, rest_border=None):
         """Make a status-strip reading tile clickable with subtle hover cues."""
+        idle_fg = rest_cap_fg or self.CLR_TEXT_FAINT
+
         def _enter(_event=None):
             try:
                 cap_label.configure(fg=self.CLR_ACCENT)
+                if rest_border is not None:
+                    container.configure(highlightbackground=self.CLR_ACCENT,
+                                        highlightcolor=self.CLR_ACCENT)
             except tk.TclError:
                 pass
 
         def _leave(_event=None):
             try:
-                cap_label.configure(fg=self.CLR_TEXT_FAINT)
+                cap_label.configure(fg=idle_fg)
+                if rest_border is not None:
+                    container.configure(highlightbackground=rest_border,
+                                        highlightcolor=rest_border)
             except tk.TclError:
                 pass
 
@@ -5273,7 +5415,8 @@ class PICALauncherV2:
             # for -- the next selection change lays it out for real.
             available = strip['chips_frame'].winfo_width()
             if available > 1:
-                cols = max(2, min(len(names_list) or 1, available // 150))
+                step = 135 if strip.get('pill_chips') else 150
+                cols = max(2, min(len(names_list) or 1, available // step))
         marked_sig = frozenset(n for n in names_list if n in needed)
         if (strip.get('names') == names_list
                 and strip.get('_marked_sig') == marked_sig
@@ -5286,23 +5429,19 @@ class PICALauncherV2:
         frame = strip['chips_frame']
         self._fast_destroy_children(frame)
         strip['chips'] = {}
+        strip['chip_cards'] = {}
         strip['names'] = names_list
         strip['_marked_sig'] = marked_sig
         strip['_last_cols'] = cols
         known = _KNOWN_INSTRUMENT_NAMES
         big = strip.get('big')
+        card_chips = bool(strip.get('card_chips'))
+        pill_chips = bool(strip.get('pill_chips'))
+        if card_chips:
+            for c in range(cols):
+                frame.columnconfigure(c, weight=1, uniform='chip')
         for i, name in enumerate(names_list):
-            chip = tk.Frame(frame, bg=self.CLR_PANEL)
-            chip.grid(row=i // cols, column=i % cols, sticky='w', padx=(0, 10))
-            # The mark is an accent bar and bold text, not a background tint:
-            # _render_strip repaints the label colour on every scan, and a
-            # tint pale enough to sit under this palette does not read at all.
-            # The bar needs an explicit height -- a childless frame packed
-            # with fill='y' asks for none and collapses to nothing.
             marked = name in needed
-            if marked:
-                tk.Frame(chip, bg=self.CLR_ACCENT, width=4, height=14).pack(
-                    side='left', fill='y', padx=(0, 5))
             if name in NEVER_PROBED_INSTRUMENTS:
                 mode, glyph, colour = 'protected', "○", self.CLR_TEXT_FAINT
                 text, fg = f"{name} (prot.)", self.CLR_TEXT_DIM
@@ -5312,19 +5451,90 @@ class PICALauncherV2:
             else:
                 mode, glyph, colour = None, "●", self.CLR_TEXT_FAINT
                 text, fg = name, self.CLR_TEXT_DIM
-            dot = tk.Label(chip, text=glyph, bg=self.CLR_PANEL, fg=colour,
-                           font=self.FONT_CHIP_DOT if big else self.FONT_DOT)
-            dot.pack(side='left', padx=(0, 5))
-            if big:
-                label_font = self.FONT_CHIP_BOLD if marked else self.FONT_CHIP
-            else:
+
+            if card_chips or pill_chips:
+                chip_bg = self.CLR_TILE_OFF_BG
+                chip_border = self.CLR_TILE_OFF_BORDER
+                chip = tk.Frame(
+                    frame, bg=chip_bg, highlightthickness=1,
+                    highlightbackground=chip_border,
+                    highlightcolor=chip_border,
+                    cursor='hand2' if card_chips else '')
+                if card_chips:
+                    chip.grid(row=i // cols, column=i % cols, sticky='ew',
+                              padx=3, pady=3)
+                else:
+                    chip.grid(row=i // cols, column=i % cols, sticky='w',
+                              padx=(0, 5), pady=(0, 2))
+                accent_bar = None
+                if marked:
+                    accent_bar = tk.Frame(chip, bg=self.CLR_ACCENT, width=3)
+                    accent_bar.pack(side='left', fill='y')
+                dot = tk.Label(chip, text=glyph, bg=chip_bg, fg=colour,
+                               font=self.FONT_STRIP if pill_chips else self.FONT_DOT,
+                               cursor='hand2' if card_chips else '')
+                dot.pack(side='left', padx=(5 if not marked else 4, 3),
+                         pady=2 if card_chips else 0)
+                disp_text = text
+                if card_chips and len(text) > 20:
+                    disp_text = text[:19] + "…"
                 label_font = self.FONT_STRIP_BOLD if marked else self.FONT_STRIP
-            lbl = tk.Label(chip, text=text, bg=self.CLR_PANEL, fg=fg,
-                           font=label_font)
-            lbl.pack(side='left')
+                lbl = tk.Label(chip, text=disp_text, bg=chip_bg, fg=fg,
+                               font=label_font, anchor='w',
+                               cursor='hand2' if card_chips else '')
+                lbl.pack(side='left', fill='x' if card_chips else 'none',
+                         expand=card_chips, padx=(0, 6),
+                         pady=2 if card_chips else 0)
+                if card_chips:
+                    for w in (chip, dot, lbl) + ((accent_bar,) if accent_bar else ()):
+                        w.bind('<Button-1>',
+                               lambda _e, n=name, s=strip: self._jump_to_status_chip(s, n))
+                    if disp_text != text:
+                        self._add_tooltip(chip, text)
+                strip['chip_cards'][name] = (chip, accent_bar, marked)
+            else:
+                chip = tk.Frame(frame, bg=self.CLR_PANEL)
+                chip.grid(row=i // cols, column=i % cols, sticky='w', padx=(0, 10))
+                if marked:
+                    tk.Frame(chip, bg=self.CLR_ACCENT, width=4, height=14).pack(
+                        side='left', fill='y', padx=(0, 5))
+                dot = tk.Label(chip, text=glyph, bg=self.CLR_PANEL, fg=colour,
+                               font=self.FONT_CHIP_DOT if big else self.FONT_DOT)
+                dot.pack(side='left', padx=(0, 5))
+                if big:
+                    label_font = self.FONT_CHIP_BOLD if marked else self.FONT_CHIP
+                else:
+                    label_font = self.FONT_STRIP_BOLD if marked else self.FONT_STRIP
+                lbl = tk.Label(chip, text=text, bg=self.CLR_PANEL, fg=fg,
+                               font=label_font)
+                lbl.pack(side='left')
             strip['chips'][name] = (dot, lbl, mode)
         if render:
             self._render_strip(strip)
+
+    def _style_chip_card(self, strip, name, live, mode):
+        """Apply crisp online/offline tile fill & border on framed chip cards/pills."""
+        cards = strip.get('chip_cards')
+        if not cards or name not in cards:
+            return
+        widgets = strip['chips'].get(name)
+        if not widgets:
+            return
+        dot, lbl, _mode = widgets
+        chip, _bar, marked = cards[name]
+        if mode == 'unknown' and live:
+            bg, border, fg = self.CLR_SCAN_NEW_BG, self.CLR_ACCENT, self.CLR_SCAN_NEW_FG
+        elif live:
+            bg, border, fg = self.CLR_TILE_ON_BG, self.CLR_TILE_ON_BORDER, self.CLR_TILE_ON_FG
+        else:
+            bg, border, fg = self.CLR_TILE_OFF_BG, self.CLR_TILE_OFF_BORDER, self.CLR_TEXT_DIM
+        try:
+            chip.config(bg=bg, highlightbackground=border, highlightcolor=border)
+            dot.config(bg=bg)
+            lbl.config(bg=bg, fg=fg,
+                       font=self.FONT_STRIP_BOLD if (live or marked) else self.FONT_STRIP)
+        except tk.TclError:
+            pass
 
     def _render_strip(self, strip):
         """Paint the most recent scan result into one strip or window.
@@ -5344,7 +5554,37 @@ class PICALauncherV2:
                 if strip.get(key):
                     strip[key].config(text=msg)
             if strip.get('status_btn'):
-                strip['status_btn'].config(text="⚡ Instrument Status")
+                if strip.get('status_btn_q3'):
+                    strip['status_btn'].config(text="● Instrument Status")
+                else:
+                    strip['status_btn'].config(text="⚡ Instrument Status")
+            err_label = "PyVISA missing" if not r['available'] else "VISA Error"
+            if strip.get('status_badge_lbl'):
+                try:
+                    strip['status_badge'].config(
+                        bg=self.CLR_ERR_BG, highlightbackground=self.CLR_ERR_FG,
+                        highlightcolor=self.CLR_ERR_FG)
+                    strip['status_badge_dot'].config(
+                        bg=self.CLR_ERR_BG, fg=self.CLR_ERR_FG)
+                    strip['status_badge_lbl'].config(
+                        bg=self.CLR_ERR_BG, fg=self.CLR_ERR_FG,
+                        text=err_label)
+                except tk.TclError:
+                    pass
+            self._set_status_header_pill(
+                strip, err_label,
+                bg=self.CLR_ERR_BG, fg=self.CLR_ERR_FG,
+                dot=self.CLR_ERR_FG, border=self.CLR_ERR_FG)
+            for name, (dot, lbl, mode) in strip['chips'].items():
+                if mode == 'protected':
+                    continue
+                dot._pica_live = False
+                dot.config(fg=self.CLR_TEXT_FAINT)
+                lbl.config(fg=self.CLR_TEXT_DIM)
+                self._style_chip_card(strip, name, False, mode)
+            self._update_status_info_bar(strip)
+            if strip is getattr(self, 'quick_strip', None):
+                self._update_launch_readiness()
             if strip.get('raw'):
                 self._schedule_raw(strip)
             return
@@ -5360,11 +5600,42 @@ class PICALauncherV2:
                 text=str(n_found), foreground=self.CLR_OK if n_found else self.CLR_TEXT)
             strip['link_sub'].config(
                 text=f"of {n_known} known{new_tail} · scan {r['timestamp']}")
+        if strip.get('status_badge_lbl'):
+            badge_bg = self.CLR_TILE_ON_BG if n_found else self.CLR_TILE_OFF_BG
+            badge_fg = self.CLR_TILE_ON_FG if n_found else self.CLR_TEXT_DIM
+            badge_border = self.CLR_TILE_ON_BORDER if n_found else self.CLR_TILE_OFF_BORDER
+            dot_fg = self.CLR_LIVE if n_found else self.CLR_TEXT_FAINT
+            try:
+                strip['status_badge'].config(
+                    bg=badge_bg, highlightbackground=badge_border,
+                    highlightcolor=badge_border)
+                strip['status_badge_dot'].config(bg=badge_bg, fg=dot_fg)
+                strip['status_badge_lbl'].config(
+                    bg=badge_bg, fg=badge_fg,
+                    text=f"{n_found} of {n_known} online{new_tail}")
+            except tk.TclError:
+                pass
+        elapsed_tail = (f" · {r['elapsed_s']:.1f} s"
+                        if r.get('elapsed_s') is not None else "")
+        if n_found or n_new:
+            self._set_status_header_pill(
+                strip, f"{n_found} / {n_known} online{new_tail}{elapsed_tail}",
+                bg=self.CLR_TILE_ON_BG, fg=self.CLR_TILE_ON_FG,
+                dot=self.CLR_LIVE, border=self.CLR_OK)
+        else:
+            self._set_status_header_pill(
+                strip, f"0 / {n_known} online{elapsed_tail}",
+                bg=self.CLR_TILE_OFF_BG, fg=self.CLR_TEXT_DIM,
+                dot=self.CLR_TEXT_FAINT, border=self.CLR_BORDER_CRISP)
         if strip.get('status_btn'):
             # The button carries the headline the chips used to: how much of
             # the rack answered, without any of it on screen.
-            strip['status_btn'].config(
-                text=f"⚡ Instrument Status   {n_found}/{n_known} on the bus{new_tail}")
+            if strip.get('status_btn_q3'):
+                strip['status_btn'].config(
+                    text=f"● Instrument Status · {n_found}/{n_known}{new_tail}")
+            else:
+                strip['status_btn'].config(
+                    text=f"⚡ Instrument Status   {n_found}/{n_known} on the bus{new_tail}")
 
         # Temperature and pressure keep independent "as of" timestamps so a
         # pressure-only refresh never stamps an older temperature reading with
@@ -5449,6 +5720,11 @@ class PICALauncherV2:
             else:
                 dot.config(fg=self.CLR_TEXT_FAINT)
                 lbl.config(fg=self.CLR_TEXT_DIM)
+            self._style_chip_card(strip, name, live, mode)
+
+        self._update_status_info_bar(strip)
+        if strip is getattr(self, 'quick_strip', None):
+            self._update_launch_readiness()
 
         if strip.get('raw'):
             self._schedule_raw(strip)
@@ -5573,37 +5849,53 @@ class PICALauncherV2:
         order, same tooltips, so muscle memory transfers.
         """
         toolbar = ttk.Frame(parent)
-        toolbar.grid(row=0, column=0, sticky='e', pady=(0, 4))
+        toolbar.grid(row=0, column=0, sticky='e', pady=(0, 6))
+
+        # Grouped v2.2 trays: [Cite]  [Diagnostics · Status · Scanner | Plotter · Relaunch]
+        tools_tray = tk.Frame(
+            toolbar, bg=self.CLR_PANEL, highlightthickness=1,
+            highlightbackground=self.CLR_BORDER_CRISP,
+            highlightcolor=self.CLR_BORDER_CRISP, padx=3, pady=2, takefocus=0)
+        tools_tray.pack(side='right')
 
         relaunch_button = ttk.Button(
-            toolbar, text=self._icon('relaunch'), width=3,
-            style='Icon.TButton',
+            tools_tray, text=self._icon('relaunch'), width=3,
+            style='ToolbarIcon.TButton',
             command=lambda: self.relaunch_pica(advanced=False))
         relaunch_button.pack(side='right', padx=(2, 0))
-        self._add_tooltip(relaunch_button, "Relaunch PICA (Home)")
+        self._add_tooltip(relaunch_button, "Restart PICA Launcher (Home)")
 
-        plotter_button = ttk.Button(toolbar, text=self._icon('plotter'), width=3,
-                                    style='Icon.TButton',
+        plotter_button = ttk.Button(tools_tray, text=self._icon('plotter'), width=3,
+                                    style='ToolbarIcon.TButton',
                                     command=self._launch_plotter_utility)
         plotter_button.pack(side='right', padx=(2, 0))
         self._add_tooltip(plotter_button, "Plotter Utility")
 
-        gpib_button = ttk.Button(toolbar, text=self._icon('scanner'), width=3,
-                                 style='Icon.TButton',
+        tk.Frame(tools_tray, bg=self.CLR_BORDER_STRONG, width=1, height=18).pack(
+            side='right', padx=4, pady=2)
+
+        gpib_button = ttk.Button(tools_tray, text=self._icon('scanner'), width=3,
+                                 style='ToolbarIcon.TButton',
                                  command=self._launch_gpib_scanner)
-        gpib_button.pack(side='right', padx=(0, 2))
+        gpib_button.pack(side='right', padx=(2, 0))
         self._add_tooltip(gpib_button, "VISA/GPIB Scanner")
 
-        visa_button = ttk.Button(toolbar, text=self._icon('visa_scanner'), width=3,
-                                 style='Icon.TButton',
+        visa_button = ttk.Button(tools_tray, text=self._icon('visa_scanner'), width=3,
+                                 style='ToolbarIcon.TButton',
                                  command=self.open_instrument_status)
-        visa_button.pack(side='right', padx=(0, 2))
+        visa_button.pack(side='right')
         self._add_tooltip(visa_button, "Instrument Status (VISA / GPIB Live Status)")
 
-        cite_button = ttk.Button(toolbar, text=self._icon('cite'), width=3,
-                                 style='Icon.TButton',
+        cite_tray = tk.Frame(
+            toolbar, bg=self.CLR_PANEL, highlightthickness=1,
+            highlightbackground=self.CLR_BORDER_CRISP,
+            highlightcolor=self.CLR_BORDER_CRISP, padx=3, pady=2, takefocus=0)
+        cite_tray.pack(side='right', padx=(0, 8))
+
+        cite_button = ttk.Button(cite_tray, text=self._icon('cite'), width=3,
+                                 style='ToolbarIcon.TButton',
                                  command=self.show_cite)
-        cite_button.pack(side='right', padx=(0, 6))
+        cite_button.pack(side='right')
         self._add_tooltip(cite_button, "Cite PICA")
 
     # ------------------------------------------------------------ search (Ctrl+F)
@@ -8389,11 +8681,11 @@ class PICALauncherV2:
         outer.grid(row=1, column=0, sticky='nsew')
 
         card = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
-                        highlightbackground=self.CLR_BORDER,
-                        highlightcolor=self.CLR_BORDER, takefocus=0)
+                        highlightbackground=self.CLR_BORDER_CRISP,
+                        highlightcolor=self.CLR_BORDER_CRISP, takefocus=0)
         card.pack(fill='both', expand=True)
         inner = tk.Frame(card, bg=self.CLR_PANEL)
-        inner.pack(fill='both', expand=True, padx=26, pady=14)
+        inner.pack(fill='both', expand=True, padx=24, pady=14)
 
         # Centered system-first hero: shows which rig is active and opens
         # the rig switcher menu on click, narrowing the dropdowns below.
@@ -8406,37 +8698,62 @@ class PICALauncherV2:
         self.cat_var = tk.StringVar()
         self.mod_var = tk.StringVar()
         self.proto_var = tk.StringVar()
+        self._step_badges = {}
 
         self.cat_combo = self._combo_column(
-            grid, 0, "1 · Category", self.cat_var,
+            grid, 0, "1", "Category", self.cat_var,
             [c['category'] for c in self._quick_categories()], 'readonly',
             self._on_quick_category)
         self.mod_combo = self._combo_column(
-            grid, 1, "2 · Module", self.mod_var, [], 'disabled',
+            grid, 1, "2", "Module", self.mod_var, [], 'disabled',
             self._on_quick_module)
         self.proto_combo = self._combo_column(
-            grid, 2, "3 · Protocol", self.proto_var, [], 'disabled',
+            grid, 2, "3", "Protocol", self.proto_var, [], 'disabled',
             self._on_quick_protocol)
 
         # The Launch row is packed BEFORE the description stack: pack hands
         # out space in packing order, so on a short screen the descriptions
-        # are what get clipped, never the Launch button.
-        actions = tk.Frame(inner, bg=self.CLR_PANEL)
-        actions.pack(fill='x', side='bottom')
+        # are what get clipped, never the Launch button. Pack Launch and
+        # Folder FIRST on the right so they never shrink at 125% scaling.
+        actions_wrap = tk.Frame(inner, bg=self.CLR_PANEL)
+        actions_wrap.pack(fill='x', side='bottom')
+        tk.Frame(actions_wrap, bg=self.CLR_RULE, height=1).pack(
+            fill='x', pady=(0, 8))
+        actions = tk.Frame(actions_wrap, bg=self.CLR_PANEL)
+        actions.pack(fill='x')
+
         self.launch_btn = ttk.Button(actions, text="▶  Launch Protocol",
                                      style='Launch.TButton', state='disabled',
-                                     command=self._launch_selected)
-        self.launch_btn.pack(side='left', fill='x', expand=True)
-        self.folder_btn = ttk.Button(actions, text="Folder", style='Aux.TButton',
+                                     width=22, command=self._launch_selected)
+        self.launch_btn.pack(side='right')
+        self.folder_btn = ttk.Button(actions, text="Folder", style='Action.TButton',
                                      state='disabled', command=self._folder_selected)
-        self.folder_btn.pack(side='left', padx=(8, 0))
+        self.folder_btn.pack(side='right', padx=(0, 8))
 
-        # Description stack: one block per level, filled in as the user
-        # narrows down and greyed out until then. Hosted in a scrollable
+        readiness = tk.Frame(actions, bg=self.CLR_PANEL)
+        readiness.pack(side='left', fill='x', expand=True, padx=(0, 12))
+        self._launch_hint_dot = tk.Label(
+            readiness, text="●", bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
+            font=self.FONT_DOT)
+        self._launch_hint_dot.pack(side='left', padx=(0, 5))
+        self._launch_hint_lbl = tk.Label(
+            readiness,
+            text="Choose Category → Module → Protocol to arm Launch",
+            bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
+            anchor='w', justify='left')
+        self._launch_hint_lbl.pack(side='left', fill='x', expand=True)
+        readiness.bind(
+            '<Configure>',
+            lambda e: self._launch_hint_lbl.config(
+                wraplength=max(140, e.width - 24)),
+            add='+')
+
+        # Description stack: one stepped micro-card per level, filled in as
+        # the user narrows down and quiet until then. Hosted in a scrollable
         # viewport whose scrollbar appears only if a short window or a long
         # protocol description actually overflows, so text is never clipped.
         desc_wrap = tk.Frame(inner, bg=self.CLR_PANEL)
-        desc_wrap.pack(fill='both', expand=True, pady=(12, 10))
+        desc_wrap.pack(fill='both', expand=True, pady=(10, 8))
         desc_wrap.rowconfigure(0, weight=1)
         desc_wrap.columnconfigure(0, weight=1)
         self._desc_vsb = ttk.Scrollbar(desc_wrap, orient='vertical')
@@ -8481,9 +8798,10 @@ class PICALauncherV2:
                 _bind_wheel_tree(child)
         _bind_wheel_tree(self._desc_vp)
 
-        self._reset_descriptions()
-
         self._selected_key = None
+        self._reset_descriptions()
+        self._update_step_badges()
+        self._update_launch_readiness()
 
     # ------------------------------------------------ System Under Use hero
     # Borderless centered system-first header (P2): small "SYSTEM UNDER USE"
@@ -8504,12 +8822,12 @@ class PICALauncherV2:
 
     def _build_system_bar(self, parent):
         hero = tk.Frame(parent, bg=self.CLR_PANEL)
-        hero.pack(fill='x', pady=(0, 10))
+        hero.pack(fill='x', pady=(0, 12))
         self._system_bar = hero
 
         tk.Label(hero, text="SYSTEM UNDER USE", bg=self.CLR_PANEL,
-                 fg=self.CLR_TEXT_FAINT, font=self.FONT_LABEL
-                 ).pack(anchor='center', pady=(0, 3))
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL
+                 ).pack(anchor='center', pady=(0, 2))
 
         # Borderless hero trigger: sits directly on the cream panel with no
         # box at rest or on hover; only the text colour shifts on hover.
@@ -8596,6 +8914,9 @@ class PICALauncherV2:
             sub_row, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
             font=self.FONT_SMALL)
         self.system_summary.pack(side='left')
+
+        tk.Frame(hero, bg=self.CLR_RULE, height=1).pack(
+            fill='x', pady=(10, 0))
 
         self._paint_system_bar()
 
@@ -8789,74 +9110,222 @@ class PICALauncherV2:
         if gone:
             self.log(f"  '{gone}' is not available on this system; "
                      f"{cleared} selection cleared.")
+        self._paint_system_bar()
+        self._update_step_badges()
+        self._update_launch_readiness()
+        strip = getattr(self, '_status_strip', None)
+        if strip is not None:
+            self._update_status_info_bar(strip)
         return cleared
 
-    def _combo_column(self, parent, column, caption, var, values, state, handler):
-        """One labelled dropdown in the three-across selector row."""
+    def _combo_column(self, parent, column, step_num, caption, var, values,
+                      state, handler):
+        """One labelled dropdown with numbered step badge in the 3-across row."""
         col = tk.Frame(parent, bg=self.CLR_PANEL)
         col.grid(row=0, column=column, sticky='ew',
                  padx=(0 if column == 0 else 7, 0 if column == 2 else 7))
-        tk.Label(col, text=caption, bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                 font=self.FONT_LABEL).pack(anchor='w', pady=(0, 4))
+        cap_row = tk.Frame(col, bg=self.CLR_PANEL)
+        cap_row.pack(anchor='w', pady=(0, 4))
+        badge = tk.Label(
+            cap_row, text=step_num, bg=self.CLR_BORDER, fg=self.CLR_TEXT_LIGHT,
+            font=('Segoe UI', self.FONT_SIZE_BASE - 4, 'bold'),
+            width=2, pady=0)
+        badge.pack(side='left', padx=(0, 6))
+        tk.Label(cap_row, text=caption, bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_LABEL).pack(side='left')
+        self._step_badges[column] = badge
         # Two lines tall and wrapping: some module names are longer than a
         # third of the window (see WrapDropdown).
         combo = WrapDropdown(col, textvariable=var, values=values, state=state,
                              font=self.FONT_COMBO, colours={
-                                 'field': self.CLR_PANEL2,
+                                 'field': self.CLR_FIELD_READY,
+                                 'field_disabled': self.CLR_FIELD_DISABLED,
                                  'text': self.CLR_TEXT,
                                  'dim': self.CLR_TEXT_DIM,
                                  'faint': self.CLR_TEXT_FAINT,
                                  'accent': self.CLR_ACCENT,
                                  'light': self.CLR_TEXT_LIGHT,
-                                 'border': self.CLR_BORDER})
+                                 'border': '#B29F8C',
+                                 'border_active': '#B29F8C',
+                                 'border_disabled': '#D2C4B5'})
         combo.pack(fill='x')
         combo.bind("<<ComboboxSelected>>", handler)
         return combo
 
+    def _update_step_badges(self):
+        """Colour the 1/2/3 step badges and highlight the active next dropdown."""
+        badges = getattr(self, '_step_badges', None)
+        if not badges:
+            return
+        combos = (
+            getattr(self, 'cat_combo', None),
+            getattr(self, 'mod_combo', None),
+            getattr(self, 'proto_combo', None),
+        )
+        next_highlighted = False
+        for idx, combo in enumerate(combos):
+            badge = badges.get(idx)
+            if badge is None or combo is None:
+                continue
+            enabled = combo.cget('state') != 'disabled'
+            picked = bool(combo.get())
+            is_next = enabled and not picked and not next_highlighted
+            if is_next:
+                next_highlighted = True
+            if picked:
+                bg = self.CLR_ACCENT if idx == 2 else self.CLR_OK
+            elif is_next:
+                bg = self.CLR_ACCENT
+            else:
+                bg = '#7B6E62'
+            try:
+                badge.config(bg=bg)
+                if hasattr(combo, 'set_highlight'):
+                    combo.set_highlight(is_next)
+            except tk.TclError:
+                pass
+
+    def _update_launch_readiness(self):
+        """Update the inline readiness cue next to the Launch button."""
+        dot = getattr(self, '_launch_hint_dot', None)
+        lbl = getattr(self, '_launch_hint_lbl', None)
+        if dot is None or lbl is None:
+            return
+        try:
+            if not getattr(self, '_selected_key', None):
+                dot.config(fg=self.CLR_TEXT_FAINT)
+                lbl.config(
+                    text="Choose Category → Module → Protocol to arm Launch",
+                    fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL)
+                return
+            needed = [n for n in self._all_chip_names()
+                      if n in getattr(self, '_needed_instruments', ())]
+            if getattr(self, '_scanning', False) and needed:
+                dot.config(fg=self.CLR_ACCENT)
+                lbl.config(text="Checking required instruments…",
+                           fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL)
+                return
+            scan = getattr(self, '_last_scan', None)
+            if needed and scan is not None and (
+                    not scan.get('available') or scan.get('error')):
+                dot.config(fg=self.CLR_ERR_FG)
+                lbl.config(
+                    text="Bus scan failed — check VISA or press Rescan VISA",
+                    fg=self.CLR_ERR_FG,
+                    font=('Segoe UI', self.FONT_SIZE_BASE - 2, 'bold'))
+                return
+            if not needed or scan is None:
+                dot.config(fg=self.CLR_OK)
+                lbl.config(text="Protocol selected — ready to launch",
+                           fg=self.CLR_TILE_ON_FG,
+                           font=('Segoe UI', self.FONT_SIZE_BASE - 2, 'bold'))
+                return
+            detected = scan.get('detected') or {}
+            online = [n for n in needed if detected.get(n)]
+            missing = [n for n in needed if not detected.get(n)]
+            if not missing:
+                noun = "instrument" if len(online) == 1 else "instruments"
+                dot.config(fg=self.CLR_LIVE)
+                lbl.config(
+                    text=f"All {len(online)} required {noun} online",
+                    fg=self.CLR_TILE_ON_FG,
+                    font=('Segoe UI', self.FONT_SIZE_BASE - 2, 'bold'))
+            else:
+                miss_txt = ", ".join(missing[:2])
+                if len(missing) > 2:
+                    miss_txt += f" +{len(missing) - 2}"
+                dot.config(fg=self.CLR_ACCENT)
+                lbl.config(
+                    text=f"{len(online)} of {len(needed)} required online (offline: {miss_txt})",
+                    fg=self.CLR_HOVER,
+                    font=('Segoe UI', self.FONT_SIZE_BASE - 2, 'bold'))
+        except tk.TclError:
+            pass
+
     def _desc_block(self, parent, caption):
-        """A caption / title / body triple in the description stack."""
-        block = tk.Frame(parent, bg=self.CLR_PANEL)
-        block.pack(fill='x', anchor='w', pady=(0, 6))
-        head = tk.Frame(block, bg=self.CLR_PANEL)
-        head.pack(fill='x')
-        tk.Label(head, text=caption, bg=self.CLR_PANEL, fg=self.CLR_TEXT_FAINT,
-                 font=self.FONT_LABEL, width=14, anchor='w').pack(side='left')
-        title = tk.Label(head, text="—", bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+        """One stepped micro-card (caption / title / body / meta) in Quick Select."""
+        bg = self.CLR_TILE_OFF_BG
+        border = self.CLR_TILE_OFF_BORDER
+        card = tk.Frame(parent, bg=bg, highlightthickness=1,
+                        highlightbackground=border, highlightcolor=border,
+                        takefocus=0)
+        card.pack(fill='x', anchor='w', pady=(0, 4))
+        bar = tk.Frame(card, bg=border, width=3)
+        bar.pack(side='left', fill='y')
+        inner = tk.Frame(card, bg=bg)
+        inner.pack(side='left', fill='both', expand=True, padx=(10, 12), pady=4)
+        inner.columnconfigure(1, weight=1)
+
+        cap_lbl = tk.Label(inner, text=caption, bg=bg, fg=self.CLR_TEXT_FAINT,
+                           font=self.FONT_LABEL, width=11, anchor='nw')
+        cap_lbl.grid(row=0, column=0, rowspan=3, sticky='nw', padx=(0, 8), pady=(2, 0))
+        title = tk.Label(inner, text="—", bg=bg, fg=self.CLR_TEXT_FAINT,
                          font=self.FONT_INFO_BOLD, anchor='w', justify='left',
-                         wraplength=700)
-        title.pack(side='left', fill='x', expand=True)
-        body = tk.Label(block, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                         wraplength=680)
+        title.grid(row=0, column=1, sticky='ew')
+        body = tk.Label(inner, text="", bg=bg, fg=self.CLR_TEXT_DIM,
                         font=self.FONT_SMALL, anchor='w', justify='left',
-                        wraplength=700)
-        body.pack(fill='x', padx=(14 * 8, 0))
-        meta = tk.Label(block, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                        font=self.FONT_SMALL, anchor='w', justify='left',
-                        wraplength=700)
-        return {'title': title, 'body': body, 'meta': meta,
-                'meta_packed': False}
+                        wraplength=680)
+        meta = tk.Label(inner, text="", bg=self.CLR_ACCENT_SOFT,
+                        fg=self.CLR_META_FG,
+                        font=('Segoe UI', self.FONT_SIZE_BASE - 3, 'bold'),
+                        anchor='w', justify='left', padx=8, pady=3,
+                        wraplength=660)
+        return {'card': card, 'bar': bar, 'inner': inner, 'cap': cap_lbl,
+                'title': title, 'body': body, 'body_packed': False,
+                'meta': meta, 'meta_packed': False}
 
     def _rewrap_descriptions(self, event):
-        wrap = max(280, event.width - 130)
+        wrap = max(260, event.width - 155)
         if getattr(self, '_desc_last_wrap', None) == wrap:
             return
         self._desc_last_wrap = wrap
         for block in self._desc_blocks.values():
             block['title'].config(wraplength=wrap)
             block['body'].config(wraplength=wrap)
-            block['meta'].config(wraplength=wrap)
+            block['meta'].config(wraplength=max(240, wrap - 16))
 
     def _set_desc(self, level, title, text, meta=""):
         block = self._desc_blocks[level]
-        block['title'].config(text=title or "—",
-                              fg=self.CLR_TEXT if title else self.CLR_TEXT_FAINT)
-        block['body'].config(text=text or "")
+        filled = bool(title)
+        if filled and level == 'protocol':
+            bg = self.CLR_STEP_CARD_PROTO
+            border = self.CLR_STEP_CARD_PROTO_BORDER
+            bar_clr = self.CLR_ACCENT
+            cap_fg = self.CLR_ACCENT
+        elif filled:
+            bg = self.CLR_STEP_CARD_FILLED
+            border = self.CLR_BORDER
+            bar_clr = '#9E8A78'
+            cap_fg = self.CLR_TEXT_DIM
+        else:
+            bg = self.CLR_TILE_OFF_BG
+            border = self.CLR_TILE_OFF_BORDER
+            bar_clr = self.CLR_TILE_OFF_BORDER
+            cap_fg = self.CLR_TEXT_FAINT
+
+        block['card'].config(bg=bg, highlightbackground=border,
+                             highlightcolor=border)
+        block['bar'].config(bg=bar_clr)
+        block['inner'].config(bg=bg)
+        block['cap'].config(bg=bg, fg=cap_fg)
+        block['title'].config(text=title or "—", bg=bg,
+                              fg=self.CLR_TEXT if filled else self.CLR_TEXT_FAINT)
+        body_text = text or ""
+        block['body'].config(text=body_text, bg=bg)
+        if body_text and not block['body_packed']:
+            block['body'].grid(row=1, column=1, sticky='ew', pady=(2, 0))
+            block['body_packed'] = True
+        elif not body_text and block['body_packed']:
+            block['body'].grid_remove()
+            block['body_packed'] = False
         meta_text = meta or ""
         block['meta'].config(text=meta_text)
         if meta_text and not block['meta_packed']:
-            block['meta'].pack(fill='x', padx=(14 * 8, 0), pady=(4, 0))
+            block['meta'].grid(row=2, column=1, sticky='w', pady=(5, 0))
             block['meta_packed'] = True
         elif not meta_text and block['meta_packed']:
-            block['meta'].pack_forget()
+            block['meta'].grid_remove()
             block['meta_packed'] = False
         vp = getattr(self, '_desc_vp', None)
         if vp is not None:
@@ -8867,10 +9336,20 @@ class PICALauncherV2:
         self._set_desc('category', None, None)
         self._set_desc('module', None, None)
         self._set_desc('protocol', None, None)
+        self._needed_instruments = set()
         row = getattr(self, 'quick_strip', None)
         if row is not None and row.get('caption') is not None:
-            self._set_strip_chips(row, [])
+            self._set_strip_chips(row, [], render=not self._scanning)
             row['caption'].config(text="")
+        strip = getattr(self, '_status_strip', None)
+        if strip is not None:
+            self._set_strip_chips(
+                strip, self._chip_names_with_unknown(),
+                render=not self._scanning)
+            if self._scanning:
+                self._paint_scan_progress(strip)
+            self._sync_status_highlight_legend(strip)
+            self._update_status_info_bar(strip)
 
     def _on_quick_category(self, _event=None, auto_pick=True):
         idx = self.cat_combo.current()
@@ -8893,6 +9372,8 @@ class PICALauncherV2:
         if auto_pick and len(cat['modules']) == 1:
             self.mod_combo.current(0)
             self._on_quick_module()
+        else:
+            self._update_step_badges()
 
     def _on_quick_module(self, _event=None):
         cat_idx, mod_idx = self.cat_combo.current(), self.mod_combo.current()
@@ -8909,6 +9390,7 @@ class PICALauncherV2:
         self._set_desc('protocol', None, None)
         self._set_quick_actions(False)
         self._update_needed_instruments(cat, module)
+        self._update_step_badges()
 
     def _on_quick_protocol(self, _event=None):
         cat_idx, mod_idx = self.cat_combo.current(), self.mod_combo.current()
@@ -8932,6 +9414,7 @@ class PICALauncherV2:
         self._set_desc('protocol', proto['label'] + tag, text, meta=meta)
         self._update_needed_instruments(cat, module, proto)
         self._set_quick_actions(True)
+        self._update_step_badges()
 
     def _update_needed_instruments(self, cat, module=None, proto=None):
         """Record which instruments the current selection needs.
@@ -8957,13 +9440,23 @@ class PICALauncherV2:
         # selection narrows.
         names = [n for n in self._all_chip_names()
                  if n in self._needed_instruments]
-        self._set_strip_chips(self.quick_strip, names)
+        self._set_strip_chips(self.quick_strip, names,
+                              render=not self._scanning)
+        if self._scanning:
+            self._paint_scan_progress(self.quick_strip)
         self.quick_strip['caption'].config(
             text="INSTRUMENTS FOR THIS PROTOCOL" if names else "")
         # Repaint the marks if the status window happens to be open behind us.
         strip = getattr(self, '_status_strip', None)
         if strip is not None:
-            self._set_strip_chips(strip, self._chip_names_with_unknown())
+            self._set_strip_chips(
+                strip, self._chip_names_with_unknown(),
+                render=not self._scanning)
+            if self._scanning:
+                self._paint_scan_progress(strip)
+            self._sync_status_highlight_legend(strip)
+            self._update_status_info_bar(strip)
+        self._update_launch_readiness()
 
     def _set_quick_actions(self, enabled):
         state = 'normal' if enabled else 'disabled'
@@ -8971,6 +9464,7 @@ class PICALauncherV2:
             b.config(state=state)
         if not enabled:
             self._selected_key = None
+        self._update_launch_readiness()
 
     def _launch_selected(self):
         """Launch the chosen protocol and repaint the status panels.
@@ -9013,117 +9507,434 @@ class PICALauncherV2:
         win.withdraw()        # built hidden, shown complete at the end
         win.title("PICA — Instrument Status")
         win.configure(bg=self.CLR_APP)
-        # Wider than tall: six chip columns and the widest resource strings in
-        # the scan table both need horizontal room, while the table itself is
-        # scrolled and does not need the height.
-        win.geometry("1020x520")
-        win.minsize(900, 440)
+        # Wider than tall: five uniform chip columns and the widest resource
+        # strings in the scan table both need horizontal room, with enough
+        # vertical height so the scan table and footer are always visible.
+        win.geometry("1040x640")
+        win.minsize(940, 520)
         win.protocol("WM_DELETE_WINDOW", self._close_instrument_status)
         self._status_win = win
 
-        strip = {'chips': {}, 'names': []}
+        strip = {'chips': {}, 'chip_cards': {}, 'names': [], 'cols': 5,
+                 'card_chips': True, '_flash_after': None}
 
+        # --- Header + S3 Live Status Pill + Action Hierarchy ---------------
         head = tk.Frame(win, bg=self.CLR_APP)
-        head.pack(fill='x', padx=18, pady=(14, 6))
+        head.pack(fill='x', padx=16, pady=(12, 8))
         tk.Label(head, text="Instrument Status", bg=self.CLR_APP,
-                 fg=self.CLR_ACCENT, font=self.FONT_TITLE).pack(side='left')
-        strip['reload_btn'] = ttk.Button(head, text="⟳ Reload", style='Aux.TButton',
+                 fg=self.CLR_TEXT, font=self.FONT_TITLE).pack(side='left')
+
+        strip['reload_btn'] = ttk.Button(head, text="⟳ Rescan VISA",
+                                         style='Primary.TButton',
                                          command=self.start_scan)
         strip['reload_btn'].pack(side='right')
-        ttk.Button(head, text="Full VISA / GPIB Scanner", style='Aux.TButton',
-                   command=self._launch_gpib_scanner).pack(side='right', padx=(0, 8))
-        ttk.Button(head, text="Address Book", style='Aux.TButton',
-                   command=self._open_address_book).pack(side='right', padx=(0, 8))
+        self._add_tooltip(
+            strip['reload_btn'],
+            "Run one read-only VISA / GPIB *IDN? scan across connected instruments")
+        ttk.Button(head, text="Full VISA / GPIB Scanner",
+                   style='Action.TButton',
+                   command=self._launch_gpib_scanner).pack(side='right', padx=(0, 6))
+        ttk.Button(head, text="Address Book", style='Action.TButton',
+                   command=self._open_address_book).pack(side='right', padx=(0, 6))
 
-        tk.Label(win, text="One read-only pass over the bus, taken at startup and "
-                           "whenever you press Reload. Every address that answers is "
-                           "listed, whether or not PICA knows it. Nothing is polled "
-                           "in the background, so a running measurement is never "
-                           "disturbed.",
-                 bg=self.CLR_APP, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
-                 justify='left', wraplength=970).pack(anchor='w', padx=18, pady=(0, 10))
+        pill = tk.Frame(head, bg=self.CLR_TILE_OFF_BG, highlightthickness=1,
+                        highlightbackground=self.CLR_BORDER_CRISP,
+                        highlightcolor=self.CLR_BORDER_CRISP, takefocus=0)
+        pill.pack(side='right', padx=(0, 8))
+        pill_dot = tk.Label(pill, text="●", bg=self.CLR_TILE_OFF_BG,
+                            fg=self.CLR_TEXT_FAINT, font=self.FONT_SMALL)
+        pill_dot.pack(side='left', padx=(8, 4), pady=4)
+        pill_lbl = tk.Label(pill, text="Ready", bg=self.CLR_TILE_OFF_BG,
+                            fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL)
+        pill_lbl.pack(side='left', padx=(0, 10), pady=4)
+        strip['status_pill'] = pill
+        strip['status_pill_dot'] = pill_dot
+        strip['status_pill_lbl'] = pill_lbl
 
-        # --- known instruments, with their lights -------------------------
+        # --- Actionable live bench info strip (replaces static boilerplate) --
+        # Pack info_meta on the right FIRST so it never gets clipped by long
+        # status or VISA error text, and wrap info_main to the remaining width.
+        info_card = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
+                             highlightbackground=self.CLR_BORDER_CRISP,
+                             highlightcolor=self.CLR_BORDER_CRISP, takefocus=0)
+        info_card.pack(fill='x', padx=16, pady=(0, 9))
+        info_bar = tk.Frame(info_card, bg=self.CLR_OK, width=3)
+        info_bar.pack(side='left', fill='y')
+        info_in = tk.Frame(info_card, bg=self.CLR_PANEL)
+        info_in.pack(side='left', fill='x', expand=True, padx=10, pady=5)
+        strip['info_bar'] = info_bar
+        strip['info_meta'] = tk.Label(
+            info_in, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+            font=self.FONT_STRIP, anchor='e')
+        strip['info_meta'].pack(side='right', padx=(12, 0))
+        strip['info_main'] = tk.Label(
+            info_in, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+            font=self.FONT_STRIP, anchor='w', justify='left')
+        strip['info_main'].pack(side='left', fill='x', expand=True)
+
+        def _sync_info_wrap(event, main_lbl=strip['info_main'],
+                            meta_lbl=strip['info_meta']):
+            try:
+                avail = max(220, event.width - meta_lbl.winfo_reqwidth() - 24)
+                main_lbl.config(wraplength=avail)
+            except tk.TclError:
+                pass
+        info_in.bind('<Configure>', _sync_info_wrap, add='+')
+
+        # --- Known instruments card (uniform framed mini-tiles) ------------
         panel = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
-                         highlightbackground=self.CLR_BORDER,
-                         highlightcolor=self.CLR_BORDER, takefocus=0)
-        panel.pack(fill='x', padx=18)
+                         highlightbackground=self.CLR_BORDER_CRISP,
+                         highlightcolor=self.CLR_BORDER_CRISP, takefocus=0)
+        panel.pack(fill='x', padx=16)
         pad = tk.Frame(panel, bg=self.CLR_PANEL)
-        pad.pack(fill='x', padx=14, pady=12)
+        pad.pack(fill='x', padx=12, pady=9)
 
         cap = tk.Frame(pad, bg=self.CLR_PANEL)
         cap.pack(fill='x')
-        ttk.Label(cap, text="KNOWN INSTRUMENTS", style='StripCap.TLabel').pack(side='left')
-        strip['link_value'] = ttk.Label(cap, text="—", style='StripStat.TLabel',
-                                        width=4, anchor='e')
-        strip['link_value'].pack(side='right')
-        strip['link_sub'] = ttk.Label(cap, text="press Reload to scan",
+        tk.Label(cap, text="KNOWN INSTRUMENTS", bg=self.CLR_PANEL,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side='left')
+
+        strip['link_sub'] = ttk.Label(cap, text="press Rescan VISA",
                                       style='StripDim.TLabel')
-        strip['link_sub'].pack(side='right', padx=(0, 8))
+        strip['link_sub'].pack(side='right')
+        strip['link_value'] = ttk.Label(cap, text="—", style='StripStat.TLabel',
+                                        width=3, anchor='e')
+        strip['link_value'].pack(side='right', padx=(8, 4))
+
+        badge = tk.Frame(cap, bg=self.CLR_TILE_OFF_BG, highlightthickness=1,
+                         highlightbackground=self.CLR_TILE_OFF_BORDER,
+                         highlightcolor=self.CLR_TILE_OFF_BORDER, takefocus=0)
+        badge.pack(side='right', padx=(0, 6))
+        badge_dot = tk.Label(badge, text="●", bg=self.CLR_TILE_OFF_BG,
+                             fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP)
+        badge_dot.pack(side='left', padx=(6, 3), pady=1)
+        badge_lbl = tk.Label(badge, text="not scanned", bg=self.CLR_TILE_OFF_BG,
+                             fg=self.CLR_TEXT_DIM, font=self.FONT_STRIP_BOLD)
+        badge_lbl.pack(side='left', padx=(0, 7), pady=1)
+        strip['status_badge'] = badge
+        strip['status_badge_dot'] = badge_dot
+        strip['status_badge_lbl'] = badge_lbl
+
+        tk.Frame(pad, bg=self.CLR_RULE, height=1).pack(fill='x', pady=(5, 6))
 
         strip['chips_frame'] = tk.Frame(pad, bg=self.CLR_PANEL)
-        strip['chips_frame'].pack(fill='x', pady=(8, 8))
+        strip['chips_frame'].pack(fill='x', pady=(0, 6))
+
+        tk.Frame(pad, bg=self.CLR_RULE, height=1).pack(fill='x', pady=(0, 5))
 
         keys = tk.Frame(pad, bg=self.CLR_PANEL)
         keys.pack(fill='x')
-        self._build_dot_key(keys).pack(side='left')
-        if self._needed_instruments:
-            tint = tk.Frame(keys, bg=self.CLR_PANEL)
-            tint.pack(side='left', padx=(24, 0))
-            ttk.Label(tint, text="HIGHLIGHT", style='StripCap.TLabel').pack(anchor='w')
-            row = tk.Frame(tint, bg=self.CLR_PANEL)
-            row.pack(anchor='w')
-            tk.Frame(row, bg=self.CLR_ACCENT, width=4, height=14).pack(
-                side='left', padx=(0, 5))
-            tk.Label(row, text="needed by your Quick Select choice",
-                     bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
-                     font=self.FONT_STRIP_BOLD).pack(side='left')
+        self._build_dot_key(keys, inline=True).pack(side='left')
+        tint = tk.Frame(keys, bg=self.CLR_PANEL)
+        tk.Frame(tint, bg=self.CLR_ACCENT, width=3, height=12).pack(
+            side='left', padx=(0, 5))
+        tk.Label(tint, text="needed by your Quick Select choice",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_STRIP_BOLD).pack(side='left')
+        strip['highlight_legend'] = tint
+        tk.Label(keys, text="Click an online instrument to jump to its VISA row",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_STRIP).pack(side='right')
+        self._sync_status_highlight_legend(strip)
 
-        # --- raw scan table ------------------------------------------------
-        scan_head = tk.Frame(win, bg=self.CLR_APP)
-        scan_head.pack(fill='x', padx=18, pady=(14, 4))
-        tk.Label(scan_head, text="VISA / GPIB SCAN", bg=self.CLR_APP,
-                 fg=self.CLR_TEXT_FAINT, font=self.FONT_LABEL).pack(side='left')
-        # The Lakeshores answer on all 31 secondary addresses of their own;
-        # this hides those copies. It applies from the next Reload, so
-        # switching it never puts anything on the bus by itself.
-        self._build_secondary_toggle(scan_head).pack(side='right')
-
-        table_wrap = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
-                              highlightbackground=self.CLR_BORDER,
-                              highlightcolor=self.CLR_BORDER, takefocus=0)
-        table_wrap.pack(fill='both', expand=True, padx=18, pady=(0, 8))
-        table_wrap.rowconfigure(0, weight=1)
-        table_wrap.columnconfigure(0, weight=1)
-        strip['raw'] = tk.Text(
-            table_wrap, state='disabled', bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
-            font=self.FONT_MONO, wrap='none', bd=0, relief='flat', height=9)
-        strip['raw'].grid(row=0, column=0, sticky='nsew', padx=1, pady=1)
-        vbar = ttk.Scrollbar(table_wrap, orient='vertical',
-                             command=strip['raw'].yview)
-        vbar.grid(row=0, column=1, sticky='ns')
-        hbar = ttk.Scrollbar(table_wrap, orient='horizontal',
-                             command=strip['raw'].xview)
-        hbar.grid(row=1, column=0, sticky='ew')
-        strip['raw'].config(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
-
+        # --- Framed Footer Summary Bar (packed bottom FIRST so never clipped)
+        foot_card = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
+                             highlightbackground=self.CLR_BORDER_CRISP,
+                             highlightcolor=self.CLR_BORDER_CRISP, takefocus=0)
+        foot_card.pack(side='bottom', fill='x', padx=16, pady=(0, 12))
+        foot_in = tk.Frame(foot_card, bg=self.CLR_PANEL)
+        foot_in.pack(fill='x', padx=10, pady=5)
+        tk.Label(foot_in, text="Address Book: GPIB map · Full Scanner: manual SCPI",
+                 bg=self.CLR_PANEL, fg=self.CLR_TEXT_DIM,
+                 font=self.FONT_STRIP).pack(side='right', padx=(12, 0))
         strip['raw_note'] = tk.Label(
-            win, text="", bg=self.CLR_APP, fg=self.CLR_TEXT_DIM,
-            font=self.FONT_SMALL, anchor='w', justify='left', wraplength=970)
-        strip['raw_note'].pack(fill='x', padx=18, pady=(0, 14))
+            foot_in, text="", bg=self.CLR_PANEL, fg=self.CLR_TEXT,
+            font=self.FONT_STRIP, anchor='w', justify='left')
+        strip['raw_note'].pack(side='left', fill='x', expand=True)
+
+        # --- S3 Integrated VISA / GPIB Scan Card ---------------------------
+        table_wrap = tk.Frame(win, bg=self.CLR_PANEL, highlightthickness=1,
+                              highlightbackground=self.CLR_BORDER_CRISP,
+                              highlightcolor=self.CLR_BORDER_CRISP, takefocus=0)
+        table_wrap.pack(fill='both', expand=True, padx=16, pady=(10, 8))
+        table_wrap.rowconfigure(2, weight=1)
+        table_wrap.columnconfigure(0, weight=1)
+
+        scan_bar = tk.Frame(table_wrap, bg=self.CLR_PANEL)
+        scan_bar.grid(row=0, column=0, columnspan=2, sticky='ew',
+                      padx=10, pady=5)
+        tk.Label(scan_bar, text="VISA / GPIB SCAN", bg=self.CLR_PANEL,
+                 fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side='left')
+
+        copy_btn = ttk.Button(
+            scan_bar, text="Copy Table", style='Action.TButton',
+            command=lambda s=strip: self._copy_status_table(s))
+        copy_btn.pack(side='right', padx=(10, 0))
+        strip['copy_btn'] = copy_btn
+        self._build_secondary_toggle(scan_bar, bg=self.CLR_PANEL).pack(side='right')
+
+        tk.Frame(table_wrap, bg=self.CLR_BORDER, height=1).grid(
+            row=1, column=0, columnspan=2, sticky='ew')
+
+        raw_txt = tk.Text(
+            table_wrap, state='disabled', bg=self.CLR_PANEL2, fg=self.CLR_TEXT,
+            font=self.FONT_MONO, wrap='none', bd=0, relief='flat', height=6,
+            padx=8, pady=4)
+        raw_txt.tag_configure('hdr', background=self.CLR_PANEL,
+                              foreground='#4A4038',
+                              font=('Consolas', 11, 'bold'))
+        raw_txt.tag_configure('rule', foreground=self.CLR_BORDER)
+        raw_txt.tag_configure('ok', background=self.CLR_TILE_ON_BG,
+                              foreground=self.CLR_TILE_ON_FG,
+                              font=('Consolas', 11, 'bold'))
+        raw_txt.tag_configure('new', background=self.CLR_SCAN_NEW_BG,
+                              foreground=self.CLR_SCAN_NEW_FG,
+                              font=('Consolas', 11, 'bold'))
+        raw_txt.tag_configure('noreply', background=self.CLR_PANEL2,
+                              foreground=self.CLR_TEXT_DIM)
+        raw_txt.tag_configure('skip', background=self.CLR_SCAN_SKIP_BG,
+                              foreground=self.CLR_TEXT_DIM)
+        raw_txt.tag_configure('err', background=self.CLR_ERR_BG,
+                              foreground=self.CLR_ERR_FG,
+                              font=('Consolas', 11, 'bold'))
+        raw_txt.tag_configure('flash', background=self.CLR_ACCENT_SOFT,
+                              foreground=self.CLR_TEXT,
+                              font=('Consolas', 11, 'bold'))
+        raw_txt.grid(row=2, column=0, sticky='nsew')
+        strip['raw'] = raw_txt
+
+        vbar = ttk.Scrollbar(table_wrap, orient='vertical',
+                             command=raw_txt.yview)
+        vbar.grid(row=2, column=1, sticky='ns')
+        hbar = ttk.Scrollbar(table_wrap, orient='horizontal',
+                             command=raw_txt.xview)
+        hbar.grid(row=3, column=0, sticky='ew')
+        raw_txt.config(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
 
         strip['auto_names'] = True
         strip['mark_needed'] = True
         self._strips.append(strip)
         self._status_strip = strip
-        self._set_strip_chips(strip, self._chip_names_with_unknown())
+        self._set_strip_chips(strip, self._chip_names_with_unknown(),
+                              render=not self._scanning)
+        self._update_status_info_bar(strip)
         self._mark_strip_scanning(strip)
         win.update_idletasks()
         win.deiconify()
         self.log("Instrument Status window opened.")
 
+    def _sync_status_highlight_legend(self, strip):
+        """Show or hide the Quick Select highlight legend item dynamically."""
+        tint = strip.get('highlight_legend')
+        if tint is None or not self._alive(tint):
+            return
+        try:
+            if getattr(self, '_needed_instruments', None):
+                if not tint.winfo_manager():
+                    tint.pack(side='left', padx=(16, 0))
+            else:
+                if tint.winfo_manager():
+                    tint.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _set_status_header_pill(self, strip, text, *, bg=None, fg=None,
+                                dot=None, border=None):
+        """Update the S3 header status pill on Instrument Status (if present)."""
+        pill = strip.get('status_pill')
+        dot_w = strip.get('status_pill_dot')
+        lbl_w = strip.get('status_pill_lbl')
+        if pill is None or dot_w is None or lbl_w is None:
+            return
+        bg = bg or self.CLR_TILE_OFF_BG
+        fg = fg or self.CLR_TEXT_DIM
+        dot = dot or self.CLR_TEXT_FAINT
+        border = border or self.CLR_BORDER_CRISP
+        try:
+            pill.config(bg=bg, highlightbackground=border, highlightcolor=border)
+            dot_w.config(bg=bg, fg=dot)
+            lbl_w.config(bg=bg, fg=fg, text=text)
+        except tk.TclError:
+            pass
+
+    def _update_status_info_bar(self, strip):
+        """Populate Instrument Status's live actionable bench info strip."""
+        main_lbl = strip.get('info_main')
+        meta_lbl = strip.get('info_meta')
+        bar = strip.get('info_bar')
+        if main_lbl is None or meta_lbl is None:
+            return
+        try:
+            rig = _SYSTEM_BY_ID.get(
+                getattr(self, '_system_id', 'ccr'), _SYSTEM_BY_ID['ccr'])
+            sys_short = {
+                'ccr': 'CCR', 'mfp': 'MFP / PPMS',
+                'ln2': 'LN2 Probe', 'all': 'All Systems',
+            }.get(rig['id'], rig['label'])
+            ctrl_txt = _controller_trigger_label(
+                getattr(self, '_controller', ''))
+            sys_prefix = f"System: {sys_short} ({ctrl_txt})"
+
+            protected = sorted(
+                set(SKIP_GPIB_ADDRESSES)
+                | set(getattr(self, '_session_protected', ()) or ()))
+            prot_txt = (f"Protected GPIB: {', '.join(str(a) for a in protected)}"
+                        if protected else "Protected GPIB: none")
+            meta_lbl.config(text=f"{prot_txt}  ·  ASRL skipped")
+
+            r = getattr(self, '_last_scan', None)
+            needed = [n for n in self._all_chip_names()
+                      if n in getattr(self, '_needed_instruments', ())]
+            bar_clr = self.CLR_OK
+            fg_clr = self.CLR_TEXT
+
+            if getattr(self, '_scanning', False):
+                msg = f"{sys_prefix}  ·  Probing GPIB / USB / TCPIP bus — instruments light up as they answer"
+                bar_clr = self.CLR_ACCENT
+            elif r is None:
+                msg = f"{sys_prefix}  ·  Press Rescan VISA to scan connected instruments"
+                bar_clr = self.CLR_BORDER_CRISP
+            elif not r.get('available') or r.get('error'):
+                msg = (f"{sys_prefix}  ·  {r.get('error') or 'PyVISA not installed'} — "
+                       f"check NI-VISA / PyVISA in Tools > Diagnostic Tools")
+                bar_clr = self.CLR_ERR_FG
+                fg_clr = self.CLR_ERR_FG
+            elif not (r.get('resources') or []):
+                msg = (f"{sys_prefix}  ·  No VISA resources found — "
+                       f"check GPIB/USB cable, adapter, or NI-VISA driver")
+                bar_clr = self.CLR_ACCENT
+                fg_clr = self.CLR_HOVER
+            elif getattr(self, '_selected_key', None) and needed:
+                detected = r.get('detected') or {}
+                missing = [n for n in needed if not detected.get(n)]
+                if not missing:
+                    noun = "instrument" if len(needed) == 1 else "instruments"
+                    msg = f"{sys_prefix}  ·  All {len(needed)} Quick Select {noun} online and ready"
+                    bar_clr = self.CLR_OK
+                    fg_clr = self.CLR_TILE_ON_FG
+                else:
+                    miss_list = ", ".join(missing[:3])
+                    if len(missing) > 3:
+                        miss_list += f" +{len(missing) - 3}"
+                    msg = (f"{sys_prefix}  ·  Offline for Quick Select: {miss_list} "
+                           f"— switch on & press Rescan VISA")
+                    bar_clr = self.CLR_ACCENT
+                    fg_clr = self.CLR_HOVER
+            else:
+                idns = r.get('idns') or {}
+                silent = sum(1 for v in idns.values() if not v)
+                if not idns:
+                    msg = (f"{sys_prefix}  ·  No GPIB/USB/TCPIP resources probed "
+                           f"(all listed entries were skipped)")
+                    bar_clr = self.CLR_BORDER_CRISP
+                elif silent:
+                    noun = "address" if silent == 1 else "addresses"
+                    msg = (f"{sys_prefix}  ·  {silent} {noun} gave no reply — "
+                           f"check power, GPIB cable, or close open modules, then Rescan VISA")
+                    bar_clr = self.CLR_ACCENT
+                else:
+                    msg = (f"{sys_prefix}  ·  All probed addresses responded — "
+                           f"power-cycled an instrument? Press Rescan VISA to refresh")
+                    bar_clr = self.CLR_OK
+
+            main_lbl.config(text=msg, fg=fg_clr)
+            if bar is not None:
+                bar.config(bg=bar_clr)
+        except tk.TclError:
+            pass
+
+    def _jump_to_status_chip(self, strip, name):
+        """Scroll and briefly highlight a clicked instrument's row in the scan table."""
+        widget = strip.get('raw')
+        r = getattr(self, '_last_scan', None)
+        if widget is None or r is None:
+            return
+        res = (r.get('detected') or {}).get(name) or (r.get('unknown') or {}).get(name)
+        if not res:
+            return
+        try:
+            prev_after = strip.get('_flash_after')
+            if prev_after is not None:
+                strip['_flash_after'] = None
+                try:
+                    self.root.after_cancel(prev_after)
+                except (tk.TclError, ValueError):
+                    pass
+            widget.tag_remove('flash', '1.0', 'end')
+            idx = widget.search(res, '1.0', stopindex='end')
+            if not idx:
+                return
+            line_no = idx.split('.')[0]
+            widget.tag_add('flash', f"{line_no}.0", f"{line_no}.end+1c")
+            widget.see(f"{line_no}.0")
+
+            def _clear_flash(w=widget, s=strip):
+                s['_flash_after'] = None
+                if self._alive(w):
+                    try:
+                        w.tag_remove('flash', '1.0', 'end')
+                    except tk.TclError:
+                        pass
+
+            strip['_flash_after'] = self.root.after(1400, _clear_flash)
+        except tk.TclError:
+            pass
+
+    def _copy_status_table(self, strip):
+        """Copy the raw VISA / GPIB scan table to the clipboard."""
+        widget = strip.get('raw')
+        if widget is None:
+            return
+        try:
+            text = widget.get('1.0', 'end-1c')
+            if not text.strip():
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            btn = strip.get('copy_btn')
+            if btn is not None and self._alive(btn):
+                btn.config(text="Copied")
+                self.root.after(
+                    1200, lambda b=btn: self._alive(b) and b.config(text="Copy Table"))
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _scan_line_tag(line):
+        """Classify one scan_row() line into a tk.Text tag name."""
+        if not line or not line.strip():
+            return None
+        if line.startswith("RESOURCE"):
+            return 'hdr'
+        if line.startswith("---"):
+            return 'rule'
+        if "(new)" in line:
+            return 'new'
+        if "no reply" in line:
+            return 'noreply'
+        if ("not probed" in line or "protected" in line
+                or "serial port" in line or "pressure gauge" in line):
+            return 'skip'
+        return 'ok'
+
+    def _insert_scan_line(self, widget, line, tag=None):
+        """Insert one scan_row line into `widget` with its colour tag."""
+        t = tag if tag is not None else self._scan_line_tag(line)
+        if t:
+            widget.insert('end', line, (t,))
+        else:
+            widget.insert('end', line)
+
     def _close_instrument_status(self):
         strip = getattr(self, '_status_strip', None)
+        if strip is not None:
+            prev_after = strip.get('_flash_after')
+            if prev_after is not None:
+                strip['_flash_after'] = None
+                try:
+                    self.root.after_cancel(prev_after)
+                except (tk.TclError, ValueError):
+                    pass
         if strip in self._strips:
             self._strips.remove(strip)
         self._status_strip = None
@@ -9153,35 +9964,43 @@ class PICALauncherV2:
             widget.config(state='normal')
             widget.delete('1.0', 'end')
             if not r['available'] or r['error']:
-                widget.insert('end', (r['error'] or "PyVISA not installed") + "\n")
+                self._insert_scan_line(
+                    widget, (r['error'] or "PyVISA not installed") + "\n", tag='err')
             else:
                 by_resource = {res: name for name, res in r['detected'].items() if res}
                 by_resource.update({res: f"{name} (new)"
                                     for name, res in (r.get('unknown') or {}).items()})
                 skipped = set(r.get('skipped') or ())
-                widget.insert('end', scan_row('RESOURCE', 'IDENTIFIED AS', 'REPLY'))
-                widget.insert('end', "-" * 108 + "\n")
+                self._insert_scan_line(
+                    widget, scan_row('RESOURCE', 'IDENTIFIED AS', 'REPLY'), tag='hdr')
+                self._insert_scan_line(widget, "-" * 108 + "\n", tag='rule')
                 for res in r['resources']:
                     if res in skipped:
                         name = "—"
                         reply = r.get('skip_reason', {}).get(res, "not probed")
+                        tag = 'skip'
                     else:
                         name = by_resource.get(res, "—")
                         reply = r.get('idns', {}).get(res) or "no reply"
-                    widget.insert('end', scan_row(res, name, reply))
+                        if reply == "no reply":
+                            tag = 'noreply'
+                        elif "(new)" in name:
+                            tag = 'new'
+                        else:
+                            tag = 'ok'
+                    self._insert_scan_line(widget, scan_row(res, name, reply), tag=tag)
                 if not r['resources']:
-                    widget.insert('end', "No VISA resources found.\n")
+                    self._insert_scan_line(
+                        widget, "No VISA resources found.\n", tag='noreply')
             widget.config(state='disabled')
             widget.yview_moveto(0)      # the live rows left it scrolled down
             n_skipped = len(r.get('skipped') or ())
             n_secondary = r.get('secondary_skipped') or 0
-            hidden = (f", {n_secondary} secondary address(es) hidden"
+            hidden = (f", {n_secondary} secondary hidden"
                       if n_secondary else "")
             strip['raw_note'].config(
                 text=f"{len(r['resources'])} VISA resource(s), {n_skipped} not probed"
-                     f"{hidden} · scan {r['timestamp']}{self._scan_timing_tail(r)}. "
-                     f"Address Book: which address is which. Full VISA / GPIB "
-                     f"Scanner: sending SCPI by hand.")
+                     f"{hidden} · scan {r['timestamp']}{self._scan_timing_tail(r)}")
         except tk.TclError:
             pass
 
@@ -9261,7 +10080,7 @@ class PICALauncherV2:
             style='Icon.TButton',
             command=lambda: self.relaunch_pica(advanced=True))
         adv_relaunch.pack(side='right', padx=(2, 0))
-        self._add_tooltip(adv_relaunch, "Relaunch PICA (Advanced Options)")
+        self._add_tooltip(adv_relaunch, "Restart PICA Launcher (Advanced Options)")
         adv_plotter = ttk.Button(adv_tools, text=self._icon('plotter'), width=3,
                                  style='Icon.TButton',
                                  command=self._launch_plotter_utility)
@@ -9430,8 +10249,8 @@ class PICALauncherV2:
     def _reload_text(self):
         lg = getattr(self, '_tplog', None)
         if lg:
-            return f"⟳ Reload · logging every {self._fmt_interval(lg['interval_s'])}"
-        return "⟳ Reload"
+            return f"⟳ Rescan VISA · logging every {self._fmt_interval(lg['interval_s'])}"
+        return "⟳ Rescan VISA"
 
     def _paint_reload_buttons(self):
         if self._scanning:
@@ -10054,7 +10873,18 @@ class PICALauncherV2:
         self._scan_found = set()
         self._scan_done = (0, None)
         self._live_chips = set()
+        self._update_launch_readiness()
         for strip in self._strips:
+            for name, (dot, lbl, mode) in strip['chips'].items():
+                if mode == 'protected':
+                    continue
+                dot._pica_live = False
+                try:
+                    dot.config(fg=self.CLR_TEXT_FAINT)
+                    lbl.config(fg=self.CLR_TEXT_DIM)
+                except tk.TclError:
+                    pass
+                self._style_chip_card(strip, name, False, mode)
             self._paint_streamed_rows(strip)
             self._paint_scan_progress(strip)
         threading.Thread(target=self._scan_worker,
@@ -10103,7 +10933,7 @@ class PICALauncherV2:
             try:
                 if widget is not None and line is not None:
                     widget.config(state='normal')
-                    widget.insert('end', line)
+                    self._insert_scan_line(widget, line)
                     widget.see('end')
                     widget.config(state='disabled')
                 self._paint_scan_progress(strip)
@@ -10134,14 +10964,33 @@ class PICALauncherV2:
                     else:
                         dot.config(fg=self.CLR_TEXT_FAINT)
                         lbl.config(fg=self.CLR_TEXT_DIM)
+                    self._style_chip_card(strip, name, found, mode)
             if strip.get('link_value'):
                 strip['link_value'].config(
                     text=str(n_found),
                     foreground=self.CLR_OK if n_found else self.CLR_TEXT)
                 strip['link_sub'].config(text=f"SCANNING… {where}")
+            if strip.get('status_badge_lbl'):
+                strip['status_badge'].config(
+                    bg='#F5E7E1', highlightbackground=self.CLR_ACCENT,
+                    highlightcolor=self.CLR_ACCENT)
+                strip['status_badge_dot'].config(bg='#F5E7E1', fg=self.CLR_ACCENT)
+                strip['status_badge_lbl'].config(
+                    bg='#F5E7E1', fg=self.CLR_HOVER,
+                    text=f"scanning… {n_found}/{n_known}")
+            pill_txt = (f"Scanning… {done}/{total}" if total is not None
+                        else "Scanning…")
+            self._set_status_header_pill(
+                strip, pill_txt, bg='#F5E7E1', fg=self.CLR_HOVER,
+                dot=self.CLR_ACCENT, border=self.CLR_ACCENT)
+            self._update_status_info_bar(strip)
             if strip.get('status_btn'):
-                strip['status_btn'].config(
-                    text=f"⚡ Instrument Status   scanning… {n_found}/{n_known} found so far")
+                if strip.get('status_btn_q3'):
+                    strip['status_btn'].config(
+                        text=f"● Instrument Status · {n_found}/{n_known}…")
+                else:
+                    strip['status_btn'].config(
+                        text=f"⚡ Instrument Status   scanning… {n_found}/{n_known} found so far")
             if strip.get('raw_note'):
                 strip['raw_note'].config(
                     text=f"● Scan still running — {where}. Each address appears "
@@ -10163,10 +11012,11 @@ class PICALauncherV2:
         try:
             widget.config(state='normal')
             widget.delete('1.0', 'end')
-            widget.insert('end', scan_row('RESOURCE', 'IDENTIFIED AS', 'REPLY'))
-            widget.insert('end', "-" * 108 + "\n")
+            self._insert_scan_line(
+                widget, scan_row('RESOURCE', 'IDENTIFIED AS', 'REPLY'), tag='hdr')
+            self._insert_scan_line(widget, "-" * 108 + "\n", tag='rule')
             for line in self._scan_rows:
-                widget.insert('end', line)
+                self._insert_scan_line(widget, line)
             widget.config(state='disabled')
         except tk.TclError:
             pass
@@ -10179,7 +11029,8 @@ class PICALauncherV2:
                 strip['reload_btn'].config(state='normal', text=self._reload_text())
             if strip.get('raw_note'):
                 try:
-                    strip['raw_note'].config(fg=self.CLR_TEXT_DIM)
+                    strip['raw_note'].config(
+                        fg=self.CLR_TEXT if strip.get('status_pill') else self.CLR_TEXT_DIM)
                 except tk.TclError:
                     pass
         self._status_title_scanning = False
@@ -11126,31 +11977,34 @@ class PICALauncherV2:
         self._track_process(proc, "Plotter Utility", is_utility=True,
                             script_key="Plotter Utility")
 
-    def _build_secondary_toggle(self, parent):
+    def _build_secondary_toggle(self, parent, bg=None):
         """A Show | Hide segmented switch bound to self._skip_secondary."""
-        box = tk.Frame(parent, bg=self.CLR_APP)
-        tk.Label(box, text="Secondary addresses", bg=self.CLR_APP,
-                 fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL).pack(
+        surf = self.CLR_APP if bg is None else bg
+        lbl_fg = self.CLR_TEXT_ON_APP if surf == self.CLR_APP else self.CLR_TEXT_DIM
+        hint_fg = self.CLR_TEXT_ON_APP if surf == self.CLR_APP else self.CLR_TEXT_DIM
+        box = tk.Frame(parent, bg=surf)
+        tk.Label(box, text="Secondary addresses", bg=surf,
+                 fg=lbl_fg, font=self.FONT_SMALL).pack(
             side='left', padx=(0, 8))
-        pill = tk.Frame(box, bg=self.CLR_BORDER, padx=1, pady=1)
+        pill = tk.Frame(box, bg=self.CLR_BORDER_CRISP, padx=1, pady=1)
         pill.pack(side='left')
         segments = {}
         for value, text in ((False, "Show"), (True, "Hide")):
-            seg = tk.Label(pill, text=text, font=self.FONT_SMALL, padx=14,
-                           pady=3, cursor='hand2')
+            seg = tk.Label(pill, text=text, font=self.FONT_SMALL, padx=12,
+                           pady=2, cursor='hand2')
             seg.pack(side='left')
             seg.bind('<Button-1>', lambda _e, v=value: self._skip_secondary.set(v))
             segments[value] = seg
         # Always shown, so the switch never shifts when it is clicked.
-        tk.Label(box, text="from next Reload", bg=self.CLR_APP,
-                 fg=self.CLR_TEXT_FAINT, font=self.FONT_STRIP).pack(
+        tk.Label(box, text="from next Rescan", bg=surf,
+                 fg=hint_fg, font=self.FONT_STRIP).pack(
             side='left', padx=(8, 0))
 
         def paint(*_):
             on = self._skip_secondary.get()
             for value, seg in segments.items():
                 chosen = value == on
-                seg.config(bg=self.CLR_ACCENT if chosen else self.CLR_PANEL,
+                seg.config(bg=self.CLR_ACCENT if chosen else self.CLR_PANEL2,
                            fg=self.CLR_TEXT_LIGHT if chosen else self.CLR_TEXT_DIM)
 
         trace = self._skip_secondary.trace_add('write', paint)

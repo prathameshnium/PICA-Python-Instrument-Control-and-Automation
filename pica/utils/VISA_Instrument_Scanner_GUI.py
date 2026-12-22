@@ -1352,6 +1352,15 @@ class VISAInstrumentScannerGUI:
     CLR_TEXT_FAINT = "#8A7C6E"
     CLR_TEXT_LIGHT = "#FFFFFF"
     CLR_BORDER = "#C4B2A0"
+    CLR_BORDER_CRISP = "#A89684"
+    CLR_RULE = "#D3C5B6"
+    CLR_TILE_OFF_BG = "#EFE9E2"
+    CLR_TILE_OFF_BORDER = "#CFC0B0"
+    CLR_TILE_ON_BG = "#E8F3E5"
+    CLR_TILE_ON_BORDER = "#7FA367"
+    CLR_TILE_ON_FG = "#1F4E24"
+    CLR_ERR_BG = "#FBECEB"
+    CLR_ERR_FG = "#9B2C2C"
     CLR_OK = "#5B7A3F"           # olive green semantic status
     CLR_LIVE = "#12D64B"         # vivid green responding dot
 
@@ -1465,30 +1474,45 @@ class VISAInstrumentScannerGUI:
             pass
 
         style.configure("Scanner.TButton", font=self.FONT_BASE, padding=(10, 6),
-                        width=0, foreground=self.CLR_TEXT, background=self.CLR_PANEL,
-                        bordercolor=self.CLR_BORDER, relief="flat")
+                        width=0, foreground=self.CLR_TEXT, background="#FFFFFF",
+                        bordercolor="#9E8A78", lightcolor="#FFFFFF",
+                        darkcolor="#FFFFFF", borderwidth=1,
+                        focusthickness=0, focuscolor="#FFFFFF")
         style.map("Scanner.TButton",
-                  background=[("active", self.CLR_ACCENT_SOFT),
-                              ("pressed", self.CLR_BORDER)],
-                  foreground=[("disabled", self.CLR_TEXT_FAINT)])
+                  background=[("active", self.CLR_HOVER),
+                              ("pressed", self.CLR_HOVER),
+                              ("disabled", self.CLR_PANEL)],
+                  foreground=[("active", self.CLR_TEXT_LIGHT),
+                              ("pressed", self.CLR_TEXT_LIGHT),
+                              ("disabled", self.CLR_TEXT_FAINT)],
+                  lightcolor=[("active", self.CLR_HOVER)],
+                  darkcolor=[("active", self.CLR_HOVER)])
 
         style.configure("Primary.TButton", font=self.FONT_BOLD, padding=(12, 6),
                         width=0, foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
-                        bordercolor=self.CLR_ACCENT, relief="flat")
+                        bordercolor=self.CLR_HOVER, lightcolor=self.CLR_ACCENT,
+                        darkcolor=self.CLR_ACCENT, borderwidth=1,
+                        focusthickness=0, focuscolor=self.CLR_ACCENT)
         style.map("Primary.TButton",
                   background=[("active", self.CLR_HOVER),
-                              ("disabled", self.CLR_BORDER)],
-                  foreground=[("disabled", self.CLR_TEXT_DIM)])
+                              ("disabled", self.CLR_BORDER_CRISP)],
+                  foreground=[("disabled", "#EFE8E1"),
+                              ("active", self.CLR_TEXT_LIGHT)],
+                  lightcolor=[("active", self.CLR_HOVER)],
+                  darkcolor=[("active", self.CLR_HOVER)])
 
         style.configure("Filter.TButton", font=self.FONT_CHIP, padding=(8, 3),
                         width=0, foreground=self.CLR_TEXT_DIM, background=self.CLR_PANEL2,
-                        bordercolor=self.CLR_BORDER, relief="flat")
+                        bordercolor=self.CLR_BORDER, relief="flat",
+                        focusthickness=0, focuscolor=self.CLR_PANEL2)
         style.configure("FilterOn.TButton", font=self.FONT_CHIP_BOLD, padding=(8, 3),
                         width=0, foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
-                        bordercolor=self.CLR_ACCENT, relief="flat")
+                        bordercolor=self.CLR_HOVER, relief="flat",
+                        focusthickness=0, focuscolor=self.CLR_ACCENT)
 
         style.configure("Scanner.TCheckbutton", background=self.CLR_PANEL,
-                        foreground=self.CLR_TEXT, font=self.FONT_CHIP)
+                        foreground=self.CLR_TEXT, font=self.FONT_CHIP,
+                        focusthickness=0, focuscolor=self.CLR_PANEL)
         style.map("Scanner.TCheckbutton",
                   background=[("active", self.CLR_PANEL)])
 
@@ -1516,6 +1540,7 @@ class VISAInstrumentScannerGUI:
         # narrower windows or high-DPI displays; pack Rescan first inside btn_bar.
         btn_bar = tk.Frame(head, bg=self.CLR_APP)
         btn_bar.pack(side="right", anchor="ne", pady=(4, 0))
+
         self.rescan_btn = ttk.Button(
             btn_bar, text="Rescan", style="Primary.TButton",
             command=self.start_scan,
@@ -1549,12 +1574,12 @@ class VISAInstrumentScannerGUI:
         title_box.pack(side="left", fill="both", expand=True, padx=(0, 12))
         tk.Label(
             title_box, text="VISA Instrument Scanner",
-            bg=self.CLR_APP, fg=self.CLR_HOVER, font=self.FONT_TITLE,
+            bg=self.CLR_APP, fg=self.CLR_TEXT, font=self.FONT_TITLE,
         ).pack(anchor="w")
         self._subtitle_lbl = tk.Label(
             title_box,
-            text="One-shot read-only bus scan - protected and ASRL ports are skipped by default.",
-            bg=self.CLR_APP, fg=self.CLR_TEXT, font=self.FONT_SUB,
+            text="Click a green tile to highlight its VISA row · Right-click any row to copy address or protect GPIB.",
+            bg=self.CLR_APP, fg="#3B332C", font=self.FONT_SUB,
             justify="left", anchor="w",
         )
         self._subtitle_lbl.pack(anchor="w", fill="x")
@@ -1571,14 +1596,30 @@ class VISAInstrumentScannerGUI:
 
         # --- 2. Summary & options strip --------------------------------------
         summary = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
-                           highlightbackground=self.CLR_BORDER)
+                           highlightbackground=self.CLR_BORDER_CRISP)
         summary.pack(fill="x", pady=(0, 8))
         sum_inner = tk.Frame(summary, bg=self.CLR_PANEL)
         sum_inner.pack(fill="x", padx=12, pady=8)
 
-        # Stats on left
+        # Stats on left (with S3 live status pill tucked here so title never clips at 900px)
         stats = tk.Frame(sum_inner, bg=self.CLR_PANEL)
         stats.pack(side="left")
+        self._status_pill = tk.Frame(
+            stats, bg=self.CLR_TILE_OFF_BG, highlightthickness=1,
+            highlightbackground=self.CLR_BORDER_CRISP,
+            highlightcolor=self.CLR_BORDER_CRISP,
+        )
+        self._status_pill.pack(side="left", padx=(0, 10))
+        self._status_pill_dot = tk.Label(
+            self._status_pill, text="\u25cf", bg=self.CLR_TILE_OFF_BG,
+            fg=self.CLR_TEXT_FAINT, font=self.FONT_CHIP,
+        )
+        self._status_pill_dot.pack(side="left", padx=(6, 3), pady=2)
+        self._status_pill_lbl = tk.Label(
+            self._status_pill, text="Ready", bg=self.CLR_TILE_OFF_BG,
+            fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL,
+        )
+        self._status_pill_lbl.pack(side="left", padx=(0, 8), pady=2)
         self.found_lbl = tk.Label(
             stats, text=f"0 / {len(KNOWN_INSTRUMENTS)} known",
             bg=self.CLR_PANEL, fg=self.CLR_TEXT, font=self.FONT_STAT,
@@ -1645,13 +1686,13 @@ class VISAInstrumentScannerGUI:
 
         # --- 3. Known Instruments chip grid -----------------------------------
         chip_panel = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
-                              highlightbackground=self.CLR_BORDER)
+                              highlightbackground=self.CLR_BORDER_CRISP)
         chip_panel.pack(fill="x", pady=(0, 8))
         chip_pad = tk.Frame(chip_panel, bg=self.CLR_PANEL)
         chip_pad.pack(fill="x", padx=12, pady=8)
 
         chip_cap = tk.Frame(chip_pad, bg=self.CLR_PANEL)
-        chip_cap.pack(fill="x", pady=(0, 6))
+        chip_cap.pack(fill="x", pady=(0, 5))
         tk.Label(chip_cap, text="KNOWN INSTRUMENTS", bg=self.CLR_PANEL,
                  fg=self.CLR_TEXT_DIM, font=self.FONT_LABEL).pack(side="left")
         self.protected_badge = tk.Label(
@@ -1673,13 +1714,15 @@ class VISAInstrumentScannerGUI:
         tk.Label(legend, text=" offline / not seen", bg=self.CLR_PANEL,
                  fg=self.CLR_TEXT_DIM, font=self.FONT_CHIP).pack(side="left")
 
+        tk.Frame(chip_pad, bg=self.CLR_RULE, height=1).pack(fill="x", pady=(0, 6))
+
         self.chips_grid = tk.Frame(chip_pad, bg=self.CLR_PANEL)
         self.chips_grid.pack(fill="x")
         self._rebuild_chips()
 
         # --- 4. Full VISA Resource Table + filter bar -------------------------
         table_card = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
-                              highlightbackground=self.CLR_BORDER)
+                              highlightbackground=self.CLR_BORDER_CRISP)
         table_card.pack(fill="both", expand=True, pady=(0, 8))
 
         filter_bar = tk.Frame(table_card, bg=self.CLR_PANEL)
@@ -1753,7 +1796,7 @@ class VISAInstrumentScannerGUI:
 
         # --- 5. Bottom live T/P snapshot & footer -----------------------------
         foot = tk.Frame(outer, bg=self.CLR_PANEL, highlightthickness=1,
-                        highlightbackground=self.CLR_BORDER)
+                        highlightbackground=self.CLR_BORDER_CRISP)
         foot.pack(fill="x")
         foot_in = tk.Frame(foot, bg=self.CLR_PANEL)
         foot_in.pack(fill="x", padx=12, pady=7)
@@ -1784,7 +1827,29 @@ class VISAInstrumentScannerGUI:
 
         if not PYVISA_AVAILABLE:
             self._set_progress("PyVISA not installed (pip install pyvisa pyvisa-py)")
+            self._set_status_pill(
+                "PyVISA missing", bg=self.CLR_ERR_BG, fg=self.CLR_ERR_FG,
+                dot=self.CLR_ERR_FG, border=self.CLR_ERR_FG,
+            )
             self.rescan_btn.config(state="disabled")
+
+    def _set_status_pill(self, text, *, bg=None, fg=None, dot=None, border=None):
+        """Update the S3 header status pill safely."""
+        pill = getattr(self, "_status_pill", None)
+        dot_w = getattr(self, "_status_pill_dot", None)
+        lbl_w = getattr(self, "_status_pill_lbl", None)
+        if pill is None or dot_w is None or lbl_w is None:
+            return
+        bg = bg or self.CLR_TILE_OFF_BG
+        fg = fg or self.CLR_TEXT_DIM
+        dot = dot or self.CLR_TEXT_FAINT
+        border = border or self.CLR_BORDER_CRISP
+        try:
+            pill.configure(bg=bg, highlightbackground=border, highlightcolor=border)
+            dot_w.configure(bg=bg, fg=dot)
+            lbl_w.configure(bg=bg, fg=fg, text=text)
+        except tk.TclError:
+            pass
 
     def _rebuild_chips(self):
         for w in self.chips_grid.winfo_children():
@@ -1797,21 +1862,21 @@ class VISAInstrumentScannerGUI:
         for idx, name in enumerate(names):
             is_needed = name in self.needed_set
             card = tk.Frame(
-                self.chips_grid, bg=self.CLR_PANEL2,
+                self.chips_grid, bg=self.CLR_TILE_OFF_BG,
                 highlightthickness=1,
-                highlightbackground=self.CLR_ACCENT if is_needed else self.CLR_BORDER,
+                highlightbackground=self.CLR_ACCENT if is_needed else self.CLR_TILE_OFF_BORDER,
                 cursor="hand2",
             )
             card.grid(row=idx // cols, column=idx % cols, sticky="ew", padx=3, pady=3)
             bar = tk.Frame(
-                card, bg=self.CLR_ACCENT if is_needed else self.CLR_PANEL2, width=4
+                card, bg=self.CLR_ACCENT if is_needed else self.CLR_TILE_OFF_BG, width=3
             )
             bar.pack(side="left", fill="y")
-            dot = tk.Label(card, text="\u25cf", bg=self.CLR_PANEL2,
+            dot = tk.Label(card, text="\u25cf", bg=self.CLR_TILE_OFF_BG,
                            fg=self.CLR_TEXT_FAINT, font=self.FONT_DOT)
             dot.pack(side="left", padx=(5, 3), pady=2)
             lbl = tk.Label(
-                card, text=name, bg=self.CLR_PANEL2, fg=self.CLR_TEXT_DIM,
+                card, text=name, bg=self.CLR_TILE_OFF_BG, fg=self.CLR_TEXT_DIM,
                 font=self.FONT_CHIP_BOLD if is_needed else self.FONT_CHIP,
                 anchor="w",
             )
@@ -1822,14 +1887,25 @@ class VISAInstrumentScannerGUI:
         self._paint_chips()
 
     def _paint_chips(self):
-        for name, (_card, dot, lbl, _bar) in self._chip_widgets.items():
+        for name, (card, dot, lbl, bar) in self._chip_widgets.items():
             found = name in self._live_chips
+            is_needed = name in self.needed_set
             if found:
-                dot.config(fg=self.CLR_LIVE)
-                lbl.config(fg=self.CLR_TEXT)
+                bg = self.CLR_TILE_ON_BG
+                border = self.CLR_TILE_ON_BORDER
+                fg = self.CLR_TILE_ON_FG
+                dot_fg = self.CLR_LIVE
+                lbl_font = self.FONT_CHIP_BOLD
             else:
-                dot.config(fg=self.CLR_TEXT_FAINT)
-                lbl.config(fg=self.CLR_TEXT_DIM)
+                bg = self.CLR_TILE_OFF_BG
+                border = self.CLR_ACCENT if is_needed else self.CLR_TILE_OFF_BORDER
+                fg = self.CLR_TEXT_DIM
+                dot_fg = self.CLR_TEXT_FAINT
+                lbl_font = self.FONT_CHIP_BOLD if is_needed else self.FONT_CHIP
+            card.config(bg=bg, highlightbackground=border, highlightcolor=border)
+            bar.config(bg=self.CLR_ACCENT if is_needed else bg)
+            dot.config(bg=bg, fg=dot_fg)
+            lbl.config(bg=bg, fg=fg, font=lbl_font)
 
         n_known_found = len(set(self._live_chips) & _KNOWN_INSTRUMENT_NAMES)
         self.found_lbl.config(
@@ -2016,6 +2092,10 @@ class VISAInstrumentScannerGUI:
         self.pres_lbl.config(text="P: -")
         self.footer_note.config(text="")
         self._set_progress("Listing VISA resources...")
+        self._set_status_pill(
+            "Scanning...", bg="#F5E7E1", fg=self.CLR_HOVER,
+            dot=self.CLR_ACCENT, border=self.CLR_ACCENT,
+        )
 
         skip_sec = bool(self._skip_secondary.get())
         skip_asrl = bool(self._skip_asrl.get())
@@ -2120,6 +2200,10 @@ class VISAInstrumentScannerGUI:
         if r.get("error"):
             self._set_progress(r["error"])
             self.footer_note.config(text=r["error"])
+            self._set_status_pill(
+                "VISA Error", bg=self.CLR_ERR_BG, fg=self.CLR_ERR_FG,
+                dot=self.CLR_ERR_FG, border=self.CLR_ERR_FG,
+            )
             return
 
         self._paint_chips()
@@ -2134,10 +2218,27 @@ class VISAInstrumentScannerGUI:
             self._set_progress(
                 f"Cancelled - {n_known_found}/{len(KNOWN_INSTRUMENTS)} known{new_txt} found"
             )
+            self._set_status_pill(
+                f"Cancelled · {n_known_found}/{len(KNOWN_INSTRUMENTS)}",
+                bg=self.CLR_TILE_OFF_BG, fg=self.CLR_TEXT_DIM,
+                dot=self.CLR_ACCENT, border=self.CLR_BORDER_CRISP,
+            )
         else:
             self._set_progress(
                 f"Done - {n_known_found}/{len(KNOWN_INSTRUMENTS)} known{new_txt} found"
             )
+            if n_known_found or n_new:
+                self._set_status_pill(
+                    f"{n_known_found} / {len(KNOWN_INSTRUMENTS)} online{new_txt}",
+                    bg=self.CLR_TILE_ON_BG, fg=self.CLR_TILE_ON_FG,
+                    dot=self.CLR_LIVE, border=self.CLR_OK,
+                )
+            else:
+                self._set_status_pill(
+                    f"0 / {len(KNOWN_INSTRUMENTS)} online",
+                    bg=self.CLR_TILE_OFF_BG, fg=self.CLR_TEXT_DIM,
+                    dot=self.CLR_TEXT_FAINT, border=self.CLR_BORDER_CRISP,
+                )
         sec_txt = f", {n_sec} secondary hidden" if n_sec else ""
         self.footer_note.config(
             text=f"{n_res} resource(s), {n_skip} skipped{sec_txt} - scan {r.get('timestamp', '')}"

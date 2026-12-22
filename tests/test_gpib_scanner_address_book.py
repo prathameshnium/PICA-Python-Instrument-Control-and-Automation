@@ -76,7 +76,7 @@ def test_scanner_and_instrument_status_both_open_the_book():
         launcher = fh.read()
     assert 'text="Address Book"' in scanner
     assert "show_address_book(self.root)" in scanner
-    assert "Address Book\", style='Aux.TButton'" in launcher
+    assert 'text="Address Book", style=\'Action.TButton\'' in launcher
     assert "command=self._open_address_book" in launcher
     assert "import show_address_book" in launcher
 
