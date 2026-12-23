@@ -44,13 +44,13 @@ def lock(monkeypatch):
     state = MagicMock(on=False)
 
     def use(mod):
-        real = mod.RowKeeper._write
+        real = mod.RowKeeper._save_bytes
 
         def write(path, data):
             if state.on and "_RESCUED_" not in path:
                 raise PermissionError("locked")
             real(path, data)
-        monkeypatch.setattr(mod.RowKeeper, "_write", staticmethod(write))
+        monkeypatch.setattr(mod.RowKeeper, "_save_bytes", staticmethod(write))
     state.use = use
     return state
 

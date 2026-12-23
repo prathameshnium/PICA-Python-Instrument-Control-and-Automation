@@ -219,7 +219,7 @@ class RowKeeper:
         was_locked = bool(data)
         data += text.replace("\n", eol).encode(encoding, "replace")
         try:
-            self._write(path, data)
+            self._save_bytes(path, data)
         except OSError as exc:
             self.waiting[path] = data
             if not was_locked:
@@ -231,7 +231,7 @@ class RowKeeper:
         return True
 
     @staticmethod
-    def _write(path, data):
+    def _save_bytes(path, data):
         with open(path, "ab", buffering=0) as fh:
             start = fh.seek(0, os.SEEK_END)
             try:
@@ -253,12 +253,12 @@ class RowKeeper:
             stem, ext = os.path.splitext(path)
             rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
             try:
-                self._write(path, data)
+                self._save_bytes(path, data)
                 continue
             except OSError:
                 pass
             try:
-                self._write(rescue, data)
+                self._save_bytes(rescue, data)
                 self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
                          f"{os.path.basename(rescue)}.")
             except OSError as exc:
