@@ -119,3 +119,19 @@ myst:
     * **Date:** October 2011
     * **Version/Reference:** Revision 2.5
     * **Link:** [PDF, thinksrs.com](https://www.thinksrs.com/downloads/pdfs/manuals/SR830m.pdf)
+
+## **Cryogenic Control Systems (Cryo-con)**
+
+* **Model 34 Cryogenic Temperature Controller User's Guide**
+    * **Creator:** Cryogenic Control Systems, Inc.
+    * **Date:** August 2006
+    * **Version/Reference:** Edition 4
+    * *Note: No official PDF was found online.*
+
+## **Pfeiffer Vacuum**
+
+* **TPG 361 / TPG 362 Communication Protocol**
+    * **Creator:** Pfeiffer Vacuum GmbH
+    * **Date:** August 2018
+    * **Version/Reference:** BG 5510 BEN / D
+    * **Link:** [PDF, ajvs.com (reseller copy)](https://www.ajvs.com/library/Pfeiffer_Operating_instructions_TPG361_TPG362_SingleGauge_DualGauge_Controller_Communication_Protocol.pdf)
