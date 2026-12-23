@@ -3,6 +3,7 @@ import os
 import pytest
 from unittest.mock import MagicMock, patch
 import sys
+import time
 import matplotlib
 from tests.gui_mock_test_support import make_pil_stub, preserve_pica_pkg_submodules
 
@@ -69,8 +70,17 @@ if _real_tkinter is not None:
             # TclError -> no usable Tk" fallback cannot swallow it.
             pytest.skip(_NO_WINDOWS_REASON, allow_module_level=True)
         _tk_created[0] += 1
-        _orig_tk_init(self, screenName, baseName, className, useTk,
-                      *args, **kwargs)
+        for attempt in range(3):
+            try:
+                _orig_tk_init(self, screenName, baseName, className, useTk,
+                              *args, **kwargs)
+                return
+            except _real_tkinter.TclError as exc:
+                # A Windows CI runner now and then cannot read one of Tk's own
+                # .tcl files for a moment. Only that error is tried again.
+                if attempt == 2 or "couldn't read file" not in str(exc):
+                    raise
+                time.sleep(1.0)
 
     _real_tkinter.Tk.__init__ = _counting_tk_init
 
