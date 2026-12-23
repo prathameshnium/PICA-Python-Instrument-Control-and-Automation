@@ -3832,6 +3832,7 @@ class CCRTempMonitorGUI:
             self._pending_csv_rows.clear()
             self.poll_count = 0
             self.ls350_misses = 0
+            self.ls350._set_timeout(self.ls350.timeout_ms)
             self.start_time = time.time()
             self._open_data_file()
             set_keep_awake(True)
@@ -3914,14 +3915,15 @@ class CCRTempMonitorGUI:
         try:
             temp = self.ls350.get_temperature(self.params['input'])
             st350 = self.ls350.get_reading_status(self.params['input'])
+            if self.ls350_misses >= self.MAX_LS350_MISSES:
+                self._ls350_is_back()
             self.ls350_misses = 0
         except Exception as e:
             self.ls350_misses += 1
-            self.log(f"WARN LS350 read miss {self.ls350_misses}/{self.MAX_LS350_MISSES}: {e}")
+            if self.ls350_misses <= 10 or self.ls350_misses % 10 == 0:
+                self.log(f"WARN LS350 read miss {self.ls350_misses}: {e}")
             if self.ls350_misses >= self.MAX_LS350_MISSES:
-                self.log(f"CRITICAL LS350 READ ERROR: {e} - stopping log.")
-                self._beep()
-                self.stop_monitoring(reason=f"LS350 comm error: {e}", banner_color=self.CLR_ACCENT_RED)
+                self._retry_ls350_later()
                 return
             self._schedule_poll(int(self.params['delay'] * 1000))
             return
@@ -3998,6 +4000,33 @@ class CCRTempMonitorGUI:
             return
 
         self._schedule_poll(int(self.params['delay'] * 1000))
+
+    # PASSIVE-RETRY-1 (23 Dec 2026): nothing is heated here, so a link that is
+    # down never ends the log. Seconds between tries; the last one repeats
+    # until Stop.
+    LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+
+    def _retry_ls350_later(self):
+        """Open the link again and plan the next try, less and less often."""
+        n = self.ls350_misses - self.MAX_LS350_MISSES
+        if n == 0:
+            self.log("LS350 not answering. No rows until it is back. "
+                     "Trying again until Stop.")
+            self._beep()
+            self._banner_before = (self.lbl_status.cget('text'), self.lbl_status.cget('bg'))
+            self.lbl_status.config(text="LS350 NOT ANSWERING - TRYING AGAIN", bg=self.CLR_ACCENT_RED)
+        try:
+            self.ls350._reopen()
+        except Exception as e:
+            self.log(f"WARN LS350 link not opened again: {e}")
+        # This runs on the window's own thread: do not freeze it for long.
+        self.ls350._set_timeout(2000)
+        self._schedule_poll(1000 * self.LINK_RETRY_S[min(n, len(self.LINK_RETRY_S) - 1)])
+
+    def _ls350_is_back(self):
+        self.ls350._set_timeout(self.ls350.timeout_ms)
+        self.lbl_status.config(text=self._banner_before[0], bg=self._banner_before[1])
+        self.log("LS350 answers again; logging goes on.")
 
     def _update_tiles(self, temp, ta, tb, sa, sb, dtdt):
         if self.ls340.is_requested:

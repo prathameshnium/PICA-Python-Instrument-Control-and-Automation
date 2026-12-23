@@ -6434,6 +6434,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
 
             hstate = HandoverState()
             lag_wd = LagWatchdog(enabled=cfg['lag_guard'])
+            lag_retry = None        # a pause or resume that was not fully sent
             init_idx = select_zone(zones, t0)
             init_z = zones[init_idx]
             active_outs = HEATER_OUTPUTS[init_z[1]]
@@ -6570,21 +6571,29 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                                 except Exception:
                                     pass
 
-                        lag_act = lag_wd.check(t_after, sp, rate)
+                        lag_act, lag_retry = lag_wd.check(t_after, sp, rate) or lag_retry, None
                         if lag_act == "pause" and not reached:
                             try:
-                                ls350.set_ramp_paused(active_out, True)
+                                for n in (1, 2):      # a zone may heat with both
+                                    if n == active_out or hstate.active_range.get(n, 0):
+                                        ls350.set_ramp_paused(n, True)
                                 self._put("log", f"WARN LagWatchdog paused ramp (|SP-T|={abs(sp - t_after):.2f} K)")
                                 event_parts.append("lag_pause")
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                # Not sent: tried again at the next reading.
+                                lag_retry = "pause"
+                                self._put("log", f"WARN lag guard pause not sent ({e}); trying again.")
                         elif lag_act == "resume" and not reached:
                             try:
-                                ls350.set_ramp_paused(active_out, False, rate, cfg['target_t'])
+                                for n in (1, 2):      # a zone may heat with both
+                                    if n == active_out or hstate.active_range.get(n, 0):
+                                        ls350.set_ramp_paused(n, False, rate, cfg['target_t'])
                                 self._put("log", "LagWatchdog resumed ramp.")
                                 event_parts.append("lag_resume")
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                # Not sent: tried again at the next reading.
+                                lag_retry = "resume"
+                                self._put("log", f"WARN lag guard resume not sent ({e}); trying again.")
 
                         # Ramp any seeded "auto" MOUT back to 0 (after a handover / range change)
                         for n_b, m_b in mout_bleed_due(hstate):

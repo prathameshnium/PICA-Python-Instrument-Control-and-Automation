@@ -4512,6 +4512,7 @@ class K2400CCRTControlGUI:
 
             hstate = HandoverState()
             lag_wd = LagWatchdog(enabled=cfg['lag_guard'])
+            lag_retry = None        # a pause or resume that was not fully sent
             init_idx = select_zone(zones, t0)
             init_z = zones[init_idx]
             active_outs = HEATER_OUTPUTS[init_z[1]]
@@ -4694,21 +4695,29 @@ class K2400CCRTControlGUI:
                                 pass
 
                     # Optional lag watchdog
-                    lag_act = lag_wd.check(t_after, sp, rate)
+                    lag_act, lag_retry = lag_wd.check(t_after, sp, rate) or lag_retry, None
                     if lag_act == "pause" and not reached:
                         try:
-                            ls350.set_ramp_paused(active_out, True)
+                            for n in (1, 2):      # a zone may heat with both
+                                if n == active_out or hstate.active_range.get(n, 0):
+                                    ls350.set_ramp_paused(n, True)
                             self.data_queue.put(("log", f"WARN LagWatchdog paused ramp (|SP-T|={abs(sp - t_after):.2f} K)"))
                             event_parts.append("lag_pause")
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            # Not sent: tried again at the next reading.
+                            lag_retry = "pause"
+                            self.data_queue.put(("log", f"WARN lag guard pause not sent ({e}); trying again."))
                     elif lag_act == "resume" and not reached:
                         try:
-                            ls350.set_ramp_paused(active_out, False, rate, cfg['target_t'])
+                            for n in (1, 2):      # a zone may heat with both
+                                if n == active_out or hstate.active_range.get(n, 0):
+                                    ls350.set_ramp_paused(n, False, rate, cfg['target_t'])
                             self.data_queue.put(("log", "LagWatchdog resumed ramp."))
                             event_parts.append("lag_resume")
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            # Not sent: tried again at the next reading.
+                            lag_retry = "resume"
+                            self.data_queue.put(("log", f"WARN lag guard resume not sent ({e}); trying again."))
 
                     # Ramp any seeded "auto" MOUT back to 0 (after a handover / range change)
                     for n_b, m_b in mout_bleed_due(hstate):
@@ -4732,11 +4741,12 @@ class K2400CCRTControlGUI:
                         kind = action["action"]
                         if kind == "handover":
                             f_out, t_out = action["from_output"], action["to_output"]
+                            held = lag_wd.paused and not reached    # setpoint held where it is
                             ls350.handover(
                                 from_output=f_out, to_output=t_out, control_input=inp,
                                 pid=action["pid"], mout_to=action["mout"], range_to=action["range"],
-                                target_k=cfg['target_t'], rate_k_min=rate,
-                                current_temp=t_after, carry_sp=sp, ramping=(not reached and not lag_wd.paused),
+                                target_k=sp if held else cfg['target_t'], rate_k_min=rate,
+                                current_temp=t_after, carry_sp=sp, ramping=(not reached and not held),
                             )
                             hstate.active_zone = action["zone_idx"]
                             hstate.active_output = t_out
@@ -4804,7 +4814,9 @@ class K2400CCRTControlGUI:
                                     m_new = float(zcfg[3])
                                 ls350.prepare_output(n, inp)
                                 ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], m_new, r_new)
-                                if r_old == 0 and not reached:
+                                if r_old == 0 and lag_wd.paused and not reached:
+                                    ls350.pin_idle(n, sp, stop_ramp_first=True)
+                                elif r_old == 0 and not reached:
                                     ls350.start_ramp_single(n, cfg['target_t'], rate, sp)
                                 hstate.active_range[n] = r_new
                                 hstate.active_mout[n] = m_new

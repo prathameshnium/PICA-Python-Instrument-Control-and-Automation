@@ -1874,6 +1874,50 @@ class MeasurementAppGUI(K6221GuiMixin):
                      "marking K6221 state unconfirmed.")
         self._finalize_stop()
 
+    # LOCKED-FILE-1 (23 Dec 2026): a data file that is open in Excel must not
+    # end the run. Its rows are held here and written as soon as it is free.
+    def _write_row(self, cells):
+        """Append one row and any that were held back. None: only retry."""
+        rows = self.__dict__.setdefault('_pending_rows', [])
+        if cells is not None:
+            rows.append(cells)
+        try:
+            with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass      # already written: keeping it would write it twice
+        except OSError as e:
+            if not getattr(self, '_write_error_logged', False):
+                self._write_error_logged = True
+                self.log(f"WARN: CSV write failed: {e}. Rows are kept and "
+                         "written as soon as the file can be opened.")
+            return
+        rows.clear()
+        if getattr(self, '_write_error_logged', False):
+            self._write_error_logged = False
+            self.log("Data file can be written again; no rows were lost.")
+
+    def _rescue_pending_rows(self):
+        """At Stop: if the file is still locked, keep its rows beside it."""
+        if self.__dict__.get('_pending_rows'):
+            self._write_row(None)
+        rows, self._pending_rows = self.__dict__.get('_pending_rows', []), []
+        self._write_error_logged = False
+        if not rows:
+            return
+        stem, ext = os.path.splitext(self.data_filepath)
+        rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+        try:
+            with open(rescue, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+            self.log(f"WARN: data file still locked. Its last {len(rows)} "
+                     f"row(s) are in {os.path.basename(rescue)}.")
+        except OSError as e:
+            self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
+
     def _finalize_stop(self):
         # Final flush: is_running is already False, so this won't
         # reschedule the timer.
@@ -1895,6 +1939,7 @@ class MeasurementAppGUI(K6221GuiMixin):
             self.backend.k6221_problems = ["the worker thread is still busy"]
         else:
             self.backend.close_instruments()
+        self._rescue_pending_rows()
         self._stopping = False
         runtime_err = getattr(self, '_pending_runtime_error', None)
         self._pending_runtime_error = None
@@ -1970,7 +2015,13 @@ class MeasurementAppGUI(K6221GuiMixin):
                     continue
 
                 # Unpack and save data
-                self._handle_new_data_point(data)
+                try:
+                    self._handle_new_data_point(data)
+                except Exception:
+                    # One bad point must not stop the pump: the window would
+                    # look alive and save nothing more.
+                    self.log("GUI ERROR (non-fatal, run continues): "
+                             f"{traceback.format_exc()}")
 
         except queue.Empty:
             pass
@@ -1988,13 +2039,9 @@ class MeasurementAppGUI(K6221GuiMixin):
                      f"   [RDGST {status}: {status_text}]")
         else:
             self.log(f"T: {temp:.3f} K | R: {res:.4e} Ω | V: {volt:.4e} V")
-        with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                             f"{elapsed:.2f}", f"{temp:.4f}", f"{volt:.6e}", f"{res:.6e}",
-                             status])
-            f.flush()
-            os.fsync(f.fileno())
+        self._write_row([datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                         f"{elapsed:.2f}", f"{temp:.4f}", f"{volt:.6e}", f"{res:.6e}",
+                         status])
 
         self.data_storage['time'].append(elapsed)
         self.data_storage['temperature'].append(temp)

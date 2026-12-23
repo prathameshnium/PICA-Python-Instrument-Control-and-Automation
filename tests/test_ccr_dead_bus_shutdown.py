@@ -198,8 +198,28 @@ class K2400OnBus:
         self.write("OUTPUT OFF")
 
 
+class StopOnFakeClock(threading.Event):
+    """stop_event whose wait() runs on the fake clock. A passive run keeps
+    trying a dead LS350 until Stop, so Stop is pressed at wait number `presses`."""
+
+    def __init__(self, bus, presses=8, on_wait=None):
+        super().__init__()
+        self.bus, self.presses, self.on_wait, self.waits = bus, presses, on_wait, []
+
+    def wait(self, timeout=None):
+        self.bus.clock.sleep(timeout or 0)
+        if not self.bus.dead:                # a start-up pause, not a retry
+            return self.is_set()
+        self.waits.append(timeout)
+        if self.on_wait:
+            self.on_wait(len(self.waits))
+        if len(self.waits) >= self.presses:
+            self.set()
+        return self.is_set()
+
+
 def run_worker(rel, monkeypatch, folder, dies, ifc_helps=False, after=6, guard="Enforce",
-               ls350_at=LS350):
+               ls350_at=LS350, on_wait=None, temps=None, **cfg_extra):
     """Run a Keithley CCR worker; at the LS350's KRDG? number `after` the
     addresses in `dies` stop answering for good."""
     mod = S.load(rel)
@@ -217,7 +237,9 @@ def run_worker(rel, monkeypatch, folder, dies, ifc_helps=False, after=6, guard="
                         lambda on: None if on else ended.append(bus.clock.now))
     cls = next(c for c in vars(mod).values() if isinstance(c, type) and hasattr(c, "_run_worker"))
     g = object.__new__(cls)
-    g.stop_event, g.worker_done = threading.Event(), threading.Event()
+    g.stop_event = StopOnFakeClock(
+        bus, on_wait=on_wait and (lambda n: on_wait(bus, n))) if "Sensing" in rel else threading.Event()
+    g.worker_done = threading.Event()
     g.cmd_queue, g.data_queue = queue.Queue(), queue.Queue()
     g._heater_problems = []
     reads = []
@@ -225,6 +247,8 @@ def run_worker(rel, monkeypatch, folder, dies, ifc_helps=False, after=6, guard="
     def on_query(addr, cmd):
         if addr == ls350_at and cmd == "KRDG? A":
             reads.append(1)
+            if temps:
+                bus.devices[addr].replies[cmd] = f"{temps(len(reads)):.3f}"
             if len(reads) == after:
                 bus.dead.update(ls350_at if a == LS350 else a for a in dies)
             if len(reads) == after + 12:     # the run goes on if only the LS340 died
@@ -240,6 +264,7 @@ def run_worker(rel, monkeypatch, folder, dies, ifc_helps=False, after=6, guard="
     else:
         cfg = S.sens_cfg(base, mod, "run.csv",
                          guard=next(x for x in mod.GUARD_MODES if x.startswith(guard)))
+    cfg.update(cfg_extra)
     g._run_worker(cfg)
     msgs = []
     while not g.data_queue.empty():
@@ -309,6 +334,116 @@ def test_no_ifc_when_no_heater_command_was_due(rel, monkeypatch, tmp_path):
     # "Warn only": no RANGE 0 is sent at the end, so none can have failed.
     r = run_worker(rel, monkeypatch, tmp_path, ALL_GPIB, guard="Warn")
     assert r.bus.ifc == [] and "Shutdown clean" not in r.log
+
+
+# ------------------------------- passive: a dead link never ends the run
+
+PASSIVE_KEITHLEY = [r for r in KEITHLEY if "Sensing" in r]
+
+
+def _rows(folder):
+    lines = (folder / "run.csv").read_text(encoding="utf-8").splitlines()
+    return [x for x in lines if x[:2] == "20"]
+
+
+@each(PASSIVE_KEITHLEY)
+def test_passive_run_waits_for_the_ls350_and_goes_on(rel, monkeypatch, tmp_path):
+    r = run_worker(rel, monkeypatch, tmp_path, (LS350,),
+                   on_wait=lambda bus, n: bus.dead.clear() if n == 4 else None)
+    assert r.g.stop_event.waits[:4] == [1, 2, 5, 10], r.g.stop_event.waits
+    assert "LS350 answers again after 4 tries" in r.log
+    assert not [m for m in r.msgs if m[0] == "error"], r.log
+    assert not r.g._heater_problems and not r.src.on       # the end still works
+
+
+@each(PASSIVE_KEITHLEY)
+def test_passive_run_retries_a_dead_ls350_until_stop(rel, monkeypatch, tmp_path):
+    r = run_worker(rel, monkeypatch, tmp_path, (LS350,))
+    assert r.g.stop_event.waits == [1, 2, 5, 10, 30, 60, 60, 60]
+    assert not [m for m in r.msgs if m[0] == "error"], r.log
+
+
+@each(PASSIVE_KEITHLEY)
+def test_passive_run_logs_temperature_while_the_meter_is_dead(rel, monkeypatch, tmp_path):
+    r = run_worker(rel, monkeypatch, tmp_path, (SRC, NANO))
+    assert not [m for m in r.msgs if m[0] == "error"], r.log
+    assert "T is still logged" in r.log
+    assert len([x for x in _rows(tmp_path) if "NaN" in x]) >= 3
+    assert "K2400 output ON" not in r.log.split("T is still logged")[1]   # nothing re-armed
+
+
+# ------------------------------- heating: handover while the ramp is paused
+
+@each([r for r in KEITHLEY if "T_Control" in r])
+@pytest.mark.parametrize("ticked", [True, False], ids=["lag_guard_on", "lag_guard_off"])
+def test_handover_never_jumps_to_the_target(rel, ticked, monkeypatch, tmp_path):
+    """The lag guard pauses the ramp, then the zone table changes the heater
+    output. The setpoint must stay held; it used to go straight to the target."""
+    monkeypatch.setattr(sys.modules[__name__], "ls350_device", _lagging_ls350)
+    r = run_worker(rel, monkeypatch, tmp_path, (), after=80, lag_guard=ticked,
+                   temps=lambda n: 4.0 + 0.25 * n)
+    sent = r.ls350.log
+    assert any(w.startswith("RANGE 1,") and not w.endswith(",0") for w in sent), sent
+    ramp, jumps, held = "", [], 0
+    for w in sent:
+        if w.startswith("RAMP 1,"):
+            ramp = w
+        elif w == "SETP 1,300.000" and not ramp.startswith("RAMP 1,1,"):
+            jumps.append(w)
+        elif w == "SETP 1,25.000":
+            held += 1
+    assert not jumps and held, sent
+    assert ("paused ramp" in r.log) == ticked
+
+
+@each([r for r in KEITHLEY if "T_Control" in r])
+def test_lag_guard_resumes_both_heaters_of_a_zone(rel, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys.modules[__name__], "ls350_device", _lagging_ls350)
+    mod = S.load(rel)
+    zones = [list(z) for z in mod.CCR_ZONE_PRESETS[mod.DEFAULT_CCR_PRESET]["zones"]]
+    both = next(k for k, outs in mod.HEATER_OUTPUTS.items() if set(outs) == {1, 2})
+    for z in zones:
+        z[1] = both
+    r = run_worker(rel, monkeypatch, tmp_path, (), after=80, lag_guard=True,
+                   zones=zones, temps=lambda n: 4.0 + 0.25 * n)
+    assert "paused ramp" in r.log and "resumed ramp" in r.log, r.log
+    for n in (1, 2):
+        assert _held_then_resumed(r.ls350.log, n), r.ls350.log
+
+
+def _held_then_resumed(sent, n):
+    """RAMP on, then off, then on again for output n, in this order."""
+    states = [w.split(",")[1] for w in sent if w.startswith(f"RAMP {n},")]
+    return "101" in "".join(states)
+
+
+@each([r for r in KEITHLEY if "T_Control" in r])
+@pytest.mark.parametrize("lost", ["RAMP 2,0,0", "RAMP 2,1,1"], ids=["pause", "resume"])
+def test_a_lost_lag_guard_write_is_sent_again(rel, lost, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys.modules[__name__], "ls350_device", _lagging_ls350)
+    mod = S.load(rel)
+    zones = [list(z) for z in mod.CCR_ZONE_PRESETS[mod.DEFAULT_CCR_PRESET]["zones"]]
+    both = next(k for k, outs in mod.HEATER_OUTPUTS.items() if set(outs) == {1, 2})
+    for z in zones:
+        z[1] = both
+    state, real = {"n": 0}, mod.LS350Control.set_ramp_paused
+
+    def flaky(self, output, paused, *a, **k):
+        if output == 2 and paused == lost.endswith("0,0") and not state["n"]:
+            state["n"] = 1
+            raise IOError("write lost")
+        return real(self, output, paused, *a, **k)
+    monkeypatch.setattr(mod.LS350Control, "set_ramp_paused", flaky)
+    r = run_worker(rel, monkeypatch, tmp_path, (), after=80, lag_guard=True,
+                   zones=zones, temps=lambda n: 4.0 + 0.25 * n)
+    assert state["n"] and "trying again" in r.log
+    assert _held_then_resumed(r.ls350.log, 2), r.ls350.log
+
+
+def _lagging_ls350(_real=ls350_device):
+    dev = _real()
+    dev.replies.update({"SETP? 1": "25.000", "SETP? 2": "25.000"})
+    return dev
 
 
 # ----------------------------------------------- K6221 + LS350 without an IFC

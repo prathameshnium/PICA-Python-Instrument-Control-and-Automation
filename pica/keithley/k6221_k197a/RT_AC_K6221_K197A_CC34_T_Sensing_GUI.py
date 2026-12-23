@@ -2398,15 +2398,18 @@ class ACResistanceCC34SensingGUI:
                         temperature_params['interval']):
                     break
 
-            self.data_queue.put(('done', reason))
+            # Queued after the shutdown below, which decides what the
+            # last line may say about the output.
+            end_event = ('done', reason)
         except Exception as exc:
             # Last-resort net for a genuine (non-comm) bug. The traceback is
             # formatted HERE, in the thread where the exception is live.
             self.data_queue.put(
                 ('log', "WORKER TRACEBACK:\n%s" % traceback.format_exc()))
-            self.data_queue.put(('failed', exc))
+            end_event = ('failed', exc)
         finally:
             self._safe_shutdown()
+            self.data_queue.put(end_event)
             self._set_keep_awake(False)
 
     def _reconnect_with_backoff(self, attempt):

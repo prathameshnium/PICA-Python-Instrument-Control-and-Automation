@@ -1622,6 +1622,6 @@ def test_r3_rt_control_locked_csv_never_blocks_complete_shutdown(
 
     assert gui.is_running is False, "Locked CSV prevented COMPLETE from stopping run!"
     assert closed == [True], "Locked CSV prevented heater shutdown on COMPLETE!"
-    assert any("ERROR processing measurement point" in m for m in gui.logs)
+    assert any("CSV write failed" in m for m in gui.logs)
 
 

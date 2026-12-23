@@ -801,6 +801,9 @@ class Integrated_CT_GUI:
 
         # --- Threading ---
         self.data_queue = queue.Queue()
+        # Rows waiting for a locked data file, retried at every sweep.
+        self._pending_rows = deque()
+        self._write_error_logged = False
         self.measurement_thread = None
 
         # --- Build the GUI ---
@@ -1512,6 +1515,8 @@ class Integrated_CT_GUI:
             self.backend.initialize_instruments(params)
             initialized = True
             self._last_htr_error = 0
+            self._pending_rows.clear()
+            self._write_error_logged = False
             self.log(f"Backend initialized for sample: "
                      f"{params['sample_name']}")
 
@@ -1527,6 +1532,9 @@ class Integrated_CT_GUI:
 
             # --- Reset state ---
             self.is_stabilizing, self.is_running = True, False
+            # A new queue for every run: nothing the last run left behind
+            # (its final sweep, a late COMPLETE) can reach this one.
+            self.data_queue = queue.Queue()
             self.stop_event.clear()  # Issue #1: Clear stop event
             self.start_button.config(state='disabled')
             self.stop_button.config(state='normal')
@@ -1691,6 +1699,55 @@ class Integrated_CT_GUI:
             return
         self._finalize_stop(from_user)
 
+    def _drain_queue_at_stop(self):
+        """Main thread, at Stop, after the worker has gone: the pump stops
+        re-scheduling when the run flags drop, so the sweep that Stop cut
+        short is still in the queue. Save it here; left there it was lost
+        from its own file and written into the NEXT run's files.
+
+        End-of-run events are only logged: the stop is already under way."""
+        while True:
+            try:
+                data = self.data_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if isinstance(data, str) and data.startswith("LOG:"):
+                    self._handle_log_message(data[4:])
+                elif isinstance(data, tuple) and data[0] == 'CYCLE':
+                    self._process_cycle(data[1], data[2])
+                elif isinstance(data, tuple) and data[0] == 'ERROR':
+                    self.log(f"RUNTIME ERROR (after stop): {data[1]}\n"
+                             f"{data[2]}")
+                elif isinstance(data, Exception):
+                    self.log(f"RUNTIME ERROR (after stop): {data!r}")
+            except Exception:
+                self.log("GUI ERROR while saving the last sweep: "
+                         f"{traceback.format_exc()}")
+        self._flush_pending_rows()
+        if self._pending_rows:
+            self._rescue_pending_rows()
+
+    def _rescue_pending_rows(self):
+        """A data file is still locked at Stop (open in Excel?): put its
+        buffered rows into a new file beside it instead of losing them."""
+        rows = {}
+        while self._pending_rows:
+            path, text = self._pending_rows.popleft()
+            rows.setdefault(path, []).append(text)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for path, texts in rows.items():
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{stamp}{ext}"
+            try:
+                self._durable_write(rescue, "".join(texts))
+                self.log(f"WARNING: {os.path.basename(path)} was still locked. "
+                         f"Its last {len(texts)} row(s) are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as e:
+                self.log(f"WARNING: {len(texts)} row(s) for {path} could not "
+                         f"be written: {e}")
+
     def _finalize_stop(self, from_user):
         self.start_button.config(state='normal')
         self.scan_button.config(state='normal')
@@ -1703,6 +1760,7 @@ class Integrated_CT_GUI:
             self.log(f"WARNING: error closing instruments: {e}")
         if getattr(getattr(self, 'backend', None), 'kill_heater_confirmed', None) is False:
             heater_confirmed = False
+        self._drain_queue_at_stop()
         self._stopping = False
 
         if not heater_confirmed:
@@ -1890,19 +1948,29 @@ class Integrated_CT_GUI:
             while not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
 
-                if isinstance(data, str) and data.startswith("LOG:"):
-                    self._handle_log_message(data[4:])
-                elif isinstance(data, str) and data == "CUTOFF":
-                    terminal = "CUTOFF"          # defer; keep draining
-                elif isinstance(data, str) and data == "COMPLETE":
-                    terminal = "COMPLETE"        # defer; keep draining
-                elif isinstance(data, tuple) and data[0] == 'ERROR':
-                    _, terminal, terminal_tb = data
-                elif isinstance(data, Exception):
-                    terminal = data
-                elif isinstance(data, tuple) and data[0] == 'CYCLE':
-                    _, cycle, elapsed = data
-                    self._process_cycle(cycle, elapsed)
+                try:
+                    if isinstance(data, str) and data.startswith("LOG:"):
+                        self._handle_log_message(data[4:])
+                    elif isinstance(data, str) and data == "CUTOFF":
+                        terminal = "CUTOFF"          # defer; keep draining
+                    elif isinstance(data, str) and data == "COMPLETE":
+                        terminal = "COMPLETE"        # defer; keep draining
+                    elif isinstance(data, tuple) and data[0] == 'ERROR':
+                        _, terminal, terminal_tb = data
+                    elif isinstance(data, Exception):
+                        terminal = data
+                    elif isinstance(data, tuple) and data[0] == 'CYCLE':
+                        _, cycle, elapsed = data
+                        self._process_cycle(cycle, elapsed)
+                except Exception:
+                    # Never let one bad item out of here: the pump would die,
+                    # COMPLETE or CUTOFF would never be read, and the heater
+                    # would stay on with nothing watching it.
+                    try:
+                        self.log("GUI ERROR (non-fatal): "
+                                 f"{traceback.format_exc()}")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
 
@@ -1948,7 +2016,52 @@ class Integrated_CT_GUI:
     # ==================================================================
     # Appendix A.3: Safe per-point file writing (open / append / close)
     # ==================================================================
+    def _durable_write(self, path, text):
+        """Append text and force it to the physical disk immediately."""
+        with open(path, 'a', encoding='utf-8') as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass      # already written: keeping it would write it twice
+
+    def _write_or_buffer(self, path, row_str):
+        """Write a row durably; on disk/share hiccup, buffer it for
+        retry next cycle so measured data is never silently dropped.
+        While rows are pending, new rows go straight to the buffer to
+        preserve per-file ordering."""
+        if any(waiting == path for waiting, _ in self._pending_rows):
+            self._pending_rows.append((path, row_str))
+            return
+        try:
+            self._durable_write(path, row_str)
+        except OSError as e:
+            self._pending_rows.append((path, row_str))
+            if not self._write_error_logged:
+                self._write_error_logged = True
+                self.log(f"WRITE ERROR: {e} — buffering rows and "
+                         "retrying every cycle.")
+
+    def _flush_pending_rows(self):
+        """Write the rows that were held back, file by file and in order. A
+        file that is still locked keeps its own rows and no others."""
+        waiting = {}
+        for path, row in self._pending_rows:
+            waiting.setdefault(path, []).append(row)
+        for path, rows in waiting.items():
+            try:
+                self._durable_write(path, "".join(rows))
+            except OSError:
+                continue         # still failing; retry next cycle
+            self._pending_rows = deque(
+                held for held in self._pending_rows if held[0] != path)
+        if self._write_error_logged and not self._pending_rows:
+            self._write_error_logged = False
+            self.log("Write path recovered; buffered rows flushed.")
+
     def _save_cycle_to_files(self, cycle):
+        self._flush_pending_rows()
         for (temp, f, R, X, status) in cycle['points']:
             try:
                 calc = self.calculate_impedance_parameters(f, R, X)
@@ -1963,22 +2076,16 @@ class Integrated_CT_GUI:
 
             # Open, append, close for every single point: if the program
             # crashes mid-experiment, no data already written is lost.
-            with open(self.freq_filepaths[f], 'a',
-                      encoding='utf-8') as fh:
-                fh.write(row_str + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            self._write_or_buffer(self.freq_filepaths[f], row_str + "\n")
 
             status_path = getattr(self, 'status_log_path', None)
             if status_path:
                 overload = int(abs(R) >= E4980A_OVERLOAD_THRESHOLD
                                or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
-                with open(status_path, 'a', encoding='utf-8') as sfh:
-                    sfh.write(
-                        f"{temp:.6E}\t{f:.6E}\t{R:.6E}\t{X:.6E}\t"
-                        f"{int(status):d}\t{overload:d}\n")
-                    sfh.flush()
-                    os.fsync(sfh.fileno())
+                self._write_or_buffer(
+                    status_path,
+                    f"{temp:.6E}\t{f:.6E}\t{R:.6E}\t{X:.6E}\t"
+                    f"{int(status):d}\t{overload:d}\n")
 
     # ==================================================================
     # DATA STORAGE UPDATE (Appendix A.4: per-frequency keyed)

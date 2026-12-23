@@ -844,6 +844,68 @@ def _is_text_widget_call(node):
     return False
 
 
+def _printing_session(monkeypatch, tmp_path):
+    monkeypatch.delenv("PICA_NO_CONSOLE_LOG", raising=False)
+    monkeypatch.setenv("PICA_LOG_DIR", str(tmp_path))
+    return console_log.install("Some_Module_GUI.py")
+
+
+def test_print_reaches_the_log_and_still_reaches_the_terminal(
+        monkeypatch, tmp_path, capsys):
+    """The backends print "heater OFF UNCONFIRMED"; the window never shows it."""
+    before = sys.stdout
+    session = _printing_session(monkeypatch, tmp_path)
+    try:
+        session.write_console("[10:00:00] on screen\n")
+        print("CRITICAL: heater OFF UNCONFIRMED")
+        print()
+        print("no newline yet", end="")
+    finally:
+        session.close()
+    assert sys.stdout is before
+    text = open(session.path, encoding="utf-8-sig").read()
+    lines = text.splitlines()
+    assert lines[1:4] == ["[10:00:00] on screen",
+                          "[OUT] CRITICAL: heater OFF UNCONFIRMED",
+                          "[OUT] no newline yet"]
+    assert "PICA: " in lines[0]
+    assert "CRITICAL: heater OFF UNCONFIRMED" in capsys.readouterr().out
+
+
+def test_printing_threads_never_share_a_line(monkeypatch, tmp_path):
+    import threading
+    session = _printing_session(monkeypatch, tmp_path)
+
+    def worker(name):
+        for n in range(200):
+            print(name, n, "end")
+
+    try:
+        threads = [threading.Thread(target=worker, args=(f"T{i}",))
+                   for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        session.close()
+    lines = [x for x in open(session.path, encoding="utf-8-sig").read()
+             .splitlines() if x.startswith("[OUT]")]
+    assert len(lines) == 800
+    assert all(len(x.split()) == 4 and x.endswith(" end") for x in lines)
+
+
+def test_print_is_logged_without_a_terminal(monkeypatch, tmp_path):
+    """pythonw: sys.stdout is None and print() would vanish."""
+    monkeypatch.setattr(sys, "stdout", None)
+    session = _printing_session(monkeypatch, tmp_path)
+    print("said without a terminal")
+    session.close()
+    assert sys.stdout is None
+    assert "[OUT] said without a terminal" in open(
+        session.path, encoding="utf-8-sig").read()
+
+
 def test_every_measurement_gui_uses_standard_console_attribute():
     """Guard: every measurement GUI stores its console Text widget on self.console or self.console_widget.
 

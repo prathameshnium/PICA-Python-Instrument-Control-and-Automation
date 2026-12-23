@@ -2961,6 +2961,7 @@ class CCRTempControlGUI:
         self.ls350_invalid = 0
         self.handover_state = HandoverState()
         self.lag_watchdog = LagWatchdog(enabled=False)
+        self.lag_retry = None        # a pause or resume that was not fully sent
 
         self.data_storage = {
             'time': [], 'temperature': [], 'setpoint': [],
@@ -5289,6 +5290,7 @@ class CCRTempControlGUI:
             self._clear_plot_for_new_run()
             self.handover_state = HandoverState()
             self.lag_watchdog = LagWatchdog(enabled=self.lag_guard_var.get())
+            self.lag_retry = None        # a pause or resume that was not fully sent
             self.stable_since = None
             self.reached = False
             self.last_htr_error = {1: 0, 2: 0}
@@ -5595,22 +5597,30 @@ class CCRTempControlGUI:
             note_parts.append(f"{self.heat_dev} RDGST: {rdgst350 or f'non-finite T={temp}'}")
         else:
             # Optional lag watchdog (opt-in)
-            lag_act = self.lag_watchdog.check(temp, sp, self.params['rate'])
+            lag_act, self.lag_retry = self.lag_watchdog.check(temp, sp, self.params['rate']) or self.lag_retry, None
             if lag_act == "pause" and not self.reached:
                 try:
-                    self.ls350.set_ramp_paused(active_out, True)
+                    for n in (1, 2):      # a zone may heat with both
+                        if n == active_out or self.handover_state.active_range.get(n, 0):
+                            self.ls350.set_ramp_paused(n, True)
                     msg = f"WARN LagWatchdog paused ramp (|SP-T|={abs(sp - temp):.2f} K)"
                     self.log(msg)
                     note_parts.append("lag_pause")
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Not sent: tried again at the next reading.
+                    self.lag_retry = "pause"
+                    self.log(f"WARN lag guard pause not sent ({e}); trying again.")
             elif lag_act == "resume" and not self.reached:
                 try:
-                    self.ls350.set_ramp_paused(active_out, False, self.params['rate'], self.params['target'])
+                    for n in (1, 2):      # a zone may heat with both
+                        if n == active_out or self.handover_state.active_range.get(n, 0):
+                            self.ls350.set_ramp_paused(n, False, self.params['rate'], self.params['target'])
                     self.log(f"LagWatchdog resumed ramp (|SP-T|={abs(sp - temp):.2f} K).")
                     note_parts.append("lag_resume")
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Not sent: tried again at the next reading.
+                    self.lag_retry = "resume"
+                    self.log(f"WARN lag guard resume not sent ({e}); trying again.")
 
             # Ramp any seeded "auto" MOUT back to 0 (after a handover / range change)
             self._run_mout_bleed()
@@ -5729,6 +5739,9 @@ class CCRTempControlGUI:
         try:
             if kind == "handover":
                 f_out, t_out = action["from_output"], action["to_output"]
+                # Ramp paused by the lag guard: the setpoint stays held where
+                # it is. The final target with the ramp off would be a jump.
+                held = self.lag_watchdog.paused and not self.reached
                 self.ls350.handover(
                     from_output=f_out,
                     to_output=t_out,
@@ -5736,11 +5749,11 @@ class CCRTempControlGUI:
                     pid=action["pid"],
                     mout_to=action["mout"],
                     range_to=action["range"],
-                    target_k=self.params['target'],
+                    target_k=sp if held else self.params['target'],
                     rate_k_min=self.params['rate'],
                     current_temp=temp,
                     carry_sp=sp,
-                    ramping=(not self.reached and not self.lag_watchdog.paused),
+                    ramping=(not self.reached and not held),
                 )
                 self.handover_state.active_zone = action["zone_idx"]
                 self.handover_state.active_output = t_out
@@ -5816,7 +5829,9 @@ class CCRTempControlGUI:
                         m_new = float(cfg[3])
                     self.ls350.prepare_output(n, self.params['input'])
                     self.ls350.send_output_settings(n, cfg[0], cfg[1], cfg[2], m_new, r_new)
-                    if r_old == 0 and not self.reached:
+                    if r_old == 0 and self.lag_watchdog.paused and not self.reached:
+                        self.ls350.pin_idle(n, sp, stop_ramp_first=True)
+                    elif r_old == 0 and not self.reached:
                         self.ls350.start_ramp_single(n, self.params['target'], self.params['rate'], sp)
                     self.handover_state.active_range[n] = r_new
                     self.handover_state.active_mout[n] = m_new

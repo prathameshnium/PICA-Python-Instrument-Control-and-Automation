@@ -245,9 +245,9 @@ CRYOCON_IDN_MARKERS = ("CRYOCON", "CRYO-CON")
 # as an instrument, and a *IDN? at one of those blocks for the whole timeout.
 PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
 
-# How many times the logging loop will try to re-open a dropped link
-# before it gives up. Set to 0 to stop at the first communication error.
-CRYOCON_WORKER_RETRIES = 5
+# Pauses between tries to re-open a dropped link. The last one repeats until
+# Stop: nothing is heated here, so there is no reason to give a log up.
+CRYOCON_RECONNECT_S = (1, 2, 5, 10, 30, 60)
 
 # A sensor-status reply ('-------' / '.......') is an INVALID READING, not a
 # communication error: the instrument answered, the sensor did not, and no
@@ -695,6 +695,8 @@ class TempMonitorGUI:
         self.console_widget = None
         self._pending_notes = []
         self.data_queue = queue.Queue()
+        self._pending_rows = []          # rows a locked data file held back
+        self._write_error_logged = False
         self._redraw_interval = 0.25
         self._last_plot_draw = 0.0
         self._plot_dirty = False
@@ -1266,6 +1268,11 @@ class TempMonitorGUI:
 
             self._delay_s = float(params['delay'])
             self._stop_event = threading.Event()
+            # A new queue for every run, so that a reading left over from
+            # the last one cannot land in this run's file.
+            self.data_queue = queue.Queue()
+            self._pending_rows = []
+            self._write_error_logged = False
             self.is_running = True
             self.start_button.config(state='disabled')
             self.stop_button.config(state='normal')
@@ -1318,12 +1325,63 @@ class TempMonitorGUI:
                 return
             self._finalize_stopped_state()
 
+    # LOCKED-FILE-1 (23 Dec 2026): a data file that is open in Excel must not
+    # end the run. Its rows are held here and written as soon as it is free.
+    def _write_row(self, cells):
+        """Append one row and any that were held back. None: only retry."""
+        rows = self.__dict__.setdefault('_pending_rows', [])
+        if cells is not None:
+            rows.append(cells)
+        try:
+            with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass      # already written: keeping it would write it twice
+        except OSError as e:
+            if not getattr(self, '_write_error_logged', False):
+                self._write_error_logged = True
+                self.log(f"WARN: CSV write failed: {e}. Rows are kept and "
+                         "written as soon as the file can be opened.")
+            return
+        rows.clear()
+        if getattr(self, '_write_error_logged', False):
+            self._write_error_logged = False
+            self.log("Data file can be written again; no rows were lost.")
+
+    def _rescue_pending_rows(self):
+        """At Stop: if the file is still locked, keep its rows beside it."""
+        if self.__dict__.get('_pending_rows'):
+            self._write_row(None)
+        rows, self._pending_rows = self.__dict__.get('_pending_rows', []), []
+        self._write_error_logged = False
+        if not rows:
+            return
+        stem, ext = os.path.splitext(self.data_filepath)
+        rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+        try:
+            with open(rescue, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+            self.log(f"WARN: data file still locked. Its last {len(rows)} "
+                     f"row(s) are in {os.path.basename(rescue)}.")
+        except OSError as e:
+            self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
+
     def _finalize_stopped_state(self):
         self.start_button.config(state='normal')
         self.stop_button.config(state='disabled')
         if self.backend:
             self.backend.close()
             self.backend = None
+        # The worker has gone: save what it still queued (not running any
+        # more, so this does not schedule itself again).
+        try:
+            self._process_data_queue()
+            self._rescue_pending_rows()
+        except Exception as e:
+            self.log(f"WARN: the last reading was not saved: {e}")
         self.log("Logging stopped and instrument disconnected.")
 
     def _finalize_stop_when_worker_exits(self):
@@ -1348,8 +1406,13 @@ class TempMonitorGUI:
         stop_event = getattr(self, '_stop_event', None)
         start_mono = getattr(self, '_start_monotonic', None)
         comm_failures = 0
+        units_ok = True          # Kelvin was checked at Start
         while self.is_running:
             try:
+                if not units_ok:
+                    # The link may be open again, but in C or F: such a value
+                    # must never be logged as Kelvin.
+                    raise RuntimeError("channel units not confirmed as Kelvin")
                 temp = self.backend.read_temperature_tolerant()
                 comm_failures = 0
                 if start_mono is not None:
@@ -1365,19 +1428,27 @@ class TempMonitorGUI:
                 if not self.is_running:
                     break
                 comm_failures += 1
-                if comm_failures > CRYOCON_WORKER_RETRIES:
-                    self.data_queue.put((e, traceback.format_exc()))
-                    break
+                units_ok = False
+                pause = CRYOCON_RECONNECT_S[
+                    min(comm_failures, len(CRYOCON_RECONNECT_S)) - 1]
                 self.data_queue.put(
-                    f"LOG:Communication error ({type(e).__name__}); "
-                    f"reconnect attempt {comm_failures} of "
-                    f"{CRYOCON_WORKER_RETRIES}.")
-                if not self.is_running:
-                    break
+                    f"LOG:Communication error #{comm_failures} "
+                    f"({type(e).__name__}: {e}). Reconnecting in {pause} s; "
+                    "logging goes on until Stop.")
+                if stop_event is not None:
+                    if stop_event.wait(pause):
+                        break
+                else:
+                    time.sleep(pause)
                 try:
                     self.backend.reconnect()
-                except Exception:
-                    pass
+                    # The units are asked again: a power cut can put the
+                    # channel back to something other than Kelvin.
+                    self.backend.configure_for_monitoring()
+                    units_ok = True
+                    self.data_queue.put("LOG:Reconnected; logging continues.")
+                except Exception as again:
+                    self.data_queue.put(f"LOG:Reconnect failed: {again}")
 
     def _process_data_queue(self):
         """Processes data from the worker thread to update the GUI."""
@@ -1429,15 +1500,8 @@ class TempMonitorGUI:
                 self.temp_label_var.set(f"{temp:.4f} K")
                 self.log(f"T:{temp:.3f} K")
 
-                try:
-                    with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
-                        writer = csv.writer(f)
-                        writer.writerow([datetime.now().strftime(
-                            '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}"])
-                        f.flush()
-                        os.fsync(f.fileno())
-                except OSError as e:
-                    self.log(f"WARN: CSV write failed: {e}")
+                self._write_row([datetime.now().strftime(
+                    '%Y-%m-%d %H:%M:%S'), f"{elapsed:.2f}", f"{temp:.4f}"])
 
                 self.data_storage['time'].append(elapsed)
                 self.data_storage['temperature'].append(temp)
@@ -1539,6 +1603,13 @@ class TempMonitorGUI:
             if messagebox.askyesno("Exit",
                                    "Measurement running. Stop and exit?"):
                 self.stop_measurement()
+                # A worker still blocked in a read puts the final save off,
+                # and the window will not be there for it.
+                try:
+                    self._process_data_queue()
+                    self._rescue_pending_rows()
+                except Exception as e:
+                    self.log(f"WARN: the last reading was not saved: {e}")
                 self.root.destroy()
         else:
             if self.backend:

@@ -1458,22 +1458,14 @@ class Integrated_RT_GUI:
         self.log(line)
 
     def _save_measurement_to_csv(self, temp, htr, cur, res, elapsed):
-        with open(self.data_filepath, 'a', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow(
-                [
-                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    f"{elapsed:.2f}",
-                    f"{temp:.4f}",
-                    f"{htr:.2f}",
-                    f"{self.backend.params['source_voltage']:.4e}",
-                    f"{cur:.4e}",
-                    f"{res:.4e}"])
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
+        self._write_row([
+                         datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                         f"{elapsed:.2f}",
+                         f"{temp:.4f}",
+                         f"{htr:.2f}",
+                         f"{self.backend.params['source_voltage']:.4e}",
+                         f"{cur:.4e}",
+                         f"{res:.4e}"])
 
     def _update_data_storage(self, temp, htr, cur, res, elapsed):
         self.data_storage['time'].append(elapsed)
@@ -1675,6 +1667,50 @@ class Integrated_RT_GUI:
             except queue.Empty:
                 break
 
+    # LOCKED-FILE-1 (23 Dec 2026): a data file that is open in Excel must not
+    # end the run. Its rows are held here and written as soon as it is free.
+    def _write_row(self, cells):
+        """Append one row and any that were held back. None: only retry."""
+        rows = self.__dict__.setdefault('_pending_rows', [])
+        if cells is not None:
+            rows.append(cells)
+        try:
+            with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass      # already written: keeping it would write it twice
+        except OSError as e:
+            if not getattr(self, '_write_error_logged', False):
+                self._write_error_logged = True
+                self.log(f"WARN: CSV write failed: {e}. Rows are kept and "
+                         "written as soon as the file can be opened.")
+            return
+        rows.clear()
+        if getattr(self, '_write_error_logged', False):
+            self._write_error_logged = False
+            self.log("Data file can be written again; no rows were lost.")
+
+    def _rescue_pending_rows(self):
+        """At Stop: if the file is still locked, keep its rows beside it."""
+        if self.__dict__.get('_pending_rows'):
+            self._write_row(None)
+        rows, self._pending_rows = self.__dict__.get('_pending_rows', []), []
+        self._write_error_logged = False
+        if not rows:
+            return
+        stem, ext = os.path.splitext(self.data_filepath)
+        rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+        try:
+            with open(rescue, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+            self.log(f"WARN: data file still locked. Its last {len(rows)} "
+                     f"row(s) are in {os.path.basename(rescue)}.")
+        except OSError as e:
+            self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
+
     def stop_measurement(self, from_user=True):
         if self.is_running or self.is_stabilizing:
             self.is_running, self.is_stabilizing = False, False
@@ -1703,6 +1739,7 @@ class Integrated_RT_GUI:
             except Exception as exc:
                 close_errs.append(f"close_instruments() exception: {exc}")
             self._last_shutdown_confirmed = not bool(close_errs)
+            self._rescue_pending_rows()
             if close_errs:
                 self.log("WARNING during instrument shutdown: "
                          + "; ".join(close_errs))

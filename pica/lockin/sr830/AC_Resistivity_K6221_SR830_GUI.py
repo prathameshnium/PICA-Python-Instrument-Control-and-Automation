@@ -936,13 +936,43 @@ class K6221WaveSource:
             print("Warning: SOUR:WAVE:ABOR failed: %s" % exc)
 
     def output_off(self):
-        """Current off. Called on stop, on error and on the way out."""
-        self.abort()
+        """Current off with OUTP? readback verification. Safe on error/exit."""
+        self.output_off_verified = False
+        # A hung 6221 must not hold up the end of the run: six calls at the
+        # normal 25 s would take 150 s.
+        normal_timeout = None
         try:
-            self.instrument.write('OUTP OFF')
-        except Exception as exc:
-            print("Warning: OUTP OFF failed: %s" % exc)
+            normal_timeout = self.instrument.timeout
+            self.instrument.timeout = 5000
+        except Exception:
+            pass      # OUTP OFF is still tried
+        try:
+            for attempt in range(2):
+                self.abort()
+                try:
+                    self.instrument.write('OUTP OFF')
+                except Exception as exc:
+                    print("Warning: OUTP OFF failed (attempt %d/2): %s"
+                          % (attempt + 1, exc))
+                try:
+                    reply = str(self.instrument.query('OUTP?')).strip().upper()
+                    if reply in ('0', 'OFF', '0.0'):
+                        self.output_off_verified = True
+                        self.output_on = False
+                        return True
+                    print("Warning: OUTP? readback was %r after OUTP OFF (attempt %d/2)."
+                          % (reply, attempt + 1))
+                except Exception as exc:
+                    print("Warning: OUTP? readback failed (attempt %d/2): %s"
+                          % (attempt + 1, exc))
+        finally:
+            try:
+                if normal_timeout is not None:
+                    self.instrument.timeout = normal_timeout
+            except Exception:
+                pass
         self.output_on = False
+        return False
 
     def close(self):
         if self.instrument is not None:
@@ -1683,6 +1713,7 @@ class ACResistivityGUI:
     def disconnect(self):
         if self.is_running:
             self.stop_run()
+        unconfirmed = False
         for name in ('source', 'lockin'):
             instrument = getattr(self, name)
             if instrument is None:
@@ -1691,11 +1722,17 @@ class ACResistivityGUI:
             try:
                 with self.io_lock:
                     instrument.close()
+                if getattr(instrument, 'output_off_verified', True) is False:
+                    unconfirmed = True
             except Exception as exc:
                 self.log(f"Warning during disconnect ({name}): {exc}")
         self.idn_var.set("Not connected.")
         self._set_controls_enabled(False)
-        self.log("Disconnected. The 6221 output was switched off.")
+        if unconfirmed:
+            self.log("CRITICAL: Disconnected, but the 6221 did not confirm "
+                     "that its output is off. CHECK FRONT PANEL.")
+        else:
+            self.log("Disconnected. The 6221 output was switched off.")
 
     # ---------------------------------------------------------------- reading
     def _read_parameters(self):
@@ -2027,19 +2064,36 @@ class ACResistivityGUI:
                 index += 1
                 if params['mode'] != 0 and index >= len(setpoints):
                     break
-            self.data_queue.put(('done', None))
+            # Queued after the shutdown below, which decides what the
+            # last line may say about the output.
+            end_event = ('done', None)
         except Exception as exc:
-            self.data_queue.put(('failed', exc))
+            end_event = ('failed', exc)
         finally:
             # The current comes off here, in the thread that put it on, on
             # every exit path: finished, stopped, or thrown.
+            self._output_off_confirmed = True
             try:
                 with self.io_lock:
                     if self.source is not None:
-                        self.source.output_off()
+                        if self.source.output_off() is False:
+                            self._output_off_confirmed = False
             except Exception as exc:
+                self._output_off_confirmed = False
                 self.data_queue.put(('log', "Warning: could not switch the "
                                             "6221 output off: %s" % exc))
+            if not self._output_off_confirmed:
+                self.data_queue.put((
+                    'log', "CRITICAL: Keithley 6221 output OFF was NOT confirmed! "
+                    "OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL."))
+            self.data_queue.put(end_event)
+
+    def _shutdown_unconfirmed(self):
+        """True when an instrument did not confirm that it is off."""
+        source = getattr(self, 'source', None)
+        return (not getattr(self, '_output_off_confirmed', True)
+                or not getattr(self, '_heater_off_confirmed', True)
+                or getattr(source, 'output_off_verified', True) is False)
 
     def _sleep_interruptibly(self, seconds):
         """Sleep in slices so Stop does not have to wait out a 10 s settle."""
@@ -2081,10 +2135,19 @@ class ACResistivityGUI:
                     if kind == 'failed':
                         self.log("RUNTIME ERROR: %s" % payload)
                         self.status_var.set(
-                            "Stopped on an error. Current is off.")
+                            "OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL"
+                            if self._shutdown_unconfirmed()
+                            else "Stopped on an error. Current is off.")
                     else:
-                        self.status_var.set("Finished. The 6221 output is off.")
-                        self.log("Run finished. The 6221 output is off.")
+                        message = payload or "Finished."
+                        if self._shutdown_unconfirmed():
+                            self.status_var.set(
+                                "OUTPUT / HEATER STATE UNKNOWN - CHECK FRONT PANEL")
+                            self.log("CRITICAL: %s OUTPUT / HEATER STATE "
+                                     "UNKNOWN - CHECK FRONT PANEL." % message)
+                        else:
+                            self.status_var.set("Finished. The 6221 output is off.")
+                            self.log("Run finished. The 6221 output is off.")
                     self._finish_run()
                 elif self.is_running:
                     self.root.after(200, self._process_data_queue)

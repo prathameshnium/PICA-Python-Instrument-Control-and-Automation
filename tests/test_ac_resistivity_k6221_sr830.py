@@ -507,13 +507,42 @@ def test_the_output_is_switched_on_when_init_did_not_do_it():
 
 
 def test_switching_the_output_off_aborts_the_waveform_first():
-    source = FakeInstrument(K6221_IDN)
+    source = FakeInstrument(K6221_IDN, {'OUTP?': '0'})
     with _PatchVisa(source):
         backend = gui.K6221WaveSource("GPIB0::13::INSTR")
     source.writes.clear()
-    backend.output_off()
+    assert backend.output_off() is True
     assert source.writes == ['SOUR:WAVE:ABOR', 'OUTP OFF']
     assert backend.output_on is False
+
+
+def test_an_output_that_does_not_read_back_off_is_not_reported_off():
+    source = FakeInstrument(K6221_IDN, {'OUTP?': '1'})
+    with _PatchVisa(source):
+        backend = gui.K6221WaveSource("GPIB0::13::INSTR")
+    source.writes.clear()
+    assert backend.output_off() is False
+    assert backend.output_off_verified is False
+    assert source.writes.count('OUTP OFF') == 2
+
+
+def test_the_output_off_is_sent_even_if_the_timeout_cannot_be_read():
+    class Broken(FakeInstrument):
+        timeout = property(lambda self: 1 / 0, lambda self, value: None)
+    source = Broken(K6221_IDN, {'OUTP?': '0'})
+    with _PatchVisa(source):
+        backend = gui.K6221WaveSource("GPIB0::13::INSTR")
+    assert backend.output_off() is True and 'OUTP OFF' in source.writes
+
+
+def test_the_output_off_uses_a_short_timeout_and_restores_it():
+    source = FakeInstrument(K6221_IDN)
+    with _PatchVisa(source):
+        backend = gui.K6221WaveSource("GPIB0::13::INSTR")
+    before, seen = source.timeout, []
+    source.query = lambda command: seen.append(source.timeout) or '0'
+    backend.output_off()
+    assert seen == [5000] and source.timeout == before
 
 
 def test_closing_the_source_drops_the_current_first():

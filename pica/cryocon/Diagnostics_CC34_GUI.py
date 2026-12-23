@@ -2,8 +2,8 @@
 Module: Diagnostics_CC34_GUI.py
 Purpose: Diagnostic console for the Cryocon (Cryogenic Control Systems)
          Model 34 Cryogenic Temperature Controller. The survey and every
-         deep section are READ-ONLY; one opt-in Advanced test writes, and
-         says so on its face.
+         deep section are READ-ONLY; the two opt-in Advanced tests write,
+         and say so on their face.
 
          Asks the instrument what it actually does, instead of trusting a
          manual for a different model, and writes the answers to a log
@@ -64,7 +64,20 @@ setpoint, loop, heater, range or configuration command. It is safe to run
 against a controller that is driving a live experiment. The only state it
 touches is its own VISA session timeout.
 
-v1.0, 17 Sep 2026.
+The two Advanced tests are the exception. Both are off until a box is
+ticked and a phrase is typed:
+
+    STOP test       does STOP disengage the loops? (it drops the heater)
+    Settings test   do the loop settings PICA writes arrive? (it runs only
+                    while the loops are OFF, and never engages them)
+
+WHAT IS VERIFIED AND WHAT IS NOT
+
+The list is CC34_VERIFICATION below. The "Checklist" button prints it, and
+every survey log ends with it, so the log itself says what is still open.
+Update that table when a lab run settles something.
+
+v1.0, 17 Sep 2026. v1.2, 23 Dec 2026.
 """
 
 import os
@@ -176,8 +189,8 @@ class CryoconLink:
     called by mistake, and the core survey's whole value is that it cannot
     disturb a running experiment.
 
-    write_once() exists for the advanced tests only - the STOP test, which
-    cannot be done any other way because STOP returns nothing. It is named
+    write_once() exists for the two advanced tests only, which cannot be
+    done any other way because a write returns nothing. It is named
     so that it cannot be reached by autocompleting "write", it refuses to be
     used by the survey, and everything that calls it goes through
     CryoconWriteGate, which checks the command against CC34_ALLOWED_WRITES
@@ -339,6 +352,9 @@ CC34_PROBES = [
      "NOT in the Model 34 or 24C manual - does this firmware take it?"),
     ("Heater read-back", "LOOP 1:PMANUAL?", "DOC",
      "manual-mode output power setting"),
+    ("Heater read-back", "SYSTEM:HTRREAD?", "DOC",
+     "documented too (manual p. 135), under SYSTEM rather than LOOP: the "
+     "independently measured heater current. Never asked before v1.2"),
     ("Heater read-back", "LOOP 3:HTRREAD?", "UNDOC",
      "a Model 34 has two loops; a 24C has four. Expect this to be refused "
      "- it settles the loop count from the instrument itself"),
@@ -533,6 +549,17 @@ CC34_LOOP_BY_NAME = [
     ("AOUT:TYPE?", "loop 2 control type"),
     ("AOUT:MODE?", "the manual's worked example is 'AOUT: MODE HTR'"),
     ("AOUT:HTRREAD?", "loop 2 output read-back"),
+    # Added in v1.2. The Direct Control window polls these, but no lab run
+    # had asked them. Each one the unit refuses freezes that window for a
+    # full 10 s timeout when polling starts, so it is worth knowing which.
+    ("AOUT:OUTPWR?", "loop 2 output power - polled by Direct Control"),
+    ("AOUT:SOURCE?", "loop 2 controlling input - polled by Direct Control"),
+    ("AOUT:RATE?", "loop 2 ramp rate - polled by Direct Control"),
+    ("AOUT:RAMP?", "loop 2 ramp status - polled by Direct Control"),
+    ("AOUT:PGAIN?", "loop 2 P - polled by Direct Control"),
+    ("AOUT:IGAIN?", "loop 2 I - polled by Direct Control"),
+    ("AOUT:DGAIN?", "loop 2 D - polled by Direct Control"),
+    ("AOUT:PMANUAL?", "loop 2 manual output power"),
 ]
 
 CC34_LOOP_SPELLINGS = [
@@ -562,6 +589,7 @@ CC34_LOOSE_ENDS = [
 CC34_NOISE_SAMPLES = 30             # repeated reads for resolution/noise
 CC34_UPDATE_RATE_SECONDS = 6.0      # how long to watch for a value change
 CC34_SOAK_QUERIES = 200             # soak-test length
+CC34_DROPOUT_ROUNDS = 150           # four-channel rounds, ~0.4 s each
 CC34_TIMEOUT_LADDER_MS = (3000, 1000, 500, 200, 100, 50)
 CC34_TIMEOUT_LADDER_TRIES = 5
 
@@ -580,10 +608,9 @@ CC34_NOT_SENT = [
      "returns a multi-line curve block; one query() would leave the rest "
      "on the bus. Use Sensor_Curve_Viewer_CC34_GUI.py instead."),
     ("*RST, *CLS, CONTROL, STOP, SYSTEM:NVSAVE",
-     "writes, and *RST on a Cryo-con is a ~15 s hardware reset. This "
-     "writes. The survey has no write path at all - only the opt-in "
-     "Advanced STOP test writes, and only STOP, CONTROL and the "
-     "setpoint/type/range commands it needs to arm and restore."),
+     "writes, and *RST on a Cryo-con is a ~15 s hardware reset. The "
+     "survey has no write path at all - only the two opt-in Advanced "
+     "tests write, and only the commands in CC34_ALLOWED_WRITES."),
     ("SENTYPE <ix>:NAME <name>, CALCUR <n>, INPUT <ch>:SENIX <ix>",
      "writes. Curve loading belongs to Sensor_Curve_Loader_CC34_GUI.py, "
      "which asks before it changes anything."),
@@ -605,6 +632,87 @@ CC34_DEEP_SECTIONS = [
      "10 rounds, ~5 s", False),
     ("soak", "Soak test",
      f"{CC34_SOAK_QUERIES} queries, ~{CC34_SOAK_QUERIES * 0.1:.0f} s", False),
+    ("dropouts", "Sensor dropouts on all four inputs (loose contact)",
+     f"{CC34_DROPOUT_ROUNDS} rounds, ~{CC34_DROPOUT_ROUNDS * 0.4:.0f} s",
+     False),
+]
+
+
+# ===============================================================================
+# WHAT IS VERIFIED, AND WHAT IS STILL TO CHECK
+# ===============================================================================
+#
+# The state of knowledge about the lab Model 34 (Rev 3.03A), as of
+# 23 Dec 2026. "VERIFIED" means a saved log from the instrument shows it;
+# a manual page on its own never counts, because this firmware refuses
+# documented commands and accepts undocumented ones.
+#
+# Sources: seven diagnostic runs (17 and 25 Sep 2026) and one dielectric
+# scan (21 Oct 2026). All of them only READ. No PICA log yet contains a
+# write to a control loop, so every heater command is still unproven.
+#
+# When a lab run settles an entry, move it to VERIFIED with the date.
+# Printed by the Checklist button and at the end of every survey.
+#
+# In this lab the Cryocon is mostly a thermometer for the PPMS probes and is
+# not expected to heat. Everything under "BY HAND" and the two writing tests
+# only matter if that changes; plain temperature logging needs none of them.
+CC34_CHECKLIST_VERSION = "1.2, 23 Dec 2026"
+CC34_VERIFICATION = [
+    # -- (state, what, evidence or how to check) --
+    ("VERIFIED", "INPUT? A-D, UNITS?, SENIX?, NAME?, alarm queries",
+     "all seven runs. A reading is a plain number with six decimals"),
+    ("VERIFIED", "'-------' and '.......' are how a bad sensor reads",
+     "25 Sep and 21 Oct. Programs log NaN and carry on"),
+    ("VERIFIED", "Loops answer by NAME: HEATER is loop 1, AOUT is loop 2",
+     "25 Sep. Every LOOP <n>: query and CONTROL? is refused"),
+    ("VERIFIED", "HEATER:OUTPWR? is the heater read-back that answers",
+     "25 Sep and 21 Oct - but only ever seen at 0, with the loops off"),
+    ("VERIFIED", "SYSTEM:LOOP? says whether the loops are engaged",
+     "all seven runs - but only ever seen OFF, never ON"),
+    ("VERIFIED", "*OPC? answers 1 whether or not STOP was sent",
+     "all seven runs answered 1 and none had sent STOP, so *OPC? = 1 does "
+     "not show that STOP worked. SYSTEM:LOOP? = OFF does"),
+    ("VERIFIED", "Over-temperature cut-out was ON: input A, 310 K",
+     "17 and 25 Sep. The loop 1 setpoint was 330 K, above that trip"),
+    ("VERIFIED", "Bus timing: replies in ~10 ms, 10 new readings a second",
+     "17 and 25 Sep. 200 of 200 reads answered in each soak test"),
+
+    ("TEST HERE", "STOP disengages the loops",
+     "never sent in any log. It is the 400 K kill in the dielectric "
+     "T-scan. Advanced > STOP test, with 'Arm loop 1' ticked"),
+    ("TEST HERE", "Loop settings arrive: P, I, D, rate, setpoint, type, "
+     "range, manual power",
+     "never written in any log. Direct Control sends exactly these. "
+     "Advanced > Settings test"),
+    ("TEST HERE", "SYSTEM:HTRREAD?, the documented heater current",
+     "never asked before v1.2. In the core survey"),
+    ("TEST HERE", "Which AOUT (loop 2) queries answer",
+     "only SETPT?, TYPE? and MODE? were asked. Tick 'Loop addressing'"),
+    ("TEST HERE", "Loose sensor contact",
+     "21 Oct: input A read 312 K, then no reading for the rest of the "
+     "run. Tick 'Sensor dropouts' and move the cable"),
+
+    ("BY HAND", "Does a ramp start from the present temperature?",
+     "small step (5 K, 1 K/min, lowest range). Watch SETPT? and the heater"),
+    ("BY HAND", "Ramped setpoint sent BEFORE engaging: ramp, or jump?",
+     "the manual (p. 63) starts a ramp only when the setpoint CHANGES "
+     "after Control is pressed, so engaging afterwards may go straight to "
+     "the target. Until checked: engage first at the present temperature, "
+     "then send the ramped setpoint"),
+    ("BY HAND", "HEATER:OUTPWR? against the front panel, heater running",
+     "it has only been seen at 0. Compare at 5 to 10 % on the lowest range"),
+    ("BY HAND", "Does the over-temperature cut-out drop the heater?",
+     "the manual says it does (p. 215). Set the trip just above the "
+     "present temperature, on the lowest range, and note whether the "
+     "loops have to be engaged again by hand"),
+    ("BY HAND", "Does a failed control sensor drop the heater?",
+     "the manual says the loops disengage and stay off (p. 215), except in "
+     "Manual mode, where nothing watches the sensor. Unplug the control "
+     "sensor with the lowest range engaged"),
+    ("BY HAND", "Loop 2 (AOUT) as a second heater",
+     "it was found in heater mode at 100 K. CONTROL engages BOTH loops, "
+     "so set loop 2 to Off unless it is wired and wanted"),
 ]
 
 
@@ -617,9 +725,10 @@ CC34_DEEP_SECTIONS = [
 # tests/test_cryocon_diagnostics.py. This section is separate, off by
 # default, and asks for typed confirmation before it sends anything.
 #
-# It exists because one question cannot be answered any other way.
+# It exists because two questions cannot be answered any other way. The
+# second (do the loop settings arrive?) is CryoconSettingsTest, below.
 #
-# THE QUESTION: does STOP actually do anything on this controller?
+# THE FIRST QUESTION: does STOP actually do anything on this controller?
 #
 # STOP is the 400 K safety kill in
 # Temprature_Scan_Passive_CC34_E4980A_GUI.py (CRYOCON_STOP_COMMAND) and the
@@ -643,13 +752,20 @@ CC34_STOP_COMMAND = "STOP"
 # from, so they are what a working STOP has to change.
 CC34_STOP_STATE_PROBES = [
     ("SYSTEM:LOOP?", "master loop enable - the clearest single indicator"),
-    ("HEATER:TYPE?", "loop 1 control type; STOP should leave it Off"),
+    ("HEATER:TYPE?", "loop 1 control type. It is a setting, not a state: "
+                     "it read RAMPT while SYSTEM:LOOP? was OFF"),
     ("HEATER:OUTPWR?", "loop 1 output power, percent"),
+    ("HEATER:PMANUAL?", "loop 1 manual power - arming sets it to 0, so it "
+                        "has to be put back"),
     ("HEATER:SETPT?", "loop 1 setpoint - recorded so it can be put back"),
     ("HEATER:RANGE?", "loop 1 heater range - recorded for the same reason"),
     ("AOUT:TYPE?", "loop 2 control type"),
     ("AOUT:SETPT?", "loop 2 setpoint"),
     ("INPUT? A", "channel A, so the log says how warm it was at the time"),
+    ("*OPC?", "what the dielectric T-scan takes as proof that STOP worked. "
+              "If it reads 1 before STOP as well, it proves nothing"),
+    ("OVERTEMP:TEMP?", "a reading above this trip can stop CONTROL from "
+                       "engaging, which would make the test inconclusive"),
 ]
 
 # Arming, for the case where the loops are already off and STOP therefore
@@ -662,7 +778,19 @@ CC34_STOP_ARM_COMMANDS = [
     ("HEATER:PMANUAL 0", "manual output power to ZERO first, so engaging "
                          "the loop cannot heat anything"),
     ("HEATER:TYPE Man", "loop 1 to manual mode at that zero power"),
+    ("AOUT:TYPE Off", "loop 2 off: CONTROL engages BOTH loops, and loop 2 "
+                      "was found in heater mode with a 100 K setpoint"),
     ("CONTROL", "engage the enabled loops - now STOP has something to do"),
+]
+
+# What must read back before CONTROL may be sent. This firmware ignores a
+# command it does not take and says nothing, so an ignored 'TYPE Man' would
+# leave loop 1 in its old mode (RAMPT at 330 K on 25 Sep 2026) and CONTROL
+# would then heat. No matching read-back, no CONTROL.
+CC34_STOP_ARM_CHECKS = [
+    ("HEATER:PMANUAL?", "0"),
+    ("HEATER:TYPE?", "Man"),
+    ("AOUT:TYPE?", "Off"),
 ]
 
 # Every command this program is allowed to write, ever. The gate below
@@ -670,8 +798,22 @@ CC34_STOP_ARM_COMMANDS = [
 # list and nothing more. Restore commands are matched by prefix because
 # their value comes from the instrument.
 CC34_ALLOWED_WRITES = ("STOP", "CONTROL", "HEATER:PMANUAL ", "HEATER:TYPE ",
-                       "HEATER:SETPT ", "HEATER:RANGE ", "AOUT:TYPE ",
-                       "AOUT:SETPT ")
+                       "HEATER:SETPT ", "HEATER:RANGE ", "HEATER:PGAIN ",
+                       "HEATER:IGAIN ", "HEATER:DGAIN ", "HEATER:RATE ",
+                       "AOUT:TYPE ", "AOUT:SETPT ")
+
+# The only writes that may contain a ';'. These are the three combined
+# commands T_Control_CC34_DirectControl_GUI.py really sends (set_pid,
+# set_setpoint_immediate, set_setpoint_with_ramp), so the settings test has
+# to send the same thing. Matched whole, with numbers only, so nothing else
+# can be chained on.
+_CC34_NUM = r"\d+(?:\.\d+)?"
+CC34_ALLOWED_COMBINED = (
+    re.compile(rf"HEATER:PGAIN {_CC34_NUM};IGAIN {_CC34_NUM};"
+               rf"DGAIN {_CC34_NUM}"),
+    re.compile(rf"HEATER:TYPE PID;SETPT {_CC34_NUM}"),
+    re.compile(rf"HEATER:RATE {_CC34_NUM};TYPE RampP;SETPT {_CC34_NUM}"),
+)
 
 # How long to let the instrument act before reading the state back. STOP is
 # a front-panel-level action, and the display filter (SYSTEM:DISTC, 0.5 s on
@@ -699,8 +841,10 @@ class CryoconWriteGate:
     @staticmethod
     def is_allowed(command):
         raw = str(command)
-        if any(ch in raw for ch in (";", "\n", "\r")):
+        if any(ch in raw for ch in ("\n", "\r")):
             return False
+        if ";" in raw:
+            return any(p.fullmatch(raw) for p in CC34_ALLOWED_COMBINED)
         text = raw.strip()
         return any(text == allowed.strip() if allowed.endswith(" ") is False
                    else text.startswith(allowed)
@@ -742,6 +886,8 @@ class CryoconStopTest:
         self.after = {}
         self.armed_state = {}
         self.verdict = None
+        self.armed = False          # True from CONTROL until the loops are
+                                    # seen OFF: decides what clean-up is safe
 
     # -- output --
 
@@ -754,10 +900,38 @@ class CryoconStopTest:
 
     # -- bus --
 
+    def _ask(self, command):
+        """One query for a decision or a read-back: the reply, or "" when
+        there is none."""
+        try:
+            return str(self.link.query(command)).strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _same(reply, wanted):
+        """Does a read-back match what was written? '330.000000K' is 330,
+        'RAMPP' is RampP; anything unreadable is a mismatch."""
+        reply, wanted = str(reply).strip(), str(wanted).strip()
+        if not reply:
+            return False
+        if reply.upper() == wanted.upper():
+            return True
+        try:
+            want = float(wanted)
+            have = parse_cryocon_number(reply.rstrip("%"), "read-back")
+        except (ValueError, CryoconStatusError):
+            return False
+        return abs(have - want) <= max(1e-3, 1e-4 * abs(want))
+
+    def _loops_off(self):
+        """Loops OFF, as SYSTEM:LOOP? reports them. No answer is not OFF."""
+        return self._ask("SYSTEM:LOOP?").upper() in ("OFF", "0")
+
     def _read_state(self, into, label):
         """Every state probe, recorded. A probe that fails IS a result."""
         for command, note in CC34_STOP_STATE_PROBES:
-            if self.stop.is_set():
+            if self.stop.is_set() and not self.armed:
                 return
             try:
                 raw = self.link.query(command)
@@ -788,6 +962,53 @@ class CryoconStopTest:
         if note:
             self._emit(f"                        -- {note}")
 
+    def _put_back(self, recipe):
+        """Leave the controller as it was found, or say why it was not.
+
+        Runs on every way out, the Stop button and a fault included. If the
+        loops are not known to be OFF nothing is restored: putting the old
+        mode and setpoint back into an ENGAGED loop would start it heating
+        towards them (330 K on the lab unit).
+        """
+        self._heading("Restoring the state read at the start")
+        if self.armed and not self._loops_off():
+            self._write(CC34_STOP_COMMAND, "clean-up: this test engaged the "
+                                           "loops, so it must not leave them on")
+            time.sleep(CC34_STOP_SETTLE_S)
+        if not self._loops_off():
+            self._emit("  THE LOOPS ARE NOT CONFIRMED OFF, so nothing is")
+            self._emit("  restored: the old setpoint in an engaged loop would")
+            self._emit("  heat.")
+            if self.armed:
+                self._emit("")
+                self._emit("  THIS TEST ENGAGED THEM. PRESS Stop ON THE CRYOCON")
+                self._emit("  FRONT PANEL NOW, check that it shows OFF, then set")
+                self._emit("  the values listed above by hand.")
+            return False
+        self.armed = False
+        if not recipe:
+            self._emit("  Nothing readable to restore.")
+            return True
+        wrong = []
+        for line in recipe:
+            self._write(line)
+            mnemonic, value = line.split(" ", 1)
+            back = self._ask(f"{mnemonic}?")
+            if not self._same(back, value):
+                wrong.append(f"{line}   (reads back {back!r})")
+        self._emit("")
+        if wrong:
+            self._emit("  NOT RESTORED - set these on the front panel:")
+            for line in wrong:
+                self._emit(f"    {line}")
+        else:
+            self._emit("  Every setting reads back as it was found.")
+        self._emit("  CONTROL is deliberately NOT sent: re-engaging a")
+        self._emit("  heater loop is not something a test should do")
+        self._emit("  behind you. If the loops were engaged when you")
+        self._emit("  started, engage them yourself.")
+        return not wrong
+
     def _restore_recipe(self, state):
         """The commands that put this controller back as it was found.
 
@@ -798,6 +1019,7 @@ class CryoconStopTest:
         wanted = [
             ("HEATER:SETPT?", "HEATER:SETPT {}"),
             ("HEATER:RANGE?", "HEATER:RANGE {}"),
+            ("HEATER:PMANUAL?", "HEATER:PMANUAL {}"),
             ("HEATER:TYPE?", "HEATER:TYPE {}"),
             ("AOUT:SETPT?", "AOUT:SETPT {}"),
             ("AOUT:TYPE?", "AOUT:TYPE {}"),
@@ -841,13 +1063,17 @@ class CryoconStopTest:
         except Exception:
             # Formatted HERE, on the thread where the exception is live.
             self._emit("")
-            self._emit("STOP TEST ABORTED - unexpected fault:")
+            self._emit("TEST ABORTED - unexpected fault:")
             for line in traceback.format_exc().splitlines():
                 self._emit("    " + line)
+            try:
+                if self.gate.sent:
+                    self._put_back(self._restore_recipe(self.before))
+            except Exception as exc:
+                self._emit(f"  Clean-up failed too: {exc}")
             self._emit("")
-            self._emit("The controller may have been left armed. Use the")
-            self._emit("restore recipe printed above, and check the front")
-            self._emit("panel before walking away.")
+            self._emit("Check the front panel before walking away. The restore")
+            self._emit("recipe is printed above.")
             self.queue.put(("done", "ABORTED"))
 
     def _run(self):
@@ -905,29 +1131,16 @@ class CryoconStopTest:
 
         if self.arm:
             self._heading("Arming loop 1 - manual mode, ZERO power")
-            for command, note in CC34_STOP_ARM_COMMANDS:
-                if self.stop.is_set():
-                    self.queue.put(("done", "STOPPED"))
-                    return
-                self._write(command, note)
-            time.sleep(CC34_STOP_SETTLE_S)
-            self._emit("")
-            self._emit("  State after arming:")
-            self._read_state(self.armed_state, "armed")
-            if not self._looks_engaged(self.armed_state):
+            refused = self._arm_loop_1()
+            if refused:
                 self._heading("VERDICT")
-                self._emit("  ARMING DID NOT TAKE. The loops did not engage,")
-                self._emit("  so STOP still has nothing to act on and this")
+                self._emit(f"  {refused}")
+                self._emit("  So STOP still has nothing to act on, and this")
                 self._emit("  test cannot decide anything.")
-                self._emit("")
-                self._emit("  That is itself a finding: if CONTROL cannot")
-                self._emit("  engage a loop, PICA cannot drive this")
-                self._emit("  controller at all.")
-                self._emit("")
-                self._emit("  Restoring what was read at the start.")
-                for line in recipe:
-                    self._write(line)
-                self.verdict = "INCONCLUSIVE - arming failed"
+                self._put_back(recipe)
+                self.verdict = ("STOPPED" if self.stop.is_set()
+                                else "INCONCLUSIVE - arming failed")
+                self._signature()
                 self.queue.put(("done", self.verdict))
                 return
 
@@ -972,6 +1185,7 @@ class CryoconStopTest:
             self.verdict = "STOP WORKS"
             self._emit("  STOP WORKS on this controller. The loops were")
             self._emit("  engaged and STOP disengaged them.")
+            self.armed = False
             self._emit("")
             self._emit("  So the 400 K kill in")
             self._emit("  Temprature_Scan_Passive_CC34_E4980A_GUI.py is real")
@@ -1009,26 +1223,253 @@ class CryoconStopTest:
         else:
             self._emit("  Not one state probe changed.")
 
-        self._heading("Restoring the state read at the start")
-        if recipe:
-            for line in recipe:
-                if self.stop.is_set():
-                    break
-                self._write(line)
-            self._emit("")
-            self._emit("  CONTROL is deliberately NOT sent: re-engaging a")
-            self._emit("  heater loop is not something a test should do")
-            self._emit("  behind you. If the loops were engaged when you")
-            self._emit("  started, engage them yourself.")
-        else:
-            self._emit("  Nothing readable to restore.")
+        self._put_back(recipe)
+        self._signature()
+        self.queue.put(("done", self.verdict))
 
+    def _signature(self):
+        """The last lines of the log: every write that was made."""
         self._emit("")
         self._emit(f"Writes sent ({len(self.gate.sent)}): "
                    f"{', '.join(self.gate.sent) or 'none'}")
         self._emit(f"Finished       : {datetime.now():%Y-%m-%d %H:%M:%S}")
         self._emit("=" * 78)
+
+    def _arm_loop_1(self):
+        """Engage loop 1 in manual mode at zero power, with loop 2 off.
+
+        Returns "" when armed, or the reason it was not. CONTROL is sent
+        only after the settings before it have READ BACK as written; see
+        CC34_STOP_ARM_CHECKS for why.
+        """
+        for command, note in CC34_STOP_ARM_COMMANDS:
+            if self.stop.is_set():
+                return "Stopped by the operator before the loops were engaged."
+            if command == "CONTROL":
+                for probe, wanted in CC34_STOP_ARM_CHECKS:
+                    reply = self._ask(probe)
+                    if not self._same(reply, wanted):
+                        return (f"NOT ARMED: {probe} reads {reply!r}, not "
+                                f"{wanted!r}, so CONTROL was not sent.")
+                self._emit("    Read back as written: zero power, manual mode, "
+                           "loop 2 off.")
+                self.armed = True       # before the write: it may arrive
+                                        # even if the call reports a fault
+            self._write(command, note)
+        time.sleep(CC34_STOP_SETTLE_S)
+        self._emit("")
+        self._emit("  State after arming:")
+        self._read_state(self.armed_state, "armed")
+        if not self._looks_engaged(self.armed_state):
+            return ("ARMING DID NOT TAKE: CONTROL did not engage the loops. If "
+                    "that is not the over-temperature cut-out, PICA cannot "
+                    "drive this controller at all.")
+        return ""
+
+
+# ---- the second advanced test ------------------------------------------
+#
+# THE QUESTION: do the loop settings PICA writes actually arrive?
+#
+# Every loop command in T_Control_CC34_DirectControl_GUI.py was moved to the
+# name form in its v1.4, on the strength of QUERIES that answered. No log
+# contains a single loop WRITE, and a write this firmware does not take is
+# ignored without a word, so "SENT ... completed" in that window proves
+# nothing yet. This writes each setting once, reads it back, and restores it.
+#
+# Safe because it runs only while SYSTEM:LOOP? reads OFF, checks that again
+# after every write, and never sends CONTROL.
+CC34_SETTINGS_PROBES = [
+    ("HEATER:PGAIN?", "loop 1 P"),
+    ("HEATER:IGAIN?", "loop 1 I, seconds"),
+    ("HEATER:DGAIN?", "loop 1 D"),
+    ("HEATER:RATE?", "loop 1 ramp rate"),
+    ("HEATER:SETPT?", "loop 1 setpoint"),
+    ("HEATER:RANGE?", "loop 1 heater range"),
+    ("HEATER:PMANUAL?", "loop 1 manual power"),
+    ("HEATER:TYPE?", "loop 1 control type"),
+    ("AOUT:SETPT?", "loop 2 setpoint"),
+    ("AOUT:TYPE?", "loop 2 control type"),
+]
+CC34_SETTINGS_SETTLE_S = 0.5
+CC34_LOW_RANGES = ("0.05W", "0.5W", "0.03W", "0.3W")    # 50 ohm, then 25
+
+
+class CryoconSettingsTest(CryoconStopTest):
+    """Writes each loop setting once with the loops OFF, reads it back and
+    puts it back. Uses the STOP test's gate, log and clean-up."""
+
+    def _restore_recipe(self, state):
+        lines = []
+        for probe, _note in CC34_SETTINGS_PROBES:
+            verdict, raw = state.get(probe, ("MISSING", ""))
+            if verdict != "OK" or not raw:
+                continue
+            value = raw
+            if probe.endswith(("SETPT?", "PMANUAL?")):
+                value = raw.rstrip("%KCFVO ")
+            lines.append(f"{probe[:-1]} {value}")
+        return lines
+
+    @staticmethod
+    def _other(value, step, low, high):
+        """A nearby value that is different and still in range."""
+        new = value + step if value + step <= high else value - step
+        return round(min(max(new, low), high), 3)
+
+    def _cases(self):
+        """(what, command, [(query, expected), ...]) from what was read."""
+        def num(probe):
+            return parse_cryocon_number(self.before[probe][1], probe)
+
+        cases = []
+        try:
+            p, i, d = (self._other(num(f"HEATER:{k}GAIN?"), 1, 0, 1000)
+                       for k in "PID")
+            cases.append(("P, I and D", f"HEATER:PGAIN {p};IGAIN {i};DGAIN {d}",
+                          [("HEATER:PGAIN?", p), ("HEATER:IGAIN?", i),
+                           ("HEATER:DGAIN?", d)]))
+        except (KeyError, ValueError):
+            pass
+        try:
+            first = self._other(num("HEATER:SETPT?"), -1, 1, 1000)
+            second = self._other(first, -1, 1, 1000)
+            rate = self._other(num("HEATER:RATE?"), 0.5, 0.1, 100)
+            cases.append(("setpoint without a ramp",
+                          f"HEATER:TYPE PID;SETPT {first}",
+                          [("HEATER:TYPE?", "PID"), ("HEATER:SETPT?", first)]))
+            cases.append(("setpoint with a ramp",
+                          f"HEATER:RATE {rate};TYPE RampP;SETPT {second}",
+                          [("HEATER:RATE?", rate), ("HEATER:TYPE?", "RampP"),
+                           ("HEATER:SETPT?", second)]))
+        except (KeyError, ValueError):
+            pass
+        manual = 0 if not self._same(
+            self.before.get("HEATER:PMANUAL?", ("", ""))[1], 0) else 1
+        cases.append(("manual power", f"HEATER:PMANUAL {manual}",
+                      [("HEATER:PMANUAL?", manual)]))
+        load = self._ask("HEATER:LOAD?")
+        lows = CC34_LOW_RANGES[2:] if load.startswith("25") \
+            else CC34_LOW_RANGES[:2]
+        now = self.before.get("HEATER:RANGE?", ("", ""))[1].upper()
+        wanted = lows[0] if now != lows[0] else lows[1]
+        cases.append(("heater range", f"HEATER:RANGE {wanted}",
+                      [("HEATER:RANGE?", wanted)]))
+        cases.append(("manual mode", "HEATER:TYPE Man",
+                      [("HEATER:TYPE?", "Man")]))
+        cases.append(("loop 1 off", "HEATER:TYPE Off",
+                      [("HEATER:TYPE?", "Off")]))
+        try:
+            second = self._other(num("AOUT:SETPT?"), -1, 1, 1000)
+            cases.append(("loop 2 setpoint", f"AOUT:SETPT {second}",
+                          [("AOUT:SETPT?", second)]))
+        except (KeyError, ValueError):
+            pass
+        cases.append(("loop 2 off", "AOUT:TYPE Off", [("AOUT:TYPE?", "Off")]))
+        return cases
+
+    def _run(self):
+        self._emit("=" * 78)
+        self._emit("ADVANCED TEST - DO THE LOOP SETTINGS PICA WRITES ARRIVE?")
+        self._emit("=" * 78)
+        self._emit(f"Started        : {datetime.now():%Y-%m-%d %H:%M:%S}")
+        self._emit(f"VISA address   : {self.link.address}")
+        self._emit(f"*IDN?          : {self.link.idn}")
+        self._emit("")
+        self._emit("THIS TEST WRITES. It changes each loop setting once, reads")
+        self._emit("it back, and restores it. The loops stay OFF throughout,")
+        self._emit("so no heat is applied. CONTROL is never sent.")
+
+        self._heading("Are the loops off?")
+        if not self._loops_off():
+            self._emit("  SYSTEM:LOOP? does not read OFF. NOTHING WAS WRITTEN.")
+            self._emit("  Press Stop on the front panel and run this again when")
+            self._emit("  nothing depends on this controller.")
+            self.verdict = "NOT RUN - the loops are not off"
+            self.queue.put(("done", self.verdict))
+            return
+        self._emit("  Yes, SYSTEM:LOOP? reads OFF.")
+
+        self._heading("Settings as found")
+        for probe, note in CC34_SETTINGS_PROBES:
+            raw = self._ask(probe)
+            self.before[probe] = ("OK" if raw else "TIMEOUT", raw)
+            self._emit(f"    {probe:<18} {raw!r}  -- {note}")
+        recipe = self._restore_recipe(self.before)
+        self._emit("")
+        self._emit("  To put them back by hand, should this be interrupted:")
+        for line in recipe:
+            self._emit(f"    {line}")
+
+        self._heading("Writing each setting and reading it back")
+        arrived, ignored, engaged = [], [], False
+        for what, command, checks in self._cases():
+            if self.stop.is_set():
+                break
+            self._write(command)
+            time.sleep(CC34_SETTINGS_SETTLE_S)
+            replies = [(q, want, self._ask(q)) for q, want in checks]
+            good = all(self._same(got, want) for _q, want, got in replies)
+            (arrived if good else ignored).append(what)
+            for query, want, got in replies:
+                flag = "  " if self._same(got, want) else "XX"
+                self._emit(f" {flag} {query:<18} wanted {want}, reads {got!r}")
+            if not self._loops_off():
+                engaged = True
+                self.armed = True       # so that the clean-up sends STOP
+                self._emit("  THE LOOPS NO LONGER READ OFF. Stopping here.")
+                break
+
+        restored = self._put_back(recipe)
+
+        self._heading("VERDICT")
+        if engaged:
+            self.verdict = "UNSAFE - a settings write engaged the loops"
+            self._emit("  A settings write changed the loop state. Do not use")
+            self._emit("  Direct Control on this unit until that is understood.")
+        elif ignored:
+            self.verdict = f"{len(ignored)} SETTING(S) DID NOT ARRIVE"
+            self._emit("  These did not read back as written, so Direct Control")
+            self._emit(f"  cannot set them: {', '.join(ignored)}.")
+        elif self.stop.is_set():
+            self.verdict = "STOPPED"
+            self._emit("  Stopped by the operator before the end.")
+        else:
+            self.verdict = "ALL SETTINGS ARRIVE"
+            self._emit("  Every loop setting Direct Control sends was accepted.")
+        if arrived:
+            self._emit(f"  Arrived: {', '.join(arrived)}.")
+        if not restored:
+            self._emit("  NOT EVERYTHING WAS RESTORED - see the list above.")
+            self.verdict += ", NOT RESTORED"
+        self._signature()
         self.queue.put(("done", self.verdict))
+
+
+def verification_lines():
+    """CC34_VERIFICATION as log lines, for the survey and the Checklist
+    button."""
+    titles = (
+        ("VERIFIED", "VERIFIED on the lab Model 34 (from saved logs)"),
+        ("TEST HERE", "NOT YET VERIFIED - this program can test it"),
+        ("BY HAND", "NOT YET VERIFIED - needs you at the cryostat"),
+    )
+    out = []
+    for state, title in titles:
+        out += ["", f"  {title}"]
+        for entry_state, what, how in CC34_VERIFICATION:
+            if entry_state != state:
+                continue
+            mark = "[x]" if state == "VERIFIED" else "[ ]"
+            out.append(f"    {mark} {what}")
+            line = "       "
+            for word in how.split():
+                if len(line) + len(word) + 1 > 76:
+                    out.append(line)
+                    line = "       "
+                line += " " + word
+            out.append(line)
+    return out
 
 
 class CryoconSurvey:
@@ -1148,6 +1589,8 @@ class CryoconSurvey:
                 self._timeout_ladder()
             if "soak" in self.deep:
                 self._soak()
+            if "dropouts" in self.deep:
+                self._dropouts()
             self._error_queue()
             self._not_sent()
         self._summary()
@@ -1391,12 +1834,11 @@ class CryoconSurvey:
             for command in answered:
                 self._emit(f"       {command}")
         self._emit("")
-        self._emit("     T_Control_CC34_DirectControl_GUI.py writes every")
-        self._emit("     setpoint, PID, range and heater command as")
-        self._emit("     'LOOP <n>:...'. On this controller none of those")
-        self._emit("     reach the instrument - they time out - so direct")
-        self._emit("     temperature CONTROL from PICA does not work here")
-        self._emit("     until they are rewritten to the name form.")
+        self._emit("     T_Control_CC34_DirectControl_GUI.py has sent the")
+        self._emit("     name form since its v1.4; a copy older than that")
+        self._emit("     does not work here. That the queries answer does not")
+        self._emit("     prove the WRITES arrive: the Settings test below the")
+        self._emit("     survey checks that.")
         self._emit("     Sensing is unaffected: INPUT? is a different")
         self._emit("     subsystem and answered throughout.")
 
@@ -1680,6 +2122,63 @@ class CryoconSurvey:
         if not failures:
             self._emit("  => no comm failure over the whole run.")
 
+    # -- deep section: sensor dropouts --
+
+    def _dropouts(self):
+        """Watch all four inputs and log each time one loses or regains
+        its reading.
+
+        On 21 Oct 2026 input A read 312 K at Start and gave no reading ten
+        seconds later, for the rest of the run. That is a sensor, cable or
+        connector fault, and it is much cheaper to find here than in a
+        cooldown.
+        """
+        self._heading("Sensor dropouts")
+        self._emit(f"  {CC34_DROPOUT_ROUNDS} rounds of all four inputs. Move "
+                   "the sensor cable now;")
+        self._emit("  every change between a reading and a fault is listed.")
+        state, good, bad, errors, changes = {}, {}, {}, {}, 0
+        started = time.time()
+        for index in range(CC34_DROPOUT_ROUNDS):
+            if self.stop.is_set():
+                break
+            for channel in CRYOCON_INPUT_CHANNELS:
+                try:
+                    raw = self.link.query(f"INPUT? {channel}")
+                except Exception as exc:
+                    # The bus failed, not the sensor: counted apart.
+                    errors[channel] = errors.get(channel, 0) + 1
+                    if errors[channel] == 1:
+                        self._emit(f"    input {channel}: read failed "
+                                   f"({type(exc).__name__})")
+                    continue
+                try:
+                    parse_cryocon_number(raw, "reading", channel)
+                    now = "reading"
+                    good[channel] = good.get(channel, 0) + 1
+                except CryoconStatusError:
+                    now = "no reading"
+                    bad[channel] = bad.get(channel, 0) + 1
+                before = state.get(channel)
+                if before is not None and before != now:
+                    changes += 1
+                    self._emit(f"    {time.time() - started:6.1f} s  input "
+                               f"{channel}: {before} -> {now} ({raw!r})")
+                state[channel] = now
+            if index % 10 == 0:
+                self._progress(index, CC34_DROPOUT_ROUNDS)
+        self._emit("")
+        for channel in CRYOCON_INPUT_CHANNELS:
+            self._emit(f"    input {channel}: {good.get(channel, 0)} good, "
+                       f"{bad.get(channel, 0)} without a reading, "
+                       f"{errors.get(channel, 0)} bus errors")
+        if changes:
+            self._emit(f"  => {changes} change(s). An input that comes and "
+                       "goes has a loose")
+            self._emit("     contact, or sits at the edge of its curve.")
+        else:
+            self._emit("  => no input changed state while it was watched.")
+
     # -- error queue --
 
     def _error_queue(self):
@@ -1772,6 +2271,12 @@ class CryoconSurvey:
 
         self._sensor_summary()
         self._reading_chain_summary()
+        self._overtemp_summary()
+
+        self._emit("")
+        self._emit("CHECKLIST (as of v" + CC34_CHECKLIST_VERSION + ")")
+        for line in verification_lines():
+            self._emit(line)
 
         slow = sorted(self.rows, key=lambda r: -r[4])[:5]
         self._emit("")
@@ -1889,6 +2394,51 @@ class CryoconSurvey:
                 self._emit(f"      input {channel}: SENIX {index_text} "
                            f"-> {label}")
 
+    def _overtemp_summary(self):
+        """Would the over-temperature cut-out let the heater run right now?
+
+        On 17 Sep 2026 it was set to 310 K on input A while input A read
+        316 K, and the loop 1 setpoint was 330 K: a heater that will not
+        come on, for a reason no error message gives.
+        """
+        values = {row[1]: row[5].strip() for row in self.rows
+                  if row[3] == "OK"}
+        enable = values.get("OVERTEMP:ENABLE?", "").upper()
+        source = values.get("OVERTEMP:SOURCE?", "").upper()
+        if not enable or not source:
+            return
+        self._emit("")
+        self._emit("  Over-temperature cut-out:")
+        if enable not in ("ON", "YES", "1"):
+            self._emit(f"    It is {enable}. Nothing in this controller stops")
+            self._emit("    an overheating stage.")
+            return
+        channel = source[-1:]
+        try:
+            limit = parse_cryocon_number(values["OVERTEMP:TEMP?"], "trip")
+        except (KeyError, CryoconStatusError):
+            self._emit("    ON, but its trip temperature could not be read.")
+            return
+        self._emit(f"    ON, input {channel}, trips at {limit:g}.")
+        try:
+            reading = parse_cryocon_number(
+                values[f"INPUT? {channel}"], "reading", channel)
+        except (KeyError, CryoconStatusError):
+            self._emit(f"    INPUT {channel} HAS NO VALID READING, so do not")
+            self._emit("    count on this cut-out until it does.")
+        else:
+            if reading >= limit:
+                self._emit(f"    INPUT {channel} READS {reading:g}, ALREADY "
+                           "ABOVE THE TRIP. Expect")
+                self._emit("    the heater to refuse to come on.")
+        try:
+            setpoint = parse_cryocon_number(values["HEATER:SETPT?"], "setpoint")
+        except (KeyError, CryoconStatusError):
+            return
+        if setpoint > limit:
+            self._emit(f"    The loop 1 setpoint ({setpoint:g}) is above the "
+                       "trip.")
+
     def _reading_chain_summary(self):
         """Settings that quietly shape every number this controller
         reports, and therefore every number PICA logs."""
@@ -1954,7 +2504,15 @@ class DiagnosticsGUI:
     # 1.1: corrections from the 17 Sep runs, the "Loop addressing"
     #      section that settled them, and the one Advanced test that
     #      WRITES - the STOP test. Everything else stays read-only.
-    PROGRAM_VERSION = "1.1"
+    # 1.2: 23 Dec 2026. Added the verified / still-to-check list, the
+    #      Settings test, the sensor-dropout watch, the loop 2 and
+    #      SYSTEM:HTRREAD? probes and the over-temperature summary.
+    #      The STOP test had never been run; reading it again found that
+    #      arming could heat. It now switches loop 2 off first, sends
+    #      CONTROL only after its settings read back, never restores a
+    #      setpoint into an engaged loop, restores the manual power, and
+    #      cleans up when Stop is pressed or it fails half way.
+    PROGRAM_VERSION = "1.2"
     POLL_MS = 60
 
     # House palette, identical to the other PICA modules (see
@@ -1982,7 +2540,9 @@ class DiagnosticsGUI:
         self.root = root
         self.root.title(f"{self.PROGRAM_NAME} v{self.PROGRAM_VERSION} "
                         "(read-only)")
-        self.root.geometry("1200x780")
+        # Tall enough to leave the log readable under the test panels.
+        self.root.geometry(
+            f"1200x{min(960, self.root.winfo_screenheight() - 90)}")
         self.root.minsize(820, 560)
         self.root.configure(bg=self.CLR_BG_DARK)
 
@@ -2006,12 +2566,12 @@ class DiagnosticsGUI:
         self._log_line("")
         self._log_line("Scan, pick the Cryocon, Connect, then Run Survey.")
         self._log_line("")
-        self._log_line("ONE exception, at the bottom of the window:")
-        self._log_line("  Advanced tests > Run STOP Test  DOES write. It")
-        self._log_line("  disengages the control loops, because that is the")
-        self._log_line("  only way to find out whether STOP still works on")
-        self._log_line("  this unit. It is off until you tick it and type a")
-        self._log_line("  confirmation, and it puts the settings back.")
+        self._log_line("The two Advanced tests DO write. They are off until")
+        self._log_line("you tick the box and type a confirmation, and they")
+        self._log_line("put the settings back.")
+        self._log_line("")
+        self._log_line("Checklist lists what is verified on the lab unit and")
+        self._log_line("what is still to be checked.")
         if not PYVISA_AVAILABLE:
             self._log_line("")
             self._log_line("PyVISA is not installed - nothing can be reached.")
@@ -2172,41 +2732,48 @@ class DiagnosticsGUI:
             text="Advanced tests - THESE WRITE TO THE INSTRUMENT",
             padding=(10, 6))
         adv.pack(fill='x', padx=12, pady=4)
-        ttk.Label(
+        # Everything but the tick box stays folded away until it is ticked:
+        # on a lab screen these panels otherwise leave no room for the log.
+        note = ttk.Label(
             adv,
-            text=("Everything above is read-only. This is not.\n\n"
-                  "Does STOP actually do anything on this unit?  STOP is the "
-                  "400 K safety kill in the passive\ndielectric scan and the "
-                  "\"disengage loops at Start\" box. It returns nothing, so "
-                  "the only way to\ntest it is to send it and watch the loop "
-                  "state: read it, send STOP once, read it again.\n\n"
-                  "IT WILL DISENGAGE EVERY CONTROL LOOP AND DROP THE HEATER. "
-                  "Do not run it while a\nmeasurement depends on this "
-                  "controller holding temperature. The log prints how to put\n"
-                  "the settings back BEFORE it writes anything, and puts them "
-                  "back itself at the end.\n\n"
-                  "Only these commands can ever be sent: "
-                  + ", ".join(CC34_ALLOWED_WRITES) + "."),
-            justify='left').grid(row=0, column=0, columnspan=2, sticky='w',
-                                 pady=(0, 6))
+            text=("Do not run these while anything depends on this "
+                  "controller. The log prints how to put the settings back\n"
+                  "before anything is written, and the test restores them "
+                  "itself.\n"
+                  "Settings test: with the loops OFF, writes each loop "
+                  "setting once and reads it back. No heat. Run it first.\n"
+                  "STOP test: DISENGAGES EVERY CONTROL LOOP AND DROPS THE "
+                  "HEATER, to see whether STOP (the 400 K kill) works."),
+            justify='left')
+        note.grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 6))
         self.stop_test_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             adv,
-            text="I understand this writes - enable the STOP test",
+            text="Show and enable the two tests that write (Settings test, "
+                 "STOP test)",
             variable=self.stop_test_var,
             command=self._sync_stop_test).grid(row=1, column=0, sticky='w')
         self.stop_arm_var = tk.BooleanVar(value=False)
         self.arm_check = ttk.Checkbutton(
             adv,
-            text=("Arm loop 1 safely first (manual mode at ZERO power) - "
-                  "needed if the loops are already off"),
+            text=("STOP test: arm loop 1 safely first (manual mode, ZERO "
+                  "power, loop 2 off) - needed if the loops are off"),
             variable=self.stop_arm_var, state='disabled')
         self.arm_check.grid(row=2, column=0, sticky='w')
         self.stop_test_btn = ttk.Button(
             adv, text="Run STOP Test (writes)", command=self._start_stop_test,
             state='disabled')
-        self.stop_test_btn.grid(row=1, column=1, rowspan=2, sticky='e',
-                                padx=(20, 0))
+        self.stop_test_btn.grid(row=2, column=1, sticky='ew', padx=(20, 0),
+                                pady=(4, 0))
+        self.settings_test_btn = ttk.Button(
+            adv, text="Run Settings Test (writes)",
+            command=self._start_settings_test, state='disabled')
+        self.settings_test_btn.grid(row=1, column=1, sticky='ew',
+                                    padx=(20, 0))
+        self._adv_details = (note, self.arm_check, self.stop_test_btn,
+                             self.settings_test_btn)
+        for widget in self._adv_details:
+            widget.grid_remove()
 
         bar = ttk.Frame(self.root, padding=(12, 4))
         bar.pack(fill='x')
@@ -2222,6 +2789,8 @@ class DiagnosticsGUI:
         self.copy_btn = ttk.Button(bar, text="Copy All", command=self._copy,
                                    state='disabled')
         self.copy_btn.pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text="Checklist", command=self._show_checklist).pack(
+            side='left', padx=(6, 0))
         self.status_var = tk.StringVar(value="Ready.")
         ttk.Label(bar, textvariable=self.status_var,
                   style='Backing.TLabel').pack(side='right')
@@ -2239,6 +2808,13 @@ class DiagnosticsGUI:
             highlightbackground=self.CLR_ACCENT_GOLD)
         self.console.pack(fill='both', expand=True, padx=12, pady=(6, 12))
         self.console.config(state='disabled')
+
+    def _show_checklist(self):
+        """What is verified and what is not. Needs no instrument."""
+        self._log_line("")
+        self._log_line(f"CHECKLIST (as of v{CC34_CHECKLIST_VERSION})")
+        for line in verification_lines():
+            self._log_line(line)
 
     # -- console --
 
@@ -2279,8 +2855,12 @@ class DiagnosticsGUI:
             try:
                 instrument = rm.open_resource(resource)
                 instrument.timeout = 2000
-                idn = instrument.query('*IDN?').strip()
-                instrument.close()
+                try:
+                    idn = instrument.query('*IDN?').strip()
+                finally:
+                    # Also when it did not answer: a session left open here
+                    # is one the next Connect has to share the address with.
+                    instrument.close()
             except Exception as exc:
                 self._log_line(f"  {resource}: no answer "
                                f"({type(exc).__name__})")
@@ -2333,7 +2913,7 @@ class DiagnosticsGUI:
             self.link.close()
             self.link = None
         self.idn_var.set("not connected")
-        self._log_line("Disconnected. The instrument was not written to.")
+        self._log_line("Disconnected.")
         self.connect_btn.config(state='normal')
         self.disconnect_btn.config(state='disabled')
         self.run_btn.config(state='disabled')
@@ -2342,12 +2922,19 @@ class DiagnosticsGUI:
     # -- the advanced (writing) test --
 
     def _sync_stop_test(self):
-        """The STOP test needs BOTH a connection and the acknowledgement
+        """The two tests need BOTH a connection and the acknowledgement
         ticked. Unticking it also clears the arm box, so an arming choice
         made earlier cannot survive into a later session unnoticed."""
         enabled = bool(self.link) and self.stop_test_var.get()
         self.stop_test_btn.config(state='normal' if enabled else 'disabled')
+        self.settings_test_btn.config(
+            state='normal' if enabled else 'disabled')
         self.arm_check.config(state='normal' if enabled else 'disabled')
+        for widget in getattr(self, '_adv_details', ()):
+            if self.stop_test_var.get():
+                widget.grid()
+            else:
+                widget.grid_remove()
         if not self.stop_test_var.get():
             self.stop_arm_var.set(False)
 
@@ -2372,9 +2959,10 @@ class DiagnosticsGUI:
         if arm:
             detail += (
                 "You have also asked it to ARM loop 1 first: "
-                "HEATER:PMANUAL 0, HEATER:TYPE Man, CONTROL. That engages "
-                "the loop at ZERO per cent power, so STOP has something to "
-                "disengage. No heat is commanded at any point.\n\n")
+                "HEATER:PMANUAL 0, HEATER:TYPE Man, AOUT:TYPE Off, CONTROL. "
+                "That engages the loop at ZERO per cent power, so STOP has "
+                "something to disengage. CONTROL is sent only if the first "
+                "three read back as written.\n\n")
         detail += (
             "The settings read at the start are printed in the log BEFORE "
             "anything is written, and written back at the end. CONTROL is "
@@ -2383,13 +2971,43 @@ class DiagnosticsGUI:
             "Do NOT run this if a measurement depends on this controller "
             "holding temperature right now.\n\n"
             "Type  RUN STOP TEST  to continue:")
+        if not self._confirmed(detail, "RUN STOP TEST"):
+            return
+        self._launch_writing_test(
+            CryoconStopTest(self.link, self.queue, self.stop_event, arm=arm),
+            "STOP test running (writing)...")
+
+    def _start_settings_test(self):
+        """The same typed confirmation, for the test that writes settings."""
+        if self.worker is not None and self.worker.is_alive():
+            return
+        if self.link is None or not self.link.is_connected:
+            messagebox.showerror("Not Connected", "Connect first.")
+            return
+        detail = (
+            "This WRITES to the Cryocon.\n\n"
+            "It changes P, I, D, ramp rate, setpoint, range, manual power and "
+            "control type once, reads each one back, and restores it. It runs "
+            "only if the loops are OFF, and never engages them.\n\n"
+            "Do not change anything on the front panel while it runs "
+            "(about 20 s).\n\n"
+            "Type  RUN SETTINGS TEST  to continue:")
+        if not self._confirmed(detail, "RUN SETTINGS TEST"):
+            return
+        self._launch_writing_test(
+            CryoconSettingsTest(self.link, self.queue, self.stop_event),
+            "Settings test running (writing)...")
+
+    def _confirmed(self, detail, phrase):
         answer = simpledialog.askstring(
             "Confirm a test that writes", detail, parent=self.root)
-        if (answer or "").strip().upper() != "RUN STOP TEST":
-            self._log_line("")
-            self._log_line("STOP test cancelled - nothing was written.")
-            return
+        if (answer or "").strip().upper() == phrase:
+            return True
+        self._log_line("")
+        self._log_line("Test cancelled - nothing was written.")
+        return False
 
+    def _launch_writing_test(self, test, status):
         try:
             self.saved_timeout = self.link.instrument.timeout
             self.link.instrument.timeout = CC34_SURVEY_TIMEOUT_MS
@@ -2399,15 +3017,16 @@ class DiagnosticsGUI:
         self.stop_event.clear()
         self.run_btn.config(state='disabled')
         self.stop_test_btn.config(state='disabled')
+        self.settings_test_btn.config(state='disabled')
         self.stop_btn.config(state='normal')
         self.save_btn.config(state='disabled')
         self.copy_btn.config(state='disabled')
         self.disconnect_btn.config(state='disabled')
         self.progress.config(value=0, maximum=100)
-        self.status_var.set("STOP test running (writing)...")
+        self.status_var.set(status)
         self._log_line("")
 
-        test = CryoconStopTest(self.link, self.queue, self.stop_event, arm=arm)
+        self._writing_test = test
         self.worker = threading.Thread(target=test.run, daemon=True)
         self.worker.start()
         self._pump()
@@ -2469,6 +3088,7 @@ class DiagnosticsGUI:
 
     def _finish(self):
         self.after_id = None
+        self._writing_test = None
         self._restore_timeout()
         self.run_btn.config(state='normal')
         self.stop_btn.config(state='disabled')
@@ -2482,6 +3102,10 @@ class DiagnosticsGUI:
         if path:
             self._log_line("")
             self._log_line(f"Log saved to: {path}")
+        if getattr(self, "_close_when_done", False):
+            if self.worker is not None:
+                self.worker.join(timeout=5.0)
+            self._on_closing()
 
     def _restore_timeout(self):
         if self.saved_timeout is None:
@@ -2542,11 +3166,18 @@ class DiagnosticsGUI:
     # -- teardown --
 
     def _on_closing(self):
-        """No confirmation dialog: the survey writes nothing (only the
-        opt-in STOP test does, and it logs its restore recipe before it
-        writes), so there is nothing to lose but the on-screen copy of a
-        log that has already been saved to disk."""
+        """The survey writes nothing, so it closes without asking. A test
+        that writes is different: closing half way could leave the loops
+        engaged, so the window stays until its clean-up has finished."""
         self.stop_event.set()
+        test = getattr(self, "_writing_test", None)
+        if (test is not None and self.worker is not None
+                and self.worker.is_alive()):
+            if not getattr(self, "_close_when_done", False):
+                self._close_when_done = True
+                self.status_var.set("Cleaning up, then closing...")
+                self._log_line("Closing once the test has put things back.")
+            return
         if self.after_id is not None:
             try:
                 self.root.after_cancel(self.after_id)

@@ -2,6 +2,11 @@
 Automatic verbatim console logging for PICA modules launched through
 pica.spawn_target / pica.main / Module Workbench / PICA Console.
 
+Three things go into the file: the on-screen console, everything the module
+prints to the terminal ([OUT]), and error output ([STDERR]). The [OUT] lines
+matter most after a fault: the instrument backends report failed commands and
+"heater OFF not confirmed" with print(), which the window never shows.
+
 Kept Tk-free at import time so spawned processes and WarmSpare stay fast;
 tkinter is imported only inside install(). Every write is guarded by a lock,
 flushed per line, and swallows OSError silently so logging can never disrupt
@@ -200,6 +205,46 @@ class _StderrTee:
         raise AttributeError(name)
 
 
+class _StdoutTee(_StderrTee):
+    """The same for sys.stdout. Under pythonw sys.stdout is None and print()
+    goes nowhere; through this tee it still reaches the log."""
+
+    def write(self, text):
+        s = str(text)
+        written = len(s)
+        if self._orig is not None:
+            try:
+                res = self._orig.write(s)
+                if isinstance(res, int):
+                    written = res
+            except Exception:
+                pass
+        try:
+            self._session.write_stdout(s)
+        except Exception:
+            pass
+        return written
+
+
+def _version_text(script_path):
+    """' | PICA: 1.0.8 | Program: 2.4' for the header. Never raises."""
+    out = ""
+    try:
+        from pica import __version__
+        out += f" | PICA: {__version__}"
+    except Exception:
+        pass
+    try:
+        with open(script_path, encoding="utf-8", errors="replace") as fh:
+            found = re.search(
+                r"^\s*PROGRAM_VERSION\s*=\s*[\"']([^\"'\n]+)", fh.read(), re.M)
+        if found:
+            out += f" | Program: {found.group(1)}"
+    except OSError:
+        pass
+    return out
+
+
 class ConsoleLogSession:
     """Manages one process's lazily-opened compact verbatim console log file."""
 
@@ -224,6 +269,9 @@ class ConsoleLogSession:
         self._in_stderr_traceback = False
         self._orig_stderr = None
         self._stderr_tee = None
+        self._orig_stdout = None
+        self._stdout_tee = None
+        self._stdout_partial = {}   # thread id -> text not ended by a newline
         self._announced_staged = False
 
     def _open_locked(self):
@@ -262,7 +310,7 @@ class ConsoleLogSession:
         header = (
             f"# PICA Console Log | Module: {self.module_stem}"
             f" | Started: {started_str} | PID: {self.pid}"
-            f" | Source: {self.source}\n"
+            f" | Source: {self.source}{_version_text(self.script_path)}\n"
         )
         try:
             self._file.write(header)
@@ -441,6 +489,43 @@ class ConsoleLogSession:
             finally:
                 self._local.busy = False
 
+    def write_stdout(self, text):
+        """Log what a module printed, one whole line at a time.
+
+        print() sends the text and the newline as two writes, and the worker
+        thread and the window both print. Lines are therefore put together per
+        thread, so two threads never end up inside one line.
+        """
+        if not text or getattr(self._local, "busy", False):
+            return
+        with self._lock:
+            self._local.busy = True
+            try:
+                if self._closed or self._failed:
+                    return
+                me = threading.get_ident()
+                lines = (self._stdout_partial.pop(me, "") + text).split("\n")
+                if lines[-1]:
+                    self._stdout_partial[me] = lines[-1]
+                self._write_stdout_lines_locked(lines[:-1])
+            finally:
+                self._local.busy = False
+
+    def _write_stdout_lines_locked(self, lines):
+        out = "".join(f"[OUT] {line.rstrip()}\n" for line in lines
+                      if line.strip())
+        if out and self._open_locked():
+            self._stderr_bol = True
+            self._write_marker_locked(out)
+
+    def attach_stdout(self):
+        with self._lock:
+            if self._stdout_tee is not None:
+                return
+            self._orig_stdout = sys.stdout
+            self._stdout_tee = _StdoutTee(self._orig_stdout, self)
+            sys.stdout = self._stdout_tee
+
     def attach_stderr(self):
         with self._lock:
             if self._stderr_tee is not None:
@@ -457,7 +542,13 @@ class ConsoleLogSession:
             try:
                 if self._closed:
                     return
+                partial = list(self._stdout_partial.values())
+                self._stdout_partial.clear()
+                self._write_stdout_lines_locked(partial)
                 self._closed = True
+                if self._stdout_tee is not None and sys.stdout is self._stdout_tee:
+                    sys.stdout = self._orig_stdout
+                self._stdout_tee = None
                 if self._stderr_tee is not None and sys.stderr is self._stderr_tee:
                     sys.stderr = self._orig_stderr
                 self._stderr_tee = None
@@ -658,6 +749,7 @@ def install(script_path, source="launcher", staged=False):
             _atexit_registered = True
         _patch_text_for_console_log()
         session.attach_stderr()
+        session.attach_stdout()
         if need_atexit:
             atexit.register(close, "window closed")
         return session

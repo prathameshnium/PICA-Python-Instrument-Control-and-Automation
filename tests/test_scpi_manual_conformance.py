@@ -163,6 +163,8 @@ NON_VISA_METHOD_CALLS = frozenset({
 # swallows hardcoded literal calls inside these methods).
 VERIFIED_TABLE_DISPATCHERS = frozenset({
     ("pica/keithley/delta_mode/Diagnostics_K6221_Compliance_GUI.py", "ComplianceDiagnosticRunner", "execute_step"),
+    # Every command it can send is checked by test_the_cryocon_settings_test_commands_conform
+    ("pica/cryocon/Diagnostics_CC34_GUI.py", "CryoconSettingsTest", "_run"),
     ("pica/keithley/k6517b/High_Resistance/RT_K6517B_CC34_T_Sensing_GUI.py", "Cryocon34_Backend", "get_heater_output"),
     ("pica/keysight/Temprature_Scan_Passive_CC34_E4980A_GUI.py", "Cryocon34_Backend", "get_heater_output"),
     ("pica/novocontrol/Temprature_Scan_Passive_CC34_AlphaAN_GUI.py", "Cryocon34_Backend", "get_heater_output"),
@@ -431,7 +433,7 @@ LS350_PATTERNS = IEEE488_LAKESHORE + [
 CC34_SENTYPE_TYPES = (
     "DIODE|R16K10UA|R8K10UA|R6K100UA|R2K100UA|R625R1MA|R312R1MA|SNONE|TC80|TC40"
 )
-CC34_LOOP_TYPES = "OFF|PID|MAN|TABLE|RAMPP"
+CC34_LOOP_TYPES = "OFF|PID|MAN|TABLE|RAMPP|RAMPT"
 CRYOCON34_PATTERNS = IEEE488_CRYOCON34 + [
     r"^STOP$",                                                    # Control Loop Start/Stop, p. 128
     r"^CONTROL\??$",                                              # Control Loop Start/Stop, p. 128
@@ -463,12 +465,13 @@ CRYOCON34_PATTERNS = IEEE488_CRYOCON34 + [
     r"^SYSTEM:ADRS\?$",                                           # SYSTEM commands, p. 132
     r"^SYSTEM:NVSAVE$",                                           # SYSTEM commands, p. 133
     r"^SYSTEM:AMBIENT\?$",                                        # SYSTEM commands, p. 134
+    r"^SYSTEM:HTRREAD\?$",                                        # SYSTEM commands, p. 135
     r"^SYSTEM:HTRHST\?$",                                         # SYSTEM commands, p. 136
     r"^SYSTEM:(?:HWREV|NAME)\?$",                                 # SYSTEM commands, p. 137
     r"^SYSTEM:(?:CJTEMP|FWREV|LINEFREQ)\?$",                      # SYSTEM commands, p. 138
     rf"^SYSTEM:DRES(?:\s+(?:FULL|1|2|3|{ARG})|\?)$",              # SYSTEM commands, p. 139
     r"^SYSTEM:ERROR\?$",                                          # Remote Command Summary Table 18, p. 199
-    rf"^{CC34_LOOP1_PREFIX}:RANGE(?:\s+(?:50W|25W|5\.0W|5W|2\.5W|0\.5W|0\.25W|0\.05W|0\.025W|HI|MID|LOW|{ARG})|\?)$",  # LOOP 1 ONLY, p. 159
+    rf"^{CC34_LOOP1_PREFIX}:RANGE(?:\s+(?:50W|25W|5\.0W|5W|2\.5W|0\.5W|0\.3W|0\.25W|0\.05W|0\.03W|0\.025W|HI|MID|LOW|{ARG})|\?)$",  # LOOP 1 ONLY, p. 159
     rf"^{CC34_LOOP1_PREFIX}:LOAD(?:\s+(?:25|50|{ARG})|\?)$",      # LOOP 1 ONLY, p. 163
     rf"^{CC34_LOOP_PREFIX}:SOURCE(?:\s+CH{CH_AD}|\?)$",           # LOOP 1-2, p. 156
     rf"^{CC34_LOOP_PREFIX}:SETPT(?:\s+{NUM}|\?)$",                # LOOP 1-2, p. 157
@@ -1617,6 +1620,28 @@ def test_exception_tables_are_exact_and_non_stale():
     seen_alpha_cmds = {cmd for _, _, _, inst, cmd in records if inst == "ALPHA_AN"}
     stale_alpha = [cmd for cmd in ALPHA_AN_UNVERIFIED_COMMANDS if cmd not in seen_alpha_cmds]
     assert not stale_alpha, f"Stale ALPHA_AN_UNVERIFIED_COMMANDS entries: {stale_alpha}"
+
+
+def test_the_cryocon_settings_test_commands_conform():
+    """CryoconSettingsTest builds its writes from what it read, so the
+    extractor cannot see them. Build them and check them here."""
+    from pica.cryocon import Diagnostics_CC34_GUI as diag
+
+    found = {"HEATER:PGAIN?": "0.500000", "HEATER:IGAIN?": "1.000000",
+             "HEATER:DGAIN?": "1.000000", "HEATER:RATE?": "1.000000",
+             "HEATER:SETPT?": "330.000000K", "HEATER:RANGE?": "5.0W",
+             "HEATER:PMANUAL?": "100", "HEATER:TYPE?": "RAMPT",
+             "AOUT:SETPT?": "100.000000K", "AOUT:TYPE?": "RAMPP"}
+    for load in ("50", "25"):
+        link = type("Link", (), {"query": lambda self, _c, reply=load: reply})()
+        test = diag.CryoconSettingsTest(link, None, None)
+        test.before = {probe: ("OK", raw) for probe, raw in found.items()}
+        commands = [command for _what, command, _checks in test._cases()]
+        assert len(commands) == 9, commands
+        for command in commands + test._restore_recipe(test.before):
+            assert diag.CryoconWriteGate.is_allowed(command), command
+            for part in _split_compound_commands(command, "CRYOCON34"):
+                assert _matches_instrument("CRYOCON34", part), (command, part)
 
 
 def test_command_tables_and_dispatchers_conform_to_manual():

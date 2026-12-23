@@ -668,7 +668,7 @@ class Cryocon34_Backend:
                 f"to be {CRYOCON_ADDRESS_HINT}).")
         self.log(f"Cryocon connected: {self.idn}")
 
-    def verify_channel(self):
+    def verify_channel(self, reconnecting=False):
         """Confirm the chosen channel reads Kelvin and has a live sensor.
 
         Both checks run at Start so a wrong or empty channel is named here,
@@ -684,9 +684,19 @@ class Cryocon34_Backend:
                 "Kelvin. Either set that channel to K on the Cryocon front "
                 "panel (this program never writes to it), or pick the "
                 "channel your sample sensor is actually on.")
-        value = self.get_temperature()
-        self.log(f"  Cryocon channel {ch}: {value:.4f} K, units K. "
-                 "Heater and loop state unchanged.")
+        try:
+            value = self.get_temperature()
+            self.log(f"  Cryocon channel {ch}: {value:.4f} K, units K. "
+                     "Heater and loop state unchanged.")
+        except CryoconStatusError as e:
+            # At Start an open sensor is worth refusing. On a reconnect the
+            # link is back and only the sensor is out: carry on, or the
+            # dielectric data stops too. The points get T = NaN.
+            if not reconnecting:
+                raise
+            value = float('nan')
+            self.log(f"  Reconnected; {e} Points are logged with T = NaN "
+                     "until the sensor reads again.")
         # Settle the heater read-back here, while Start is still attended.
         self.probe_heater_command()
         return value
@@ -1885,7 +1895,7 @@ class Combined_Backend:
         # no set_setpoint() - and no *RST at all (a Cryocon *RST is a ~15 s
         # hardware reset). The base's 'RANGE 1,0 at Start' becomes STOP
         # here, and only when the box is ticked (OFF by default).
-        self.cryocon.verify_channel()
+        self.cryocon.verify_channel(reconnecting=reconnecting)
         self._check_stop()
         if parameters.get('stop_loops', False) and not reconnecting:
             # STOP => all control loops disengaged, heaters off

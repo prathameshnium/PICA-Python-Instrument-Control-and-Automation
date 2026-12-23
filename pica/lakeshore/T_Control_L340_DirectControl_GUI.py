@@ -2562,74 +2562,108 @@ class DirectControlGUI:
                     code, text = b.get_reading_status(ch)
                     self.status_labels[f'temp_{ch}'].config(
                         text=f"{temp:.3f} K" + (f"  ({text})" if text else ""))
-                except Exception:
+                except Exception as e:
+                    self._check_still_answering(e)
                     self.status_labels[f'temp_{ch}'].config(text="Error")
             try:
                 self.status_labels['heater_1'].config(
                     text=f"{b.get_heater_output():.1f} %")
-            except Exception:
+            except Exception as e:
+                self._check_still_answering(e)
                 self.status_labels['heater_1'].config(text="Error")
             try:
                 r = b.get_range()
                 self.status_labels['range_1'].config(text="Off" if r == 0 else str(r))
-            except Exception:
-                pass
+            except Exception as e:
+                self._check_still_answering(e)
             try:
                 code, text = b.get_heater_status()
                 self.status_labels['htrst'].config(text=f"{code:02d} {text}")
-            except Exception:
-                pass
+            except Exception as e:
+                self._check_still_answering(e)
             for loop in (1, 2):
                 try:
                     self.status_labels[f'setpoint_{loop}'].config(
                         text=f"{b.get_setpoint(loop):.3f} K")
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._check_still_answering(e)
                 try:
                     p, i, d = b.get_pid(loop)
                     self.status_labels[f'pid_{loop}'].config(
                         text=f"P={p}, I={i}, D={d}")
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._check_still_answering(e)
                 try:
                     on_off, rate = b.get_ramp_status(loop)
                     self.status_labels[f'ramp_{loop}'].config(
                         text=f"{'ON' if on_off else 'OFF'}, {rate} K/min")
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._check_still_answering(e)
             try:
                 info = b.get_control_loop(1)
                 units = {1: 'K', 2: 'C', 3: 'sensor'}.get(info['units'], '?')
                 self.status_labels['cset_1'].config(
                     text=f"{info['input']}, {units}, "
                          f"{'enabled' if info['enabled'] else 'DISABLED'}")
-            except Exception:
-                pass
+            except Exception as e:
+                self._check_still_answering(e)
             try:
                 code = b.get_control_mode(1)
                 self.status_labels['cmode_1'].config(
                     text=Lakeshore340Backend.CONTROL_MODES.get(code, f"Unknown({code})"))
-            except Exception:
-                pass
+            except Exception as e:
+                self._check_still_answering(e)
             try:
                 lim = b.get_control_limits(1)
                 cur = Lakeshore340Backend.MAX_CURRENT_CODES.get(
                     lim['max_current'], f"code {lim['max_current']}")
                 self.status_labels['climit_1'].config(
                     text=f"{lim['sp_limit']:g} K, {cur}, range {lim['max_range']}")
-            except Exception:
-                pass
+            except Exception as e:
+                self._check_still_answering(e)
             try:
                 code = b.get_interface_mode()
                 self.status_labels['iface_mode'].config(
                     text=Lakeshore340Backend.INTERFACE_MODES.get(code, f"Unknown({code})"))
-            except Exception:
-                pass
+            except Exception as e:
+                self._check_still_answering(e)
         except Exception as e:
             self.log(f"Polling error: {e}")
+            # Every query of a pass would wait for its own timeout, on the
+            # window's own thread. The heater is left exactly as it is.
+            if self._is_bus_error(e):
+                self.log("Live status polling stopped: the instrument did "
+                         "not answer. Nothing was sent to the heater. Check "
+                         "the bus, then press Start Polling again.")
+                self._stop_polling()
+                return
 
         if self.polling_active:
             self._poll_after_id = self.root.after(1000, self._poll_loop)
+
+    @staticmethod
+    def _is_bus_error(exc):
+        """True when the instrument did not answer at all."""
+        if isinstance(exc, ConnectionError):
+            return True
+        visa_error = getattr(pyvisa, 'VisaIOError', None)
+        return isinstance(visa_error, type) and isinstance(exc, visa_error)
+
+    def _check_still_answering(self, exc):
+        """One query of a polling pass failed. If it got no answer, ask for a
+        temperature: when that also fails the error ends the pass; when it
+        works only that one query is refused, and the pass goes on."""
+        if not self._is_bus_error(exc):
+            return
+        try:
+            self.backend.lakeshore.clear()       # drop a late reply
+        except Exception:
+            pass
+        try:
+            self.backend.get_temperature('A')
+        except Exception as again:
+            if self._is_bus_error(again):
+                raise
 
     # -----------------------------------------------------------------------
     # WINDOW CLOSE

@@ -472,8 +472,8 @@ class Lakeshore340_Backend:
 
     def close(self):
         if self.instrument:
+            confirmed = False
             try:
-                confirmed = False
                 for attempt in range(3):
                     try:
                         self.heater_off()
@@ -492,6 +492,8 @@ class Lakeshore340_Backend:
                 print(f"Warning: Issue during Lakeshore shutdown: {e}")
             finally:
                 self.instrument = None
+            return confirmed
+        return True
 
 
 # ===============================================================================
@@ -1494,6 +1496,7 @@ class Combined_Backend:
         """
         self.params = parameters
         self.kill_heater_confirmed = None
+        self.last_heater_off_confirmed = None
         self.startup_notes = []
         self.stop_event = stop_event
         self.lcr.stop_event = stop_event
@@ -1668,11 +1671,19 @@ class Combined_Backend:
 
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
+        # True/False: did RANGE? read back 0? The GUI must not say "Heater
+        # OFF" on a False (same as the LS350 version).
+        confirmed = True
         try:
             if self.lakeshore:
-                self.lakeshore.close()
+                confirmed = (self.lakeshore.close() is not False)
+        except Exception as e:
+            confirmed = False
+            print(f"Warning: Issue during Lakeshore close: {e}")
         finally:
+            self.last_heater_off_confirmed = confirmed
             self.lcr.close_instrument()
+        return confirmed
 
 
 # ===============================================================================
@@ -2832,6 +2843,28 @@ class Integrated_CT_GUI:
             return
         self._finalize_stop(from_user)
 
+    def _with_heater_result(self, message):
+        """`message` plus what is KNOWN about the heater. "Heater OFF" is
+        claimed only after RANGE? has read back 0."""
+        backend = getattr(self, 'backend', None)
+        kill_ok = getattr(backend, 'kill_heater_confirmed', None)
+        close_ok = getattr(backend, 'last_heater_off_confirmed', None)
+        if kill_ok is False or close_ok is False:
+            return (f"CRITICAL: {message} HEATER OFF NOT CONFIRMED! "
+                    "Check the Lakeshore 340 front panel immediately.")
+        if close_ok is True:
+            return f"{message} Heater OFF (RAMP 1,0,0 + RANGE 0)."
+        return f"{message} Turning the heater off..."
+
+    def _end_banner(self, message):
+        """Banner for a run that ended by itself. If the worker is still
+        finishing, the heater is not off yet: _finalize_stop then repeats
+        the message with the result."""
+        backend = getattr(self, 'backend', None)
+        if getattr(backend, 'last_heater_off_confirmed', None) is None:
+            self._pending_end_message = message
+        self._banner(self._with_heater_result(message), beep=True)
+
     def _finalize_stop(self, from_user):
         # Idle from here on, whatever a late worker did to the flags.
         self.is_running = self.is_stabilizing = False
@@ -2839,15 +2872,27 @@ class Integrated_CT_GUI:
         self.scan_button.config(state='normal')
         self._set_run_inputs_state(True)
         try:
-            self.backend.close_instruments()
+            heater_ok = self.backend.close_instruments() is not False
         except Exception as e:
+            heater_ok = False
+            self.backend.last_heater_off_confirmed = False
             self.log(f"WARNING: error closing instruments: {e}")
         # Points the worker measured after the pump stopped (Stop pressed
         # mid-sweep) are still in the queue: save them before going idle.
         self._drain_queue_at_stop()
         self._stopping = False
 
+        if not heater_ok:
+            self._banner(self._with_heater_result("Run ended."), beep=True)
+
         if self._close_after_stop:
+            if not heater_ok:
+                # The window is about to go, and the log with it; the
+                # operator is here, having just closed it.
+                messagebox.showwarning(
+                    "HEATER OFF NOT CONFIRMED",
+                    "Lake Shore 340 heater OFF could NOT be confirmed!\n"
+                    "Turn off the heater manually at the front panel.")
             self.root.destroy()
             return
 
@@ -2864,9 +2909,14 @@ class Integrated_CT_GUI:
 
         if from_user:
             # No dialog: log + banner + beep (unattended-run policy).
-            self._banner(
-                "Measurement stopped and instruments disconnected "
-                "(RAMP 1,0,0 + RANGE 0 sent).", beep=True)
+            self._banner(self._with_heater_result(
+                "Measurement stopped and instruments disconnected."),
+                beep=True)
+            return
+        pending = getattr(self, '_pending_end_message', None)
+        self._pending_end_message = None
+        if pending:
+            self._banner(self._with_heater_result(pending), beep=True)
 
     # ==================================================================
     # WORKER THREAD  (Section 7, amended by Appendix A.1)
@@ -3437,16 +3487,14 @@ class Integrated_CT_GUI:
             self.log(msg)
             self._banner(msg, beep=True)
         else:
-            self._banner("Safety cutoff temperature reached. Heater OFF "
-                         "(RAMP 1,0,0 + RANGE 0).", beep=True)
+            self._end_banner("Safety cutoff temperature reached.")
 
     # ------------------------------------------------------------------
     def _handle_complete_event(self):
         self.log("Target temperature reached.")
         self._update_live_plots(force=True)
         self.stop_measurement(False)
-        self._banner("Measurement complete. Heater OFF "
-                     "(RAMP 1,0,0 + RANGE 0).", beep=True)
+        self._end_banner("Measurement complete.")
 
     # ------------------------------------------------------------------
     def _on_connected(self):
@@ -3501,8 +3549,7 @@ class Integrated_CT_GUI:
         tb = getattr(exception, 'pica_traceback', repr(exception))
         self.log(f"RUNTIME ERROR: {tb}")
         self.stop_measurement(False)
-        self._banner(f"A critical error occurred: {exception}. Heater OFF "
-                     "(RAMP 1,0,0 + RANGE 0).", beep=True)
+        self._end_banner(f"A critical error occurred: {exception}.")
 
     # ==================================================================
     # VISA SCAN (identity-aware, for BOTH instruments)

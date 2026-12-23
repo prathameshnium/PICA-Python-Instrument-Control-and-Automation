@@ -71,6 +71,7 @@ import math
 import os
 import re
 import time
+import traceback    # full text of a non-fatal GUI error in the console
 import threading
 import queue
 from datetime import datetime
@@ -2490,7 +2491,13 @@ class ACResistanceTControlGUI:
                     except tk.TclError:
                         pass
                 elif kind == 'point':
-                    self._record_point(payload)
+                    try:
+                        self._record_point(payload)
+                    except Exception:
+                        # One bad point must not stop the pump: 'done' and
+                        # its shutdown result would never be read.
+                        self.log("GUI ERROR (non-fatal, run continues): %s"
+                                 % traceback.format_exc())
                 elif kind == 'failed':
                     self.log("RUNTIME ERROR: %s" % payload)
                     if self._shutdown_unconfirmed():
@@ -2545,10 +2552,7 @@ class ACResistanceTControlGUI:
                 "" if point['sheet'] is None else "%.6E" % point['sheet'],
                 flags.replace(',', ';'),
             ])
-            with open(self.data_filepath, 'a', encoding='utf-8') as handle:
-                handle.write(",".join(fields) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+            self._write_line(",".join(fields) + "\n")
 
         self.data_storage['x'].append(point['temperature'])
         self.data_storage['y'].append(point['resistance'])
@@ -2563,9 +2567,54 @@ class ACResistanceTControlGUI:
             axis.autoscale_view()
         self.canvas.draw_idle()
 
+    # LOCKED-FILE-1 (23 Dec 2026): a data file that is open in Excel must not
+    # end the run. Its rows are held here and written as soon as it is free.
+    def _write_line(self, line):
+        """Append one line and any that were held back. None: only retry."""
+        rows = self.__dict__.setdefault('_pending_rows', [])
+        if line is not None:
+            rows.append(line)
+        try:
+            with open(self.data_filepath, 'a', encoding='utf-8') as f:
+                f.writelines(rows)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass      # already written: keeping it would write it twice
+        except OSError as e:
+            if not getattr(self, '_write_error_logged', False):
+                self._write_error_logged = True
+                self.log(f"WARN: CSV write failed: {e}. Rows are kept and "
+                         "written as soon as the file can be opened.")
+            return
+        rows.clear()
+        if getattr(self, '_write_error_logged', False):
+            self._write_error_logged = False
+            self.log("Data file can be written again; no rows were lost.")
+
+    def _rescue_pending_rows(self):
+        """At Stop: if the file is still locked, keep its rows beside it."""
+        if self.__dict__.get('_pending_rows'):
+            self._write_line(None)
+        rows, self._pending_rows = self.__dict__.get('_pending_rows', []), []
+        self._write_error_logged = False
+        if not rows:
+            return
+        stem, ext = os.path.splitext(self.data_filepath)
+        rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+        try:
+            with open(rescue, 'w', encoding='utf-8') as f:
+                f.writelines(rows)
+            self.log(f"WARN: data file still locked. Its last {len(rows)} "
+                     f"row(s) are in {os.path.basename(rescue)}.")
+        except OSError as e:
+            self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
+
     def _finish_run(self):
         self._cancel_after('_queue_after_id')
         self.is_running = False
+        self._rescue_pending_rows()
         self.stop_requested = False
         self.start_button.config(state='normal')
         self.stop_button.config(state='disabled')

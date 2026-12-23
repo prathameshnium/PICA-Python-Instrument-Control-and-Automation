@@ -991,6 +991,50 @@ class RT_GUI_Passive:
             self.backend.shutdown()   # before the dialog, which blocks
             messagebox.showerror("Start Failed", f"{e}")
 
+    # LOCKED-FILE-1 (23 Dec 2026): a data file that is open in Excel must not
+    # end the run. Its rows are held here and written as soon as it is free.
+    def _write_row(self, cells):
+        """Append one row and any that were held back. None: only retry."""
+        rows = self.__dict__.setdefault('_pending_rows', [])
+        if cells is not None:
+            rows.append(cells)
+        try:
+            with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass      # already written: keeping it would write it twice
+        except OSError as e:
+            if not getattr(self, '_write_error_logged', False):
+                self._write_error_logged = True
+                self.log(f"WARN: CSV write failed: {e}. Rows are kept and "
+                         "written as soon as the file can be opened.")
+            return
+        rows.clear()
+        if getattr(self, '_write_error_logged', False):
+            self._write_error_logged = False
+            self.log("Data file can be written again; no rows were lost.")
+
+    def _rescue_pending_rows(self):
+        """At Stop: if the file is still locked, keep its rows beside it."""
+        if self.__dict__.get('_pending_rows'):
+            self._write_row(None)
+        rows, self._pending_rows = self.__dict__.get('_pending_rows', []), []
+        self._write_error_logged = False
+        if not rows:
+            return
+        stem, ext = os.path.splitext(self.data_filepath)
+        rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+        try:
+            with open(rescue, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+            self.log(f"WARN: data file still locked. Its last {len(rows)} "
+                     f"row(s) are in {os.path.basename(rescue)}.")
+        except OSError as e:
+            self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
+
     def stop_experiment(self, reason=""):
         if not self.is_running:
             return
@@ -1000,6 +1044,7 @@ class RT_GUI_Passive:
         self._cancel_timers()
         self.backend.shutdown()
         self.set_ui_state(running=False)
+        self._rescue_pending_rows()
         if getattr(self, '_plot_dirty', False):
             self._refresh_plot(force=True)
         self.ax_main.set_title(
@@ -1034,10 +1079,8 @@ class RT_GUI_Passive:
             self.data_storage['temperature'].append(float('nan') if rd_text else temp)
             self.data_storage['voltage'].append(voltage)
             self.data_storage['resistance'].append(resistance)
-            with open(self.data_filepath, 'a', newline='') as f:
-                csv.writer(f).writerow(
-                    [f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
-                     f"{elapsed:.2f}", "1" if tripped else "0", rd_status])
+            self._write_row([f"{temp:.4f}", f"{voltage:.6e}", f"{resistance:.6e}",
+                             f"{elapsed:.2f}", "1" if tripped else "0", rd_status])
             self._refresh_plot()
 
             self._loop_after_id = self.root.after(

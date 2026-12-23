@@ -326,27 +326,44 @@ class StopTestResource(FakeCryoconResource):
     switch a decoration.
     """
 
-    def __init__(self, engaged=True, stop_works=True, **kwargs):
+    def __init__(self, engaged=True, stop_works=True, ignores=(), **kwargs):
         super().__init__(**kwargs)
         self.engaged = engaged
         self.stop_works = stop_works
+        # Commands the unit drops without a word, as the real one does.
+        self.ignores = tuple(ignores)
+        self.heated = []            # every moment a loop could have heated
+        # As the lab unit was found on 25 Sep 2026. TYPE is a setting, not
+        # a state: it read RAMPT while SYSTEM:LOOP? read OFF.
+        self.settings = {
+            "HEATER:TYPE": "RAMPT", "HEATER:SETPT": "330.000000",
+            "HEATER:RANGE": "5.0W", "HEATER:PMANUAL": "100",
+            "HEATER:PGAIN": "0.500000", "HEATER:IGAIN": "1.000000",
+            "HEATER:DGAIN": "1.000000", "HEATER:RATE": "1.000000",
+            "HEATER:LOAD": "50",
+            "AOUT:TYPE": "RAMPP", "AOUT:SETPT": "100.000000"}
+        self.found = dict(self.settings)
 
     def _state(self, command):
         if command == "SYSTEM:LOOP?":
             return "ON" if self.engaged else "OFF"
-        if command == "HEATER:TYPE?":
-            return "RAMPT" if self.engaged else "Off"
-        if command == "AOUT:TYPE?":
-            return "RAMPP" if self.engaged else "Off"
         if command == "HEATER:OUTPWR?":
             return "12" if self.engaged else "0"
-        if command == "HEATER:SETPT?":
-            return "330.000000K"
-        if command == "HEATER:RANGE?":
-            return "5.0W"
-        if command == "AOUT:SETPT?":
-            return "100.000000K"
-        return None
+        value = self.settings.get(command.rstrip("?"))
+        if value is not None and command.endswith("SETPT?"):
+            return value + "K"
+        return value
+
+    def _note_heating(self, command):
+        one, two = self.settings["HEATER:TYPE"], self.settings["AOUT:TYPE"]
+        if not self.engaged:
+            return
+        if one.upper() not in ("OFF", "MAN") or (
+                one.upper() == "MAN"
+                and float(self.settings["HEATER:PMANUAL"]) > 0):
+            self.heated.append(f"loop 1 after {command}")
+        if two.upper() != "OFF":
+            self.heated.append(f"loop 2 after {command}")
 
     def query(self, command):
         cmd = command.strip()
@@ -359,14 +376,27 @@ class StopTestResource(FakeCryoconResource):
     def write(self, command):
         cmd = command.strip()
         self.writes.append(cmd)
-        if cmd == "STOP" and self.stop_works:
-            self.engaged = False
+        if any(cmd.startswith(name) for name in self.ignores):
+            return
+        if cmd == "STOP":
+            if self.stop_works:
+                self.engaged = False
         elif cmd == "CONTROL":
             self.engaged = True
+        else:
+            # 'HEATER:RATE 1;TYPE RampP' - the prefix carries over the ';'.
+            root, rest = cmd.split(":", 1)
+            for part in rest.split(";"):
+                key, value = part.split(" ", 1)
+                self.settings[f"{root}:{key}"] = value
+        self._note_heating(cmd)
 
 
-def _run_stop_test(resource, arm=False):
-    """Drive CryoconStopTest against a fake, collecting its lines."""
+def _run_stop_test(resource, arm=False, settings_test=False,
+                   stop_after=None):
+    """Drive one of the two writing tests against a fake.
+
+    `stop_after` presses Stop as soon as that command has been written."""
     link = diag.CryoconLink.__new__(diag.CryoconLink)
     link.address = "GPIB1::23::INSTR"
     link.idn = "Cryocon Model 34, Rev 3.03A"
@@ -378,13 +408,29 @@ def _run_stop_test(resource, arm=False):
 
     out = queue.Queue()
     stop = threading.Event()
-    test = diag.CryoconStopTest(link, out, stop, arm=arm)
-    saved = diag.CC34_STOP_SETTLE_S
-    diag.CC34_STOP_SETTLE_S = 0.0          # no real waiting in a test
+    if settings_test:
+        test = diag.CryoconSettingsTest(link, out, stop)
+    else:
+        test = diag.CryoconStopTest(link, out, stop, arm=arm)
+    if stop_after:
+        original = resource.write
+
+        def write(command):
+            original(command)
+            if command.strip() == stop_after:
+                stop.set()
+
+        resource.write = write
+    saved = (diag.CC34_STOP_SETTLE_S, diag.CC34_SETTINGS_SETTLE_S,
+             diag.CRYOCON_MIN_GAP_S)
+    # no real waiting in a test
+    diag.CC34_STOP_SETTLE_S = diag.CC34_SETTINGS_SETTLE_S = 0.0
+    diag.CRYOCON_MIN_GAP_S = 0.0
     try:
         test.run()
     finally:
-        diag.CC34_STOP_SETTLE_S = saved
+        (diag.CC34_STOP_SETTLE_S, diag.CC34_SETTINGS_SETTLE_S,
+         diag.CRYOCON_MIN_GAP_S) = saved
     lines, verdict = [], None
     while True:
         try:
@@ -492,9 +538,192 @@ def test_arming_an_idle_controller_gives_stop_something_to_do():
     resource = StopTestResource(engaged=False, stop_works=True)
     lines, verdict, test = _run_stop_test(resource, arm=True)
     assert verdict == "STOP WORKS", (verdict, chr(10).join(lines))
-    # Armed at zero power first, then STOP.
-    assert test.gate.sent[:4] == ["HEATER:PMANUAL 0", "HEATER:TYPE Man",
-                                  "CONTROL", "STOP"], test.gate.sent
+    # Armed at zero power with loop 2 off first, then STOP.
+    assert test.gate.sent[:5] == ["HEATER:PMANUAL 0", "HEATER:TYPE Man",
+                                  "AOUT:TYPE Off", "CONTROL", "STOP"], \
+        test.gate.sent
+    assert resource.heated == [], resource.heated
+    assert resource.settings == resource.found
+
+
+def test_control_is_not_sent_when_the_arming_settings_did_not_arrive():
+    """The lab unit drops a command it does not take without a word. An
+    ignored 'TYPE Man' followed by CONTROL would engage the ramp to 330 K
+    it was found with."""
+    for ignored in ("HEATER:TYPE Man", "HEATER:PMANUAL 0", "AOUT:TYPE Off"):
+        resource = StopTestResource(engaged=False, ignores=(ignored,))
+        lines, verdict, test = _run_stop_test(resource, arm=True)
+        assert verdict == "INCONCLUSIVE - arming failed", (ignored, verdict)
+        assert "CONTROL" not in test.gate.sent, ignored
+        assert "CONTROL was not sent" in chr(10).join(lines), ignored
+        assert resource.heated == [], (ignored, resource.heated)
+        assert resource.settings == resource.found, ignored
+
+
+def test_nothing_is_restored_into_a_loop_that_stop_did_not_disengage():
+    """Putting RAMPT and 330 K back into an engaged loop starts it heating."""
+    resource = StopTestResource(engaged=False, stop_works=False)
+    lines, verdict, test = _run_stop_test(resource, arm=True)
+    text = chr(10).join(lines)
+    assert verdict == "STOP DID NOTHING", verdict
+    assert resource.heated == [], resource.heated
+    assert "HEATER:TYPE RAMPT" not in test.gate.sent, test.gate.sent
+    assert resource.settings["HEATER:TYPE"] == "Man"
+    assert "PRESS Stop ON THE CRYOCON" in text
+
+
+def test_pressing_stop_half_way_leaves_nothing_engaged():
+    for command in ("HEATER:PMANUAL 0", "HEATER:TYPE Man", "AOUT:TYPE Off",
+                    "CONTROL"):
+        resource = StopTestResource(engaged=False)
+        _run_stop_test(resource, arm=True, stop_after=command)
+        assert resource.engaged is False, command
+        assert resource.heated == [], (command, resource.heated)
+        assert resource.settings == resource.found, command
+
+
+def test_a_fault_half_way_still_cleans_up():
+    resource = StopTestResource(engaged=False)
+    original = diag.CryoconStopTest._looks_engaged
+
+    def boom(state):
+        if resource.engaged:
+            raise RuntimeError("cable pulled")
+        return original(state)
+
+    diag.CryoconStopTest._looks_engaged = staticmethod(boom)
+    try:
+        _lines, verdict, _test = _run_stop_test(resource, arm=True)
+    finally:
+        diag.CryoconStopTest._looks_engaged = staticmethod(original)
+    assert verdict == "ABORTED", verdict
+    assert resource.engaged is False
+    assert resource.settings == resource.found
+
+
+def test_a_setting_that_did_not_go_back_is_named():
+    resource = StopTestResource(engaged=False, ignores=("HEATER:TYPE RAMPT",))
+    lines, _verdict, _test = _run_stop_test(resource, arm=True)
+    text = chr(10).join(lines)
+    assert "NOT RESTORED - set these on the front panel" in text
+    assert "HEATER:TYPE RAMPT   (reads back 'Man')" in text
+
+
+# -- the settings test --
+
+def test_the_settings_test_reports_every_setting_and_puts_them_back():
+    resource = StopTestResource(engaged=False)
+    lines, verdict, test = _run_stop_test(resource, settings_test=True)
+    assert verdict == "ALL SETTINGS ARRIVE", (verdict, chr(10).join(lines))
+    assert resource.settings == resource.found
+    assert resource.heated == []
+    assert "CONTROL" not in test.gate.sent
+
+
+def test_the_settings_test_writes_nothing_unless_the_loops_read_off():
+    for resource in (StopTestResource(engaged=True),
+                     NoLoopsAtAllResource()):
+        if isinstance(resource, NoLoopsAtAllResource):
+            resource.query = lambda _cmd: (_ for _ in ()).throw(
+                FakeVisaTimeout("dead bus"))
+        _lines, verdict, _test = _run_stop_test(resource, settings_test=True)
+        assert verdict == "NOT RUN - the loops are not off", verdict
+        assert resource.writes == [], resource.writes
+
+
+def test_a_setting_the_unit_ignores_is_named():
+    resource = StopTestResource(engaged=False, ignores=("HEATER:RANGE 0",))
+    lines, verdict, _test = _run_stop_test(resource, settings_test=True)
+    assert verdict == "1 SETTING(S) DID NOT ARRIVE", verdict
+    assert "cannot set them: heater range." in chr(10).join(lines)
+    assert resource.settings == resource.found
+
+
+def test_a_settings_write_that_engages_the_loops_is_stopped_at_once():
+    class Surprise(StopTestResource):
+        def write(self, command):
+            super().write(command)
+            if command.startswith("HEATER:PGAIN 1.5"):
+                self.engaged = True
+
+    resource = Surprise(engaged=False)
+    _lines, verdict, _test = _run_stop_test(resource, settings_test=True)
+    assert verdict.startswith("UNSAFE"), verdict
+    assert resource.engaged is False
+    assert resource.settings == resource.found
+
+
+def test_pressing_stop_in_the_settings_test_restores_everything():
+    resource = StopTestResource(engaged=False)
+    probe = StopTestResource(engaged=False)
+    _l, _v, dry = _run_stop_test(probe, settings_test=True)
+    for command in dry.gate.sent[:9]:
+        resource = StopTestResource(engaged=False)
+        _run_stop_test(resource, settings_test=True, stop_after=command)
+        assert resource.settings == resource.found, command
+
+
+def test_the_settings_test_sends_what_direct_control_sends():
+    """Combined commands included, or it would prove the wrong thing."""
+    path = os.path.join(project_root, "pica", "cryocon",
+                        "T_Control_CC34_DirectControl_GUI.py")
+    source = open(path, encoding="utf-8").read()
+    for shape in (":PGAIN {p};IGAIN {i};DGAIN {d}", ":TYPE PID;SETPT {value}",
+                  ":RATE {rate_per_min};TYPE RampP;SETPT {value}"):
+        assert shape in source, shape
+    _lines, _verdict, test = _run_stop_test(
+        StopTestResource(engaged=False), settings_test=True)
+    combined = [c for c in test.gate.sent if ";" in c]
+    assert len(combined) == 3, combined
+
+
+def test_only_the_three_known_combined_commands_can_be_chained():
+    gate = diag.CryoconWriteGate
+    assert gate.is_allowed("HEATER:PGAIN 1.5;IGAIN 2.0;DGAIN 2.0")
+    for banned in ("HEATER:TYPE Man;*RST", "HEATER:PGAIN 1;IGAIN 2;DGAIN 3;"
+                   "TYPE PID", "STOP;CONTROL", "HEATER:TYPE PID;SETPT 1e9;X",
+                   "HEATER:TYPE PID;SETPT nan", "HEATER:TYPE PID;SETPT 5\n"):
+        assert not gate.is_allowed(banned), banned
+
+
+# -- what is verified, what is not --
+
+def test_the_checklist_says_what_is_still_open():
+    states = {state for state, _what, _how in diag.CC34_VERIFICATION}
+    assert states == {"VERIFIED", "TEST HERE", "BY HAND"}
+    text = chr(10).join(diag.verification_lines())
+    for _state, what, _how in diag.CC34_VERIFICATION:
+        assert what in text, what
+    # Nothing may call STOP or the loop writes verified before a lab run.
+    for state, what, _how in diag.CC34_VERIFICATION:
+        if "STOP disengages" in what or "settings arrive" in what:
+            assert state != "VERIFIED", what
+    lines, _rows = _run(FakeCryoconResource())
+    assert "CHECKLIST" in chr(10).join(lines)
+
+
+def test_an_input_that_comes_and_goes_is_reported():
+    resource = FakeCryoconResource(
+        fault_channels=(), readings=["77.35"] * 40 + ["-------"] * 4)
+    lines, _rows = _run(resource, deep=("dropouts",))
+    text = chr(10).join(lines)
+    assert "reading -> no reading" in text and "no reading -> reading" in text
+    assert resource.writes == []
+
+
+def test_a_reading_above_the_over_temperature_trip_is_pointed_out():
+    class Tripped(FakeCryoconResource):
+        def query(self, command):
+            answer = {"OVERTEMP:ENABLE?": "ON", "OVERTEMP:SOURCE?": "CHA",
+                      "OVERTEMP:TEMP?": "310.000000"}.get(command.strip())
+            return answer or super().query(command)
+
+    lines, _rows = _run(Tripped(readings=["316.680847"]))
+    assert "ALREADY ABOVE THE TRIP" in chr(10).join(lines)
+    lines, _rows = _run(Tripped(readings=["77.35"]))
+    assert "ALREADY ABOVE THE TRIP" not in chr(10).join(lines)
+    lines, _rows = _run(Tripped(fault_channels=("A", "D")))
+    assert "INPUT A HAS NO VALID READING" in chr(10).join(lines)
 
 
 def test_an_armed_run_compares_against_the_armed_state_not_the_start():
@@ -951,7 +1180,7 @@ def test_the_loop_section_is_a_checkbox_and_off_by_default():
             for key, _label, _cost, default in diag.CC34_DEEP_SECTIONS}
     assert keys["loops"] is False
     lines, _rows = _run(_lab_resource())
-    assert "Loop addressing" not in "\n".join(lines)
+    assert "--- Loop addressing" not in "\n".join(lines)
 
 
 def test_it_settles_the_name_form_when_that_is_what_answers():
@@ -965,14 +1194,14 @@ def test_it_settles_the_name_form_when_that_is_what_answers():
 
 
 def test_it_names_the_consequence_for_the_direct_control_module():
-    """Every setpoint, PID, range and heater command in the direct
-    control GUI is written 'LOOP <n>:'. If that form does not reach the
-    instrument, temperature control from PICA does not work here."""
+    """Direct Control has sent the name form since its v1.4. An older copy
+    does not work here, and an answered query does not prove a write."""
     lines, _rows = _run(LoopByNameResource(), deep=("loops",))
     text = "\n".join(lines)
     assert "T_Control_CC34_DirectControl_GUI.py" in text
     assert "does not work here" in text
     assert "Sensing is unaffected" in text
+    assert "prove the WRITES arrive" in text
 
 
 def test_it_short_circuits_instead_of_trying_every_spelling():

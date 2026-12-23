@@ -4697,20 +4697,54 @@ class DielectricCCRBase(AnalyzerPanel):
         """Stop-aware sleep on the worker thread; True if Stop was pressed."""
         return self.stop_event.wait(max(0.0, seconds))
 
+    # PASSIVE-RETRY-1 (23 Dec 2026): nothing is heated here, so a link that is
+    # down never ends the run. Seconds between tries; the last one repeats
+    # until Stop.
+    LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+
+    def _wait_ls350_back(self, ls350, error):
+        """Keep trying to reach the LS350. True: it answers again. False: Stop.
+
+        The session is replaced only by one that opened (_reopen), never set to
+        None, or the heater-off at the end would have nothing to talk to."""
+        tries = 0
+        self._put("log", f"LS350 not answering ({error}). No rows until it is "
+            "back; the sample stays energised. Trying again until Stop.")
+        while True:
+            pause = self.LINK_RETRY_S[min(tries, len(self.LINK_RETRY_S) - 1)]
+            tries += 1
+            if self.stop_event.wait(pause):
+                return False
+            try:
+                ls350._reopen()
+                ls350._set_timeout(2000)      # keep Stop quick while it is down
+                idn = ls350._query("*IDN?")
+                if not any(t in idn.upper() for t in LS350Control.MODEL_TOKENS):
+                    raise RuntimeError(f"'{idn}' is not a Lake Shore Model 350")
+                ls350._set_timeout(ls350.timeout_ms)
+                self._put("log", f"LS350 answers again after {tries} tries; logging goes on.")
+                return True
+            except Exception as e:
+                if tries <= 6 or tries % 10 == 0:
+                    self._put("log", f"WARN LS350 try {tries} failed: {e}")
+
     def _read_ls350_t(self, ls350, inp, misses):
-        """KRDG? with the consecutive-miss rule. -> (T or None, misses).
-        A good KRDG? alone does not clear the count: the caller does that once
-        its whole read block is good, else a query that always fails after
-        KRDG? would stay at "miss 1/3" forever."""
-        try:
-            return ls350.get_temperature(inp), misses
-        except Exception as le:
-            misses += 1
-            self._put("log", f"WARN LS350 read miss {misses}/{self.MAX_LS350_MISSES}: {le}")
-            if misses >= self.MAX_LS350_MISSES:
-                raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
-            self._wait_or_stop(0.5)
-            return None, misses
+        """KRDG?, asked until it answers or Stop. -> (T or None, misses).
+        None only at Stop: returning it for a miss made the sweep skip a
+        frequency."""
+        while not self.stop_event.is_set():
+            try:
+                return ls350.get_temperature(inp), misses
+            except Exception as le:
+                misses += 1
+                self._put("log", f"WARN LS350 read miss {misses}: {le}")
+                if misses >= self.MAX_LS350_MISSES:
+                    if not self._wait_ls350_back(ls350, le):
+                        break
+                    misses = 0
+                else:
+                    self._wait_or_stop(0.5)
+        return None, misses
 
     def _note_ls340(self, ls340, state):
         """Console note on LS340 trouble / recovery (never raises)."""
@@ -5281,7 +5315,10 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                                 f, t_before, R, X, status, f_act, sweep, t_start,
                                 analyzer, ls340, diag, fh, writer, pending_rows)
                         if ls350_misses >= self.MAX_LS350_MISSES:
-                            raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                            if not self._wait_ls350_back(ls350, le):
+                                break
+                            ls350_misses = 0
+                            continue
                         self._wait_or_stop(0.5)
                         continue
 

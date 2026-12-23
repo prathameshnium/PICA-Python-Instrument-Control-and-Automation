@@ -828,7 +828,7 @@ class Integrated_CT_GUI:
 
         # Rows that failed to reach disk (network share / disk hiccup);
         # retried every cycle so measured data is never silently dropped.
-        self._pending_rows = deque(maxlen=20000)
+        self._pending_rows = deque()
         self._write_error_logged = False
 
         # --- Data storage (Appendix A.4: keyed per frequency) ---
@@ -1644,6 +1644,9 @@ class Integrated_CT_GUI:
                 f"Cp vs. T @ {int(self.plot_freq)} Hz", fontweight='bold')
             self.canvas.draw_idle()
 
+            # A new queue for every run: nothing the last run left behind
+            # (its final sweep, a late COMPLETE) can reach this one.
+            self.data_queue = queue.Queue()
             self.stop_event.clear()
             self._set_keep_awake(True)   # multi-day run: no system sleep
             self.log("Starting passive temperature-sensing measurement...")
@@ -1802,6 +1805,55 @@ class Integrated_CT_GUI:
             return
         self._finalize_stop(from_user)
 
+    def _drain_queue_at_stop(self):
+        """Main thread, at Stop, after the worker has gone: the pump stops
+        re-scheduling when the run flags drop, so the sweep that Stop cut
+        short is still in the queue. Save it here; left there it was lost
+        from its own file and written into the NEXT run's files.
+
+        End-of-run events are only logged: the stop is already under way."""
+        while True:
+            try:
+                data = self.data_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if isinstance(data, str) and data.startswith("LOG:"):
+                    self._handle_log_message(data[4:])
+                elif isinstance(data, tuple) and data[0] == 'CYCLE':
+                    self._process_cycle(data[1], data[2])
+                elif isinstance(data, tuple) and data[0] == 'ERROR':
+                    self.log(f"RUNTIME ERROR (after stop): {data[1]}\n"
+                             f"{data[2]}")
+                elif isinstance(data, Exception):
+                    self.log(f"RUNTIME ERROR (after stop): {data!r}")
+            except Exception:
+                self.log("GUI ERROR while saving the last sweep: "
+                         f"{traceback.format_exc()}")
+        self._flush_pending_rows()
+        if self._pending_rows:
+            self._rescue_pending_rows()
+
+    def _rescue_pending_rows(self):
+        """A data file is still locked at Stop (open in Excel?): put its
+        buffered rows into a new file beside it instead of losing them."""
+        rows = {}
+        while self._pending_rows:
+            path, text = self._pending_rows.popleft()
+            rows.setdefault(path, []).append(text)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for path, texts in rows.items():
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{stamp}{ext}"
+            try:
+                self._durable_write(rescue, "".join(texts))
+                self.log(f"WARNING: {os.path.basename(path)} was still locked. "
+                         f"Its last {len(texts)} row(s) are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as e:
+                self.log(f"WARNING: {len(texts)} row(s) for {path} could not "
+                         f"be written: {e}")
+
     def _finalize_stop(self, from_user):
         self._set_keep_awake(False)  # allow system sleep again
         self.start_button.config(state='normal')
@@ -1812,6 +1864,7 @@ class Integrated_CT_GUI:
             self.backend.close_instruments()
         except Exception as e:
             self.log(f"WARNING: error closing instruments: {e}")
+        self._drain_queue_at_stop()
         self._stopping = False
 
         if self._close_after_stop:
@@ -1992,14 +2045,17 @@ class Integrated_CT_GUI:
         with open(path, 'a', encoding='utf-8') as fh:
             fh.write(text)
             fh.flush()
-            os.fsync(fh.fileno())
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass      # already written: keeping it would write it twice
 
     def _write_or_buffer(self, path, row_str):
         """Write a row durably; on disk/share hiccup, buffer it for
         retry next cycle so measured data is never silently dropped.
         While rows are pending, new rows go straight to the buffer to
         preserve per-file ordering."""
-        if self._pending_rows:
+        if any(waiting == path for waiting, _ in self._pending_rows):
             self._pending_rows.append((path, row_str))
             return
         try:
@@ -2012,14 +2068,19 @@ class Integrated_CT_GUI:
                          "retrying every cycle.")
 
     def _flush_pending_rows(self):
-        while self._pending_rows:
-            path, row = self._pending_rows[0]
+        """Write the rows that were held back, file by file and in order. A
+        file that is still locked keeps its own rows and no others."""
+        waiting = {}
+        for path, row in self._pending_rows:
+            waiting.setdefault(path, []).append(row)
+        for path, rows in waiting.items():
             try:
-                self._durable_write(path, row)
+                self._durable_write(path, "".join(rows))
             except OSError:
-                return   # still failing; keep buffer, retry next cycle
-            self._pending_rows.popleft()
-        if self._write_error_logged:
+                continue         # still failing; retry next cycle
+            self._pending_rows = deque(
+                held for held in self._pending_rows if held[0] != path)
+        if self._write_error_logged and not self._pending_rows:
             self._write_error_logged = False
             self.log("Write path recovered; buffered rows flushed.")
 

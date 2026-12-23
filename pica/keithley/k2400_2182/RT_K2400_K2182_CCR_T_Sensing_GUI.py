@@ -4522,6 +4522,37 @@ class K2400K2182CCRSensingGUI:
             self.data_queue.put(("log", "; ".join(lines)))
         return "; ".join(notes)
 
+    # PASSIVE-RETRY-1 (23 Dec 2026): nothing is heated here, so a link that is
+    # down never ends the run. Seconds between tries; the last one repeats
+    # until Stop.
+    LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+
+    def _wait_ls350_back(self, ls350, error):
+        """Keep trying to reach the LS350. True: it answers again. False: Stop.
+
+        The session is replaced only by one that opened (_reopen), never set to
+        None, or the heater-off at the end would have nothing to talk to."""
+        tries = 0
+        self.data_queue.put(("log", f"LS350 not answering ({error}). No rows until it is "
+            "back; the sample stays energised. Trying again until Stop."))
+        while True:
+            pause = self.LINK_RETRY_S[min(tries, len(self.LINK_RETRY_S) - 1)]
+            tries += 1
+            if self.stop_event.wait(pause):
+                return False
+            try:
+                ls350._reopen()
+                ls350._set_timeout(2000)      # keep Stop quick while it is down
+                idn = ls350._query("*IDN?")
+                if not any(t in idn.upper() for t in LS350Control.MODEL_TOKENS):
+                    raise RuntimeError(f"'{idn}' is not a Lake Shore Model 350")
+                ls350._set_timeout(ls350.timeout_ms)
+                self.data_queue.put(("log", f"LS350 answers again after {tries} tries; logging goes on."))
+                return True
+            except Exception as e:
+                if tries <= 6 or tries % 10 == 0:
+                    self.data_queue.put(("log", f"WARN LS350 try {tries} failed: {e}"))
+
     def _run_worker(self, cfg):
         ls350 = LS350Control()
         self._guard_error = ""
@@ -4633,6 +4664,7 @@ class K2400K2182CCRSensingGUI:
 
             t_start = time.time()
             k_misses = 0
+            k_next_try = 0.0
             k_compliance = k_comp_unknown = False
             ls350_misses = 0
             ls340_last_err = 0
@@ -4646,24 +4678,45 @@ class K2400K2182CCRSensingGUI:
                     ls350_misses += 1
                     self.data_queue.put(("log", f"WARN LS350 read miss {ls350_misses}/{self.MAX_LS350_MISSES}: {le}"))
                     if ls350_misses >= self.MAX_LS350_MISSES:
-                        raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                        if not self._wait_ls350_back(ls350, le):
+                            break
+                        ls350_misses = 0
+                        continue
                     time.sleep(0.5)
                     continue
 
                 k_tripped, k_unknown = False, False
-                try:
-                    voltage = read_k2182_voltage(k2182)
-                    res = voltage / cfg['current']
-                    trip = k2400_compliance_tripped(keithley)
-                    k_tripped, k_unknown = trip is True, trip == "unknown"
-                    k_misses = 0
-                except Exception as ke:
-                    k_misses += 1
-                    k_unknown = k_compliance      # not read: do not log "cleared"
+                if time.monotonic() < k_next_try:
                     voltage, res = math.nan, math.nan
-                    self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}/3: {ke}"))
-                    if k_misses >= 3:
-                        raise RuntimeError(f"Keithley 2182/2182A failed 3 consecutive reads: {ke}")
+                    k_unknown = k_compliance      # not asked
+                else:
+                    try:
+                        voltage = read_k2182_voltage(k2182)
+                        res = voltage / cfg['current']
+                        trip = k2400_compliance_tripped(keithley)
+                        k_tripped, k_unknown = trip is True, trip == "unknown"
+                        k_misses = 0
+                    except Exception as ke:
+                        k_misses += 1
+                        k_unknown = k_compliance      # not read: do not log "cleared"
+                        voltage, res = math.nan, math.nan
+                        if k_misses in (1, 2, 3) or k_misses % 10 == 0:
+                            self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}: {ke}"))
+                        if k_misses == 3:
+                            self.data_queue.put(("log", (
+                                "K2182/2182A not answering: T is still logged, the measured value as "
+                                "NaN, until it is back or Stop. If it lost its power or the "
+                                "USB-GPIB adapter was unplugged, stop and start the run: the "
+                                "link and its settings are not set up again by themselves.")))
+                        if k_misses >= 3:
+                            # Ask less and less often, and drop a late reply, which
+                            # would be read as the answer to the next question.
+                            k_next_try = time.monotonic() + self.LINK_RETRY_S[
+                                min(k_misses - 3, len(self.LINK_RETRY_S) - 1)]
+                            try:
+                                k2182.clear()
+                            except Exception:
+                                pass
                 if k_tripped and not k_compliance:
                     self.data_queue.put(("log", (
                         "WARNING: Keithley 2400 voltage compliance tripped! "
@@ -4685,7 +4738,10 @@ class K2400K2182CCRSensingGUI:
                     ls350_misses += 1
                     self.data_queue.put(("log", f"WARN LS350 read miss {ls350_misses}/{self.MAX_LS350_MISSES}: {le}"))
                     if ls350_misses >= self.MAX_LS350_MISSES:
-                        raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                        if not self._wait_ls350_back(ls350, le):
+                            break
+                        ls350_misses = 0
+                        continue
                     time.sleep(0.5)
                     continue
 
