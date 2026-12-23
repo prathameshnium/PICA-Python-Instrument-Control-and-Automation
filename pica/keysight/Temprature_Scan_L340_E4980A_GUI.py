@@ -249,8 +249,6 @@ E4980A_OVERLOAD_THRESHOLD = 9.0e37
 #   3  signal source overloaded: "the test signal current exceeds" its limit,
 #      the value "is not guaranteed to be valid" (p. 447)
 #      -> lower the AC voltage ("reduce the test signal level")
-#      Limit (data sheet 5989-4435EN, table 11, above 2 Vrms): about 110 mA up
-#      to 1 MHz, about 70 mA above 1 MHz
 #   4  ALC (auto level control) unable to regulate: it "does not work", the
 #      point is measured as with ALC off (p. 446) -> turn ALC off. Likely near
 #      2 Vrms / 20 mArms or below 5 mVrms (p. 94)
