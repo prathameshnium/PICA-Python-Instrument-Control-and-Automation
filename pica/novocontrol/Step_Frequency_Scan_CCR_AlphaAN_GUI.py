@@ -7257,6 +7257,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         a setpoint that is far from T by then starts at T, never at the goal."""
         run.ramp_goal, run.ramp_rate, run.ramping = float(goal), float(rate), True
         lost = refused = 0
+        waiting = False
         while not self.stop_event.is_set():
             outs = self._active_outputs(run)
             try:
@@ -7264,6 +7265,11 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 if lost:
                     t = run.ls350.get_temperature(run.inp)
                     if run.ls350.get_reading_status(run.inp) or not (math.isfinite(t) and t > 0):
+                        if not waiting:
+                            waiting = True
+                            self._put("log", "The LS350 answers but its reading is not valid: the "
+                                             "ramp starts as soon as it is.")
+                            self._put("status", ("WAITING FOR A VALID TEMPERATURE", self.CLR_ACCENT_RED))
                         self._wait_or_stop(2.0)       # no valid T yet
                         continue
                     if abs(sp - t) > 2.0:

@@ -781,7 +781,8 @@ class IV_Backend:
         Never raises."""
         k2400, self.k2400 = self.k2400, None
         k2182, self.k2182 = self.k2182, None
-        self.off_problem = ""
+        # "" only after OUTP? = 0 below: without a session nothing was asked.
+        self.off_problem = "not connected, state not read"
         if k2400 is not None:
             try:
                 k2400.shutdown()
@@ -1765,6 +1766,12 @@ class IV_GUI:
                     self.root.after_cancel(self._pump_after_id)
             except Exception:
                 pass
+        if self.is_running:
+            try:
+                self._process_queue()          # points the worker still queued
+            except Exception as e:
+                print(f"last points not saved: {e}")
+        self._keeper().finish()
         self.root.destroy()
 
 

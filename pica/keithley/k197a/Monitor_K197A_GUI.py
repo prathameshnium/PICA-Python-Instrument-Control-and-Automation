@@ -1082,6 +1082,8 @@ class K197AMonitorGUI:
 
         if self.is_running:
             self.root.after(200, self._process_data_queue)
+        else:
+            self._keeper().finish()       # a reading that came in after Stop
 
     def _refresh_plot(self, force=False):
         now = time.monotonic()

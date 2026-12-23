@@ -1742,6 +1742,12 @@ class HighResistanceIV_GUI:
                 "CRITICAL: High Voltage Off Not Confirmed",
                 "HIGH VOLTAGE OUTPUT OFF IS NOT CONFIRMED — CHECK THE "
                 f"KEITHLEY 6517B FRONT PANEL MANUALLY!\n\n{detail}")
+        if self.is_running:
+            try:
+                self._process_data_queue()          # points the worker still queued
+            except Exception as e:
+                print(f"last points not saved: {e}")
+        self._keeper().finish()
         self.root.destroy()
 
 

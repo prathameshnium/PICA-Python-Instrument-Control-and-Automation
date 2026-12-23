@@ -1565,7 +1565,7 @@ def test_r3_rt_l340_real_worker_and_queue_with_rdgst32_and_failing_range0(
 )
 def test_r3_rt_control_locked_csv_never_blocks_complete_shutdown(
     rel_path, is_l340, monkeypatch
-):
+, tmp_path):
     """If CSV is locked (e.g. open in Excel), _process_data_queue must still process
     COMPLETE and shut down the heater instead of aborting the queue loop."""
     mod = _load(rel_path)
@@ -1578,7 +1578,7 @@ def test_r3_rt_control_locked_csv_never_blocks_complete_shutdown(
     gui.measurement_thread = None
     gui.stop_event = threading.Event()
     gui.data_queue = queue.Queue()
-    gui.data_filepath = "locked_rt_excel.dat"
+    gui.data_filepath = str(tmp_path / "locked_rt_excel.dat")
     gui.data_storage = {"time": [], "temperature": [], "current": [], "resistance": []}
     gui.start_button = MagicMock()
     gui.stop_button = MagicMock()

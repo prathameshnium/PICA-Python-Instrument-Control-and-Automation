@@ -1506,6 +1506,8 @@ class SR830CommsGUI:
                     self.root.after(200, self._process_data_queue)
                 except tk.TclError:
                     pass
+            else:
+                self._keeper().finish()   # a reading that came in after Stop
 
     # ------------------------------------------------------------------ misc
     def _browse_file_location(self):

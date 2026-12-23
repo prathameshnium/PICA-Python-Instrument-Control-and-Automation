@@ -488,14 +488,13 @@ def _worker_gui(rel, m, monkeypatch, sim, ls350, use_ls350=True, points=3):
     g.stop_event, g.worker_done = threading.Event(), threading.Event()
     g.cmd_queue, g.data_queue = queue.Queue(), queue.Queue()
     g._heater_problems = []
-    if rel in (CCR_SENS, CCR_CTRL):  # a dead link ends only at Stop
-        put = g.data_queue.put
+    put = g.data_queue.put           # a dead link ends only at Stop
 
-        def stop_when_reported(msg):
-            put(msg)
-            if any(x in str(msg[1]) for x in ("T is still logged", "LS350 not answering")):
-                g.stop_event.set()
-        g.data_queue.put = stop_when_reported
+    def stop_when_reported(msg):
+        put(msg)
+        if any(x in str(msg[1]) for x in ("T is still logged", "LS350 not answering", "NOT ANSWERING:")):
+            g.stop_event.set()
+    g.data_queue.put = stop_when_reported
     if rel == VS_TIME:
         g._open_rm = lambda: rm
     else:
@@ -559,10 +558,8 @@ def test_bus_error_mid_run_reopens_and_turns_off(rel, mod, monkeypatch, tmp_path
     sim = Sim6221(on_read=lambda s, n: lose_session(s) if n == 2 else None)
     g, run = _worker_gui(rel, mod, monkeypatch, sim, S.ls350_fake(), points=99)
     logs, status = run(tmp_path)
-    if rel in (CCR_SENS, CCR_CTRL):
-        assert "RUNTIME ERROR" not in logs and "T is still logged" in logs
-    else:
-        assert "RUNTIME ERROR" in logs and "3 consecutive reads" in logs
+    assert "RUNTIME ERROR" not in logs
+    assert ("NOT ANSWERING" if rel == VS_TIME else "T is still logged") in logs
     assert not sim.armed and not sim.output and len(sim.sessions) == 2
     assert "K6221 verified OFF." in logs and "Shutdown clean" not in logs
     assert "MAY STILL BE ON" not in status[-1] and not g._k6221_problems

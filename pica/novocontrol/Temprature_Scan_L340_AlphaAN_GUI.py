@@ -3306,10 +3306,10 @@ class Integrated_CT_GUI:
             heater_ok = False
             self.backend.last_heater_off_confirmed = False
             self.log(f"WARNING: error closing instruments: {e}")
-        self._keeper().finish()
         # Points the worker measured after the pump stopped (Stop pressed
         # mid-sweep) are still in the queue: save them before going idle.
         self._drain_queue_at_stop()
+        self._keeper().finish()
         self._stopping = False
 
         if not heater_ok:

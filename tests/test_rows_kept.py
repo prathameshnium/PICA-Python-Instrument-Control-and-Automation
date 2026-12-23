@@ -174,6 +174,12 @@ def test_output_is_off_needs_a_read_back(rel, reply):
     g._finish_run("stopped")
     assert any("Output is OFF" in t for t in logs) == (reply == "0")
     assert any("NOT CONFIRMED" in t for t in logs) == (reply != "0")
+    # never connected: nothing was asked, so nothing may be claimed
+    b = object.__new__(next(v for k, v in vars(mod).items() if k.endswith("Backend") and hasattr(v, "shutdown")))
+    b.keithley = b.k2400 = b.k6221 = b.k2182 = None
+    b.last_current_a = 0.0
+    b.shutdown()
+    assert b.off_problem
 
 
 @pytest.mark.parametrize("rel", [r for r in CV if "KE4980A" in r], ids=os.path.basename)
@@ -215,3 +221,45 @@ def test_ac_scan_reaches_its_end_with_a_locked_file(rel, lock, tmp_path):
     assert g.is_running is False, logs
     rescued = list(tmp_path.glob("ac_RESCUED_*"))
     assert len(rescued) == 1 and len(rescued[0].read_text().splitlines()) == 3, logs
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_time_scan_switches_the_bias_off_after_a_lost_link(reachable, monkeypatch):
+    mod = load("pica/keysight/Time_Scan_Dielectric_E4980A_GUI.py")
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    lcr = object.__new__(mod.LCR_Backend)
+    dead, back = MagicMock(), MagicMock()
+    dead.write.side_effect = dead.query.side_effect = IOError("TMO")
+    back.query = lambda c: "Agilent,E4980A,1,1" if "IDN" in c else "0"
+    lcr.has_opt001, lcr.params, lcr.rm = False, {"lcr_visa": "x"}, MagicMock()
+    lcr.rm.open_resource.return_value = back if reachable else dead
+    lcr.instrument = dead
+    assert lcr.close_instrument() is False            # the link was lost
+    assert lcr.close_instrument() is reachable        # Stop: once more, for the bias only
+    assert (":BIAS:STAT OFF" in [c.args[0] for c in back.write.call_args_list]) == reachable
+    if reachable:
+        assert lcr.close_instrument() is True and lcr.rm.open_resource.call_count == 1
+
+
+@pytest.mark.parametrize("rel", ["pica/novocontrol/Temprature_Scan_AlphaAN_GUI.py",
+                                 "pica/novocontrol/Temprature_Scan_L340_AlphaAN_GUI.py"], ids=os.path.basename)
+def test_last_sweep_is_rescued_too(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        text = f.read()
+    i = text.index("    def _finalize_stop(")
+    assert 0 < text.index("_drain_queue_at_stop()", i) < text.index("_keeper().finish()", i)
+
+
+@pytest.mark.parametrize("rel", IV, ids=os.path.basename)
+def test_closing_the_window_saves_kept_rows(rel, lock, tmp_path, monkeypatch):
+    mod = load(rel)
+    lock.use(mod)
+    lock.on = True
+    monkeypatch.setattr(mod, "messagebox", MagicMock())
+    g = object.__new__(next(v for v in vars(mod).values()
+                            if isinstance(v, type) and hasattr(v, "_append_row")))
+    g.log, g.data_filepath = lambda t: None, str(tmp_path / "iv.csv")
+    g.root, g.backend, g.is_running = MagicMock(), MagicMock(last_shutdown_confirmed=True), False
+    g._append_row(*[1.0] * (g._append_row.__code__.co_argcount - 1))
+    g._on_closing()
+    assert g.root.destroy.called and list(tmp_path.glob("iv_RESCUED_*"))

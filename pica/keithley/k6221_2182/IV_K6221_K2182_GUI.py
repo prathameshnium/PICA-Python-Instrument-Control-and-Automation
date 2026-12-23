@@ -1002,7 +1002,8 @@ class IV_Backend:
         k6221, self.k6221 = self.k6221, None
         k2182, self.k2182 = self.k2182, None
         last_i, self.last_current_a = self.last_current_a, 0.0
-        self.off_problem = ""
+        # "" only after OUTP? = 0 below: without a session nothing was asked.
+        self.off_problem = "not connected, state not read"
         if k6221 is not None:
             for prob in shutdown_k6221(k6221, last_current_a=last_i, close=False):
                 log(f"  Warning: {prob}")
@@ -1926,6 +1927,12 @@ class IV_GUI:
                     self.root.after_cancel(self._pump_after_id)
             except Exception:
                 pass
+        if self.is_running:
+            try:
+                self._process_queue()          # points the worker still queued
+            except Exception as e:
+                print(f"last points not saved: {e}")
+        self._keeper().finish()
         self.root.destroy()
 
 

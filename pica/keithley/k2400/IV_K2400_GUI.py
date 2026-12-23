@@ -654,7 +654,8 @@ class Keithley2400_IV_Backend:
     def shutdown(self):
         """Ramp to 0 A, output OFF, close. Never raises."""
         inst, self.keithley = self.keithley, None
-        self.off_problem = ""
+        # "" only after OUTP? = 0 below: without a session nothing was asked.
+        self.off_problem = "not connected, state not read"
         if inst is None:
             return
         try:
@@ -1797,6 +1798,12 @@ class MeasurementAppGUI:
                     self.root.after_cancel(self._pump_after_id)
             except Exception:
                 pass
+        if self.is_running:
+            try:
+                self._process_data_queue()          # points the worker still queued
+            except Exception as e:
+                print(f"last points not saved: {e}")
+        self._keeper().finish()
         self.root.destroy()
 
 

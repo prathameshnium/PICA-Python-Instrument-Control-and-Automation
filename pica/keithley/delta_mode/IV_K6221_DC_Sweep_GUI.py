@@ -916,7 +916,7 @@ class Passthrough_IV_GUI:
         if path: self.save_path = path; self.log(f"Save location set to: {path}")
     def _on_closing(self):
         if self.is_running: self.is_running = False; time.sleep(0.2)
-        self.backend.close(); self.root.destroy()
+        self.backend.close(); self._keeper().finish(); self.root.destroy()
 
 def main():
     root = tk.Tk()

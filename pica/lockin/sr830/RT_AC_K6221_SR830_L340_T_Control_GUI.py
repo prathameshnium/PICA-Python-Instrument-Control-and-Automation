@@ -3012,7 +3012,7 @@ class ACResistanceTControlGUI:
                     link, lambda t_now: self.thermometer.start_ramp(
                     control['end_temp'], control['rate'],
                     control['heater_range'], t_now),
-                    pin_temp, self.thermometer.read_temperature)
+                    pin_temp, lambda: self.thermometer.read_temperature())
             self.data_queue.put((
                 'log', "Ramp armed from %.3f K (setpoint pinned there "
                 "first): %.3f K at %.4f K/min, heater %s (RANGE %d)."

@@ -709,6 +709,8 @@ class DataWriter:
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
+    bias_uncertain = False      # True: the last close was not confirmed
+
     def __init__(self):
         self.instrument = None
         self.params = {}
@@ -859,6 +861,23 @@ class LCR_Backend:
     def close_instrument(self):
         print("--- [Backend] Closing LCR instrument connection. ---")
         inst = self.instrument
+        if not inst and self.bias_uncertain:
+            # The last close got no confirmation (link lost with the bias
+            # on): open the session once more, only to switch the bias off.
+            try:
+                inst = self.rm.open_resource(self.params["lcr_visa"])
+                inst.timeout = 5000
+                inst.read_termination = inst.write_termination = "\n"
+                if "E4980" not in inst.query("*IDN?"):
+                    raise ConnectionError("not an E4980A")
+                self.instrument = inst
+            except Exception as e:
+                print(f"  CRITICAL: cannot reach the E4980A to switch the bias off: {e}")
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                return False
         if not inst:
             return True
         bias_off = False
@@ -893,6 +912,7 @@ class LCR_Backend:
             print(f"  Warning closing VISA session: {e}")
         finally:
             self.instrument = None
+        self.bias_uncertain = not bias_off
         return bias_off
 
 
@@ -1874,9 +1894,12 @@ class TimeScan_Dielectric_GUI:
             self._set_controls_running(False)
             if instrument_opened:
                 try:
-                    self.backend.close_instruments()
-                    self.log("LCR closed after failed start "
-                             "(DC bias 0 V, OFF).")
+                    if self.backend.close_instruments() is False:
+                        self.log("CRITICAL: LCR closed after failed start, but the DC bias was NOT "
+                                 "confirmed off. Check the E4980A.")
+                    else:
+                        self.log("LCR closed after failed start "
+                                 "(DC bias 0 V, OFF).")
                 except Exception as ce:
                     self.log(f"WARNING: error closing LCR: {ce}")
             self.log(f"ERROR during startup: {traceback.format_exc()}")

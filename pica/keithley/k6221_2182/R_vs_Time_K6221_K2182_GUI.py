@@ -1310,7 +1310,17 @@ class RVsTimeK6221K2182GUI:
             q.put(("error", str(exc)))
         finally:
             set_keep_awake(False)
-            probs = shutdown_k6221(k6221, last_current_a=last_current_a, close=True)
+            probs = shutdown_k6221(k6221, last_current_a=last_current_a, close=False)
+            if k6221 is not None:
+                try:
+                    if float(k6221.query("OUTP?")) != 0:
+                        probs.append("K6221 OUTPUT IS STILL ON - CHECK FRONT PANEL")
+                except Exception as exc:
+                    probs.append(f"K6221 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL ({exc})")
+                try:
+                    k6221.close()
+                except Exception:
+                    pass
             if k2182 is not None:
                 try:
                     k2182.write("*RST")
