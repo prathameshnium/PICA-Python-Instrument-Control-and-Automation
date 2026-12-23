@@ -31,9 +31,9 @@ Explicit Non-Manual Exception Tables
 ------------------------------------
 1. ``K6221_PENDING_BENCH_EXCEPTIONS`` — pre-existing Keithley 6221 items kept
    untouched until live 6221 hardware diagnostics complete:
-     * ``SOUR:DELT:PROT`` in the 8 Delta-mode GUIs, and
-       the deliberate compliance diagnostic steps in
-       ``Diagnostics_K6221_Compliance_GUI.py``.
+     * ``SOUR:DELT:PROT`` only in the deliberate compliance diagnostic steps
+       in ``Diagnostics_K6221_Compliance_GUI.py`` (the Delta-mode GUIs send
+       the documented ``SOUR:CURR:COMP``).
      * ``SOUR:FUNC CURR`` and double-quoted ``FUNC "VOLT"`` in deferred Wave-4
        legacy ``IV_K6221_DC_Sweep_GUI.py``.
 2. ``BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS`` — commands explicitly documented
@@ -532,6 +532,7 @@ K2182A_PATTERNS = IEEE488_K2182A + [
     r"^:?SENS(?:e)?:FUNC(?:tion)?\s+'VOLT(?:age)?(?::DC)?'$",     # Sec. 2 p. 2-20; Sec. 14 Table 14-7 p. 14-7
     rf"^:?SENS(?:e)?:VOLT(?:age)?(?::DC)?(?::CHAN(?:nel)?[12])?:RANG(?:e)?:AUTO\s+{BOOL_SCPI}$",  # Sec. 14 pp. 14-7 to 14-8
     rf"^:?SENS(?:e)?:VOLT(?:age)?:CHAN(?:nel)?[12]:DFIL(?:ter)?:TCON(?:trol)?\s+(?:MOV(?:ing)?|REP(?:eat)?|{ARG})$",  # Sec. 14 p. 14-8
+    r"^:?SENS(?:e)?:VOLT(?:age)?:CHAN(?:nel)?[12]:DFIL(?:ter)?:WIND(?:ow)?\s+(?:10|[0-9](?:\.\d+)?)$",  # Sec. 3 Table 3-4 p. 3-12 (0 to 10 %)
     rf"^:?SENS(?:e)?:VOLT(?:age)?:CHAN(?:nel)?[12]:(?:LPAS|DFIL)(?::STAT(?:e)?)?(?:\s+{BOOL_SCPI}|\?)$",  # Sec. 14 p. 14-8
 ]
 
@@ -744,14 +745,6 @@ INSTRUMENT_GRAMMARS: Dict[str, List[re.Pattern]] = {
 # ---------------------------------------------------------------------------
 
 K6221_PENDING_BENCH_EXCEPTIONS: Dict[Tuple[str, str], str] = {
-    ("Delta_RT_K6221_K2182_CC34_Sensing_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_RT_K6221_K2182_CCR_Sensing_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_RT_K6221_K2182_CCR_T_Control_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_RT_K6221_K2182_L340_Sensing_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_RT_K6221_K2182_L340_T_Control_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_RT_K6221_K2182_L350_Sensing_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_RT_K6221_K2182_L350_T_Control_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
-    ("Delta_vs_Time_K6221_K2182_GUI.py", "SOUR:DELT:PROT {ARG}"): "H2-01 # BENCH CHECK PENDING",
     ("IV_K6221_DC_Sweep_GUI.py", "SOUR:FUNC CURR"): "Wave 4 legacy K6221 file (pending diagnostic)",
     ("IV_K6221_DC_Sweep_GUI.py", 'FUNC "VOLT"'): "Wave 4 legacy K2182A passthrough quoting (pending diagnostic)",
 }

@@ -2771,6 +2771,8 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
         k6221.write(f"SOUR:CURR:RANG {rng:.6e}")
     else:
         k6221.write("SOUR:CURR:RANG:AUTO ON")
+    # 0.1 to 105 V, *RST default 10 V: 6220/6221 Reference Manual, 622x-901-01
+    # Rev. C, p. 3-17 (Table 3-2) and p. 14-8 (Table 14-6).
     k6221.write(f"SOUR:CURR:COMP {float(compliance_v):g}")
     k6221.write("SOUR:CURR 0")
     k6221.write("OUTP ON")
@@ -2945,7 +2947,7 @@ def format_k2182_filter_header(enable_lpas: bool = False,
 def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
                 log_fn=None) -> dict:
     """Configure Keithley 2182/2182A for polled DC voltage readings (no SRQ)."""
-    k2182.timeout = 15000
+    k2182.timeout = 30000  # 30 s (PyVISA takes milliseconds)
     k2182.write("*RST")
     try:
         k2182.query("*OPC?")
@@ -2966,9 +2968,19 @@ def setup_k2182(k2182, *, enable_lpas: bool = False, enable_dfil: bool = True,
     k2182.write(":TRIG:COUN 1")
     k2182.write(":TRIG:DEL 0.1")
     k2182.write(":SAMP:COUN 2")
-    # Use repeating digital filter so readings do not average stale conversions
-    # across current steps (Keithley 2182A manual §3-9, Table 14-7).
+    # 2182 digital filter: 10 NEW conversions per reading, window off.
+    # Keithley 2182/2182A User's Manual, 2182A-900-01 Rev. B (May 2017):
+    #   p. 3-9: moving filter (the default): "the oldest conversion is discarded,
+    #       and the stack is re-averaged"; repeating filter: "the stack is then
+    #       cleared". So the moving filter can mix the previous point into the next.
+    #   p. 3-9: outside the window "the filter resets". Default window 0.01 % of
+    #       range = 1 uV on 10 mV: a smaller step does not reset the moving filter
+    #       (smeared), and noise above 1 uV could keep restarting a repeating one.
+    #   p. 3-12, Table 3-4: window 0 to 10 %, default 0.01; 0 taken as "NONE".
+    # Time: 5 PLC x 20 ms (50 Hz) x 2 (Front Autozero, p. 2-7) = 0.2 s, x 10 =
+    # 2 s per reading, so about 4 s per point for 2 readings; hence the 30 s limit.
     k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
+    k2182.write(":SENS:VOLT:CHAN1:DFIL:WIND 0")
     results = configure_k2182_filters(
         k2182, enable_lpas=enable_lpas, enable_dfil=enable_dfil, log_fn=log_fn
     )
@@ -2994,6 +3006,10 @@ def read_k2182_voltage(k2182) -> float:
     :SYST:ERR? with a temporary 2 s timeout (restored in finally).
     """
     try:
+        # Clear the buffer, then one :READ?. Keithley 2182/2182A User's Manual,
+        # 2182A-900-01 Rev. B (May 2017), p. 13-3/13-4: :READ? = :ABORt, :INITiate,
+        # :FETCh?, and with a sample count above 1 it fails (-225) while old readings
+        # are still in the buffer. Example program: p. E-7.
         k2182.write(":TRAC:CLE")
         voltages = k2182.query_ascii_values(":READ?")
     except Exception as exc:

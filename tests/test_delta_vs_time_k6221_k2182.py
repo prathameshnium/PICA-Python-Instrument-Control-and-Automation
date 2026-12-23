@@ -338,12 +338,11 @@ def test_keithley_idn_and_param_validation():
             raise AssertionError((cur, comp))
 
 
-def test_compliance_command_flags_the_pending_bench_check():
+def test_compliance_uses_the_documented_command_before_arming():
     src = open(MODULE_PATH, encoding="utf-8").read()
-    assert "SOUR:DELT:PROT" in src
-    i = src.index('keithley.write(f"SOUR:DELT:PROT')
-    assert "BENCH CHECK PENDING" in src[i - 500:i]
-    assert "SOUR:CURR:COMP" in src[i - 500:i]
+    assert "keithley.write(f\"SOUR:DELT:PROT" not in src
+    i = src.index('keithley.write(f"SOUR:CURR:COMP')
+    assert i < src.index('SOUR:DELT:ARM")', i)
 
 
 def test_version_header_marks_experimental():
@@ -368,7 +367,7 @@ def test_worker_happy_path_commands_csv_and_shutdown():
         # Pre-flight: end any Delta run left on the 6221, check, then reset.
         assert w[:3] == ["SOUR:SWE:ABOR", "SOUR:CLE:IMM", "*rst; status:preset; *cls"]
         assert "SOUR:DELT:HIGH 1e-06" in w
-        assert "SOUR:DELT:PROT 10.0" in w
+        assert "SOUR:CURR:COMP 10.0" in w
         assert w.index("SOUR:DELT:ARM") < w.index("INIT:IMM")
         assert w[-2:] == ["SOUR:SWE:ABOR", "SOUR:CLE:IMM"]
         assert k.closed

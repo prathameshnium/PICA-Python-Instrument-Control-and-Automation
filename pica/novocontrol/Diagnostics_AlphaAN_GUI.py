@@ -19,6 +19,15 @@
    refused before it reaches the bus). No *RST, no ACV / DCV, no MST. The
    *RST timing test lives in Alpha_VISA_Diagnostic_64bit.py --reset-test.
 
+ Lab analyzer (WinALPHA auto-detect, 22 Oct 2026):
+   Analyzer   Novocontrol ALPHA, SN 284; ZG4 sample cell interface, SN 284-0
+   *IDN?      ALPHA Analyzer, Novocontrol Technologies,
+              6.25_200_40_284_ANB_16012009_G2
+   Model      ANB = 20 MHz mainframe (AN) with dc bias option B
+              (novocontrol.de/php/ana_alpha_main.php)
+   DC bias    +/-40 V, 70 mA; not measured on this unit. TO SETTLE: confirm
+              in the Alpha manual
+
  DEPENDENCIES:
    Standard library and Tkinter; pyvisa is imported when Run is pressed, so a
    missing pyvisa is a finding, not a crash.

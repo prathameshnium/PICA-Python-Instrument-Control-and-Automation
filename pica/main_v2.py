@@ -4364,12 +4364,19 @@ class PICALauncherV2:
     # The PICA release the launcher belongs to (pyproject / CITATION.cff).
     RELEASE_VERSION = PICALauncherApp.PROGRAM_VERSION
     # Citation, kept in step with CITATION.cff (a test checks the two agree).
-    CITE_AUTHORS = (("Deshmukh", "Prathamesh"), ("Mukherjee", "Sudip"))
+    CITE_AUTHORS = (("Deshmukh", "Prathamesh Keshao"), ("Mukherjee", "Sudip"))
     CITE_TITLE = ("PICA: Advanced High-Precision Transport Measurement "
                   "Automation with Python")
     CITE_DOI = "10.5281/zenodo.18377216"
     CITE_YEAR = "2026"
     CITE_KEY = "Deshmukh_PICA_2026"
+    # Optional OSF preprint citation (unversioned manuscript record).
+    CITE_OSF_TITLE = ("PICA: Python-based Instrument Control and Automation "
+                      "for High-Precision Transport Measurements")
+    CITE_OSF_DOI = "10.17605/OSF.IO/7QK2S"
+    CITE_OSF_YEAR = "2026"
+    CITE_OSF_PUBLISHER = "OSF"
+    CITE_OSF_KEY = "Deshmukh_PICA_OSF_2026"
 
     def __init__(self, root):
         self.root = root
@@ -4771,6 +4778,92 @@ class PICALauncherV2:
         style.map('ToolbarIcon.TButton',
                   background=[('active', self.CLR_ACCENT_SOFT)],
                   foreground=[('active', self.CLR_HOVER)],
+                  lightcolor=[('active', self.CLR_ACCENT_SOFT)],
+                  darkcolor=[('active', self.CLR_ACCENT_SOFT)])
+
+        # Cite PICA dialog-only button and tab styles (other windows untouched)
+        cite_ui_font = ('Segoe UI', self.FONT_SIZE_BASE - 4)
+        cite_ui_bold = ('Segoe UI', self.FONT_SIZE_BASE - 4, 'bold')
+        style.configure('CiteTab.TButton',
+                        font=cite_ui_font,
+                        foreground=self.CLR_TEXT, background='#D9CFC4',
+                        borderwidth=0, focusthickness=1,
+                        focuscolor=self.CLR_HOVER, padding=(14, 4))
+        style.map('CiteTab.TButton',
+                  background=[('active', self.CLR_ACCENT_SOFT)],
+                  foreground=[('active', self.CLR_TEXT)])
+
+        style.configure('CiteTabActive.TButton',
+                        font=cite_ui_bold,
+                        foreground=self.CLR_TEXT, background=self.CLR_PANEL,
+                        borderwidth=0, focusthickness=1,
+                        focuscolor=self.CLR_HOVER, padding=(14, 4))
+        style.map('CiteTabActive.TButton',
+                  background=[('active', self.CLR_PANEL)],
+                  foreground=[('active', self.CLR_TEXT)])
+
+        style.configure('CitePrimary.TButton',
+                        font=cite_ui_bold,
+                        foreground=self.CLR_TEXT_LIGHT, background=self.CLR_ACCENT,
+                        bordercolor=self.CLR_HOVER, lightcolor=self.CLR_ACCENT,
+                        darkcolor=self.CLR_ACCENT, borderwidth=1,
+                        focusthickness=1, focuscolor=self.CLR_HOVER,
+                        padding=(12, 5))
+        style.map('CitePrimary.TButton',
+                  background=[('active', self.CLR_HOVER)],
+                  foreground=[('active', self.CLR_TEXT_LIGHT)],
+                  lightcolor=[('active', self.CLR_HOVER)],
+                  darkcolor=[('active', self.CLR_HOVER)])
+
+        style.configure('CiteAction.TButton',
+                        font=cite_ui_font,
+                        foreground=self.CLR_TEXT, background='#FFFFFF',
+                        bordercolor='#9E8A78', lightcolor='#FFFFFF',
+                        darkcolor='#FFFFFF', borderwidth=1, focusthickness=1,
+                        focuscolor=self.CLR_HOVER, padding=(10, 5))
+        style.map('CiteAction.TButton',
+                  background=[('active', self.CLR_HOVER)],
+                  foreground=[('active', self.CLR_TEXT_LIGHT)],
+                  lightcolor=[('active', self.CLR_HOVER)],
+                  darkcolor=[('active', self.CLR_HOVER)])
+
+        style.configure('CiteAux.TButton',
+                        font=cite_ui_font,
+                        foreground=self.CLR_TEXT, background=self.CLR_PANEL,
+                        bordercolor=self.CLR_BORDER_CRISP,
+                        lightcolor=self.CLR_PANEL, darkcolor=self.CLR_PANEL,
+                        borderwidth=1, focusthickness=1,
+                        focuscolor=self.CLR_HOVER, padding=(10, 4))
+        style.map('CiteAux.TButton',
+                  background=[('active', self.CLR_ACCENT_SOFT)],
+                  foreground=[('active', self.CLR_HOVER)],
+                  bordercolor=[('active', self.CLR_ACCENT)],
+                  lightcolor=[('active', self.CLR_ACCENT_SOFT)],
+                  darkcolor=[('active', self.CLR_ACCENT_SOFT)])
+
+        style.configure('CiteCompactAction.TButton',
+                        font=cite_ui_font,
+                        foreground=self.CLR_TEXT, background='#FFFFFF',
+                        bordercolor='#9E8A78', lightcolor='#FFFFFF',
+                        darkcolor='#FFFFFF', borderwidth=1, focusthickness=1,
+                        focuscolor=self.CLR_HOVER, padding=(9, 3))
+        style.map('CiteCompactAction.TButton',
+                  background=[('active', self.CLR_HOVER)],
+                  foreground=[('active', self.CLR_TEXT_LIGHT)],
+                  lightcolor=[('active', self.CLR_HOVER)],
+                  darkcolor=[('active', self.CLR_HOVER)])
+
+        style.configure('CiteCompactAux.TButton',
+                        font=cite_ui_font,
+                        foreground=self.CLR_TEXT, background=self.CLR_PANEL,
+                        bordercolor=self.CLR_BORDER_CRISP,
+                        lightcolor=self.CLR_PANEL, darkcolor=self.CLR_PANEL,
+                        borderwidth=1, focusthickness=1,
+                        focuscolor=self.CLR_HOVER, padding=(9, 3))
+        style.map('CiteCompactAux.TButton',
+                  background=[('active', self.CLR_ACCENT_SOFT)],
+                  foreground=[('active', self.CLR_HOVER)],
+                  bordercolor=[('active', self.CLR_ACCENT)],
                   lightcolor=[('active', self.CLR_ACCENT_SOFT)],
                   darkcolor=[('active', self.CLR_ACCENT_SOFT)])
 
@@ -12380,15 +12473,39 @@ class PICALauncherV2:
         menu.add_command(label="Select All", command=_select_all)
         txt.bind('<Button-3>', lambda e: menu.tk_popup(e.x_root, e.y_root))
 
-    def _copy_to_clipboard(self, text, what, button=None):
+    def _copy_to_clipboard(self, text, what, button=None, restore_label=None):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.log(f"Copied {what} to the clipboard.")
         if button is not None:
-            label = button.cget('text')
+            pending = getattr(button, '_copy_flash_after', None)
+            if pending is not None:
+                try:
+                    self.root.after_cancel(pending)
+                except tk.TclError:
+                    pass
+                button._copy_flash_after = None
+            if restore_label is None:
+                orig = getattr(button, '_copy_orig_label', None)
+                if orig is None:
+                    orig = button.cget('text')
+                    button._copy_orig_label = orig
+
+                def get_label(o=orig):
+                    return o
+            elif callable(restore_label):
+                get_label = restore_label
+            else:
+                def get_label(lbl=restore_label):
+                    return lbl
             button.configure(text="Copied")
-            button.after(1400, lambda: button.winfo_exists()
-                         and button.configure(text=label))
+
+            def _restore():
+                button._copy_flash_after = None
+                if button.winfo_exists():
+                    button.configure(text=get_label())
+
+            button._copy_flash_after = self.root.after(1400, _restore)
 
     # ---------------------------------------------------------- about / cite
     def _about_text(self):
@@ -12423,13 +12540,30 @@ class PICALauncherV2:
             f"Installed at        {install}",
         ])
 
-    def _cite_texts(self):
-        names = [f"{fam}, {giv[0]}." for fam, giv in self.CITE_AUTHORS]
+    def _cite_texts(self, record="zenodo"):
+        if record not in ("zenodo", "osf"):
+            raise ValueError(f"Unknown citation record: {record!r}")
+        names = [f"{fam}, " + " ".join(f"{g[0]}." for g in giv.split())
+                 for fam, giv in self.CITE_AUTHORS]
         apa_names = ", ".join(names[:-1]) + ", & " + names[-1] if len(names) > 1 else names[0]
+        bib_authors = " and ".join(f"{fam}, {giv}" for fam, giv in self.CITE_AUTHORS)
+        if record == "osf":
+            apa = (f"{apa_names} ({self.CITE_OSF_YEAR}). {self.CITE_OSF_TITLE}. "
+                   f"{self.CITE_OSF_PUBLISHER}. https://doi.org/{self.CITE_OSF_DOI}")
+            bibtex = "\n".join([
+                f"@misc{{{self.CITE_OSF_KEY},",
+                f"  author    = {{{bib_authors}}},",
+                f"  title     = {{{{{self.CITE_OSF_TITLE}}}}},",
+                f"  year      = {{{self.CITE_OSF_YEAR}}},",
+                f"  publisher = {{{self.CITE_OSF_PUBLISHER}}},",
+                f"  doi       = {{{self.CITE_OSF_DOI}}},",
+                f"  url       = {{https://doi.org/{self.CITE_OSF_DOI}}}",
+                "}",
+            ])
+            return apa, bibtex
         apa = (f"{apa_names} ({self.CITE_YEAR}). {self.CITE_TITLE} "
                f"(Version {self.RELEASE_VERSION}) [Computer software]. Zenodo. "
                f"https://doi.org/{self.CITE_DOI}")
-        bib_authors = " and ".join(f"{fam}, {giv}" for fam, giv in self.CITE_AUTHORS)
         bibtex = "\n".join([
             f"@software{{{self.CITE_KEY},",
             f"  author    = {{{bib_authors}}},",
@@ -12443,18 +12577,22 @@ class PICALauncherV2:
         ])
         return apa, bibtex
 
-    def _cite_methods_text(self):
+    def _cite_methods_text(self, record="zenodo"):
+        if record not in ("zenodo", "osf"):
+            raise ValueError(f"Unknown citation record: {record!r}")
         surnames = [fam for fam, _ in self.CITE_AUTHORS]
         who = " & ".join(surnames) if len(surnames) == 2 else ", ".join(surnames)
+        year = self.CITE_OSF_YEAR if record == "osf" else self.CITE_YEAR
+        doi = self.CITE_OSF_DOI if record == "osf" else self.CITE_DOI
         return (f"Measurements were automated using the open-source PICA "
                 f"software suite (v{self.RELEASE_VERSION}; {who}, "
-                f"{self.CITE_YEAR}, https://doi.org/{self.CITE_DOI}).")
+                f"{year}, https://doi.org/{doi}).")
 
-    def _save_bibtex(self, bibtex, parent=None):
+    def _save_bibtex(self, bibtex, parent=None, initialfile="pica.bib"):
         chosen = filedialog.asksaveasfilename(
             parent=parent,
             title="Save BibTeX citation",
-            initialfile="pica.bib",
+            initialfile=initialfile,
             defaultextension=".bib",
             filetypes=[("BibTeX file", "*.bib"), ("All files", "*.*")],
         )
@@ -12479,8 +12617,11 @@ class PICALauncherV2:
         head.pack(fill='x')
         tk.Label(head, text=title, bg=self.CLR_ACCENT, fg=self.CLR_TEXT_LIGHT,
                  font=self.FONT_TITLE).pack(anchor='w', padx=20, pady=(14, 0))
-        tk.Label(head, text=subtitle, bg=self.CLR_ACCENT, fg=self.CLR_ACCENT_SOFT,
-                 font=self.FONT_SMALL).pack(anchor='w', padx=20, pady=(0, 12))
+        sub_lbl = tk.Label(head, text=subtitle, bg=self.CLR_ACCENT,
+                           fg=self.CLR_ACCENT_SOFT, font=self.FONT_SMALL)
+        sub_lbl.pack(anchor='w', padx=20, pady=(0, 12))
+        win._head_frame = head
+        win._subtitle_label = sub_lbl
         return win
 
     def _copy_box(self, parent, text, height, width=74, mono=True):
@@ -12530,59 +12671,456 @@ class PICALauncherV2:
             self._cite_win.lift()
             self._cite_win.focus_force()
             return
-        win = self._dialog("Cite PICA",
-                           "If PICA helped your work, please cite it as below.")
-        self._cite_win = win
 
-        def _close():
+        z_apa, z_bib = self._cite_texts("zenodo")
+        z_methods = self._cite_methods_text("zenodo")
+        o_apa, o_bib = self._cite_texts("osf")
+        o_methods = self._cite_methods_text("osf")
+        records = {
+            "zenodo": {
+                "subtitle": (f"Zenodo software record, v{self.RELEASE_VERSION} "
+                             "(recommended citation)"),
+                "apa": z_apa,
+                "bibtex": z_bib,
+                "methods": z_methods,
+                "doi_url": f"https://doi.org/{self.CITE_DOI}",
+                "bib_file": "pica.bib",
+            },
+            "osf": {
+                "subtitle": "OSF preprint (optional alternative, no version number)",
+                "apa": o_apa,
+                "bibtex": o_bib,
+                "methods": o_methods,
+                "doi_url": f"https://doi.org/{self.CITE_OSF_DOI}",
+                "bib_file": "pica_osf_preprint.bib",
+            },
+        }
+        tabs_meta = (
+            ("apa", "APA", "Copy APA", "APA citation",
+             "For Word and manuscripts",
+             "Paste into Word, Docs, or a reference list."),
+            ("bibtex", "BibTeX", "Copy BibTeX", "BibTeX entry",
+             "For LaTeX, Zotero, and Mendeley",
+             "Paste into a .bib file or import via Save .bib…"),
+            ("methods", "Methods", "Copy Methods", "Methods sentence",
+             "For Experimental / Methods text",
+             "Paste directly into your Methods section."),
+        )
+        tab_order = [t[0] for t in tabs_meta]
+        tab_info = {t[0]: t for t in tabs_meta}
+        state = {"record": "zenodo", "tab": "apa"}
+
+        win = self._dialog("Cite PICA", records["zenodo"]["subtitle"])
+        win.withdraw()
+        self._cite_win = win
+        issues_url = f"{self.REPO_URL.split('/tree/')[0]}/issues"
+
+        def _cancel_flash(btn):
+            pending = getattr(btn, '_copy_flash_after', None)
+            if pending is not None:
+                try:
+                    self.root.after_cancel(pending)
+                except tk.TclError:
+                    pass
+                btn._copy_flash_after = None
+
+        def _close(_e=None):
+            _cancel_flash(copy_btn)
+            _cancel_flash(copy_doi_btn)
             self._cite_win = None
-            win.destroy()
+            if win.winfo_exists():
+                win.destroy()
+
+        def _on_destroy(event):
+            if event.widget is win:
+                _cancel_flash(copy_btn)
+                _cancel_flash(copy_doi_btn)
+                if self._cite_win is win:
+                    self._cite_win = None
 
         win.protocol("WM_DELETE_WINDOW", _close)
-        win.bind("<Escape>", lambda _e: _close())
+        win.bind("<Escape>", _close)
+        win.bind("<Destroy>", _on_destroy)
 
-        apa, bibtex = self._cite_texts()
-        methods = self._cite_methods_text()
-        issues_url = f"{self.REPO_URL.split('/tree/')[0]}/issues"
+        # OSF active banner (created before body so Tab reaches it first in OSF mode)
+        osf_banner_wrap = tk.Frame(win, bg=self.CLR_HOVER, bd=0)
+        osf_banner = tk.Frame(osf_banner_wrap, bg=self.CLR_SCAN_NEW_BG)
+        osf_banner.pack(fill='x', pady=(0, 2))
+        tk.Label(
+            osf_banner,
+            text="Showing the OSF preprint",
+            bg=self.CLR_SCAN_NEW_BG,
+            fg=self.CLR_SCAN_NEW_FG,
+            font=('Segoe UI', self.FONT_SIZE_BASE - 4, 'bold'),
+        ).pack(side='left', padx=(20, 10), pady=5)
+        osf_banner_btns = tk.Frame(osf_banner, bg=self.CLR_SCAN_NEW_BG)
+        osf_banner_btns.pack(side='right', padx=(0, 20), pady=4)
+        read_preprint_btn = ttk.Button(
+            osf_banner_btns,
+            text="Read preprint",
+            style='CiteCompactAction.TButton',
+            command=lambda: webbrowser.open(self.PREPRINT_URL),
+        )
+        read_preprint_btn.pack(side='left', padx=(0, 6))
+        back_zenodo_btn = ttk.Button(
+            osf_banner_btns,
+            text="Back to Zenodo",
+            style='CiteCompactAction.TButton',
+            command=lambda: _set_record("zenodo"),
+        )
+        back_zenodo_btn.pack(side='left')
+
+        # Main body (created before footer for top-to-bottom Tab traversal)
         body = tk.Frame(win, bg=self.CLR_APP)
-        body.pack(fill='both', expand=True, padx=20, pady=12)
-        for heading, text, height, mono in (
-                ("Citation (APA)", apa, 3, False),
-                ("BibTeX", bibtex, bibtex.count('\n') + 1, True),
-                ("DOI", f"https://doi.org/{self.CITE_DOI}", 1, True),
-                ("Methods / In-text", methods, 2, False)):
-            row = tk.Frame(body, bg=self.CLR_APP)
-            row.pack(fill='x', pady=(8, 4))
-            tk.Label(row, text=heading.upper(), bg=self.CLR_APP, fg=self.CLR_HOVER,
-                     font=self.FONT_LABEL).pack(side='left')
-            btn = ttk.Button(row, text="Copy", style='Aux.TButton')
-            btn.configure(command=lambda t=text, h=heading, b=btn:
-                          self._copy_to_clipboard(t, h, b))
-            btn.pack(side='right')
-            self._copy_box(body, text, height, mono=mono).pack(fill='x')
+
+        # Tab strip
+        tabstrip = tk.Frame(body, bg=self.CLR_APP)
+        tabstrip.pack(fill='x')
+        tabs_left = tk.Frame(tabstrip, bg=self.CLR_APP)
+        tabs_left.pack(side='left')
+
+        tab_buttons = {}
+        tab_wraps = {}
+        tab_accents = {}
+        for key, label, _cbtn, _cname, _tnote, _ahint in tabs_meta:
+            wrap = tk.Frame(tabs_left, bg=self.CLR_BORDER_CRISP, bd=0)
+            wrap.pack(side='left', padx=(0, 3), anchor='s')
+            accent = tk.Frame(wrap, height=3, bg=self.CLR_ACCENT)
+            accent.pack(fill='x', padx=1, pady=(1, 0))
+            tbtn = ttk.Button(
+                wrap,
+                text=label,
+                style='CiteTab.TButton',
+                command=lambda k=key: _set_tab(k),
+            )
+            tbtn.pack(padx=1, pady=(0, 0))
+            tbtn.bind("<Return>", lambda _e, b=tbtn: (b.invoke(), "break")[1])
+            tab_buttons[key] = tbtn
+            tab_wraps[key] = wrap
+            tab_accents[key] = accent
+
+        tab_note_lbl = tk.Label(
+            tabstrip,
+            text="",
+            bg=self.CLR_APP,
+            fg=self.CLR_TEXT_ON_APP,
+            font=('Segoe UI', self.FONT_SIZE_BASE - 4),
+        )
+        tab_note_lbl.pack(side='right', anchor='s', pady=(0, 4))
+
+        # Card holding the single fixed-size citation text box and actions
+        card_border = tk.Frame(body, bg=self.CLR_BORDER_CRISP, bd=0)
+        card_border.pack(fill='x')
+        card = tk.Frame(card_border, bg=self.CLR_PANEL, padx=11, pady=9)
+        card.pack(fill='both', expand=True, padx=1, pady=1)
+
+        prose_font = ('Segoe UI', self.FONT_SIZE_BASE - 4)
+        mono_font = ('Consolas', self.FONT_SIZE_BASE - 5)
+        mono_metrics = font.Font(root=self.root, font=mono_font)
+        char_w = max(1, mono_metrics.measure("0"))
+        line_h = max(1, mono_metrics.metrics("linespace"))
+        box_cols = 94
+        box_padx = 10
+        box_pady = 7
+        inner_px_w = box_cols * char_w
+
+        def _wrapped_lines(text):
+            total = 0
+            for raw in text.splitlines():
+                if not raw or mono_metrics.measure(raw) <= inner_px_w:
+                    total += 1
+                    continue
+                cur = ""
+                for tok in re.findall(r'\S+\s*|\s+', raw):
+                    cand = cur + tok
+                    if cur and mono_metrics.measure(cand.rstrip()) > inner_px_w:
+                        total += 1
+                        cur = tok.lstrip()
+                    else:
+                        cur = cand
+                if cur:
+                    total += 1
+            return total
+
+        bib_lines = max(_wrapped_lines(z_bib), _wrapped_lines(o_bib))
+        box_px_w = inner_px_w + 2 * box_padx + 4
+        box_px_h = bib_lines * line_h + 2 * box_pady + 4
+
+        box_holder = tk.Frame(
+            card,
+            width=box_px_w,
+            height=box_px_h,
+            bg=self.CLR_PANEL2,
+            bd=0,
+        )
+        box_holder.pack(fill='x')
+        box_holder.pack_propagate(False)
+
+        box = tk.Text(
+            box_holder,
+            wrap='word',
+            bg=self.CLR_PANEL2,
+            fg=self.CLR_TEXT,
+            bd=0,
+            padx=box_padx,
+            pady=box_pady,
+            font=prose_font,
+            highlightthickness=1,
+            highlightbackground=self.CLR_BORDER,
+            highlightcolor=self.CLR_HOVER,
+            takefocus=1,
+        )
+        box.pack(fill='both', expand=True)
+        self._make_copyable(box)
+        box.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
+        box.bind("<Shift-Tab>", lambda e: (e.widget.tk_focusPrev().focus_set(), "break")[1])
+
+        actions = tk.Frame(card, bg=self.CLR_PANEL)
+        actions.pack(fill='x', pady=(8, 0))
+
+        def _copy_active():
+            rec = records[state["record"]]
+            tkey = state["tab"]
+            _k, _lbl, _cbtn, cname, _tn, _ah = tab_info[tkey]
+            self._copy_to_clipboard(
+                rec[tkey],
+                cname,
+                copy_btn,
+                restore_label=lambda: tab_info[state["tab"]][2],
+            )
+
+        copy_btn = ttk.Button(
+            actions,
+            text="Copy APA",
+            width=13,
+            style='CitePrimary.TButton',
+            command=_copy_active,
+        )
+        copy_btn.pack(side='left', padx=(0, 8))
+
+        def _save_active_bib():
+            rec = records[state["record"]]
+            self._save_bibtex(rec["bibtex"], win, initialfile=rec["bib_file"])
+
+        save_btn = ttk.Button(
+            actions,
+            text="Save .bib…",
+            style='CiteAction.TButton',
+            command=_save_active_bib,
+        )
+        save_btn.pack(side='left')
+
+        action_hint_lbl = tk.Label(
+            actions,
+            text="",
+            bg=self.CLR_PANEL,
+            fg=self.CLR_TEXT_DIM,
+            font=('Segoe UI', self.FONT_SIZE_BASE - 4),
+        )
+        action_hint_lbl.pack(side='right', padx=(12, 0))
+
+        # DOI bar
+        doi_border = tk.Frame(body, bg=self.CLR_BORDER_CRISP, bd=0)
+        doi_border.pack(fill='x', pady=(8, 0))
+        doi_bar = tk.Frame(doi_border, bg=self.CLR_PANEL, padx=10, pady=5)
+        doi_bar.pack(fill='both', expand=True, padx=1, pady=1)
 
         tk.Label(
-            body,
-            text="Used PICA in a paper? Report it on GitHub to list it in Research Impact.",
-            bg=self.CLR_APP, fg=self.CLR_TEXT_DIM, font=self.FONT_SMALL,
-        ).pack(anchor='w', pady=(10, 0))
+            doi_bar,
+            text="DOI",
+            bg=self.CLR_PANEL,
+            fg=self.CLR_HOVER,
+            font=self.FONT_LABEL,
+        ).pack(side='left', padx=(0, 8))
 
-        foot = tk.Frame(win, bg=self.CLR_APP)
-        foot.pack(fill='x', padx=20, pady=(4, 16))
-        ttk.Button(foot, text="Save .bib…", style='Aux.TButton',
-                   command=lambda: self._save_bibtex(bibtex, win)
-                   ).pack(side='left', padx=(0, 6))
-        ttk.Button(foot, text="Open DOI", style='Aux.TButton',
-                   command=lambda: webbrowser.open(f"https://doi.org/{self.CITE_DOI}")
-                   ).pack(side='left', padx=(0, 6))
-        ttk.Button(foot, text="Preprint", style='Aux.TButton',
-                   command=lambda: webbrowser.open(self.PREPRINT_URL)
-                   ).pack(side='left', padx=(0, 6))
-        ttk.Button(foot, text="Report Paper", style='Aux.TButton',
-                   command=lambda: webbrowser.open(issues_url)
-                   ).pack(side='left')
-        ttk.Button(foot, text="Close", style='Aux.TButton',
-                   command=_close).pack(side='right')
+        doi_var = tk.StringVar(value=records["zenodo"]["doi_url"])
+        doi_entry = tk.Entry(
+            doi_bar,
+            textvariable=doi_var,
+            state='readonly',
+            readonlybackground=self.CLR_PANEL2,
+            fg=self.CLR_TEXT,
+            font=('Consolas', self.FONT_SIZE_BASE - 5),
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self.CLR_BORDER,
+            highlightcolor=self.CLR_HOVER,
+            takefocus=1,
+        )
+        doi_entry.pack(side='left', fill='x', expand=True, ipady=3, padx=(0, 8))
+        doi_entry.bind("<Control-a>",
+                       lambda e: (e.widget.selection_range(0, 'end'), "break")[1])
+
+        copy_doi_btn = ttk.Button(
+            doi_bar,
+            text="Copy DOI",
+            width=9,
+            style='CiteCompactAction.TButton',
+            command=lambda: self._copy_to_clipboard(
+                records[state["record"]]["doi_url"],
+                "DOI",
+                copy_doi_btn,
+                restore_label="Copy DOI",
+            ),
+        )
+        copy_doi_btn.pack(side='left', padx=(0, 6))
+
+        open_doi_btn = ttk.Button(
+            doi_bar,
+            text="Open DOI",
+            style='CiteCompactAux.TButton',
+            command=lambda: webbrowser.open(records[state["record"]]["doi_url"]),
+        )
+        open_doi_btn.pack(side='left')
+
+        # Quiet OSF preprint switch row (shown only in Zenodo mode)
+        osf_link_row = tk.Frame(body, bg=self.CLR_APP)
+        osf_link_btn = tk.Button(
+            osf_link_row,
+            text="Cite the OSF preprint instead",
+            command=lambda: _set_record("osf"),
+            relief='flat',
+            bd=0,
+            padx=2,
+            pady=1,
+            bg=self.CLR_APP,
+            activebackground=self.CLR_APP,
+            fg=self.CLR_TEXT,
+            activeforeground=self.CLR_META_FG,
+            font=('Segoe UI', self.FONT_SIZE_BASE - 4, 'underline'),
+            cursor='hand2',
+            takefocus=1,
+            highlightthickness=1,
+            highlightbackground=self.CLR_APP,
+            highlightcolor=self.CLR_HOVER,
+        )
+        osf_link_btn.pack(side='left')
+        osf_link_btn.bind("<Enter>", lambda _e: osf_link_btn.configure(fg=self.CLR_META_FG))
+        osf_link_btn.bind("<Leave>", lambda _e: osf_link_btn.configure(fg=self.CLR_TEXT))
+        osf_link_btn.bind("<Return>", lambda _e: (osf_link_btn.invoke(), "break")[1])
+
+        # Footer (created after body for Tab order, packed bottom before body)
+        foot_wrap = tk.Frame(win, bg=self.CLR_APP)
+        tk.Frame(foot_wrap, height=1, bg=self.CLR_BORDER_CRISP).pack(fill='x')
+        foot = tk.Frame(foot_wrap, bg=self.CLR_APP)
+        foot.pack(fill='x', padx=20, pady=(8, 11))
+
+        list_paper_btn = ttk.Button(
+            foot,
+            text="List My Paper…",
+            style='CiteAux.TButton',
+            command=lambda: webbrowser.open(issues_url),
+        )
+        list_paper_btn.pack(side='left', padx=(0, 10))
+        tk.Label(
+            foot,
+            text="Published with PICA? Add it to our docs list.",
+            bg=self.CLR_APP,
+            fg=self.CLR_TEXT_ON_APP,
+            font=('Segoe UI', self.FONT_SIZE_BASE - 4),
+        ).pack(side='left')
+        close_btn = ttk.Button(
+            foot,
+            text="Close",
+            style='CiteAux.TButton',
+            command=_close,
+        )
+        close_btn.pack(side='right')
+
+        for b in (read_preprint_btn, back_zenodo_btn, copy_btn, save_btn,
+                  copy_doi_btn, open_doi_btn, list_paper_btn, close_btn):
+            b.bind("<Return>", lambda _e, btn=b: (btn.invoke(), "break")[1])
+
+        foot_wrap.pack(side='bottom', fill='x')
+        body.pack(side='top', fill='both', expand=True, padx=20, pady=(10, 8))
+
+        def _render():
+            rec = records[state["record"]]
+            tkey = state["tab"]
+            _k, _lbl, cbtn_lbl, _cname, tnote, ahint = tab_info[tkey]
+
+            win._subtitle_label.configure(text=rec["subtitle"])
+            if state["record"] == "osf":
+                if not osf_banner_wrap.winfo_manager():
+                    osf_banner_wrap.pack(fill='x', after=win._head_frame)
+                if osf_link_row.winfo_manager():
+                    osf_link_row.pack_forget()
+            else:
+                if osf_banner_wrap.winfo_manager():
+                    osf_banner_wrap.pack_forget()
+                if not osf_link_row.winfo_manager():
+                    osf_link_row.pack(fill='x', pady=(8, 0))
+
+            for key in tab_order:
+                active = key == tkey
+                tab_buttons[key].configure(
+                    style='CiteTabActive.TButton' if active else 'CiteTab.TButton'
+                )
+                tab_accents[key].configure(
+                    bg=self.CLR_ACCENT if active else '#D9CFC4'
+                )
+                tab_wraps[key].pack_configure(pady=(0, 0) if active else (2, 0))
+
+            box.configure(state='normal',
+                          font=mono_font if tkey == "bibtex" else prose_font)
+            box.delete('1.0', 'end')
+            box.insert('1.0', rec[tkey])
+            box.yview_moveto(0.0)
+            box.configure(state='disabled')
+
+            doi_var.set(rec["doi_url"])
+            tab_note_lbl.configure(text=tnote)
+            action_hint_lbl.configure(text=ahint)
+            _cancel_flash(copy_btn)
+            copy_btn.configure(text=cbtn_lbl)
+
+        def _set_tab(tab_key):
+            state["tab"] = tab_key
+            _render()
+
+        def _set_record(rec_key):
+            state["record"] = rec_key
+            _cancel_flash(copy_doi_btn)
+            copy_doi_btn.configure(text="Copy DOI")
+            _render()
+
+        def _step_tab(delta):
+            focused = win.focus_get()
+            if isinstance(focused, (tk.Text, tk.Entry)):
+                return None
+            idx = tab_order.index(state["tab"])
+            new_tab = tab_order[(idx + delta) % len(tab_order)]
+            _set_tab(new_tab)
+            if focused in tab_buttons.values():
+                tab_buttons[new_tab].focus_set()
+            return "break"
+
+        win.bind("<Left>", lambda _e: _step_tab(-1))
+        win.bind("<Right>", lambda _e: _step_tab(1))
+
+        # Measure required size across both records and all tabs so the window
+        # never resizes when switching tabs or between Zenodo and OSF.
+        req_w = 0
+        req_h = 0
+        for rec_key in ("osf", "zenodo"):
+            state["record"] = rec_key
+            for tkey in tab_order:
+                state["tab"] = tkey
+                _render()
+                win.update_idletasks()
+                req_w = max(req_w, win.winfo_reqwidth())
+                req_h = max(req_h, win.winfo_reqheight())
+
+        state["record"] = "zenodo"
+        state["tab"] = "apa"
+        _render()
+        win.update_idletasks()
+        win.geometry(f"{req_w}x{req_h}")
+        win.minsize(req_w, req_h)
+        win.maxsize(req_w, req_h)
+        win.deiconify()
+        win.lift()
+        win.focus_set()
 
     # ------------------------------------------------------------- helpers
     def _open_path(self, path):

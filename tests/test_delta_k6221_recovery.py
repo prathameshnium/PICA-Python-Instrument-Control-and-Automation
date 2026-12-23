@@ -413,7 +413,7 @@ def _setup(mod, **kw):
 def test_setup_normal_sequence(rel, mod):
     sim, logs, k, run = _setup(mod)
     run()
-    assert sim.writes == [RESET, "SOUR:DELT:HIGH 1e-06", "SOUR:DELT:PROT 10.0",
+    assert sim.writes == [RESET, "SOUR:DELT:HIGH 1e-06", "SOUR:CURR:COMP 10.0",
                           "SOUR:DELT:ARM", "INIT:IMM"]
     assert logs == [] and k.timeout == 25000
 

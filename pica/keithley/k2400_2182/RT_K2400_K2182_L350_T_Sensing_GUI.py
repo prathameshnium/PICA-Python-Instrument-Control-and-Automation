@@ -450,7 +450,7 @@ class VT_Backend_Passive:
         self.last_compliance_tripped = False
         self.k2400.enable_source()
         # Keithley 2182/2182A setup (polled :READ?, no SRQ / bus trigger)
-        self.k2182.timeout = 15000  # 15 s (PyVISA takes milliseconds)
+        self.k2182.timeout = 30000  # 30 s (PyVISA takes milliseconds)
         self.k2182.write("*RST")
         try:
             self.k2182.query("*OPC?")  # Manual p. 12-12: wait for *RST completion
@@ -471,6 +471,19 @@ class VT_Backend_Passive:
         self.k2182.write(":TRIG:COUN 1")
         self.k2182.write(":TRIG:DEL 0.1")
         self.k2182.write(":SAMP:COUN 2")
+        # 2182 digital filter: 10 NEW conversions per reading, window off.
+        # Keithley 2182/2182A User's Manual, 2182A-900-01 Rev. B (May 2017):
+        #   p. 3-9: moving filter (the default): "the oldest conversion is discarded,
+        #       and the stack is re-averaged"; repeating filter: "the stack is then
+        #       cleared". So the moving filter can mix the previous point into the next.
+        #   p. 3-9: outside the window "the filter resets". Default window 0.01 % of
+        #       range = 1 uV on 10 mV: a smaller step does not reset the moving filter
+        #       (smeared), and noise above 1 uV could keep restarting a repeating one.
+        #   p. 3-12, Table 3-4: window 0 to 10 %, default 0.01; 0 taken as "NONE".
+        # Time: 5 PLC x 20 ms (50 Hz) x 2 (Front Autozero, p. 2-7) = 0.2 s, x 10 =
+        # 2 s per reading, so about 4 s per point for 2 readings; hence the 30 s limit.
+        self.k2182.write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
+        self.k2182.write(":SENS:VOLT:CHAN1:DFIL:WIND 0")
         for _ in range(10):
             try:
                 _err = str(self.k2182.query(":SYST:ERR?")).strip()
@@ -498,6 +511,12 @@ class VT_Backend_Passive:
     def read_k2182(self):
         """Polled :READ? (mean of 2 samples, no SRQ); K2182ReadError if it fails."""
         try:
+            # Clear the buffer, then one :READ?. Keithley 2182/2182A User's Manual,
+            # 2182A-900-01 Rev. B (May 2017), p. 13-3/13-4: :READ? = :ABORt, :INITiate,
+            # :FETCh?, and with a sample count above 1 it fails (-225) while old readings
+            # are still in the buffer. Example program: p. E-7.
+            # The service-request wait used before gave up after 10 ms and ended the
+            # run on the first point (lab log, 21 Dec 2026). Do not bring it back.
             self.k2182.write(":TRAC:CLE")
             voltages = self.k2182.query_ascii_values(":READ?")
         except Exception as exc:

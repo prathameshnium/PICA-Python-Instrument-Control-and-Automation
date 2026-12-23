@@ -17,10 +17,8 @@ Version: 1.0 (20 Dec 2026): EXPERIMENTAL / UNTESTED ON HARDWARE. Instrument
 
 Built as a 100% standalone PICA module with zero shared-backend imports.
 
-Open bench check (NOT fixed here): compliance is sent as
-`SOUR:DELT:PROT <V>`, copied from the existing Delta modules. The 6221
-manual documents compliance as `SOUR:CURR:COMP`; whether SOUR:DELT:PROT
-is accepted needs a check on the real instrument.
+Compliance is sent as `SOUR:CURR:COMP <V>` (6221 manual: 0.1 to 105 V),
+before Delta is armed.
 """
 
 import csv              # data-file rows, same writer as the other Delta modules
@@ -656,7 +654,8 @@ def setup_keithley_delta(
             break
     else:
         say(f"WARN: SOUR:DELT:NVPR? = {nvpr} after 4 tries "
-            "(check the 6221-2182A RS-232 / Trigger Link cables).")
+            "(check the 6221-2182A RS-232 / Trigger Link cables; the 6221 manual "
+            "also asks for 2182 firmware A10+ or 2182A firmware C01+).")
     filter_results = None
     if check_filters:
         filter_results = configure_delta_filters(
@@ -679,11 +678,17 @@ def setup_keithley_delta(
             f"Keithley 6221 is not disarmed before setup (SOUR:DELT:ARM? = {armed}). "
             "Press LOCAL, then EXIT on its front panel and click Start again.")
     keithley.write(f"SOUR:DELT:HIGH {current_a}")
-    # BENCH CHECK PENDING: the 6221 manual documents compliance as
-    # SOUR:CURR:COMP. Until a bench check shows that SOUR:DELT:PROT is
-    # accepted, the compliance limit set here is unverified (a -113 logged
-    # just below means that it was refused).
-    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
+    # Voltage compliance (fixed 23 Dec 2026: SOUR:DELT:PROT was sent before).
+    # Keithley 6220/6221 Reference Manual, 622x-901-01 Rev. C (Oct 2008):
+    #   p. 3-17, Table 3-2: "CURRent:COMPliance <NRf>  Sets voltage compliance
+    #       (volts). <NRf> = 0.1 to 105"; p. 14-8, Table 14-6: default 10 V.
+    #   p. 5-31, Table 5-3 lists every Delta command: no SOUR:DELT:PROT there,
+    #       nor anywhere else in the manual.
+    #   p. 5-24: Delta can abort "if the current source goes into compliance",
+    #       so the source's own limit is taken to apply in Delta Mode (inferred,
+    #       not stated outright; bench check pending).
+    # Must stay before SOUR:DELT:ARM.
+    keithley.write(f"SOUR:CURR:COMP {compliance_v}")
     errors, failure = _read_k6221_errors(keithley)
     for _code, raw in errors:
         say(f"WARN: K6221 SYST:ERR? before arming: {raw}")
@@ -1157,8 +1162,6 @@ class DeltaVsTimeGUI:
                                                  wrap='word', height=10, bd=0)
         self.console.pack(fill='both', expand=True, padx=4, pady=4)
         self.log("Console ready. Scan for instruments, choose a save location, then Start.")
-        self.log("NOTE: compliance uses SOUR:DELT:PROT, copied from the other Delta modules; "
-                 "awaiting a bench check (manual documents SOUR:CURR:COMP).")
         if pyvisa is None:
             self.log("CRITICAL: PyVISA not found. Please run 'pip install pyvisa'.")
 

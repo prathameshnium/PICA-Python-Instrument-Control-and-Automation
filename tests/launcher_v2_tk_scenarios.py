@@ -1358,7 +1358,8 @@ def test_help_documents_open_inside_the_launcher(app, key, monkeypatch):
     wins[0].destroy()
 
 
-def test_about_and_cite_are_copyable(app):
+def test_about_and_cite_are_copyable(app, tmp_path, monkeypatch):
+    import tkinter as tk
     from tkinter import ttk
     before = set(app.root.winfo_children())
     app.show_about()
@@ -1373,11 +1374,48 @@ def test_about_and_cite_are_copyable(app):
 
         def walk(w):
             for c in w.winfo_children():
-                if isinstance(c, ttk.Button) and c.cget("text") == label:
+                if isinstance(c, (ttk.Button, tk.Button)) and c.cget("text") == label:
                     hits.append(c)
                 walk(c)
         walk(win)
         return hits
+
+    def text_boxes(win):
+        hits = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, tk.Text):
+                    hits.append(c)
+                walk(c)
+        walk(win)
+        return hits
+
+    def visible_labels(win):
+        hits = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                if not c.winfo_ismapped():
+                    continue
+                if isinstance(c, (tk.Label, ttk.Label)):
+                    hits.append(c.cget("text"))
+                walk(c)
+        walk(win)
+        return hits
+
+    opened_urls = []
+    monkeypatch.setattr(launcher.webbrowser, "open",
+                        lambda url: opened_urls.append(url) or True)
+
+    saved_calls = []
+
+    def fake_save_as(**kwargs):
+        saved_calls.append(kwargs)
+        return str(tmp_path / kwargs["initialfile"])
+
+    monkeypatch.setattr(launcher.filedialog, "asksaveasfilename", fake_save_as)
+
     button(about, "Copy Info")[0].invoke()
     assert app.root.clipboard_get() == app._about_text()
 
@@ -1390,21 +1428,163 @@ def test_about_and_cite_are_copyable(app):
     app.show_cite()
     _pump(app.root, 30)
     assert _new_toplevels(app, before_again) == []
-    apa, bibtex = app._cite_texts()
-    methods = app._cite_methods_text()
-    copies = button(cite, "Copy")
-    assert len(copies) == 4
-    copies[1].invoke()
-    assert app.root.clipboard_get() == bibtex
-    copies[0].invoke()
-    assert app.root.clipboard_get() == apa
-    copies[3].invoke()
-    assert app.root.clipboard_get() == methods
-    for label in ("Save .bib…", "Open DOI", "Preprint", "Report Paper", "Close"):
-        assert button(cite, label), f"missing Cite PICA footer button: {label}"
+
+    # Single fixed-size read-only text box.
+    boxes = text_boxes(cite)
+    assert len(boxes) == 1
+    assert str(boxes[0].cget("state")) == "disabled"
+
+    z_apa, z_bib = app._cite_texts("zenodo")
+    z_methods = app._cite_methods_text("zenodo")
+    o_apa, o_bib = app._cite_texts("osf")
+    o_methods = app._cite_methods_text("osf")
+    z_doi = f"https://doi.org/{app.CITE_DOI}"
+    o_doi = f"https://doi.org/{app.CITE_OSF_DOI}"
+
+    # Window size must remain constant over every tab and both records.
+    base_size = (cite.winfo_width(), cite.winfo_height())
+    assert base_size[0] > 400 and base_size[1] > 250
+
+    # Zenodo default: APA tab active.
+    assert any("Zenodo" in s for s in visible_labels(cite))
+    assert not any("Showing the OSF preprint" in s for s in visible_labels(cite))
+    button(cite, "Copy APA")[0].invoke()
+    assert app.root.clipboard_get() == z_apa
+
+    # Keyboard Left/Right moves between tabs, and Tab leaves the read-only box.
+    apa_tab = button(cite, "APA")[0]
+    apa_tab.focus_force()
+    _pump(app.root, 20)
+    apa_tab.event_generate("<Right>")
+    _pump(app.root, 30)
+    assert button(cite, "Copy BibTeX")
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    button(cite, "BibTeX")[0].event_generate("<Left>")
+    _pump(app.root, 30)
+    assert button(cite, "Copy APA")
+
+    boxes[0].focus_force()
+    _pump(app.root, 20)
+    boxes[0].event_generate("<Tab>")
+    _pump(app.root, 20)
+    assert cite.focus_get() is button(cite, "Copy APA")[0]
+
+    # Tab chain reaches every interactive control in the dialog.
+    seen_focus = []
+    cur = apa_tab
+    for _ in range(30):
+        if cur in seen_focus:
+            break
+        seen_focus.append(cur)
+        cur = cur.tk_focusNext()
+    for lbl in ("APA", "BibTeX", "Methods", "Copy APA", "Save .bib…",
+                "Copy DOI", "Open DOI", "Cite the OSF preprint instead",
+                "List My Paper…", "Close"):
+        assert button(cite, lbl)[0] in seen_focus, f"Tab skipped {lbl}"
+    assert boxes[0] in seen_focus
+
+    # Switch to BibTeX tab and copy exact unwrapped BibTeX.
+    button(cite, "BibTeX")[0].invoke()
+    _pump(app.root, 30)
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    button(cite, "Copy BibTeX")[0].invoke()
+    assert app.root.clipboard_get() == z_bib
+
+    # Switch to Methods tab and copy exact Methods sentence.
+    button(cite, "Methods")[0].invoke()
+    _pump(app.root, 30)
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    button(cite, "Copy Methods")[0].invoke()
+    assert app.root.clipboard_get() == z_methods
+
+    # Copy DOI & Open DOI in Zenodo mode.
+    button(cite, "Copy DOI")[0].invoke()
+    assert app.root.clipboard_get() == z_doi
+    button(cite, "Open DOI")[0].invoke()
+    assert opened_urls[-1] == z_doi
+
+    # Save .bib in Zenodo mode -> pica.bib with exact Zenodo BibTeX.
+    button(cite, "Save .bib…")[0].invoke()
+    assert saved_calls[-1]["initialfile"] == "pica.bib"
+    z_file = tmp_path / "pica.bib"
+    assert z_file.read_text(encoding="utf-8") == z_bib + "\n"
+
+    # Switch to BibTeX tab, then switch to OSF preprint: tab must stay BibTeX.
+    button(cite, "BibTeX")[0].invoke()
+    _pump(app.root, 30)
+    button(cite, "Cite the OSF preprint instead")[0].invoke()
+    _pump(app.root, 40)
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    assert any("Showing the OSF preprint" in s for s in visible_labels(cite))
+    assert button(cite, "Copy BibTeX")
+    button(cite, "Copy BibTeX")[0].invoke()
+    assert app.root.clipboard_get() == o_bib
+
+    # OSF APA and Methods tabs + DOI + Read preprint + Save .bib.
+    button(cite, "APA")[0].invoke()
+    _pump(app.root, 30)
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    button(cite, "Copy APA")[0].invoke()
+    assert app.root.clipboard_get() == o_apa
+
+    button(cite, "Methods")[0].invoke()
+    _pump(app.root, 30)
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    button(cite, "Copy Methods")[0].invoke()
+    assert app.root.clipboard_get() == o_methods
+
+    button(cite, "Copy DOI")[0].invoke()
+    assert app.root.clipboard_get() == o_doi
+    button(cite, "Open DOI")[0].invoke()
+    assert opened_urls[-1] == o_doi
+
+    button(cite, "Read preprint")[0].invoke()
+    assert opened_urls[-1] == app.PREPRINT_URL
+
+    button(cite, "Save .bib…")[0].invoke()
+    assert saved_calls[-1]["initialfile"] == "pica_osf_preprint.bib"
+    o_file = tmp_path / "pica_osf_preprint.bib"
+    assert o_file.read_text(encoding="utf-8") == o_bib + "\n"
+
+    # Switch back to Zenodo: keeps Methods tab and window size.
+    button(cite, "Back to Zenodo")[0].invoke()
+    _pump(app.root, 40)
+    assert (cite.winfo_width(), cite.winfo_height()) == base_size
+    assert not any("Showing the OSF preprint" in s for s in visible_labels(cite))
+    assert button(cite, "Copy Methods")
+    button(cite, "Copy Methods")[0].invoke()
+    assert app.root.clipboard_get() == z_methods
+
+    # Footer List My Paper… opens GitHub issues (patched).
+    button(cite, "List My Paper…")[0].invoke()
+    assert opened_urls[-1].endswith("/issues")
+
+    # Switch back to OSF + BibTeX, then Close -> _cite_win resets to None.
+    button(cite, "BibTeX")[0].invoke()
+    button(cite, "Cite the OSF preprint instead")[0].invoke()
+    _pump(app.root, 30)
     button(cite, "Close")[0].invoke()
     _pump(app.root, 30)
     assert app._cite_win is None
+
+    # Reopening always starts on Zenodo + APA.
+    before_reopen = set(app.root.winfo_children())
+    app.show_cite()
+    _pump(app.root, 60)
+    cite2 = _new_toplevels(app, before_reopen)[0]
+    assert button(cite2, "Copy APA")
+    assert any("Zenodo" in s for s in visible_labels(cite2))
+    assert not any("Showing the OSF preprint" in s for s in visible_labels(cite2))
+    button(cite2, "Copy APA")[0].invoke()
+    assert app.root.clipboard_get() == z_apa
+
+    # Escape closes and resets _cite_win.
+    cite2.focus_force()
+    _pump(app.root, 20)
+    cite2.event_generate("<Escape>")
+    _pump(app.root, 40)
+    assert app._cite_win is None
+
     about.destroy()
 
 

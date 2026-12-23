@@ -38,6 +38,8 @@ EXPECTED_SETUP_WRITES = [
     ":TRIG:COUN 1",
     ":TRIG:DEL 0.1",
     ":SAMP:COUN 2",
+    ":SENS:VOLT:CHAN1:DFIL:TCON REP",
+    ":SENS:VOLT:CHAN1:DFIL:WIND 0",
 ]
 
 NON_CCR_MODULES = [
@@ -277,7 +279,7 @@ def test_non_ccr_connect_setup_read_overflow_and_recovery(filename, cls_name, ki
         be.configure_instruments(1.0, 10.0)
 
     # Check exact K2182 setup sequence + :SYST:ERR? queue drain
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
     assert k2182.writes == EXPECTED_SETUP_WRITES
     assert "*OPC?" in k2182.queries
     assert k2182.queries.count(":SYST:ERR?") == 2
@@ -305,7 +307,7 @@ def test_non_ccr_connect_setup_read_overflow_and_recovery(filename, cls_name, ki
         v_bad = be.read_voltage()[0] if kind == "iv" else be.get_measurement()[1]
         assert math.isnan(v_bad), (filename, bad, v_bad)
 
-    # Read failure: calls clear(), writes :ABOR, caps timeout to 2000 for :SYST:ERR?, restores 15000
+    # Read failure: calls clear(), writes :ABOR, caps timeout to 2000 for :SYST:ERR?, restores 30000
     k2182.writes.clear()
     k2182.queries.clear()
     k2182.timeout_at_syst_err.clear()
@@ -321,14 +323,14 @@ def test_non_ccr_connect_setup_read_overflow_and_recovery(filename, cls_name, ki
     assert ":ABOR" in k2182.writes
     assert k2182.queries == [":READ?", ":SYST:ERR?"]
     assert k2182.timeout_at_syst_err == [2000]
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
 
     # Failing :SYST:ERR? must not mask the original error and still restores timeout
     k2182.read_error = RuntimeError("ORIG_READ_ERR")
     k2182.syst_err = RuntimeError("DEAD_BUS")
     with pytest.raises(RuntimeError, match="ORIG_READ_ERR"):
         be.read_voltage() if kind == "iv" else be.get_measurement()
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
 
     # :TRAC:CLE failure is also inside the try block and gets full error recovery
     k2182.read_error = None
@@ -339,16 +341,16 @@ def test_non_ccr_connect_setup_read_overflow_and_recovery(filename, cls_name, ki
         be.read_voltage() if kind == "iv" else be.get_measurement()
     assert "TRAC_CLE_ERR" in str(excinfo.value) and "-410" in str(excinfo.value)
     assert k2182.timeout_at_syst_err == [2000]
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
 
     # Resource without clear() still recovers cleanly
     k2182_nc = FakeK2182NoClear(read_error=RuntimeError("NO_CLEAR_ERR"))
-    k2182_nc.timeout = 15000
+    k2182_nc.timeout = 30000
     be.k2182 = k2182_nc
     with pytest.raises(RuntimeError, match="NO_CLEAR_ERR"):
         be.read_voltage() if kind == "iv" else be.get_measurement()
     assert ":ABOR" in k2182_nc.writes
-    assert k2182_nc.timeout == 15000
+    assert k2182_nc.timeout == 30000
 
     # If *OPC? fails, setup calls clear() before sleep(1.0) and completes
     k2182_fb = FakeK2182(opc_error=RuntimeError("timeout"))
@@ -398,7 +400,7 @@ def test_ccr_connect_setup_read_recovery_and_idn(filename, monkeypatch):
     assert k2182.writes == [":TRAC:CLE"]
     assert k2182.queries == [":READ?"]
 
-    # Read error: clear(), :ABOR, 2 s timeout cap on :SYST:ERR?, restore 15000
+    # Read error: clear(), :ABOR, 2 s timeout cap on :SYST:ERR?, restore 30000
     k2182.writes.clear()
     k2182.queries.clear()
     k2182.timeout_at_syst_err.clear()
@@ -412,13 +414,13 @@ def test_ccr_connect_setup_read_recovery_and_idn(filename, monkeypatch):
     assert k2182.clears == 1
     assert ":ABOR" in k2182.writes
     assert k2182.timeout_at_syst_err == [2000]
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
 
     # Read error with :SYST:ERR? failing must not mask original exception and restores timeout
     k2182.syst_err = RuntimeError("bus dead")
     with pytest.raises(RuntimeError, match="VI_ERROR_TMO"):
         mod.read_k2182_voltage(k2182)
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
 
     # *OPC? fallback calls clear() before sleep(1.0)
     k2182_fb = FakeK2182(opc_error=RuntimeError("no opc"))

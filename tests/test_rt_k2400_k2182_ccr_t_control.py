@@ -59,7 +59,7 @@ def test_k2182_read_sequence_is_the_sibling_code():
         assert line in sib and line in gui, line
     assert "wait_for_srq" not in gui
     assert "assert_trigger" not in gui
-    assert "timeout = 15000" in gui
+    assert "timeout = 30000" in gui
 
 
 def test_setup_is_terminals_only_and_output_last():
@@ -89,11 +89,12 @@ def test_worker_run_header_columns_and_shutdown():
     assert n[-1] == "shutdown" and rig.k2400.adapter.closed
     # 2182/2182A: polled :READ? setup (no SRQ), reset + close at shutdown
     w = rig.k2182.writes
-    assert rig.k2182.timeout == 15000
-    assert w[:11] == [
+    assert rig.k2182.timeout == 30000
+    assert w[:13] == [
         "*RST", "*CLS", ":INIT:CONT OFF; :ABOR", ":SENS:FUNC 'VOLT:DC'",
         ":SENS:CHAN 1", ":SENS:VOLT:CHAN1:RANG:AUTO ON", ":FORM:ELEM READ",
         ":TRIG:SOUR IMM", ":TRIG:COUN 1", ":TRIG:DEL 0.1", ":SAMP:COUN 2",
+        ":SENS:VOLT:CHAN1:DFIL:TCON REP", ":SENS:VOLT:CHAN1:DFIL:WIND 0",
     ], w
     assert "*OPC?" in rig.k2182.queries
     assert ":READ?" in rig.k2182.queries

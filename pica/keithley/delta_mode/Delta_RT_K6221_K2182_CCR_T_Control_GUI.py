@@ -3109,7 +3109,8 @@ def setup_keithley_delta(
             break
     else:
         say(f"WARN: SOUR:DELT:NVPR? = {nvpr} after 4 tries "
-            "(check the 6221-2182A RS-232 / Trigger Link cables).")
+            "(check the 6221-2182A RS-232 / Trigger Link cables; the 6221 manual "
+            "also asks for 2182 firmware A10+ or 2182A firmware C01+).")
     filter_results = None
     if check_filters:
         filter_results = configure_delta_filters(
@@ -3132,11 +3133,17 @@ def setup_keithley_delta(
             f"Keithley 6221 is not disarmed before setup (SOUR:DELT:ARM? = {armed}). "
             "Press LOCAL, then EXIT on its front panel and click Start again.")
     keithley.write(f"SOUR:DELT:HIGH {current_a}")
-    # BENCH CHECK PENDING: the 6221 manual documents compliance as
-    # SOUR:CURR:COMP. Until a bench check shows that SOUR:DELT:PROT is
-    # accepted, the compliance limit set here is unverified (a -113 logged
-    # just below means that it was refused).
-    keithley.write(f"SOUR:DELT:PROT {compliance_v}")
+    # Voltage compliance (fixed 23 Dec 2026: SOUR:DELT:PROT was sent before).
+    # Keithley 6220/6221 Reference Manual, 622x-901-01 Rev. C (Oct 2008):
+    #   p. 3-17, Table 3-2: "CURRent:COMPliance <NRf>  Sets voltage compliance
+    #       (volts). <NRf> = 0.1 to 105"; p. 14-8, Table 14-6: default 10 V.
+    #   p. 5-31, Table 5-3 lists every Delta command: no SOUR:DELT:PROT there,
+    #       nor anywhere else in the manual.
+    #   p. 5-24: Delta can abort "if the current source goes into compliance",
+    #       so the source's own limit is taken to apply in Delta Mode (inferred,
+    #       not stated outright; bench check pending).
+    # Must stay before SOUR:DELT:ARM.
+    keithley.write(f"SOUR:CURR:COMP {compliance_v}")
     errors, failure = _read_k6221_errors(keithley)
     for _code, raw in errors:
         say(f"WARN: K6221 SYST:ERR? before arming: {raw}")

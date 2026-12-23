@@ -150,11 +150,62 @@ def test_cite_bibtex_methods_and_toolbar_button():
     assert f"@software{{{cls.CITE_KEY}," in bibtex
     assert cls.CITE_DOI in bibtex and cls.CITE_DOI in apa
     assert "note" not in bibtex
+    assert apa.startswith("Deshmukh, P. K., & Mukherjee, S. (")
+    assert "author    = {Deshmukh, Prathamesh Keshao and Mukherjee, Sudip}" in bibtex
     assert max(len(ln) for ln in bibtex.splitlines()) <= 95
     assert cls.RELEASE_VERSION in methods and cls.CITE_DOI in methods
     assert "self._icon('cite')" in V2_SOURCE
     assert "self._add_tooltip(cite_button, \"Cite PICA\")" in V2_SOURCE
     assert "self._add_tooltip(adv_cite, \"Cite PICA\")" in V2_SOURCE
+
+
+def test_cite_osf_preprint_record_texts():
+    cls = launcher.PICALauncherV2
+    assert cls._cite_texts(cls, "zenodo") == cls._cite_texts(cls)
+    assert cls._cite_methods_text(cls, "zenodo") == cls._cite_methods_text(cls)
+
+    apa, bibtex = cls._cite_texts(cls, "osf")
+    methods = cls._cite_methods_text(cls, "osf")
+
+    assert cls.CITE_OSF_TITLE == (
+        "PICA: Python-based Instrument Control and Automation "
+        "for High-Precision Transport Measurements"
+    )
+    assert cls.CITE_OSF_DOI == "10.17605/OSF.IO/7QK2S"
+    assert cls.CITE_OSF_YEAR == "2026"
+    assert cls.CITE_OSF_KEY == "Deshmukh_PICA_OSF_2026"
+
+    assert apa.startswith("Deshmukh, P. K., & Mukherjee, S. (2026). ")
+    assert cls.CITE_OSF_TITLE in apa
+    assert f"OSF. https://doi.org/{cls.CITE_OSF_DOI}" in apa
+    assert "[Computer software]" not in apa
+    assert f"Version {cls.RELEASE_VERSION}" not in apa
+    assert cls.CITE_DOI not in apa
+
+    assert f"@misc{{{cls.CITE_OSF_KEY}," in bibtex
+    assert "author    = {Deshmukh, Prathamesh Keshao and Mukherjee, Sudip}" in bibtex
+    assert f"title     = {{{{{cls.CITE_OSF_TITLE}}}}}" in bibtex
+    assert "year      = {2026}" in bibtex
+    assert "publisher = {OSF}" in bibtex
+    assert "version" not in bibtex
+    assert f"doi       = {{{cls.CITE_OSF_DOI}}}" in bibtex
+    assert f"url       = {{https://doi.org/{cls.CITE_OSF_DOI}}}" in bibtex
+    assert cls.CITE_DOI not in bibtex
+
+    assert f"PICA software suite (v{cls.RELEASE_VERSION};" in methods
+    assert f"https://doi.org/{cls.CITE_OSF_DOI}" in methods
+    assert cls.CITE_DOI not in methods
+
+    try:
+        cls._cite_texts(cls, "unknown")
+        raise AssertionError("expected ValueError for unknown record")
+    except ValueError:
+        pass
+    try:
+        cls._cite_methods_text(cls, "unknown")
+        raise AssertionError("expected ValueError for unknown record")
+    except ValueError:
+        pass
 
 
 def test_help_docs_are_not_handed_to_the_os():

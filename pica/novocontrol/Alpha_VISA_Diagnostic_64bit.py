@@ -17,6 +17,15 @@ running GPIB programs, resource list, *IDN? / INTTYP? on the Alpha.
 every *IDN? try afterwards - elapsed time and VISA error - until the Alpha
 answers or --wait seconds pass. It never sends ACV, DCV or MST.
 
+Lab analyzer (WinALPHA auto-detect, 22 Oct 2026):
+  Analyzer   Novocontrol ALPHA, SN 284; ZG4 sample cell interface, SN 284-0
+  *IDN?      ALPHA Analyzer, Novocontrol Technologies,
+             6.25_200_40_284_ANB_16012009_G2
+  Model      ANB = 20 MHz mainframe (AN) with dc bias option B
+             (novocontrol.de/php/ana_alpha_main.php)
+  DC bias    +/-40 V, 70 mA; not measured on this unit. TO SETTLE: confirm
+             in the Alpha manual
+
 Everything is printed and written to AlphaVisaDiag_<date>_<time>.log next
 to this file (or in the working / home folder if this one is read-only).
 Send that log back.

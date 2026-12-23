@@ -677,8 +677,10 @@ Options, or by searching for `pressure`. It is not in the Tools menu.
 **Help menu.** User Manual, README, Change Log and License open in a viewer
 inside the launcher (with **Open on GitHub** as a fallback). **About PICA**
 lists the PICA release, launcher version and environment as selectable text
-with a **Copy Info** button for bug reports; **Cite PICA** gives the citation
-in APA and BibTeX form, and the DOI, each with its own **Copy** button.
+with a **Copy Info** button for bug reports; **Cite PICA** shows the Zenodo
+software citation in **APA**, **BibTeX**, and **Methods** tabs with one-click
+copy, **Save .bib…**, and a **DOI** bar (with an optional switch to the OSF
+preprint record).
 
 **Status strip.** Both windows carry a band along their bottom edge. On Quick
 Select it holds the temperature snapshot, a pressure tile (reading "no gauge

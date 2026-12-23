@@ -361,7 +361,7 @@ def test_setup_compliance_ramp_and_shutdown_helpers():
     assert mod.k6221_compliance_tripped(k6221) is False
 
     # 2182 setup & filter toggle
-    assert k2182.timeout == 15000
+    assert k2182.timeout == 30000
     assert "*RST" in k2182.writes and "*OPC?" in k2182.queries
     assert ":INIT:CONT OFF; :ABOR" in k2182.writes
     assert ":SENS:VOLT:CHAN1:LPAS OFF" in k2182.writes
@@ -915,6 +915,7 @@ def test_setup_k2182_repeating_filter_and_error_queue_logging():
     with mock.patch.object(mod.time, "sleep", return_value=None):
         mod.setup_k2182(k2182, enable_lpas=False, enable_dfil=True, log_fn=logs.append)
     assert ":SENS:VOLT:CHAN1:DFIL:TCON REP" in k2182.writes
+    assert ":SENS:VOLT:CHAN1:DFIL:WIND 0" in k2182.writes
     assert any("-113" in m for m in logs)
 
 

@@ -7,7 +7,7 @@ Purpose: Safe, standalone SCPI compliance and filter diagnostic console for the
 
          Answers bench questions directly on real hardware:
          1. Does the Keithley 6221 accept the undocumented legacy command
-            `SOUR:DELT:PROT <V>` (sent by PICA's existing Delta modules),
+            `SOUR:DELT:PROT <V>` (sent by PICA's Delta modules before 23 Dec 2026),
             or does it only accept the manual-documented `SOUR:CURR:COMP <V>`?
          2. Are the Keithley 2182/2182A Analog Filter (`LPAS`) and Digital
             Filter (`DFIL`) RS-232 passthrough commands accepted and echoed?

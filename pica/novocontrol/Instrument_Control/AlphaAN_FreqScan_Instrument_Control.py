@@ -23,8 +23,10 @@ Instrument: the lab system this script was written for, read from
                       6.25_200_40_284_ANB_16012009_G2
            GPIB       address 10 on the BDS PC's NI GPIB card; a Keysight
                       E4991B shares that bus at 17
-           DC bias    present (used in WinDETA experiments); maximum
-                      voltage not yet confirmed
+           DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
+                      dc bias option B (novocontrol.de/php/ana_alpha_main.php);
+                      not measured on this unit. TO SETTLE: confirm
+                      in the Alpha manual
 
          This script is deliberately self-contained (PICA convention): it
          duplicates the conversion and safety logic from
@@ -51,6 +53,11 @@ FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
 # ZG4 AC-voltage ceiling: 3 Vrms up to 4 MHz, 2 Vrms from 4 to 10 MHz (ZG4
 # technical data chart - conservative reading), 1 Vrms above 10 MHz.
 # Frequency-dependent, so enforced per-point.
+# ACV is the open-circuit voltage behind the generator's 50 ohm output
+# (novocontrol.de/php/ana_alpha_main.php), so the sample gets only
+# |Z / (Z + 50 ohm)| x ACV: full ACV above a few kohm, but 0.43 V at 1 Vrms on
+# a 37.5 ohm sample (WinDETA recorded the same, 26 Oct 2026). The measured
+# impedance is not affected; only the field on a low-ohm sample is lower.
 ACV_MAX_LOW_FREQ = 3.0        # <= 4 MHz
 ACV_MAX_MID_FREQ = 2.0        # 4 - 10 MHz
 ACV_MAX_HIGH_FREQ = 1.0       # > 10 MHz

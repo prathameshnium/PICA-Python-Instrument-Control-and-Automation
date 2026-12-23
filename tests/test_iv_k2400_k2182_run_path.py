@@ -65,6 +65,8 @@ K2182_SETUP_WRITES = [
     ":TRIG:COUN 1",
     ":TRIG:DEL 0.1",
     ":SAMP:COUN 2",
+    ":SENS:VOLT:CHAN1:DFIL:TCON REP",
+    ":SENS:VOLT:CHAN1:DFIL:WIND 0",
 ]
 
 K2182_SEQUENCE = [
@@ -378,7 +380,7 @@ def test_connect_and_configure_order_and_values():
                      "ask", "enable_source"], names       # ask = :SYST:ERR? drain
     vals = {e[1]: e[2] for e in be.k2400.events if e[0] == "set"}
     assert vals == {"source_current_range": 5e-3, "compliance_voltage": 10.0, "source_current": 0}
-    assert be.rm.k2182.timeout == 15000
+    assert be.rm.k2182.timeout == 30000
     assert be.rm.k2182.actions == ["*IDN?", "*RST", "*OPC?"] + K2182_SETUP_WRITES[1:] + [":SYST:ERR?"]
 
     # Front terminals option works too, and unknown terminals are refused.

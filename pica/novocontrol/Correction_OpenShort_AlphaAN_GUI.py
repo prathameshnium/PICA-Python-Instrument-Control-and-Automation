@@ -35,8 +35,10 @@ INSTRUMENT:         The lab system this module was written for, read from
                                  6.25_200_40_284_ANB_16012009_G2
                       GPIB       address 10 on the BDS PC's NI GPIB card;
                                  a Keysight E4991B shares that bus at 17
-                      DC bias    present (used in WinDETA experiments);
-                                 maximum voltage not yet confirmed
+                      DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
+                                 dc bias option B (novocontrol.de/php/ana_alpha_main.php);
+                                 not measured on this unit. TO SETTLE: confirm
+                                 in the Alpha manual
 
 What changed from the E4980A module (the instrument swap forces all of it):
   * The E4980A measures OPEN/SHORT tables inside the meter. The Alpha has
@@ -180,6 +182,8 @@ PROGRAM_VERSION = "1.0"
 
 # Load-short calibration steps, in order (arguments from JUMP, see the
 # module docstring). Nothing outside this tuple is ever sent as ZRUNCAL=.
+# TO SETTLE with the Alpha manual (still missing, 23 Dec 2026): SL_INIT,
+# SL_SHORT, SL_100, their order, and the 100 Ohm load value.
 LOAD_SHORT_STEPS = ("SL_SHORT", "SL_100")
 LOAD_SHORT_LABELS = {"SL_SHORT": "SHORT standard",
                      "SL_100": "100 Ohm LOAD standard"}
@@ -243,6 +247,11 @@ FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
 # one flat number. The 2 Vrms mid tier is the conservative reading of the
 # manual ("3 Vrms <= 10 MHz" in one place, "2 Vrms above 4 MHz" in the
 # ZG4 chart) - we take the lower of the two.
+# ACV is the open-circuit voltage behind the generator's 50 ohm output
+# (novocontrol.de/php/ana_alpha_main.php), so the sample gets only
+# |Z / (Z + 50 ohm)| x ACV: full ACV above a few kohm, but 0.43 V at 1 Vrms on
+# a 37.5 ohm sample (WinDETA recorded the same, 26 Oct 2026). The measured
+# impedance is not affected; only the field on a low-ohm sample is lower.
 ACV_MAX_LOW_FREQ = 3.0        # <= 4 MHz
 ACV_MAX_MID_FREQ = 2.0        # 4 - 10 MHz
 ACV_MAX_HIGH_FREQ = 1.0       # > 10 MHz

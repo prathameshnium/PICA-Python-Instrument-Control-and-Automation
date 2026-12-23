@@ -66,8 +66,10 @@
                             6.25_200_40_284_ANB_16012009_G2
                  GPIB       address 10 on the BDS PC's NI GPIB card; a Keysight
                             E4991B shares that bus at 17
-                 DC bias    present (used in WinDETA experiments); maximum voltage
-                            not yet confirmed
+                 DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
+                            dc bias option B (novocontrol.de/php/ana_alpha_main.php);
+                            not measured on this unit. TO SETTLE: confirm
+                            in the Alpha manual
 
  Pure functions and the link/worker classes carry no Tk so the run path is
  testable with a fake instrument (tests/test_cv_alphaan.py).
@@ -136,8 +138,9 @@ MODULE_NAME = "CV_AlphaAN_GUI"
 # --- Absolute hardware safety limits (Alpha-AN DC bias) ---
 V_ABS_MAX = 20.0        # Hardcoded DC bias ceiling. NEVER raise this.
                         # (The Alpha-A technical data gives +/-40 V with
-                        # mainframe option B; this unit's maximum is not yet
-                        # confirmed. 20 V is the lab's standing C-V cap, the
+                        # mainframe option B, which this unit has (type ANB,
+                        # novocontrol.de/php/ana_alpha_main.php; not measured
+                        # here). 20 V is the lab's standing C-V cap, the
                         # same as the E4980A C-V module; tested to +/-20 V
                         # on this Alpha, Oct 2026, as WinDETA also allows.)
 # The AC ceiling is the ZG4's frequency-dependent one (acv_ceiling(),
@@ -703,6 +706,11 @@ FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
 # one flat number. The 2 Vrms mid tier is the conservative reading of the
 # manual ("3 Vrms <= 10 MHz" in one place, "2 Vrms above 4 MHz" in the
 # ZG4 chart) - we take the lower of the two.
+# ACV is the open-circuit voltage behind the generator's 50 ohm output
+# (novocontrol.de/php/ana_alpha_main.php), so the sample gets only
+# |Z / (Z + 50 ohm)| x ACV: full ACV above a few kohm, but 0.43 V at 1 Vrms on
+# a 37.5 ohm sample (WinDETA recorded the same, 26 Oct 2026). The measured
+# impedance is not affected; only the field on a low-ohm sample is lower.
 ACV_MAX_LOW_FREQ = 3.0        # <= 4 MHz
 ACV_MAX_MID_FREQ = 2.0        # 4 - 10 MHz
 ACV_MAX_HIGH_FREQ = 1.0       # > 10 MHz
@@ -1371,6 +1379,8 @@ class AlphaAN_Backend:
           - Novocontrol's Alpha-A technical data (rev. C): dc bias range
             +/-40 V with mainframe option B, 1 mV resolution, +/-10 mV
             accuracy, current limit about +/-70 mA, 50 ohm output impedance.
+        TO SETTLE with the Alpha manual (still missing, 23 Dec 2026; the
+        public Novocontrol pages do not show these commands).
         NOT settled: the DCV value format and unit (assumed volts, written
         with 3 decimals = the 1 mV resolution), whether DCE=0 is "off",
         whether DCV must come before or after DCE=1, and what *RST does to
@@ -1819,7 +1829,7 @@ class CVWorker:
             f"# waveform: {header_value(waveform_text(p, freq))}",
             f"# segments: {segment_text(p['cycle_mode'], p['shape'])}; Cycle counts from 1",
             "# note: Alpha-A technical data: dc bias +/-40 V with option B, current limit about +/-70 mA, "
-            "50 ohm output impedance; this unit's maximum is not confirmed and this program caps at +/-20 V; "
+            "50 ohm output impedance; this unit is type ANB (has option B) and this program caps at +/-20 V; "
             "no DC current is measured",
             "# columns: R_raw = Zs' and X_raw = Zs'' (ohm, series) from ZRE?; the 18 derived columns use "
             "f_actual(Hz), the frequency the Alpha produced; Frequency is the requested one",

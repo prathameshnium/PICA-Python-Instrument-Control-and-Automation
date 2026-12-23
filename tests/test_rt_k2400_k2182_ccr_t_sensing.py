@@ -53,7 +53,7 @@ def test_worker_run_enforce_guard():
     rig, cfg, msgs = _run()
     assert S.errors(msgs) == [], msgs
     assert rig.k2400.names()[-1] == "shutdown" and rig.k2400.adapter.closed
-    assert rig.k2182.timeout == 15000
+    assert rig.k2182.timeout == 30000
     assert "*OPC?" in rig.k2182.queries and ":READ?" in rig.k2182.queries
     assert "<GET>" not in rig.k2182.writes and "<SRQ>" not in rig.k2182.writes
     assert rig.k2182.writes[-1] == "*rst" and rig.k2182.closed

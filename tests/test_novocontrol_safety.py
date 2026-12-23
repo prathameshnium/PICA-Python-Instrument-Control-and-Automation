@@ -1151,6 +1151,23 @@ def test_initialisation_refuses_an_unsafe_parameter_set_before_connecting():
         assert fake.commands == [], (label, fake.commands)
 
 
+def test_every_alpha_program_names_the_lab_analyzer_model():
+    """Each Alpha program carries the lab unit's *IDN? model string, what ANB
+    means, and the open point about the DC bias range (user, 23 Dec 2026)."""
+    import glob
+    import os
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                        "pica", "novocontrol")
+    paths = [p for p in glob.glob(os.path.join(root, "**", "*.py"), recursive=True)
+             if os.path.basename(p) != "__init__.py"]
+    assert len(paths) >= 19
+    for path in paths:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        for needed in ("6.25_200_40_284_ANB_16012009_G2", "option B", "TO SETTLE"):
+            assert needed in text, f"{os.path.basename(path)}: {needed!r} missing"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):
