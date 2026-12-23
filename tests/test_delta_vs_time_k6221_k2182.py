@@ -447,7 +447,7 @@ def test_ls350_misses_give_nan_and_never_end_the_run():
         assert any(kind == "log" and "recovered" in p for kind, p in msgs)
 
 
-def test_two_keithley_misses_are_tolerated_three_end_the_run_safely():
+def test_keithley_misses_never_end_the_run():
     with tmpdir() as d:
         stop = threading.Event()
         k = Fake6221(voltages=[IOError("a"), IOError("b"), 1e-3], stop_after=3, stop_event=stop)
@@ -459,11 +459,16 @@ def test_two_keithley_misses_are_tolerated_three_end_the_run_safely():
 
     with tmpdir() as d:
         stop = threading.Event()
-        k = Fake6221(voltages=[IOError("a"), IOError("b"), IOError("c")])
+        k = Fake6221(voltages=[IOError("a"), IOError("b"), IOError("c"), 1e-3],
+                     stop_after=4, stop_event=stop)
         msgs, _rm = _run(_cfg(d), {K_ADDR: k}, stop)
-        assert any(kind == "error" and "3 consecutive" in p for kind, p in msgs)
+        assert not [m for m in msgs if m[0] == "error"]
+        text = "\n".join(str(p) for kind, p in msgs if kind == "log")
+        assert "NOT ANSWERING" in text and "answers again after 3" in text
+        assert [p for kind, p in msgs if kind == "alert"] == ["K6221 NOT ANSWERING - TRYING AGAIN", ""]
         assert k.writes[-2:] == ["SOUR:SWE:ABOR", "SOUR:CLE:IMM"] and k.closed
-        assert len(_read_csv(_cfg(d)['filepath'])[3:]) == 2   # third raised before its row
+        rows = _read_csv(_cfg(d)['filepath'])[3:]
+        assert len(rows) >= 4 and rows[2][3] == "NaN" and rows[-1][3] == "1.000000e+03"
 
 
 def test_duration_limit_ends_the_run_by_itself():

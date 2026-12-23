@@ -1118,13 +1118,65 @@ def entry_number(text, name):
     return value
 
 
-def append_line_durably(path, line, encoding="utf-8", newline=None):
-    """Open, append one line, flush and fsync, close (HARD-3: a power cut
-    loses at most the point being written)."""
-    with open(path, "a", encoding=encoding, newline=newline) as fh:
-        fh.write(line + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
 
 
 def acv_ceiling(freq_hz):
@@ -3951,6 +4003,7 @@ class CombinedGUI:
                 self.lcr_backend.close_instrument()
             except Exception as e:
                 print(f"Alpha-AN shutdown warning: {e}")
+            self._keeper().finish()
             self._close_data_file()
             self.is_running = False
             self._worker_phase = None
@@ -4344,6 +4397,13 @@ class CombinedGUI:
                           measuring=measuring_flag, heater=htr)
         return temp, _, htr
 
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(
+                lambda text: self._put_gui_msg("log", text=text))
+        return keeper
+
     def _run_frequency_sweep(self, target_temp, done_pts, total_pts):
         """Runs the Alpha-AN frequency sweep at one stable setpoint.
         Logs temperature (flag=1) interleaved between frequency points (§3d)."""
@@ -4470,14 +4530,13 @@ class CombinedGUI:
             tand = eps2 / (eps1 if eps1 != 0 else 1e-20)
             # HARD-3: every point is fsynced, in each ticked format.
             if pica_path:
-                append_line_durably(
-                    pica_path, "\t".join(f"{v:.6E}" for v in row))
+                self._keeper().append(pica_path, "\t".join(f"{v:.6E}" for v in row) + "\n")
             if windeta_path:
-                append_line_durably(
+                self._keeper().append(
                     windeta_path,
                     "\t".join(f"{v:.5e}" for v in windeta_row(
-                        diel, loss_phase_cp_g(R, X, f_act))),
-                    encoding="cp1252", newline="\r\n")
+                        diel, loss_phase_cp_g(R, X, f_act))) + "\n",
+                    eol="\r\n", encoding="cp1252")
             # Interleaved temperature log (flag=1) — §3c/§3d
             try:
                 self._log_temperature_point(target_temp, measuring_flag=1)

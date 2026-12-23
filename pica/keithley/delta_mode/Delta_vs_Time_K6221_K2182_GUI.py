@@ -937,7 +937,8 @@ class DeltaVsTimeGUI:
     # read plus the shutdown.
     CLOSE_WAIT_S = 60.0
     _k6221_problems = ()         # not empty: 6221 OFF not confirmed
-    MAX_K_MISSES = 3
+    MAX_K_MISSES = 3              # from here on asked less and less often
+    LINK_RETRY_S = (1, 2, 5, 10, 30, 60)   # seconds; the last one repeats until Stop
     MIN_DELAY_S = 0.2
 
     CLR_BG_DARK = '#B8A392'
@@ -1382,21 +1383,37 @@ class DeltaVsTimeGUI:
 
             t_start = time.time()
             k_misses = 0
+            k_next_try = 0.0
             t_misses = 0
             while not stop_event.is_set():
                 note = ""
-                try:
-                    voltage = read_keithley_delta_voltage(keithley)
-                    res = voltage / cfg['current']
-                    k_misses = 0
-                except Exception as ke:
-                    k_misses += 1
-                    voltage, res = math.nan, math.nan
-                    note = "K6221 miss"
-                    q.put(("log", f"WARN K6221 miss {k_misses}/{self.MAX_K_MISSES}: {ke}"))
-                    if k_misses >= self.MAX_K_MISSES:
-                        raise RuntimeError(
-                            f"Keithley 6221 failed {self.MAX_K_MISSES} consecutive reads: {ke}")
+                if time.monotonic() < k_next_try:
+                    voltage, res, note = math.nan, math.nan, "K6221 miss"
+                else:
+                    try:
+                        if k_misses and float(keithley.query("SOUR:DELT:ARM?")) == 0:
+                            raise ConnectionError(
+                                "the K6221 source is OFF (power cut?); stop and start the run")
+                        voltage = read_keithley_delta_voltage(keithley)
+                        res = voltage / cfg['current']
+                        if k_misses >= self.MAX_K_MISSES:
+                            q.put(("log", f"K6221 answers again after {k_misses} missed readings."))
+                            q.put(("alert", ""))
+                        k_misses = 0
+                    except Exception as ke:
+                        k_misses += 1
+                        voltage, res = math.nan, math.nan
+                        note = "K6221 miss"
+                        if k_misses <= self.MAX_K_MISSES or k_misses % 10 == 0:
+                            q.put(("log", f"WARN K6221 miss {k_misses}: {ke}"))
+                        if k_misses == self.MAX_K_MISSES:
+                            q.put(("log", "K6221 NOT ANSWERING: the run goes on and tries again until Stop; "
+                                          "the values are NaN meanwhile. If it lost its power, stop and "
+                                          "start the run: it is not set up again by itself."))
+                            q.put(("alert", "K6221 NOT ANSWERING - TRYING AGAIN"))
+                        if k_misses >= self.MAX_K_MISSES:
+                            k_next_try = time.monotonic() + self.LINK_RETRY_S[
+                                min(k_misses - self.MAX_K_MISSES, len(self.LINK_RETRY_S) - 1)]
 
                 temp = math.nan
                 if ls350 is not None:
@@ -1489,6 +1506,10 @@ class DeltaVsTimeGUI:
                     self._beep()
                     self._terminal_status = (f"ERROR: {payload[:80]}", self.CLR_ACCENT_RED)
                     self._set_status(*self._terminal_status)
+                elif kind == "alert":
+                    self._set_status(payload or "RUNNING", self.CLR_ACCENT_RED if payload else self.CLR_DONE)
+                    if payload:
+                        self._beep()
                 elif kind == "status":
                     self._terminal_status = payload
                     self._set_status(*payload)

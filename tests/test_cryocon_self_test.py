@@ -726,7 +726,7 @@ def test_closing_the_main_window_takes_the_self_test_down_first():
 
 
 def test_the_version_marks_the_self_test_build():
-    assert dc.DirectControlGUI.PROGRAM_VERSION == "1.5"
+    assert dc.DirectControlGUI.PROGRAM_VERSION == "1.6"
     # The self-test build is still described in the header, and so are
     # the name-form rewrite and the polling fix that followed it.
     assert "v1.3, 17 Sep 2026" in SOURCE

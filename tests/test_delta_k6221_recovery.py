@@ -488,7 +488,7 @@ def _worker_gui(rel, m, monkeypatch, sim, ls350, use_ls350=True, points=3):
     g.stop_event, g.worker_done = threading.Event(), threading.Event()
     g.cmd_queue, g.data_queue = queue.Queue(), queue.Queue()
     g._heater_problems = []
-    if rel == CCR_SENS:              # passive: a dead link ends only at Stop
+    if rel in (CCR_SENS, CCR_CTRL):  # a dead link ends only at Stop
         put = g.data_queue.put
 
         def stop_when_reported(msg):
@@ -559,7 +559,7 @@ def test_bus_error_mid_run_reopens_and_turns_off(rel, mod, monkeypatch, tmp_path
     sim = Sim6221(on_read=lambda s, n: lose_session(s) if n == 2 else None)
     g, run = _worker_gui(rel, mod, monkeypatch, sim, S.ls350_fake(), points=99)
     logs, status = run(tmp_path)
-    if rel == CCR_SENS:
+    if rel in (CCR_SENS, CCR_CTRL):
         assert "RUNTIME ERROR" not in logs and "T is still logged" in logs
     else:
         assert "RUNTIME ERROR" in logs and "3 consecutive reads" in logs

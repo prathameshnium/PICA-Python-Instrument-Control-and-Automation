@@ -204,6 +204,67 @@ def e4980a_status_note(status, overload=False):
         status, "code not in the manual; treat this point as invalid")
 
 
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
@@ -1946,6 +2007,7 @@ class LCR_Freq_GUI:
             self.backend.close_instrument()
         except Exception as e:
             self.log(f"WARNING: error closing instrument: {e}")
+        self._keeper().finish()
 
         self.lbl_current_freq.config(text="Measuring: STOPPED")
         self.start_button.config(state="normal")
@@ -2009,8 +2071,13 @@ class LCR_Freq_GUI:
                     self.lbl_current_freq.config(
                         text=f"Measuring: {format_freq_readout(f)}"
                     )
-                    self._process_sweep_point(f, R, X, status)
-                    self._update_sweep_plot()
+                    try:
+                        self._process_sweep_point(f, R, X, status)
+                        self._update_sweep_plot()
+                    except Exception:
+                        # One bad point must not stop the pump: the end of
+                        # the sweep switches the bias off.
+                        self.log(f"GUI ERROR (sweep goes on): {traceback.format_exc()}")
         except queue.Empty:
             pass
             
@@ -2349,6 +2416,12 @@ class LCR_Freq_GUI:
         else:
             self.root.destroy()
 
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
+
     def _process_sweep_point(self, f, R, X, status=0):
         overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
                     or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
@@ -2378,20 +2451,14 @@ class LCR_Freq_GUI:
         row_str = "\t".join(f"{v:.6E}" for v in row_vals)
 
         # Write to disk immediately and flush + fsync so a crash never loses the point
-        with open(self.data_filepath, "a", encoding="utf-8") as file:
-            file.write(row_str + "\n")
-            file.flush()
-            os.fsync(file.fileno())
+        self._keeper().append(self.data_filepath, row_str + "\n")
 
         status_path = getattr(self, "status_filepath", None)
         if status_path:
-            with open(status_path, "a", encoding="utf-8") as sf:
-                sf.write(
-                    f"{f:.6E}\t{R:.6E}\t{X:.6E}\t"
-                    f"{int(status):d}\t{int(overload):d}\n"
-                )
-                sf.flush()
-                os.fsync(sf.fileno())
+            self._keeper().append(
+                status_path,
+                f"{f:.6E}\t{R:.6E}\t{X:.6E}\t"
+                f"{int(status):d}\t{int(overload):d}\n")
 
         # Store all 18 columns in memory for plotting. The legacy keys
         # ("cp", "g", "rs", "rp") alias these lists, so append once only.

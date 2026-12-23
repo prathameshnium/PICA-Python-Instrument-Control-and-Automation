@@ -1403,6 +1403,34 @@ class LS350Control:
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
+    def retry_handover(self, from_output: int, to_output: int, control_input: str,
+                       pid: Tuple[float, float, float], mout_to: float, range_to: int,
+                       target_k: float, rate_k_min: float, current_temp: float,
+                       carry_sp: float, ramping: bool = True) -> None:
+        """Finish a handover() that lost a command (HANDOVER-RETRY-1, 23 Dec 2026).
+
+        The new heater goes on only after the old one was read back as off, so
+        RANGE? of the new output tells how far it got:
+          on  -> only tidy up the old output; the ramp goes on from the
+                 setpoint the new output has now;
+          off -> send the whole handover again. Without a heater the ramp ran
+                 ahead of the sample: more than 2 K apart, it starts at T.
+        """
+        if self.get_heater_range(to_output) > 0:
+            self.set_heater_range(from_output, 0)
+            self.set_mout(from_output, 0.0)
+            self.pin_idle(from_output, current_temp, stop_ramp_first=True)
+            if ramping and rate_k_min > 0:
+                self.start_ramp_single(to_output, target_k, rate_k_min, self.get_setpoint(to_output))
+            else:
+                self.pin_idle(to_output, target_k, stop_ramp_first=True)
+            return
+        if abs(float(carry_sp) - float(current_temp)) > 2.0:
+            carry_sp = current_temp
+            ramping = ramping or rate_k_min > 0      # back to a held setpoint: at the ramp rate
+        self.handover(from_output, to_output, control_input, pid, mout_to, range_to,
+                      target_k, rate_k_min, current_temp, carry_sp=carry_sp, ramping=ramping)
+
     # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:

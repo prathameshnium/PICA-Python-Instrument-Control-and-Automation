@@ -860,7 +860,8 @@ class LCR_Backend:
         print("--- [Backend] Closing LCR instrument connection. ---")
         inst = self.instrument
         if not inst:
-            return
+            return True
+        bias_off = False
         ramped = False
         if self.has_opt001:
             try:
@@ -877,6 +878,7 @@ class LCR_Backend:
                 print(f"  Warning setting :BIAS:VOLT 0: {e}")
         try:
             inst.write(":BIAS:STAT OFF")
+            bias_off = float(inst.query(":BIAS:STAT?")) == 0
         except Exception as e:
             print(f"  Warning sending :BIAS:STAT OFF: {e}")
         try:
@@ -891,6 +893,7 @@ class LCR_Backend:
             print(f"  Warning closing VISA session: {e}")
         finally:
             self.instrument = None
+        return bias_off
 
 
 class TimeScan_Backend:
@@ -965,13 +968,12 @@ class TimeScan_Backend:
             self._shut_down = True
             got = self._lock.acquire(timeout=self.FINAL_CLOSE_LOCK_WAIT_S)
             try:
-                self.lcr.close_instrument()
+                return self.lcr.close_instrument()
             finally:
                 if got:
                     self._lock.release()
-            return
         with self._lock:
-            self.lcr.close_instrument()
+            return self.lcr.close_instrument()
 
 
 # ===============================================================================
@@ -1095,8 +1097,11 @@ class TimeScanRunner:
             notes.append(f"WARNING: final flush failed: {e!r}")
         if self.close_on_exit:
             try:
-                self.backend.close_instruments()
-                notes.append("LCR closed (DC bias 0 V, OFF).")
+                if self.backend.close_instruments() is False:
+                    notes.append("CRITICAL: LCR closed, but the DC bias was NOT confirmed off. "
+                                 "Check the E4980A before touching the sample.")
+                else:
+                    notes.append("LCR closed (DC bias 0 V, OFF).")
             except Exception as e:
                 notes.append(f"WARNING: error closing LCR: {e!r}")
         for msg in notes:

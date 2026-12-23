@@ -20,6 +20,7 @@ import threading
 import queue
 from datetime import datetime
 import csv
+import io
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib as mpl
@@ -244,6 +245,67 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # -------------------------------------------------------------------------------
 # --- BACKEND INSTRUMENT CONTROL ---
 # -------------------------------------------------------------------------------
+
+
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
 
 
 class NoResponseError(Exception):
@@ -955,6 +1017,7 @@ class K197AMonitorGUI:
     def stop_measurement(self):
         if self.is_running:
             self.is_running = False
+            self._keeper().finish()
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
             self.log("Logging stopped by user.")
@@ -972,6 +1035,12 @@ class K197AMonitorGUI:
             except Exception as e:
                 self.data_queue.put(e)
                 break
+
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
 
     def _process_data_queue(self):
         """Processes data from the worker thread to update the GUI."""
@@ -997,14 +1066,11 @@ class K197AMonitorGUI:
                     self.log(f"{value:.6g} {self.active_unit}")
                     value_text = f"{value:.6e}"
 
-                with open(self.data_filepath, 'a', newline='') as f:
-                    writer = csv.writer(f)
-                    writer.writerow([
-                        datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                        f"{elapsed:.2f}",
-                        value_text,
-                        self.active_unit,
-                        raw_text])
+                line = io.StringIO()
+                csv.writer(line).writerow([
+                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    f"{elapsed:.2f}", value_text, self.active_unit, raw_text])
+                self._keeper().append(self.data_filepath, line.getvalue(), eol="\n")
 
                 if value is not None:
                     self.data_storage['time'].append(elapsed)

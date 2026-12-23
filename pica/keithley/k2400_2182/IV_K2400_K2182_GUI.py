@@ -537,6 +537,76 @@ def check_sweep_limits(points, limit, unit_name):
 # -------------------------------------------------------------------------------
 
 
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
+def output_off_problem(ask, command=":OUTP?"):
+    """'' when the source reads back as off, else what is wrong."""
+    try:
+        reply = str(ask(command)).strip().upper()
+        return "" if reply == "OFF" or float(reply) == 0 else f"{command} = {reply}"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+
+
 class IV_Backend:
     """ Manages communication with the Keithley 2400 and 2182.
     Every method is called from the worker thread only; the GUI thread
@@ -711,6 +781,7 @@ class IV_Backend:
         Never raises."""
         k2400, self.k2400 = self.k2400, None
         k2182, self.k2182 = self.k2182, None
+        self.off_problem = ""
         if k2400 is not None:
             try:
                 k2400.shutdown()
@@ -720,6 +791,7 @@ class IV_Backend:
                     k2400.write("OUTPUT OFF")
                 except Exception:
                     pass
+            self.off_problem = output_off_problem(k2400.ask)
         if k2182 is not None:
             try:
                 k2182.timeout = 2000      # a dead bus must not hold up the close
@@ -1369,20 +1441,17 @@ class IV_GUI:
             writer = csv.writer(f)
             writer.writerow(["Current (A)", "Voltage (V)", "Resistance (Ohm)", "Compliance"])
 
-    def _append_row(self, current, voltage, resistance, tripped):
-        with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
-            csv.writer(f).writerow(
-                [f"{current:.6e}", f"{voltage:.6e}", f"{resistance:.6e}",
-                 "1" if tripped else "0"])
-            try:
-                f.flush()
-                os.fsync(f.fileno())
-            except Exception:
-                pass
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
 
-    # ------------------------------------------------------------------
-    # Worker thread: owns both instruments from connect to shutdown
-    # ------------------------------------------------------------------
+    def _append_row(self, current, voltage, resistance, tripped):
+        cells = [f"{current:.6e}", f"{voltage:.6e}", f"{resistance:.6e}",
+                 "1" if tripped else "0"]
+        self._keeper().append(self.data_filepath, ",".join(cells) + "\n", eol="\r\n")
+
     def _measurement_worker(self, params, points):
         q = self.result_queue
         outcome = "finished"
@@ -1471,6 +1540,7 @@ class IV_GUI:
         self.canvas.draw_idle()
 
     def _finish_run(self, outcome):
+        self._keeper().finish()
         self.set_ui_state(running=False)
         n_pts = len(self.data_storage['current'])
         if outcome == "finished":
@@ -1479,6 +1549,11 @@ class IV_GUI:
             msg = f"STOPPED by user after {n_pts} points. Output is OFF."
         else:
             msg = f"ABORTED on error after {n_pts} points. Output is OFF. See console."
+        problem = getattr(self.backend, 'off_problem', "")
+        if isinstance(problem, str) and problem:
+            msg = (f"CRITICAL: K2400 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL "
+                   f"({problem}; {outcome} after {n_pts} points)")
+            outcome = "error"
         self.log(msg)
         if self.data_filepath:
             self.log(f"Data file: {self.data_filepath}")

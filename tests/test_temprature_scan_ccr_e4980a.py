@@ -75,11 +75,13 @@ def test_run_log_diagnostics_and_metadata():
     assert j["end_status"] == "finished" and j["parameters"]["rate_applied"] == 1.0
 
 
-def test_three_failed_points_end_the_run_with_heaters_off():
+def test_a_silent_meter_does_not_end_the_run():
     msgs, cfg, ls350, _, fake = _run(script=[None, RuntimeError("bus"), RuntimeError("bus"),
                                              RuntimeError("bus")])
-    errors = [p for k, p in msgs if k == "error"]
-    assert errors and "3 consecutive points" in errors[0]
+    assert not [p for k, p in msgs if k == "error"], msgs
+    assert any(k == "log" and "the ramp and T go on" in p for k, p in msgs)
+    _h, _rows, data = S.run_log_table(cfg)
+    assert len([r for r in data if "NaN" in r]) == 3 and len(data) > 6      # T kept, then real points
     assert "RANGE 1,0" in ls350.writes[-6:] and "RANGE 2,0" in ls350.writes[-6:]
 
 

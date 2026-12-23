@@ -944,7 +944,7 @@ def test_a_failing_sweep_does_not_kill_the_queue_pump():
     assert stops == [False]
 
 
-def test_a_locked_file_loses_only_its_own_row():
+def test_a_locked_file_loses_no_row():
     valid = mod.STATUS_RESULT_VALID
     real_open = open
     banners = []
@@ -962,8 +962,12 @@ def test_a_locked_file_loses_only_its_own_row():
                 (300.1, 2000.0, 1e5, -2e6, valid, 2000.0)]})
         windeta = [real_open(gui.windeta_filepaths[f], "rb").read()
                    for f in (1000.0, 2000.0)]
+        before = real_open(gui.freq_filepaths[1000.0], "rb").read()
+        gui._keeper().finish()                             # the file is free again
+        after = real_open(gui.freq_filepaths[1000.0], "rb").read()
+    assert after.startswith(before) and after.count(b"\n") == before.count(b"\n") + 1
     assert all(w.count(b"\r\n") == 5 for w in windeta)   # header + row
-    assert sum("WRITE ERROR" in m for m in gui.logged) == 2
+    assert sum("rows are kept" in m for m in gui.logged) == 2
     assert len(banners) == 1 and banners[0][1] is True
 
 

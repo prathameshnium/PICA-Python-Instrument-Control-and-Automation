@@ -89,15 +89,15 @@ def test_analyzer_miss_is_retried_then_kept():
     assert st.load_meta(cfg)['points_measured'] == 2
 
 
-def test_three_analyzer_misses_end_the_run_heaters_off():
+def test_three_analyzer_misses_do_not_end_the_run():
     cfg = st.step_cfg(MOD, (1000.0,), [5.0])
     ls350 = st.FollowLS350(t0=4.8)
-    msgs, _g, _f = st.run_step(MOD, ls350, sup.FakeLS340(), cfg,
-                               script=[RuntimeError("boom")] * 3)
+    msgs, _g, fake = st.run_step(MOD, ls350, sup.FakeLS340(), cfg,
+                                 script=[RuntimeError("boom")] * 3)
     errs = [p for k, p in msgs if k == "error"]
-    assert errs and "failed 3 consecutive points" in errs[0]
+    assert not errs and fake.CALLS["measured"][-1] == 1000.0, errs
     assert set(st.range_writes(ls350)[-2:]) == {"RANGE 1,0", "RANGE 2,0"}
-    assert st.load_meta(cfg)['end_status'].startswith("error")
+    assert st.load_meta(cfg)['points_measured'] == 1
 
 
 def test_gui_source_rules():

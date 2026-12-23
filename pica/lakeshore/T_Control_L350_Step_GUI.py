@@ -150,6 +150,290 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # --- BACKEND INSTRUMENT CONTROL ---
 # -------------------------------------------------------------------------------
 
+# === LINK RETRY BLOCK (LINK-RETRY-1, 23 Dec 2026) ============================
+# Same text in every program that has it (tests/test_link_retry.py compares the
+# copies): edit all of them together.
+# A lost link never ends a run. A temperature controller goes on by itself and
+# no command reaches it, so giving up would leave a heater on with nobody
+# watching. Seconds between tries; the last one repeats until Stop.
+LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+LINK_PROBE_TIMEOUT_MS = 2000      # keeps Stop quick while the link is down
+_LINK_ERRORS = ("VisaIOError", "InvalidSession", "LinkDown", "K2182ReadError",
+                "NoResponseError")
+_NUMBER_QUERIES = ("KRDG?", "SRDG?", "RDGST?", "HTR?", "HTRST?", "RANGE?", "SETP?")
+
+
+class LinkDown(Exception):
+    """An instrument did not answer, or not with what was asked for."""
+
+
+class LinkGap(Exception):
+    """The link was lost inside a command sequence that must stay whole."""
+
+
+def is_link_error(exc):
+    """True for a lost or garbled reply. Anything else is a real fault."""
+    return exc is not None and (
+        isinstance(exc, (OSError, UnicodeError))
+        or type(exc).__name__ in _LINK_ERRORS
+        or is_link_error(exc.__cause__))
+
+
+class RetryLink:
+    """The controller's VISA session, for the length of a run.
+
+    query() and write() pass straight through. After start(), one that fails
+    waits until *IDN? is answered again and is then sent once more (wait=True,
+    worker threads), or raises LinkDown so that the caller can come back with
+    try_later() (wait=False, the window's own thread). stopped() ends any
+    wait. finish() goes back to one plain try: a heater-off at the end of a
+    run must fail at once and be reported, not wait.
+
+    gaps counts the outages: a point that spans one is not a point.
+    """
+
+    def __init__(self, session, model, log=print):
+        self.session, self.model, self.log = session, model, log
+        self.address = str(getattr(session, "_resource_name", "") or "")
+        self.wait, self.stopped, self.on_back = False, None, None
+        self.gaps = self.tries = 0
+        self.strict = False           # inside whole(): do not send it again
+        self.normal_timeout = getattr(session, "timeout", None)
+
+    def __getattr__(self, name):      # clear(), timeout, read(), ...
+        if name in ("session", "stopped"):
+            raise AttributeError(name)
+        return getattr(self.session, name)
+
+    @property
+    def timeout(self):
+        return self.session.timeout
+
+    @timeout.setter
+    def timeout(self, value):
+        self.session.timeout = value
+
+    def start(self, stopped, wait, log=None, on_back=None, address=""):
+        self.address = str(address or self.address)
+        self.normal_timeout = getattr(self.session, "timeout", None)
+        self.wait, self.on_back, self.tries = wait, on_back, 0
+        self.log = log or self.log
+        self.stopped = stopped
+
+    def finish(self):
+        self.stopped = None
+
+    def write(self, command):
+        return self._do(self.session_write, command)
+
+    def query(self, command):
+        return self._do(self.session_query, command)
+
+    def session_write(self, command):
+        return self.session.write(command)
+
+    def session_query(self, command):
+        reply = self.session.query(command)
+        if self.stopped is not None and command.split(" ")[0] in _NUMBER_QUERIES:
+            try:
+                float(reply)
+            except (TypeError, ValueError):
+                raise LinkDown(f"{command} was answered with {reply!r}") from None
+        return reply
+
+    def _do(self, send, command):
+        while True:
+            try:
+                return send(command)
+            except Exception as exc:
+                if self.stopped is None or not is_link_error(exc):
+                    raise
+                if not self.wait:
+                    raise LinkDown(f"{self.model} did not answer {command}: {exc}") from exc
+                error = exc
+            if not self.wait_back(error):
+                raise LinkDown(f"stopped while the {self.model} did not answer") from error
+            if self.strict:
+                raise LinkGap(command)
+
+    def _pause(self, error):
+        """Seconds until the next try; logs the first tries, then every 10th."""
+        if self.tries == 0:
+            self.gaps += 1
+            self.log(f"WARNING: {self.model} not answering ({error}). No data until it is back. "
+                     "If its heater is on, it stays on. Trying again until Stop.")
+        elif self.tries <= 6 or self.tries % 10 == 0:
+            self.log(f"{self.model}: try {self.tries} failed ({error}).")
+        pause = LINK_RETRY_S[min(self.tries, len(LINK_RETRY_S) - 1)]
+        self.tries += 1
+        return pause
+
+    def _answers(self):
+        """'' when the right instrument answers *IDN?, else what went wrong."""
+        try:
+            try:
+                idn = self._identify(self.session)
+            except Exception:
+                if not self.address:
+                    raise
+                new = pyvisa.ResourceManager().open_resource(self.address)
+                for name in ("read_termination", "write_termination"):
+                    try:
+                        setattr(new, name, getattr(self.session, name))
+                    except Exception:
+                        pass
+                try:
+                    idn = self._identify(new)
+                except Exception:
+                    new.close()
+                    raise
+                old, self.session = self.session, new
+                try:
+                    old.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
+        if self.normal_timeout is not None:
+            self.session.timeout = self.normal_timeout
+        self.log(f"{self.model} answers again after {self.tries} tries ({idn}). The run goes on; "
+                 "nothing was switched on again.")
+        self.tries = 0
+        if self.on_back is not None:
+            self.on_back()
+        return ""
+
+    def _identify(self, session):
+        session.timeout = LINK_PROBE_TIMEOUT_MS
+        idn = str(session.query("*IDN?")).strip()
+        if self.model.split()[-1] not in idn:
+            raise LinkDown(f"*IDN? was answered with {idn!r}")
+        return idn
+
+    def wait_back(self, error):
+        while True:
+            end = time.monotonic() + self._pause(error)
+            while time.monotonic() < end:
+                if self.stopped is None or self.stopped():
+                    return False
+                time.sleep(0.1)
+            error = self._answers()
+            if not error:
+                return True
+
+    def try_later(self, error, after, resume, keep_id=None):
+        """Window thread: call resume() once the link is back. Nothing blocks
+        in between, and nothing is called after Stop."""
+        def tick():
+            if self.stopped is None or self.stopped():
+                return
+            problem = self._answers()
+            if problem:
+                self.try_later(problem, after, resume, keep_id)
+            else:
+                resume()
+        after_id = after(int(self._pause(error) * 1000), tick)
+        if keep_id is not None:
+            keep_id(after_id)
+
+
+class MeterRetry:
+    """A silent meter gives NaN and is asked less and less often, so that the
+    temperature is still logged and the cutoffs still act.
+
+    check() is run once after a gap (of the meter or of the controller) and
+    raises if the source is off: a power cut leaves it off, and a reading of
+    it would look like a real one. Nothing is switched on again.
+    """
+
+    def __init__(self, name, log=print, check=None, idle_s=0.0,
+                 after_power_cut="stop and start the run: it is not set up again by itself"):
+        self.name, self.log, self.check = name, log, check
+        self.idle_s, self.after_power_cut = idle_s, after_power_cut
+        self.misses, self.next_try, self.suspect = 0, 0.0, False
+
+    def recheck(self):
+        self.suspect = True
+
+    def read(self, ask, lost=float("nan")):
+        if time.monotonic() < self.next_try:
+            time.sleep(self.idle_s)       # worker threads: no flood of NaN rows
+            return lost
+        try:
+            if (self.misses or self.suspect) and self.check is not None:
+                self.check()
+            value = ask()
+        except Exception as exc:
+            if not (is_link_error(exc) or isinstance(exc, ValueError)):
+                raise
+            self.misses += 1
+            if self.misses <= 3 or self.misses % 10 == 0:
+                self.log(f"WARNING: {self.name} read miss {self.misses}: {exc}")
+            if self.misses == 3:
+                self.log(f"{self.name} not answering: temperature is still logged, the measured "
+                         f"value as NaN, until it is back or Stop. If it lost its power: {self.after_power_cut}.")
+            if self.misses >= 3:
+                self.next_try = time.monotonic() + LINK_RETRY_S[
+                    min(self.misses - 3, len(LINK_RETRY_S) - 1)]
+            return lost
+        if self.misses:
+            self.log(f"{self.name} answers again after {self.misses} missed reading(s).")
+        self.misses, self.next_try, self.suspect = 0, 0.0, False
+        return value
+
+
+def arm_link(session, model, stopped, wait, log, on_back=None, address=""):
+    """The session as a RetryLink that waits from now on (None stays None)."""
+    if session is None:
+        return None
+    link = session if isinstance(session, RetryLink) else RetryLink(session, model, log)
+    link.start(stopped, wait, log, on_back, address)
+    return link
+
+
+def gaps_of(link):
+    return link.gaps if isinstance(link, RetryLink) else 0
+
+
+def whole(link, send, t_now, read_t):
+    """Send a ramp start, send(t_now), as one piece. If the link is lost inside
+    it, read T again and start from the beginning: with an old T, or with a
+    setpoint that ramped on without a heater, the sample would be heated at
+    full power instead of at the ramp rate. Returns the T it started from."""
+    if not isinstance(link, RetryLink):
+        send(t_now)
+        return t_now
+    while True:
+        gaps, link.strict = link.gaps, True
+        try:
+            send(t_now)
+        except LinkGap:
+            pass
+        finally:
+            link.strict = False
+        if link.gaps == gaps:
+            return t_now
+        t_now = read_t()
+        while not (math.isfinite(t_now) and t_now > 0):
+            if link.stopped is None or link.stopped():
+                raise LinkDown("stopped before the ramp was started")
+            time.sleep(2)
+            t_now = read_t()
+
+
+def end_link(link):
+    """First step of every shutdown: back to one plain try per command."""
+    if isinstance(link, RetryLink):
+        link.finish()
+
+
+def source_is_on(ask, name, command="OUTP?"):
+    """Raise LinkDown when the source reports that it is off (reply 0)."""
+    if float(ask(command)) == 0:
+        raise LinkDown(f"the {name} output is OFF (power cut?); stop and start the run")
+# === end of LINK RETRY BLOCK =================================================
+
+
 class Lakeshore_Backend:
     MODEL_TOKENS = ("MODEL350", "MODEL 350")
     HEATER_ERRORS = {
@@ -317,6 +601,7 @@ class Lakeshore_Backend:
 
     def shutdown(self):
         confirmed = True
+        end_link(self.lakeshore)
         if self.lakeshore:
             try:
                 confirmed = self.stop_ramp()
@@ -1573,6 +1858,12 @@ class TempControlGUI:
         try:
             self._put_gui_msg("log", text="Connecting to Lakeshore...")
             idn = self.backend.connect(self.params["ls_visa"])
+            # LINK-RETRY-1: from here on a lost link is waited for until Stop.
+            if getattr(self.backend, 'lakeshore', None) is not None:
+                self.backend.lakeshore = arm_link(
+                    self.backend.lakeshore, "Lake Shore 350", lambda: not self.is_running, True,
+                    lambda text: self._put_gui_msg("log", text=text),
+                    address=self.params["ls_visa"])
             self._put_gui_msg("log", text=f"Connected: {idn}")
             last_htr_error = 0
             try:
@@ -1618,9 +1909,11 @@ class TempControlGUI:
                 )
 
                 temp_now = self.backend.get_temperature()
-                self.backend.configure_ramp(
-                    target, self.params["rate"], self.params["heater_range"], temp_now
-                )
+                link = self.backend.lakeshore
+                temp_now = whole(
+                    link, lambda t_now: self.backend.configure_ramp(
+                    target, self.params["rate"], self.params["heater_range"], t_now),
+                    temp_now, lambda: self.backend.get_temperature())
 
                 stable_start_time = None
                 consecutive_in_band = 0
@@ -1704,6 +1997,7 @@ class TempControlGUI:
                             self._put_gui_msg("log", text=f"PID update failed: {e}")
 
                     # 2. Get hardware status + RDGST? / HTRST?
+                    gaps = gaps_of(link)
                     temp, resistance, htr = self.backend.get_status()
                     rd_status = ""
                     try:
@@ -1727,6 +2021,13 @@ class TempControlGUI:
                                 self._put_gui_msg("log", text="Heater error cleared (HTRST? 1 = 0).")
                     except Exception:
                         pass
+
+                    if gaps_of(link) != gaps:     # an outage in between: read again
+                        consecutive_in_band = 0
+                        stable_start_time = None
+                        if phase == "SOAKING":
+                            phase = "RAMPING"
+                        continue
 
                     elapsed = time.time() - self.start_time
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1852,6 +2153,8 @@ class TempControlGUI:
                 self._put_gui_msg("log", text="Measurement Sequence Complete.")
                 self.is_running = False
 
+        except LinkDown:
+            pass                  # Stop during an outage
         except Exception as e:
             had_error = True
             self._put_gui_msg(

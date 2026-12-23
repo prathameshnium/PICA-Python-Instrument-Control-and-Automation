@@ -208,17 +208,26 @@ def check_single_zero_range_reply_is_not_a_trip(mod, cls_name):
 
 
 def check_partial_read_failure(mod, cls_name):
-    """KRDG? good but HTR? dead: three misses end the run, and the cutoff
+    """KRDG? good but HTR? dead: the run goes on until Stop, and the cutoff
     still works on the KRDG? value."""
+    stop, asked = [], []
+
+    def before(g):
+        stop.append(g.stop_event)
+        g.LINK_RETRY_S = (0.01,)
+
     def dead_htr(ls, cmd):
         if cmd.startswith("HTR?") and heaters_on(ls):
+            asked.append(cmd)
+            if len(asked) == 12:
+                stop[-1].set()
             return RuntimeError("VI_ERROR_TMO")
         return None
 
     ls350 = ScriptedLS350(4.0, dead_htr, goal=12.0 if cls_name == HEATING else None)
-    msgs, _ = run(mod, cls_name, ls350, make_cfg(mod, cls_name))
-    errs = [p for k, p in msgs if k == "error"]
-    assert errs and "LS350 failed 3 consecutive reads" in errs[0], text_of(msgs)
+    msgs, _ = run(mod, cls_name, ls350, make_cfg(mod, cls_name), before=before)
+    assert not [p for k, p in msgs if k == "error"], text_of(msgs)
+    assert "ITS HEATER MAY BE ON" in text_of(msgs) and len(asked) >= 12
     assert set(st.range_writes(ls350)[-2:]) == {"RANGE 1,0", "RANGE 2,0"}
 
     hot = {'n': 0}
@@ -231,7 +240,7 @@ def check_partial_read_failure(mod, cls_name):
         return dead_htr(ls, cmd) if hot['n'] > 1 else None
 
     cfg = make_cfg(mod, cls_name)
-    msgs, _ = run(mod, cls_name, ScriptedLS350(4.0, dead_and_hot), cfg)
+    msgs, _ = run(mod, cls_name, ScriptedLS350(4.0, dead_and_hot), cfg, before=before)
     assert "SAFETY CUTOFF" in text_of(msgs), text_of(msgs)
     assert meta_of(mod, cfg)['end_status'].startswith("safety cutoff"), meta_of(mod, cfg)['end_status']
 
@@ -321,14 +330,21 @@ def check_delay_watches_stop_and_cutoff(mod, cls_name):
     assert "25.000 K" in raises(mod.SafetyCutoffReached, g._wait_watching_cutoff, 30.0, ls, "A", 20.0)
     assert time.monotonic() - t0 < 5 and not temps
     assert g._wait_watching_cutoff(0.0, ls, "A", 20.0) is False
-    # invalid status: not a real 25 K; dead LS350: the run ends, no endless wait
+    # invalid status: not a real 25 K; dead LS350: tried again until Stop
     ls.get_temperature, ls.get_reading_status = (lambda _i: 25.0), (lambda _i: "T under")
     assert g._wait_watching_cutoff(0.05, ls, "A", 20.0) is False
 
     def dead(_i):
         raise RuntimeError("TMO")
-    ls.get_temperature = dead
-    raises(mod.RunGuardError, g._wait_watching_cutoff, 30.0, ls, "A", 20.0)
+    ls.get_temperature, tries = dead, []
+
+    def reopen():
+        tries.append(1)
+        if len(tries) == 4:
+            g.stop_event.set()
+        raise RuntimeError("TMO")
+    ls._reopen, g.LINK_RETRY_S = reopen, (0.01,)
+    assert g._wait_watching_cutoff(30.0, ls, "A", 20.0) is True and len(tries) == 4
     g.stop_event.set()
     assert g._wait_watching_cutoff(3600.0, ls, "A", 20.0) is True
 

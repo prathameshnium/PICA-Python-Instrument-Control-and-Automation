@@ -459,7 +459,7 @@ def test_nb_new_01_and_h3_06_ccr_k6517b_control_heater_safety_parity():
     # Cutoff evaluated BEFORE handover_decision() and checks math.isfinite(t0)
     assert "if not math.isfinite(t0):" in src
     i_cutoff = src.index("cutoff_hit = math.isfinite(t_after) and t_after >= cfg['cutoff']")
-    i_handover = src.index("action = handover_decision(")
+    i_handover = src.index("action = switch or handover_decision(")
     assert i_cutoff < i_handover
 
 

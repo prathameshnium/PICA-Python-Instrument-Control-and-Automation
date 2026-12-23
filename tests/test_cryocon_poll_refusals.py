@@ -150,6 +150,7 @@ def _panel(link=None):
     gui._poll_after_id = None
     gui._poll_stage = 0
     gui._poll_notes = {}
+    gui.POLL_IN_BACKGROUND = False      # the rules are tested without threads
     gui._require_connection = lambda: True
     return gui, link
 
@@ -163,6 +164,41 @@ def _cycles(gui, count):
 
 
 # ------------------------------------------------------------------ tests
+
+def test_the_window_does_not_wait_for_an_answer():
+    """v1.6: the questions are asked on another thread, one at a time."""
+    if _skip_without_pyvisa():
+        return
+    import threading
+    import time
+    gui, link = _panel()
+    gui.POLL_IN_BACKGROUND = True
+    jobs, askers, release = [], set(), threading.Event()
+    gui.root.after = lambda ms, fn, *a: jobs.append((fn, a)) or len(jobs)
+    real = link.query
+
+    def slow(command):
+        askers.add(threading.current_thread())
+        release.wait(20)
+        return real(command)
+    link.query = slow
+    t0 = time.monotonic()
+    gui._start_polling()
+    for _ in range(5):                      # the window's own loop goes on
+        fn, args = jobs.pop()
+        fn(*args)
+    assert time.monotonic() - t0 < 2 and gui.status_labels["temp_A"].text != "77.350 K"
+    release.set()
+    end = time.monotonic() + 20
+    while "control_status" not in gui._poll_refused and time.monotonic() < end:
+        fn, args = jobs.pop()
+        fn(*args)
+        time.sleep(0.01)
+    assert gui.status_labels["control_status"].text == "no answer" and gui.polling_active
+    assert threading.main_thread() not in askers
+    gui._stop_polling()
+
+
 
 def test_the_lab_unit_keeps_polling_and_is_asked_control_once():
     if _skip_without_pyvisa():

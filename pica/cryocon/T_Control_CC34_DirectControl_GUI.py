@@ -55,6 +55,10 @@ v1.4, 25 Sep 2026. Addresses the control loops BY NAME (HEATER = loop 1,
 AOUT = loop 2), which is the only form the lab Model 34 answers; the
 numbered form stays as a probed fallback.
 
+v1.6, 23 Dec 2026. Live polling asks its questions in the background, so the
+window no longer freezes while the instrument does not answer. A button
+pressed while a question is open still waits for that one answer.
+
 v1.5, 25 Sep 2026. Live polling tells a refused query from a dead bus.
 The lab unit refuses CONTROL?, and each poll cycle paid a 10 s timeout
 for it on the Tk thread; a genuinely dead bus was polled for ever,
@@ -491,6 +495,10 @@ class CryoconLink:
     control command goes through.
     """
 
+    # Live polling asks from its own thread: one exchange at a time, or a
+    # reply would be read as the answer to another question.
+    _io_lock = threading.RLock()
+
     def __init__(self, visa_address, timeout_ms=CRYOCON_TIMEOUT_MS,
                  log=None):
         # Gate on the module object, not on the import-time flag: the test
@@ -570,24 +578,26 @@ class CryoconLink:
             time.sleep(gap)
 
     def query(self, command):
-        if self.instrument is None:
-            raise ConnectionError("Not connected to the Cryocon.")
-        self._pace()
-        try:
-            reply = self.instrument.query(command)
-        finally:
-            self._last_io = time.time()
+        with self._io_lock:
+            if self.instrument is None:
+                raise ConnectionError("Not connected to the Cryocon.")
+            self._pace()
+            try:
+                reply = self.instrument.query(command)
+            finally:
+                self._last_io = time.time()
         return reply.strip()
 
     def write(self, command):
         """Only the direct-control module calls this."""
-        if self.instrument is None:
-            raise ConnectionError("Not connected to the Cryocon.")
-        self._pace()
-        try:
-            self.instrument.write(command)
-        finally:
-            self._last_io = time.time()
+        with self._io_lock:
+            if self.instrument is None:
+                raise ConnectionError("Not connected to the Cryocon.")
+            self._pace()
+            try:
+                self.instrument.write(command)
+            finally:
+                self._last_io = time.time()
 
     def reconnect(self):
         """Drop the session and open a fresh one. Sends no SCPI beyond
@@ -603,7 +613,8 @@ class CryoconLink:
     def close(self):
         """Close the session only. No *RST, no STOP, no heater, loop or
         setpoint command, so whatever is driving the cryostat carries on."""
-        self._drop_session()
+        with self._io_lock:
+            self._drop_session()
 
 
 class Cryocon34Backend:
@@ -1345,7 +1356,7 @@ class DirectControlGUI:
     #      module sent before was 'LOOP <n>:...' and none of it ever
     #      reached the lab unit. See Cryocon34Backend.LOOP_NAMES.
     # 1.5: polling asks a refused query once, and stops on a dead bus.
-    PROGRAM_VERSION = "1.5"
+    PROGRAM_VERSION = "1.6"
     PROGRAM_NAME = "Cryocon 34 Direct Control Utility"
 
     # Color scheme (identical to reference programme)
@@ -3431,7 +3442,7 @@ class DirectControlGUI:
         self.log(f"Live status polling started ({self.POLL_STAGE_COUNT} "
                  f"groups at {self.POLL_STAGE_MS} ms; full refresh every "
                  f"{self.POLL_STAGE_COUNT * self.POLL_STAGE_MS / 1000:.1f} s).")
-        self._poll_loop()
+        self._poll_begin()
 
     def _stop_polling(self):
         """Stop the polling loop and cancel any queued tick."""
@@ -3446,6 +3457,60 @@ class DirectControlGUI:
         self.poll_btn.config(text="Start Polling")
         if self.is_connected:
             self.log("Live status polling stopped.")
+
+    # The questions of a group are asked on a thread of their own, so that one
+    # that is never answered (10 s each) does not freeze the window. What a
+    # reply or a silence means is still decided in _poll_loop().
+    POLL_IN_BACKGROUND = True
+    POLL_CHECK_MS = 30
+
+    def _poll_begin(self):
+        """Ask one group in the background, then hand the replies to
+        _poll_loop() on the window's thread."""
+        self._poll_after_id = None
+        if not self.polling_active or not self.is_connected:
+            return
+        if not self.POLL_IN_BACKGROUND:
+            self._poll_loop()
+            return
+        questions, replies = [], {}
+        self._poll_questions = questions          # _poll_field() only notes them
+        try:
+            self._poll_stage_dispatch(getattr(self, '_poll_stage', 0) % self.POLL_STAGE_COUNT)
+        finally:
+            self._poll_questions = None
+        known = set(self.__dict__.get('_poll_answered') or ()) | set(self.POLL_ALWAYS_ANSWERED)
+
+        def ask():
+            for key, read in questions:
+                time.sleep(0.02)                  # a waiting button goes first
+                if not self.polling_active:
+                    return
+                try:
+                    replies[key] = (read(), None)
+                except Exception as e:
+                    replies[key] = (None, e)
+                    if key in known and self._is_bus_error(e):
+                        return                    # dead bus: one timeout, not eight
+
+        worker = threading.Thread(target=ask, daemon=True)
+        worker.start()
+        self._poll_after_id = self.root.after(
+            self.POLL_CHECK_MS, self._poll_collect, worker, replies)
+
+    def _poll_collect(self, worker, replies):
+        self._poll_after_id = None
+        if not self.polling_active or not self.is_connected:
+            return
+        if worker.is_alive():
+            self._poll_after_id = self.root.after(
+                self.POLL_CHECK_MS, self._poll_collect, worker, replies)
+            return
+        self._poll_replies = replies
+        try:
+            self._poll_loop()
+        finally:
+            self._poll_replies = None
 
     def _poll_loop(self):
         """Refresh one group of status fields, then schedule the next.
@@ -3485,7 +3550,7 @@ class DirectControlGUI:
                 return
         if self.polling_active:
             self._poll_after_id = self.root.after(self.POLL_STAGE_MS,
-                                                  self._poll_loop)
+                                                  self._poll_begin)
 
     # -- polling stages -----------------------------------------------------
 
@@ -3540,8 +3605,19 @@ class DirectControlGUI:
         answered = self.__dict__.setdefault('_poll_answered', set())
         if key in refused:
             return
+        questions = self.__dict__.get('_poll_questions')
+        if questions is not None:
+            questions.append((key, read))
+            return
+        replies = self.__dict__.get('_poll_replies')
         try:
-            text = render(read())
+            if replies is None:
+                value = read()
+            else:
+                value, error = replies[key]
+                if error is not None:
+                    raise error
+            text = render(value)
         except Exception as e:
             if not self._is_bus_error(e):
                 if on_error is not None:

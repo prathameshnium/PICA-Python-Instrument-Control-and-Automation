@@ -197,6 +197,290 @@ def is_model_350_idn(idn):
     return "MODEL350" in str(idn).upper().replace(' ', '')
 
 
+# === LINK RETRY BLOCK (LINK-RETRY-1, 23 Dec 2026) ============================
+# Same text in every program that has it (tests/test_link_retry.py compares the
+# copies): edit all of them together.
+# A lost link never ends a run. A temperature controller goes on by itself and
+# no command reaches it, so giving up would leave a heater on with nobody
+# watching. Seconds between tries; the last one repeats until Stop.
+LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+LINK_PROBE_TIMEOUT_MS = 2000      # keeps Stop quick while the link is down
+_LINK_ERRORS = ("VisaIOError", "InvalidSession", "LinkDown", "K2182ReadError",
+                "NoResponseError")
+_NUMBER_QUERIES = ("KRDG?", "SRDG?", "RDGST?", "HTR?", "HTRST?", "RANGE?", "SETP?")
+
+
+class LinkDown(Exception):
+    """An instrument did not answer, or not with what was asked for."""
+
+
+class LinkGap(Exception):
+    """The link was lost inside a command sequence that must stay whole."""
+
+
+def is_link_error(exc):
+    """True for a lost or garbled reply. Anything else is a real fault."""
+    return exc is not None and (
+        isinstance(exc, (OSError, UnicodeError))
+        or type(exc).__name__ in _LINK_ERRORS
+        or is_link_error(exc.__cause__))
+
+
+class RetryLink:
+    """The controller's VISA session, for the length of a run.
+
+    query() and write() pass straight through. After start(), one that fails
+    waits until *IDN? is answered again and is then sent once more (wait=True,
+    worker threads), or raises LinkDown so that the caller can come back with
+    try_later() (wait=False, the window's own thread). stopped() ends any
+    wait. finish() goes back to one plain try: a heater-off at the end of a
+    run must fail at once and be reported, not wait.
+
+    gaps counts the outages: a point that spans one is not a point.
+    """
+
+    def __init__(self, session, model, log=print):
+        self.session, self.model, self.log = session, model, log
+        self.address = str(getattr(session, "_resource_name", "") or "")
+        self.wait, self.stopped, self.on_back = False, None, None
+        self.gaps = self.tries = 0
+        self.strict = False           # inside whole(): do not send it again
+        self.normal_timeout = getattr(session, "timeout", None)
+
+    def __getattr__(self, name):      # clear(), timeout, read(), ...
+        if name in ("session", "stopped"):
+            raise AttributeError(name)
+        return getattr(self.session, name)
+
+    @property
+    def timeout(self):
+        return self.session.timeout
+
+    @timeout.setter
+    def timeout(self, value):
+        self.session.timeout = value
+
+    def start(self, stopped, wait, log=None, on_back=None, address=""):
+        self.address = str(address or self.address)
+        self.normal_timeout = getattr(self.session, "timeout", None)
+        self.wait, self.on_back, self.tries = wait, on_back, 0
+        self.log = log or self.log
+        self.stopped = stopped
+
+    def finish(self):
+        self.stopped = None
+
+    def write(self, command):
+        return self._do(self.session_write, command)
+
+    def query(self, command):
+        return self._do(self.session_query, command)
+
+    def session_write(self, command):
+        return self.session.write(command)
+
+    def session_query(self, command):
+        reply = self.session.query(command)
+        if self.stopped is not None and command.split(" ")[0] in _NUMBER_QUERIES:
+            try:
+                float(reply)
+            except (TypeError, ValueError):
+                raise LinkDown(f"{command} was answered with {reply!r}") from None
+        return reply
+
+    def _do(self, send, command):
+        while True:
+            try:
+                return send(command)
+            except Exception as exc:
+                if self.stopped is None or not is_link_error(exc):
+                    raise
+                if not self.wait:
+                    raise LinkDown(f"{self.model} did not answer {command}: {exc}") from exc
+                error = exc
+            if not self.wait_back(error):
+                raise LinkDown(f"stopped while the {self.model} did not answer") from error
+            if self.strict:
+                raise LinkGap(command)
+
+    def _pause(self, error):
+        """Seconds until the next try; logs the first tries, then every 10th."""
+        if self.tries == 0:
+            self.gaps += 1
+            self.log(f"WARNING: {self.model} not answering ({error}). No data until it is back. "
+                     "If its heater is on, it stays on. Trying again until Stop.")
+        elif self.tries <= 6 or self.tries % 10 == 0:
+            self.log(f"{self.model}: try {self.tries} failed ({error}).")
+        pause = LINK_RETRY_S[min(self.tries, len(LINK_RETRY_S) - 1)]
+        self.tries += 1
+        return pause
+
+    def _answers(self):
+        """'' when the right instrument answers *IDN?, else what went wrong."""
+        try:
+            try:
+                idn = self._identify(self.session)
+            except Exception:
+                if not self.address:
+                    raise
+                new = pyvisa.ResourceManager().open_resource(self.address)
+                for name in ("read_termination", "write_termination"):
+                    try:
+                        setattr(new, name, getattr(self.session, name))
+                    except Exception:
+                        pass
+                try:
+                    idn = self._identify(new)
+                except Exception:
+                    new.close()
+                    raise
+                old, self.session = self.session, new
+                try:
+                    old.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
+        if self.normal_timeout is not None:
+            self.session.timeout = self.normal_timeout
+        self.log(f"{self.model} answers again after {self.tries} tries ({idn}). The run goes on; "
+                 "nothing was switched on again.")
+        self.tries = 0
+        if self.on_back is not None:
+            self.on_back()
+        return ""
+
+    def _identify(self, session):
+        session.timeout = LINK_PROBE_TIMEOUT_MS
+        idn = str(session.query("*IDN?")).strip()
+        if self.model.split()[-1] not in idn:
+            raise LinkDown(f"*IDN? was answered with {idn!r}")
+        return idn
+
+    def wait_back(self, error):
+        while True:
+            end = time.monotonic() + self._pause(error)
+            while time.monotonic() < end:
+                if self.stopped is None or self.stopped():
+                    return False
+                time.sleep(0.1)
+            error = self._answers()
+            if not error:
+                return True
+
+    def try_later(self, error, after, resume, keep_id=None):
+        """Window thread: call resume() once the link is back. Nothing blocks
+        in between, and nothing is called after Stop."""
+        def tick():
+            if self.stopped is None or self.stopped():
+                return
+            problem = self._answers()
+            if problem:
+                self.try_later(problem, after, resume, keep_id)
+            else:
+                resume()
+        after_id = after(int(self._pause(error) * 1000), tick)
+        if keep_id is not None:
+            keep_id(after_id)
+
+
+class MeterRetry:
+    """A silent meter gives NaN and is asked less and less often, so that the
+    temperature is still logged and the cutoffs still act.
+
+    check() is run once after a gap (of the meter or of the controller) and
+    raises if the source is off: a power cut leaves it off, and a reading of
+    it would look like a real one. Nothing is switched on again.
+    """
+
+    def __init__(self, name, log=print, check=None, idle_s=0.0,
+                 after_power_cut="stop and start the run: it is not set up again by itself"):
+        self.name, self.log, self.check = name, log, check
+        self.idle_s, self.after_power_cut = idle_s, after_power_cut
+        self.misses, self.next_try, self.suspect = 0, 0.0, False
+
+    def recheck(self):
+        self.suspect = True
+
+    def read(self, ask, lost=float("nan")):
+        if time.monotonic() < self.next_try:
+            time.sleep(self.idle_s)       # worker threads: no flood of NaN rows
+            return lost
+        try:
+            if (self.misses or self.suspect) and self.check is not None:
+                self.check()
+            value = ask()
+        except Exception as exc:
+            if not (is_link_error(exc) or isinstance(exc, ValueError)):
+                raise
+            self.misses += 1
+            if self.misses <= 3 or self.misses % 10 == 0:
+                self.log(f"WARNING: {self.name} read miss {self.misses}: {exc}")
+            if self.misses == 3:
+                self.log(f"{self.name} not answering: temperature is still logged, the measured "
+                         f"value as NaN, until it is back or Stop. If it lost its power: {self.after_power_cut}.")
+            if self.misses >= 3:
+                self.next_try = time.monotonic() + LINK_RETRY_S[
+                    min(self.misses - 3, len(LINK_RETRY_S) - 1)]
+            return lost
+        if self.misses:
+            self.log(f"{self.name} answers again after {self.misses} missed reading(s).")
+        self.misses, self.next_try, self.suspect = 0, 0.0, False
+        return value
+
+
+def arm_link(session, model, stopped, wait, log, on_back=None, address=""):
+    """The session as a RetryLink that waits from now on (None stays None)."""
+    if session is None:
+        return None
+    link = session if isinstance(session, RetryLink) else RetryLink(session, model, log)
+    link.start(stopped, wait, log, on_back, address)
+    return link
+
+
+def gaps_of(link):
+    return link.gaps if isinstance(link, RetryLink) else 0
+
+
+def whole(link, send, t_now, read_t):
+    """Send a ramp start, send(t_now), as one piece. If the link is lost inside
+    it, read T again and start from the beginning: with an old T, or with a
+    setpoint that ramped on without a heater, the sample would be heated at
+    full power instead of at the ramp rate. Returns the T it started from."""
+    if not isinstance(link, RetryLink):
+        send(t_now)
+        return t_now
+    while True:
+        gaps, link.strict = link.gaps, True
+        try:
+            send(t_now)
+        except LinkGap:
+            pass
+        finally:
+            link.strict = False
+        if link.gaps == gaps:
+            return t_now
+        t_now = read_t()
+        while not (math.isfinite(t_now) and t_now > 0):
+            if link.stopped is None or link.stopped():
+                raise LinkDown("stopped before the ramp was started")
+            time.sleep(2)
+            t_now = read_t()
+
+
+def end_link(link):
+    """First step of every shutdown: back to one plain try per command."""
+    if isinstance(link, RetryLink):
+        link.finish()
+
+
+def source_is_on(ask, name, command="OUTP?"):
+    """Raise LinkDown when the source reports that it is off (reply 0)."""
+    if float(ask(command)) == 0:
+        raise LinkDown(f"the {name} output is OFF (power cut?); stop and start the run")
+# === end of LINK RETRY BLOCK =================================================
+
+
 class Lakeshore350_Backend:
     """A class to control the Lakeshore Model 350 Temperature Controller."""
 
@@ -801,6 +1085,67 @@ def validate_alpha_parameters(frequencies, acv, mtm, wire_mode):
         raise ValueError(f"Wire mode must be one of {WIRE_MODES}.")
 
 
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class AlphaAN_Backend:
     """All GPIB traffic with the Novocontrol Alpha-AN mainframe.
 
@@ -1247,6 +1592,28 @@ class AlphaAN_Backend:
         for cmd in ("ACV=0", "ZCONSPL=0"):
             self._exec_tolerant(cmd)
 
+    def release_for_reconnect(self):
+        """Safe-state and drop the session WITHOUT *RST. Never raises.
+
+        Used by the reconnect path: close_instrument()'s *RST takes the
+        Alpha off the bus for seconds, and the reconnect would then talk
+        to it 0.2 s later. initialize_instrument() sends its own *RST and
+        waits for the Alpha to rejoin the bus.
+        """
+        inst = self.instrument
+        if inst is None:
+            return
+        try:
+            self.safe_state()
+        except Exception as e:
+            print(f"  Warning: safe-state before reconnect failed: {e}")
+        try:
+            inst.close()
+        except Exception as e:
+            print(f"  Warning closing VISA session: {e}")
+        finally:
+            self.instrument = None
+
     def close_instrument(self):
         """Safe-state, reset, release the session. Never leaves output live."""
         print("--- [Backend] Closing Alpha-AN connection. ---")
@@ -1305,6 +1672,9 @@ class Combined_Backend:
 
     SAFETY_KILL_TEMP_K = 350.0  # Hard safety ceiling
     kill_heater_confirmed = None
+
+    meter = None      # MeterRetry during a run (LINK-RETRY-1)
+    _link_stop = None
 
     def __init__(self):
         self.lakeshore = None
@@ -1418,6 +1788,55 @@ class Combined_Backend:
             return True
         return False
 
+    def arm_link(self, stop_event, log):
+        """LINK-RETRY-1: from here on a lost link is waited for until Stop."""
+        self._link_stop = stop_event
+        self.meter = MeterRetry(
+            "Alpha-AN", log, check=self._restore_meter, idle_s=1.0,
+            after_power_cut="it is set up again with the Start settings")
+        ls = self.lakeshore
+        if getattr(ls, 'instrument', None) is not None:
+            ls.instrument = arm_link(ls.instrument, "Lake Shore 350", stop_event.is_set,
+                                     True, log, self.meter.recheck,
+                                     self.params.get('lakeshore_visa', ''))
+
+    def _meter_answers(self):
+        """Raise LinkDown within seconds when the meter is silent. The set-up
+        below would wait for its long timeout at every command, with nobody
+        watching T and Stop unheard."""
+        if self._link_stop is not None and self._link_stop.is_set():
+            raise LinkDown("stopped")
+        old, probe = self.lcr.instrument, None
+        try:
+            probe = pyvisa.ResourceManager().open_resource(self.params['lcr_visa'])
+            probe.timeout = LINK_PROBE_TIMEOUT_MS
+            for name in ("read_termination", "write_termination"):
+                if old is not None:
+                    setattr(probe, name, getattr(old, name))
+            if not str(probe.query("*IDN?")).strip():
+                raise LinkDown("empty *IDN? reply")
+        except Exception as exc:
+            raise LinkDown(f"no answer to *IDN?: {exc}") from exc
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
+    def _restore_meter(self):
+        """After a gap: set the Alpha-AN up again, as the passive scans do. A
+        power cut would leave it measuring with its own defaults."""
+        self._meter_answers()
+        try:
+            self.lcr.release_for_reconnect()
+            self.lcr.connect(self.params['lcr_visa'])
+            self.lcr.initialize_instrument(self.params)
+        except StopRequested:
+            raise
+        except Exception as exc:
+            raise LinkDown(f"set-up failed: {exc}") from exc
+
     def measure_frequency_sweep(self, frequencies, delay, stop_event=None):
         """
         Appendix A.1 — CRITICAL:
@@ -1449,13 +1868,19 @@ class Combined_Backend:
                 if delay > 0 and stop_event is not None:
                     if stop_event.wait(delay):
                         break
-                temp = self.lakeshore.get_temperature('A')  # T for THIS point
-                rdg_code, rdg_text = (0, "")
-                if hasattr(self.lakeshore, 'get_reading_status'):
-                    try:
-                        rdg_code, rdg_text = self.lakeshore.get_reading_status('A')
-                    except Exception:
-                        rdg_code, rdg_text = (0, "")
+                try:
+                    gaps = gaps_of(getattr(self.lakeshore, 'instrument', None))
+                    temp = self.lakeshore.get_temperature('A')  # T for THIS point
+                    rdg_code, rdg_text = (0, "")
+                    if hasattr(self.lakeshore, 'get_reading_status'):
+                        try:
+                            rdg_code, rdg_text = self.lakeshore.get_reading_status('A')
+                        except Exception:
+                            rdg_code, rdg_text = (0, "")
+                    if gaps_of(getattr(self.lakeshore, 'instrument', None)) != gaps:
+                        temp = self.lakeshore.get_temperature('A')      # an outage in between
+                except LinkDown:
+                    break                 # Stop during an outage: keep the points so far
                 if not math.isfinite(temp):
                     rdg_code = rdg_code or 1
                     rdg_text = rdg_text or "non-finite temperature"
@@ -1469,7 +1894,10 @@ class Combined_Backend:
                     break
 
                 try:
-                    R, X, f_act, status, _ref = self.lcr.measure_point(f)
+                    R, X, f_act, status, _ref = (
+                        self.meter.read(lambda: self.lcr.measure_point(f),
+                                        (float('nan'), float('nan'), f, -1, None))
+                        if self.meter else self.lcr.measure_point(f))
                 except StopRequested:
                     break
                 if status in STATUS_FATAL:
@@ -1498,6 +1926,7 @@ class Combined_Backend:
     def close_instruments(self):
         print("\n--- [Backend] Closing all instrument connections. ---")
         confirmed = True
+        end_link(getattr(self.lakeshore, 'instrument', None))
         try:
             if self.lakeshore:
                 confirmed = (self.lakeshore.close() is not False)
@@ -2663,6 +3092,7 @@ class Integrated_CT_GUI:
         except Exception as e:
             heater_confirmed = False
             self.log(f"WARNING: error closing instruments: {e}")
+        self._keeper().finish()
         if getattr(getattr(self, 'backend', None), 'kill_heater_confirmed', None) is False:
             heater_confirmed = False
         # Points the worker measured after the pump stopped (Stop pressed
@@ -2775,6 +3205,8 @@ class Integrated_CT_GUI:
         params = self.backend.params
         lakeshore = self.backend.lakeshore
         try:
+            if hasattr(self.backend, 'arm_link'):
+                self.backend.arm_link(self.stop_event, lambda text: self.data_queue.put(f"LOG:{text}"))
             # --- Stabilization Phase ---
             kill_limit = getattr(
                 self.backend, 'SAFETY_KILL_TEMP_K',
@@ -2844,19 +3276,23 @@ class Integrated_CT_GUI:
                     if not math.isfinite(current_temp):
                         raise RuntimeError(
                             f"Cannot start ramp: non-finite temperature {current_temp}.")
-                    if hasattr(lakeshore, 'start_ramp'):
-                        lakeshore.start_ramp(
-                            1, params['end_temp'], params['rate'], current_temp)
-                    else:
-                        lakeshore.setup_ramp(1, 0, ramp_on=False)
-                        lakeshore.set_setpoint(1, current_temp)
-                        lakeshore.setup_ramp(1, params['rate'])
-                        lakeshore.set_setpoint(1, params['end_temp'])
+                    def start_heating(t_now):
+                        if hasattr(lakeshore, 'start_ramp'):
+                            lakeshore.start_ramp(
+                                1, params['end_temp'], params['rate'], t_now)
+                        else:
+                            lakeshore.setup_ramp(1, 0, ramp_on=False)
+                            lakeshore.set_setpoint(1, t_now)
+                            lakeshore.setup_ramp(1, params['rate'])
+                            lakeshore.set_setpoint(1, params['end_temp'])
+                        lakeshore.set_heater_range(1, 'high')
+                    current_temp = whole(getattr(lakeshore, 'instrument', None), start_heating,
+                                         current_temp, lambda: lakeshore.get_temperature('A'))
                 else:
                     current_temp = params.get('start_temp', 300.0)
                     lakeshore.setup_ramp(1, params['rate'])
                     lakeshore.set_setpoint(1, params['end_temp'])
-                lakeshore.set_heater_range(1, 'high')
+                    lakeshore.set_heater_range(1, 'high')
                 self.data_queue.put(
                     f"LOG:Hardware ramp started from {current_temp:.4f} K "
                     f"towards {params['end_temp']} K at {params['rate']} K/min.")
@@ -2903,6 +3339,8 @@ class Integrated_CT_GUI:
                     self.data_queue.put("COMPLETE")
                     break
 
+        except LinkDown:
+            pass                  # Stop during an outage
         except Exception as e:
             e.pica_traceback = traceback.format_exc()
             # Points measured before the error go ahead of it, so the
@@ -3028,6 +3466,12 @@ class Integrated_CT_GUI:
     # ==================================================================
     # Appendix A.3: Safe per-point file writing (open / append / close)
     # ==================================================================
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
+
     def _save_cycle_to_files(self, cycle):
         for (temp, f, R, X, status, f_act) in cycle['points']:
             # Not a valid result: discard, as Frequency_Scan_AlphaAN does
@@ -3049,11 +3493,7 @@ class Integrated_CT_GUI:
             # the program crashes or the power drops mid-experiment, no
             # data already written is lost.
             if f in self.freq_filepaths:
-                with open(self.freq_filepaths[f], 'a',
-                          encoding='utf-8') as fh:
-                    fh.write(row_str + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                self._keeper().append(self.freq_filepaths[f], row_str + "\n")
 
             # WinDETA file: T (deg C), eps' ... phi. The safety-kill NaN
             # row is PICA-only - WinFIT cannot read 'nan'.
@@ -3062,11 +3502,9 @@ class Integrated_CT_GUI:
                 tan_d, phi_deg = loss_phase_cp_g(R, X, f_act)[:2]
                 vals = (temp, eps1, eps2, tan_d, phi_deg)
                 if all(math.isfinite(v) for v in vals):
-                    with open(self.windeta_filepaths[f], 'a',
-                              encoding='cp1252', newline='\r\n') as fh:
-                        fh.write(windeta_tscan_row(*vals) + "\n")
-                        fh.flush()
-                        os.fsync(fh.fileno())
+                    self._keeper().append(
+                        self.windeta_filepaths[f], windeta_tscan_row(*vals) + "\n",
+                        eol="\r\n", encoding='cp1252')
 
     # ==================================================================
     # DATA STORAGE UPDATE (Appendix A.4: per-frequency keyed)

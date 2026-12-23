@@ -220,11 +220,359 @@ def _sanitize_sample_filename(name):
     return cleaned or "sample"
 
 
+# === LINK RETRY BLOCK (LINK-RETRY-1, 23 Dec 2026) ============================
+# Same text in every program that has it (tests/test_link_retry.py compares the
+# copies): edit all of them together.
+# A lost link never ends a run. A temperature controller goes on by itself and
+# no command reaches it, so giving up would leave a heater on with nobody
+# watching. Seconds between tries; the last one repeats until Stop.
+LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+LINK_PROBE_TIMEOUT_MS = 2000      # keeps Stop quick while the link is down
+_LINK_ERRORS = ("VisaIOError", "InvalidSession", "LinkDown", "K2182ReadError",
+                "NoResponseError")
+_NUMBER_QUERIES = ("KRDG?", "SRDG?", "RDGST?", "HTR?", "HTRST?", "RANGE?", "SETP?")
+
+
+class LinkDown(Exception):
+    """An instrument did not answer, or not with what was asked for."""
+
+
+class LinkGap(Exception):
+    """The link was lost inside a command sequence that must stay whole."""
+
+
+def is_link_error(exc):
+    """True for a lost or garbled reply. Anything else is a real fault."""
+    return exc is not None and (
+        isinstance(exc, (OSError, UnicodeError))
+        or type(exc).__name__ in _LINK_ERRORS
+        or is_link_error(exc.__cause__))
+
+
+class RetryLink:
+    """The controller's VISA session, for the length of a run.
+
+    query() and write() pass straight through. After start(), one that fails
+    waits until *IDN? is answered again and is then sent once more (wait=True,
+    worker threads), or raises LinkDown so that the caller can come back with
+    try_later() (wait=False, the window's own thread). stopped() ends any
+    wait. finish() goes back to one plain try: a heater-off at the end of a
+    run must fail at once and be reported, not wait.
+
+    gaps counts the outages: a point that spans one is not a point.
+    """
+
+    def __init__(self, session, model, log=print):
+        self.session, self.model, self.log = session, model, log
+        self.address = str(getattr(session, "_resource_name", "") or "")
+        self.wait, self.stopped, self.on_back = False, None, None
+        self.gaps = self.tries = 0
+        self.strict = False           # inside whole(): do not send it again
+        self.normal_timeout = getattr(session, "timeout", None)
+
+    def __getattr__(self, name):      # clear(), timeout, read(), ...
+        if name in ("session", "stopped"):
+            raise AttributeError(name)
+        return getattr(self.session, name)
+
+    @property
+    def timeout(self):
+        return self.session.timeout
+
+    @timeout.setter
+    def timeout(self, value):
+        self.session.timeout = value
+
+    def start(self, stopped, wait, log=None, on_back=None, address=""):
+        self.address = str(address or self.address)
+        self.normal_timeout = getattr(self.session, "timeout", None)
+        self.wait, self.on_back, self.tries = wait, on_back, 0
+        self.log = log or self.log
+        self.stopped = stopped
+
+    def finish(self):
+        self.stopped = None
+
+    def write(self, command):
+        return self._do(self.session_write, command)
+
+    def query(self, command):
+        return self._do(self.session_query, command)
+
+    def session_write(self, command):
+        return self.session.write(command)
+
+    def session_query(self, command):
+        reply = self.session.query(command)
+        if self.stopped is not None and command.split(" ")[0] in _NUMBER_QUERIES:
+            try:
+                float(reply)
+            except (TypeError, ValueError):
+                raise LinkDown(f"{command} was answered with {reply!r}") from None
+        return reply
+
+    def _do(self, send, command):
+        while True:
+            try:
+                return send(command)
+            except Exception as exc:
+                if self.stopped is None or not is_link_error(exc):
+                    raise
+                if not self.wait:
+                    raise LinkDown(f"{self.model} did not answer {command}: {exc}") from exc
+                error = exc
+            if not self.wait_back(error):
+                raise LinkDown(f"stopped while the {self.model} did not answer") from error
+            if self.strict:
+                raise LinkGap(command)
+
+    def _pause(self, error):
+        """Seconds until the next try; logs the first tries, then every 10th."""
+        if self.tries == 0:
+            self.gaps += 1
+            self.log(f"WARNING: {self.model} not answering ({error}). No data until it is back. "
+                     "If its heater is on, it stays on. Trying again until Stop.")
+        elif self.tries <= 6 or self.tries % 10 == 0:
+            self.log(f"{self.model}: try {self.tries} failed ({error}).")
+        pause = LINK_RETRY_S[min(self.tries, len(LINK_RETRY_S) - 1)]
+        self.tries += 1
+        return pause
+
+    def _answers(self):
+        """'' when the right instrument answers *IDN?, else what went wrong."""
+        try:
+            try:
+                idn = self._identify(self.session)
+            except Exception:
+                if not self.address:
+                    raise
+                new = pyvisa.ResourceManager().open_resource(self.address)
+                for name in ("read_termination", "write_termination"):
+                    try:
+                        setattr(new, name, getattr(self.session, name))
+                    except Exception:
+                        pass
+                try:
+                    idn = self._identify(new)
+                except Exception:
+                    new.close()
+                    raise
+                old, self.session = self.session, new
+                try:
+                    old.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
+        if self.normal_timeout is not None:
+            self.session.timeout = self.normal_timeout
+        self.log(f"{self.model} answers again after {self.tries} tries ({idn}). The run goes on; "
+                 "nothing was switched on again.")
+        self.tries = 0
+        if self.on_back is not None:
+            self.on_back()
+        return ""
+
+    def _identify(self, session):
+        session.timeout = LINK_PROBE_TIMEOUT_MS
+        idn = str(session.query("*IDN?")).strip()
+        if self.model.split()[-1] not in idn:
+            raise LinkDown(f"*IDN? was answered with {idn!r}")
+        return idn
+
+    def wait_back(self, error):
+        while True:
+            end = time.monotonic() + self._pause(error)
+            while time.monotonic() < end:
+                if self.stopped is None or self.stopped():
+                    return False
+                time.sleep(0.1)
+            error = self._answers()
+            if not error:
+                return True
+
+    def try_later(self, error, after, resume, keep_id=None):
+        """Window thread: call resume() once the link is back. Nothing blocks
+        in between, and nothing is called after Stop."""
+        def tick():
+            if self.stopped is None or self.stopped():
+                return
+            problem = self._answers()
+            if problem:
+                self.try_later(problem, after, resume, keep_id)
+            else:
+                resume()
+        after_id = after(int(self._pause(error) * 1000), tick)
+        if keep_id is not None:
+            keep_id(after_id)
+
+
+class MeterRetry:
+    """A silent meter gives NaN and is asked less and less often, so that the
+    temperature is still logged and the cutoffs still act.
+
+    check() is run once after a gap (of the meter or of the controller) and
+    raises if the source is off: a power cut leaves it off, and a reading of
+    it would look like a real one. Nothing is switched on again.
+    """
+
+    def __init__(self, name, log=print, check=None, idle_s=0.0,
+                 after_power_cut="stop and start the run: it is not set up again by itself"):
+        self.name, self.log, self.check = name, log, check
+        self.idle_s, self.after_power_cut = idle_s, after_power_cut
+        self.misses, self.next_try, self.suspect = 0, 0.0, False
+
+    def recheck(self):
+        self.suspect = True
+
+    def read(self, ask, lost=float("nan")):
+        if time.monotonic() < self.next_try:
+            time.sleep(self.idle_s)       # worker threads: no flood of NaN rows
+            return lost
+        try:
+            if (self.misses or self.suspect) and self.check is not None:
+                self.check()
+            value = ask()
+        except Exception as exc:
+            if not (is_link_error(exc) or isinstance(exc, ValueError)):
+                raise
+            self.misses += 1
+            if self.misses <= 3 or self.misses % 10 == 0:
+                self.log(f"WARNING: {self.name} read miss {self.misses}: {exc}")
+            if self.misses == 3:
+                self.log(f"{self.name} not answering: temperature is still logged, the measured "
+                         f"value as NaN, until it is back or Stop. If it lost its power: {self.after_power_cut}.")
+            if self.misses >= 3:
+                self.next_try = time.monotonic() + LINK_RETRY_S[
+                    min(self.misses - 3, len(LINK_RETRY_S) - 1)]
+            return lost
+        if self.misses:
+            self.log(f"{self.name} answers again after {self.misses} missed reading(s).")
+        self.misses, self.next_try, self.suspect = 0, 0.0, False
+        return value
+
+
+def arm_link(session, model, stopped, wait, log, on_back=None, address=""):
+    """The session as a RetryLink that waits from now on (None stays None)."""
+    if session is None:
+        return None
+    link = session if isinstance(session, RetryLink) else RetryLink(session, model, log)
+    link.start(stopped, wait, log, on_back, address)
+    return link
+
+
+def gaps_of(link):
+    return link.gaps if isinstance(link, RetryLink) else 0
+
+
+def whole(link, send, t_now, read_t):
+    """Send a ramp start, send(t_now), as one piece. If the link is lost inside
+    it, read T again and start from the beginning: with an old T, or with a
+    setpoint that ramped on without a heater, the sample would be heated at
+    full power instead of at the ramp rate. Returns the T it started from."""
+    if not isinstance(link, RetryLink):
+        send(t_now)
+        return t_now
+    while True:
+        gaps, link.strict = link.gaps, True
+        try:
+            send(t_now)
+        except LinkGap:
+            pass
+        finally:
+            link.strict = False
+        if link.gaps == gaps:
+            return t_now
+        t_now = read_t()
+        while not (math.isfinite(t_now) and t_now > 0):
+            if link.stopped is None or link.stopped():
+                raise LinkDown("stopped before the ramp was started")
+            time.sleep(2)
+            t_now = read_t()
+
+
+def end_link(link):
+    """First step of every shutdown: back to one plain try per command."""
+    if isinstance(link, RetryLink):
+        link.finish()
+
+
+def source_is_on(ask, name, command="OUTP?"):
+    """Raise LinkDown when the source reports that it is off (reply 0)."""
+    if float(ask(command)) == 0:
+        raise LinkDown(f"the {name} output is OFF (power cut?); stop and start the run")
+# === end of LINK RETRY BLOCK =================================================
+
+
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class PyroelectricBackend:
     """
     Handles all backend instrument communication.
     Integrates advanced ramp control with pyroelectric current measurement.
     """
+
+    meter = None      # MeterRetry during a run (LINK-RETRY-1)
+    link_error = None
 
     def __init__(self):
         self.params = {}
@@ -420,7 +768,8 @@ class PyroelectricBackend:
                 except Exception as htr_exc:
                     self.last_heater_status = (
                         -1, f"no HTRST? 1 reply ({htr_exc})")
-                raw_current = self.keithley.current
+                raw_current = (self.meter.read(lambda: self.keithley.current) if self.meter
+                               else self.keithley.current)
                 if raw_current is None:
                     current = float('nan')
                 else:
@@ -428,7 +777,9 @@ class PyroelectricBackend:
                     if not math.isfinite(current) or abs(current) >= K6517B_OVERFLOW:
                         current = float('nan')
                 return temperature, current
-            except (pyvisa.errors.VisaIOError, ValueError, TypeError):
+            except (pyvisa.errors.VisaIOError, ValueError, TypeError, LinkDown) as exc:
+                if isinstance(exc, LinkDown):
+                    self.link_error = exc      # the worker waits for the link
                 self.last_reading_status = 1
                 self.last_heater_status = (-1, "no HTRST? reply (VISA error)")
                 return float('nan'), float('nan')
@@ -445,6 +796,7 @@ class PyroelectricBackend:
         """
         print("--- [Backend] Closing instrument connections. ---")
         errors = []
+        end_link(self.lakeshore)       # ends a wait at once
         with self._lock:
             if self.keithley:
                 try:
@@ -1145,6 +1497,9 @@ class PyroelectricAppGUI:
                 "(setpoint pinned to present temperature first).")
             try:
                 self.backend.start_ramp()
+            except LinkDown as exc:
+                self.log(f"Ramp not started yet ({exc}); trying again at the next reading.")
+                return
             except Exception as exc:
                 self.log(
                     f"CRITICAL: Failed to start temperature ramp: {exc}. "
@@ -1192,6 +1547,12 @@ class PyroelectricAppGUI:
         if not rd_text and temp_finite:
             self._check_ramping_completion_conditions(current_temp, params)
 
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
+
     def _log_and_save_ramping_data(
             self, elapsed_time, current_temp, current_val, rd_text=""):
         curr_str = (f"{current_val:.2e}A"
@@ -1205,13 +1566,8 @@ class PyroelectricAppGUI:
         if rd_text:
             log_msg += f" | RDGST A: {rd_text}"
         self.log(log_msg)
-        with open(self.data_filepath, 'a', newline='') as f:
-            f.write(f"{elapsed_time:.2f},{current_temp:.4f},{current_val}\n")
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
+        self._keeper().append(
+            self.data_filepath, f"{elapsed_time:.2f},{current_temp:.4f},{current_val}\n", eol="\n")
 
     def _update_data_storage_and_plots(
             self, elapsed_time, current_temp, current_val):
@@ -1400,6 +1756,7 @@ class PyroelectricAppGUI:
             except Exception as exc:
                 close_errs.append(f"close_instruments() exception: {exc}")
             self._last_heater_off_confirmed = not bool(close_errs)
+            self._keeper().finish()
             if close_errs:
                 self.log("WARNING during instrument shutdown: "
                          + "; ".join(close_errs))
@@ -1417,15 +1774,40 @@ class PyroelectricAppGUI:
             self.canvas.draw_idle()
             self._beep()
 
+    def _arm_link(self, stop_ev):
+        """LINK-RETRY-1: from here on a lost link is waited for until Stop.
+        The worker does the waiting; the window's thread never does."""
+        b = self.backend
+        if not isinstance(getattr(b, 'params', None), dict):
+            return None
+        def log(text):
+            # Never root.after() here: Stop waits for _lock on the window's thread.
+            self.data_queue.put(f"LOG:{text}")
+        b.meter, b.link_error = MeterRetry("K6517B", log), None
+        if getattr(b, 'lakeshore', None) is None:
+            return None
+        b.lakeshore = arm_link(
+            b.lakeshore, "Lake Shore 350",
+            lambda: not self.is_running or (stop_ev is not None and stop_ev.is_set()),
+            False, log, address=b.params.get('lakeshore_visa', ''))
+        return b.lakeshore
+
     def _measurement_worker(self, run_queue=None):
         """Worker thread to perform measurements and put data into a
         queue."""
         out_q = self.data_queue if run_queue is None else run_queue
         stop_ev = getattr(self, 'stop_event', None)
+        link = self._arm_link(stop_ev)
         while self.is_running and not (stop_ev is not None and stop_ev.is_set()):
             try:
                 current_temp, current_val = \
                     self.backend.get_measurement()
+                lost = getattr(self.backend, 'link_error', None)
+                if link is not None and isinstance(lost, LinkDown):
+                    self.backend.link_error = None
+                    if not link.wait_back(lost):
+                        break
+                    continue
                 if callable(getattr(self.backend, 'get_last_status', None)):
                     rd_status, (htr_code, htr_text) = self.backend.get_last_status()
                 else:
@@ -1482,6 +1864,9 @@ class PyroelectricAppGUI:
         try:
             while self.is_running and not self.data_queue.empty():
                 data = self.data_queue.get_nowait()
+                if isinstance(data, str):
+                    self.log(data[4:] if data.startswith("LOG:") else data)
+                    continue
                 if data is None:
                     self._handle_worker_thread_completion()
                     stopped_by_sentinel = True

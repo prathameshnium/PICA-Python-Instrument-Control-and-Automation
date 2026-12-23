@@ -238,7 +238,7 @@ def run_worker(rel, monkeypatch, folder, dies, ifc_helps=False, after=6, guard="
     cls = next(c for c in vars(mod).values() if isinstance(c, type) and hasattr(c, "_run_worker"))
     g = object.__new__(cls)
     g.stop_event = StopOnFakeClock(
-        bus, on_wait=on_wait and (lambda n: on_wait(bus, n))) if "Sensing" in rel else threading.Event()
+        bus, on_wait=on_wait and (lambda n: on_wait(bus, n)))
     g.worker_done = threading.Event()
     g.cmd_queue, g.data_queue = queue.Queue(), queue.Queue()
     g._heater_problems = []

@@ -1388,6 +1388,34 @@ class LS350Control:
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
+    def retry_handover(self, from_output: int, to_output: int, control_input: str,
+                       pid: Tuple[float, float, float], mout_to: float, range_to: int,
+                       target_k: float, rate_k_min: float, current_temp: float,
+                       carry_sp: float, ramping: bool = True) -> None:
+        """Finish a handover() that lost a command (HANDOVER-RETRY-1, 23 Dec 2026).
+
+        The new heater goes on only after the old one was read back as off, so
+        RANGE? of the new output tells how far it got:
+          on  -> only tidy up the old output; the ramp goes on from the
+                 setpoint the new output has now;
+          off -> send the whole handover again. Without a heater the ramp ran
+                 ahead of the sample: more than 2 K apart, it starts at T.
+        """
+        if self.get_heater_range(to_output) > 0:
+            self.set_heater_range(from_output, 0)
+            self.set_mout(from_output, 0.0)
+            self.pin_idle(from_output, current_temp, stop_ramp_first=True)
+            if ramping and rate_k_min > 0:
+                self.start_ramp_single(to_output, target_k, rate_k_min, self.get_setpoint(to_output))
+            else:
+                self.pin_idle(to_output, target_k, stop_ramp_first=True)
+            return
+        if abs(float(carry_sp) - float(current_temp)) > 2.0:
+            carry_sp = current_temp
+            ramping = ramping or rate_k_min > 0      # back to a held setpoint: at the ramp rate
+        self.handover(from_output, to_output, control_input, pid, mout_to, range_to,
+                      target_k, rate_k_min, current_temp, carry_sp=carry_sp, ramping=ramping)
+
     # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
@@ -4526,6 +4554,7 @@ class K2400K2182CCRSensingGUI:
     # down never ends the run. Seconds between tries; the last one repeats
     # until Stop.
     LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+    _source_suspect = False       # after a gap: check OUTP? before a reading counts
 
     def _wait_ls350_back(self, ls350, error):
         """Keep trying to reach the LS350. True: it answers again. False: Stop.
@@ -4547,6 +4576,7 @@ class K2400K2182CCRSensingGUI:
                 if not any(t in idn.upper() for t in LS350Control.MODEL_TOKENS):
                     raise RuntimeError(f"'{idn}' is not a Lake Shore Model 350")
                 ls350._set_timeout(ls350.timeout_ms)
+                self._source_suspect = True
                 self.data_queue.put(("log", f"LS350 answers again after {tries} tries; logging goes on."))
                 return True
             except Exception as e:
@@ -4691,6 +4721,13 @@ class K2400K2182CCRSensingGUI:
                     k_unknown = k_compliance      # not asked
                 else:
                     try:
+                        if k_misses or self._source_suspect:
+                            # A power cut leaves the source off; the reading
+                            # would look like a real one.
+                            if float(keithley.ask(":OUTP?")) == 0:
+                                raise ConnectionError(
+                                    "the 2400 output is OFF (power cut?); stop and start the run")
+                            self._source_suspect = False
                         voltage = read_k2182_voltage(k2182)
                         res = voltage / cfg['current']
                         trip = k2400_compliance_tripped(keithley)

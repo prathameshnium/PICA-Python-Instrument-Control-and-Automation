@@ -860,13 +860,14 @@ class E4980ALink:
 
     def force_zero_bias(self):
         """Emergency: drive the bias to 0 V and switch it off. Swallows
-        every error so it can be used in any error handler."""
+        every error so it can be used in any error handler. True only when
+        :BIAS:STAT? reads back 0."""
         if self.inst is None:
             try:
                 self.open()  # link lost mid-retry: reopen once to zero the bias
             except Exception as exc:
                 print(f"  CRITICAL SAFETY WARNING: Failed to force bias to 0V! {exc}")
-                return
+                return False
         try:
             try:
                 self.ramp_bias(0.0, step=1.0, dwell=0.05)
@@ -877,8 +878,13 @@ class E4980ALink:
                 except Exception:
                     pass
             self.inst.write(":BIAS:STAT OFF")
+            state = self.query(":BIAS:STAT?")
+            if float(state) == 0:
+                return True
+            print(f"  CRITICAL SAFETY WARNING: :BIAS:STAT? still reads {state}!")
         except Exception as exc:
             print(f"  CRITICAL SAFETY WARNING: Failed to force bias to 0V! {exc}")
+        return False
 
     # -- measurement ------------------------------------------------------
     def set_frequency(self, freq):
@@ -909,6 +915,67 @@ class E4980ALink:
 # WORKER - the run path (thread), file writing, retry, END lines
 # ===============================================================================
 
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class CVWorker:
     """Runs the whole CV measurement: frequencies in the order typed, one
     data file each, every row flushed and fsynced. Messages to the GUI go
@@ -927,6 +994,8 @@ class CVWorker:
         self.run_stamp = ""
         self.log_path = ""
         self.data_path = ""
+        self.bias_off = False           # :BIAS:STAT? read back 0 at the end
+        self.keeper = RowKeeper(self.log)
         self.points_in_file = 0
         self.points_total = 0
         self.retry_total = 0
@@ -945,16 +1014,11 @@ class CVWorker:
         self.q.put(("status", text))
 
     def _append(self, path, text):
-        """open/append/close + flush + fsync so a crash loses nothing."""
+        """open/append/close + fsync so a crash loses nothing. Rows for a
+        locked file are kept and written later; the run goes on."""
         if not path:
             return
-        with open(path, "a", encoding="utf-8", newline="") as fh:
-            fh.write(text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+        self.keeper.append(path, text, eol="\n")
 
     def log_event(self, text):
         """One line in the run log: ISO time | t_s | event."""
@@ -1170,11 +1234,17 @@ class CVWorker:
             # locked by Excel) must never skip the discharge or the "done".
             try:
                 self.status("DISCHARGING")
-                for step in (self.link.force_zero_bias, self.link.close):
-                    try:
-                        step()
-                    except Exception:
-                        pass
+                try:
+                    self.bias_off = self.link.force_zero_bias() is True
+                except Exception:
+                    pass
+                try:
+                    self.link.close()
+                except Exception:
+                    pass
+                if not self.bias_off:
+                    self.log("CRITICAL: the DC bias was NOT confirmed off. Switch it off at the "
+                             "E4980A before touching the sample.")
                 for step in (
                     lambda: self._end_data_file(reason),
                     lambda: self.log_event(
@@ -1186,6 +1256,7 @@ class CVWorker:
                     except Exception as exc:
                         self.log(f"WARNING: could not write the END line: {exc}")
             finally:
+                self.keeper.finish()
                 self.end_reason = reason
                 self.q.put(("done", reason))
 
@@ -2097,22 +2168,28 @@ class LCR_Freq_GUI:
                 )
             self.root.after(200, lambda: self._poll_worker_stopped(reason))
             return
+        bias_off = getattr(getattr(self, "worker", None), "bias_off", False) is True
         if self.link is not None and self.link.inst is not None:
             # the worker exited without its own cleanup: zero the bias here
             try:
-                self.link.force_zero_bias()
+                bias_off = self.link.force_zero_bias() is True
                 self.link.close()
             except Exception as e:
                 self.log(f"WARNING: error closing instrument: {e}")
-        self._finalize_stop(reason)
+        self._finalize_stop(reason, bias_off)
 
-    def _finalize_stop(self, reason):
+    def _finalize_stop(self, reason, bias_off=False):
         self._drain_queue()
         self.lbl_current_freq.config(text="Measuring: STOPPED")
         self.start_button.config(state="normal")
         self.scan_button.config(state="normal")
         self._stopping = False
-        self.log("Instrument disconnected (bias 0 V, off).")
+        if bias_off:
+            self.log("Instrument disconnected (bias 0 V, off).")
+        else:
+            self.lbl_current_freq.config(text="BIAS OFF NOT CONFIRMED - CHECK E4980A")
+            self.log("CRITICAL: disconnected, but the DC bias was NOT confirmed off. "
+                     "Switch it off at the E4980A before touching the sample.")
 
         if self._close_after_stop:
             self.root.destroy()

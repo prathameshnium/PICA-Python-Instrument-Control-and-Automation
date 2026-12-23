@@ -252,6 +252,7 @@ def make_gui(mod, cls_name, ls350, ls340, adapter_cls):
     mod.LS350Control = ls350_factory
     mod.LS350Control.SENSOR_TYPES = real.SENSOR_TYPES
     mod.LS350Control.UNITS = real.UNITS
+    mod.LS350Control.MODEL_TOKENS = real.MODEL_TOKENS
     g._restore = lambda: setattr(mod, "LS350Control", real)
     return g
 

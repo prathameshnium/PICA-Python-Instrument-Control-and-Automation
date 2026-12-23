@@ -309,6 +309,76 @@ def check_sweep_limits(points, limit, unit_name):
 # -------------------------------------------------------------------------------
 # --- BACKEND INSTRUMENT CONTROL ---
 # -------------------------------------------------------------------------------
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
+def output_off_problem(ask, command=":OUTP?"):
+    """'' when the source reads back as off, else what is wrong."""
+    try:
+        reply = str(ask(command)).strip().upper()
+        return "" if reply == "OFF" or float(reply) == 0 else f"{command} = {reply}"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+
+
 class Backend_Passthrough:
     """ Manages K6221 and K2182 via GPIB passthrough communication. """
     def __init__(self):
@@ -359,10 +429,16 @@ class Backend_Passthrough:
         return float(last_line)
 
     def turn_off_output(self):
+        """OUTP OFF, read back. off_problem is '' only when it is confirmed."""
+        self.off_problem = ""
         if self.k6221:
-            try: self.k6221.write("OUTP:STAT OFF")
-            except: pass
-            print("  K6221 source is OFF.")
+            try:
+                self.k6221.write("OUTP:STAT OFF")
+            except Exception:
+                pass
+            self.off_problem = output_off_problem(self.k6221.query, "OUTP?")
+            print("  K6221 source is OFF." if not self.off_problem
+                  else f"  CRITICAL: K6221 output OFF not confirmed: {self.off_problem}")
 
     def close(self):
         if self.k6221:
@@ -715,13 +791,15 @@ class Passthrough_IV_GUI:
             writer = csv.writer(f)
             writer.writerow(["Set Current (A)", "Measured Voltage (V)", "Resistance (Ohm)"])
 
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
+
     def _append_row(self, current, voltage, resistance):
-        with open(self.data_filepath, 'a', newline='', encoding='utf-8') as f:
-            csv.writer(f).writerow([f"{current:.6e}", f"{voltage:.6e}", f"{resistance:.6e}"])
-            try:
-                f.flush(); os.fsync(f.fileno())
-            except Exception:
-                pass
+        cells = [f"{current:.6e}", f"{voltage:.6e}", f"{resistance:.6e}"]
+        self._keeper().append(self.data_filepath, ",".join(cells) + "\n", eol="\r\n")
 
     def start_sweep(self):
         if self.is_running:
@@ -796,7 +874,11 @@ class Passthrough_IV_GUI:
     def _sweep_cleanup_ui(self):
         if getattr(self, '_plot_dirty', False):
             self._refresh_plot(force=True)
-        self.start_button.config(state='normal'); self.stop_button.config(state='disabled'); self.log("Ready for next sweep.")
+        self.start_button.config(state='normal'); self.stop_button.config(state='disabled'); self._keeper().finish()
+        problem = getattr(self.backend, 'off_problem', "")
+        if isinstance(problem, str) and problem:
+            self.log(f"CRITICAL: K6221 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL ({problem})")
+        self.log("Ready for next sweep.")
 
     def start_visa_scan(self):
         """Starts the VISA scan in a separate thread to keep the GUI responsive."""

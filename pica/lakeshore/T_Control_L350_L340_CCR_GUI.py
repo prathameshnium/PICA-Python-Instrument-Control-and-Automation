@@ -1387,6 +1387,34 @@ class LS350Control:
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
+    def retry_handover(self, from_output: int, to_output: int, control_input: str,
+                       pid: Tuple[float, float, float], mout_to: float, range_to: int,
+                       target_k: float, rate_k_min: float, current_temp: float,
+                       carry_sp: float, ramping: bool = True) -> None:
+        """Finish a handover() that lost a command (HANDOVER-RETRY-1, 23 Dec 2026).
+
+        The new heater goes on only after the old one was read back as off, so
+        RANGE? of the new output tells how far it got:
+          on  -> only tidy up the old output; the ramp goes on from the
+                 setpoint the new output has now;
+          off -> send the whole handover again. Without a heater the ramp ran
+                 ahead of the sample: more than 2 K apart, it starts at T.
+        """
+        if self.get_heater_range(to_output) > 0:
+            self.set_heater_range(from_output, 0)
+            self.set_mout(from_output, 0.0)
+            self.pin_idle(from_output, current_temp, stop_ramp_first=True)
+            if ramping and rate_k_min > 0:
+                self.start_ramp_single(to_output, target_k, rate_k_min, self.get_setpoint(to_output))
+            else:
+                self.pin_idle(to_output, target_k, stop_ramp_first=True)
+            return
+        if abs(float(carry_sp) - float(current_temp)) > 2.0:
+            carry_sp = current_temp
+            ramping = ramping or rate_k_min > 0      # back to a held setpoint: at the ramp rate
+        self.handover(from_output, to_output, control_input, pid, mout_to, range_to,
+                      target_k, rate_k_min, current_temp, carry_sp=carry_sp, ramping=ramping)
+
     # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
@@ -2904,7 +2932,8 @@ class CCRTempControlGUI:
     MAX_LS350_MISSES = 3
     # LS340 heating: a lost link never stops the run (user ruling, 23 Dec 2026);
     # it is tried again after these waits, then every 60 s, until Stop.
-    LS340_RETRY_S = (1, 2, 5, 10, 20, 30, 60)
+    LS340_RETRY_S = (1, 2, 5, 10, 20, 30, 60)   # the LS350 too (LINK-RETRY-1, 23 Dec 2026)
+    MAX_SWITCH_REFUSED = 3        # answered, but did not take the settings
     heat_dev = "LS350"        # controller that heats; self.ls350 is then its control object
     _own_fixed_heater = None  # fixed-setting output to restore after a one-heater choice
     heater_only = 0           # 0 = as set in section 3, 1 or 2 = only that output
@@ -2995,6 +3024,7 @@ class CCRTempControlGUI:
         self.sat_since = None
         self.sat_warned = set()
         self.ls350_misses = 0
+        self._switch = None
         self.ls340_last_logged_err = 0
         self.ls340_high_warned = False
         self.poll_job = None
@@ -5297,6 +5327,7 @@ class CCRTempControlGUI:
             self.sat_since = None
             self.sat_warned = set()
             self.ls350_misses = 0
+            self._switch = None                   # heater change that lost a command
             self.ls350_invalid = 0
             self.ls340_high_warned = False
             self._pending_csv_rows.clear()
@@ -5468,25 +5499,44 @@ class CCRTempControlGUI:
         self._refresh_rate_hint()
         self._schedule_poll(self.IDLE_POLL_MS)
 
-    def _retry_ls340_later(self, error):
-        """The heating LS340 did not answer: keep the run, wait longer each time."""
+    def _retry_later(self, error):
+        """The heating controller did not answer: keep the run, wait longer each
+        time. Giving up could not switch its heater off either."""
         n = self.ls350_misses
+        dev = self.heat_dev
         wait = max(self.LS340_RETRY_S[min(n, len(self.LS340_RETRY_S)) - 1], self.params['delay'])
-        self.log(f"WARN: LS340 not answering ({n}): {error}. Its heater may still be ON. "
+        self.log(f"WARN: {dev} not answering ({n}): {error}. Its heater may still be ON. "
                  f"Next try in {wait:g} s.")
-        self._set_status(f"LS340 NOT ANSWERING, HEATER MAY BE ON: TRY {n + 1} IN {wait:g} s",
+        self._set_status(f"{dev} NOT ANSWERING, HEATER MAY BE ON: TRY {n + 1} IN {wait:g} s",
                          self.CLR_ACCENT_RED)
         if n == 1:
             self._beep()
-            self._csv_note("LS340 not answering; retrying")
+            self._csv_note(f"{dev} not answering; retrying")
+        if dev == "LS350":
+            # The LS340 class reopens its own link; here the old session stays
+            # if no new one opens. Short timeout: this is the window's thread.
+            if n >= self.MAX_LS350_MISSES:
+                try:
+                    self.ls350._reopen()
+                except Exception:
+                    pass
+            self.ls350._set_timeout(2000)
         self._schedule_poll(int(wait * 1000))
 
-    def _on_link_back(self):
+    def _on_link_back(self, rng):
         text = f"{self.heat_dev} communications recovered after {self.ls350_misses} missed reading(s)."
         self.log(text)
-        if self.heat_dev != "LS340":
-            return
+        if self.heat_dev == "LS350":
+            self.ls350._set_timeout(self.ls350.timeout_ms)
         self._csv_note(text)
+        off = [n for n in self.run_outputs
+               if rng.get(n) == 0 and self.handover_state.active_range.get(n, 0) > 0]
+        if off and not self._switch:
+            warn = (f"WARN: {self.heat_dev} output {', '.join(map(str, off))} is OFF now (power cut or TLIMIT?). "
+                    "It is not switched on again by itself: stop and start the ramp.")
+            self.log(warn)
+            self._csv_note(warn)
+            self._beep()
         # Nothing was seen during the gap: time the dwell and saturation afresh.
         self.stable_since = None
         self.sat_since = None
@@ -5508,20 +5558,11 @@ class CCRTempControlGUI:
             htr = {1: self.ls350.get_heater_output(1), 2: self.ls350.get_heater_output(2)}
             rng = {1: self.ls350.get_heater_range(1), 2: self.ls350.get_heater_range(2)}
             if self.ls350_misses:
-                self._on_link_back()
+                self._on_link_back(rng)
             self.ls350_misses = 0
         except Exception as e:
             self.ls350_misses += 1
-            if self.heat_dev == "LS340":
-                self._retry_ls340_later(e)
-                return
-            self.log(f"WARN LS350 read miss {self.ls350_misses}/{self.MAX_LS350_MISSES}: {e}")
-            if self.ls350_misses >= self.MAX_LS350_MISSES:
-                self.log(f"CRITICAL LS350 READ ERROR ({self.MAX_LS350_MISSES} misses): {e} - turning heaters OFF.")
-                self._beep()
-                self.stop_ramp(reason=f"LS350 comm error: {e}", turn_off=True, banner_color=self.CLR_ACCENT_RED)
-                return
-            self._schedule_poll(int(self.params['delay'] * 1000))
+            self._retry_later(e)
             return
 
         # Poll HTRST? for heater faults (open/short/compliance)
@@ -5570,7 +5611,8 @@ class CCRTempControlGUI:
             # Bad readings are only logged and flagged. While they last the software
             # cutoff cannot see the temperature, so check the heater if this is logged.
 
-        if t_valid and self.params['mode'] == 'zones' and self.handover_state.active_output in (1, 2):
+        if (t_valid and self.params['mode'] == 'zones' and self._switch is None
+                and self.handover_state.active_output in (1, 2)):
             idle_out = 2 if self.handover_state.active_output == 1 else 1
             if idle_out in self.run_outputs:
                 try:
@@ -5597,7 +5639,8 @@ class CCRTempControlGUI:
             note_parts.append(f"{self.heat_dev} RDGST: {rdgst350 or f'non-finite T={temp}'}")
         else:
             # Optional lag watchdog (opt-in)
-            lag_act, self.lag_retry = self.lag_watchdog.check(temp, sp, self.params['rate']) or self.lag_retry, None
+            lag_act, self.lag_retry = ((None, self.lag_retry) if self._switch else
+                                       (self.lag_watchdog.check(temp, sp, self.params['rate']) or self.lag_retry, None))
             if lag_act == "pause" and not self.reached:
                 try:
                     for n in (1, 2):      # a zone may heat with both
@@ -5627,7 +5670,7 @@ class CCRTempControlGUI:
 
             # Dual-heater zone / bumpless handover evaluation
             if self.params['mode'] == 'zones' and self.zones:
-                action = handover_decision(
+                action = self._switch or handover_decision(
                     self.handover_state, self.zones, temp, sp, htr,
                     out1_full_w=self._out_full_power(1),
                     out2_full_w=self._out_full_power(2),
@@ -5641,6 +5684,12 @@ class CCRTempControlGUI:
                     ev = self._execute_handover_action(action, temp, sp, rng, elapsed)
                     if ev:
                         note_parts.append(ev)
+                    if self._switch and self._switch.get("refused", 0) >= self.MAX_SWITCH_REFUSED:
+                        self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "; ".join(note_parts))
+                        self._beep()
+                        self.stop_ramp(reason=f"{self.heat_dev} refused a heater change: {ev}", turn_off=True,
+                                       banner_color=self.CLR_ACCENT_RED)
+                        return
 
             # Saturation warning (120 s at 100 % below setpoint, logged once per zone)
             self._check_saturation(temp, sp, htr, rng)
@@ -5736,13 +5785,16 @@ class CCRTempControlGUI:
     def _execute_handover_action(self, action, temp, sp, current_rng, elapsed):
         kind = action["action"]
         disp1, disp2 = self._display_flags()
+        action.setdefault("zones", self.zones)      # the table and ranges it was decided with
+        action.setdefault("rng", dict(current_rng))
+        retry, self._switch = self._switch is not None, action     # kept until it is finished
         try:
             if kind == "handover":
                 f_out, t_out = action["from_output"], action["to_output"]
                 # Ramp paused by the lag guard: the setpoint stays held where
                 # it is. The final target with the ramp off would be a jump.
                 held = self.lag_watchdog.paused and not self.reached
-                self.ls350.handover(
+                (self.ls350.retry_handover if retry else self.ls350.handover)(
                     from_output=f_out,
                     to_output=t_out,
                     control_input=self.params['input'],
@@ -5779,18 +5831,21 @@ class CCRTempControlGUI:
                 )
                 self.log(msg)
                 self.lbl_zone_status.config(
-                    text=f"Active zone {action['zone_idx'] + 1}: {self._zone_text(self.zones[action['zone_idx']])}"
+                    text=f"Active zone {action['zone_idx'] + 1}: {self._zone_text(action['zones'][action['zone_idx']])}"
                 )
-                return msg
+                return self._switch_done(action, msg)
 
             if kind == "upshift":
                 r_old, r_new = action["from_range"], action["to_range"]
-                p_old, i_old, d_old = self.ls350.get_pid(1)
-                p_new = round(bumpless_p(p_old, r_old, r_new, display_is_power=disp1), 2)
-                m_old = self.handover_state.active_mout.get(1, 0.0)
-                pfs_old = range_power(r_old, self._out_full_power(1))
-                pfs_new = range_power(r_new, self._out_full_power(1))
-                m_new = rescale_mout(m_old, pfs_old, pfs_new, display_is_power=disp1)
+                if "settings" not in action:      # P is scaled once, not again at a retry
+                    p_old, i_old, d_old = self.ls350.get_pid(1)
+                    p_new = round(bumpless_p(p_old, r_old, r_new, display_is_power=disp1), 2)
+                    m_old = self.handover_state.active_mout.get(1, 0.0)
+                    pfs_old = range_power(r_old, self._out_full_power(1))
+                    pfs_new = range_power(r_new, self._out_full_power(1))
+                    m_new = rescale_mout(m_old, pfs_old, pfs_new, display_is_power=disp1)
+                    action["settings"] = (p_new, i_old, d_old, m_new)
+                p_new, i_old, d_old, m_new = action["settings"]
                 self.ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
                 self.handover_state.forced_range_override[1] = r_new
                 self.handover_state.active_range[1] = r_new
@@ -5801,11 +5856,11 @@ class CCRTempControlGUI:
                 self._update_pid_tile()
                 msg = f"AUTO-UPSHIFT Out1 R{r_old}->R{r_new} ({action['reason']}): P={p_new:g}, MOUT={m_new:g}%"
                 self.log(msg)
-                return msg
+                return self._switch_done(action, msg)
 
             if kind == "zone":
                 idx = action["zone_idx"]
-                z = self.zones[idx]
+                z = action["zones"][idx]
                 active_outs = HEATER_OUTPUTS[z[1]]
                 for n in (1, 2):
                     if n not in active_outs:
@@ -5816,7 +5871,7 @@ class CCRTempControlGUI:
                         stop_mout_bleed(self.handover_state, n)
                 for n in active_outs:
                     cfg = z[2] if n == 1 else z[3]
-                    r_old = current_rng.get(n, self.handover_state.active_range.get(n, cfg[4]))
+                    r_old = action["rng"].get(n, self.handover_state.active_range.get(n, cfg[4]))
                     r_new = max(int(cfg[4]), self.handover_state.forced_range_override.get(n, 0))
                     if cfg[3] == MOUT_AUTO:
                         m_old = self.handover_state.active_mout.get(n, 0.0)
@@ -5827,6 +5882,8 @@ class CCRTempControlGUI:
                         )
                     else:
                         m_new = float(cfg[3])
+                    # scaled once per change, not again when it is finished later
+                    m_new = action.setdefault("zone_mout", {}).setdefault(n, m_new)
                     self.ls350.prepare_output(n, self.params['input'])
                     self.ls350.send_output_settings(n, cfg[0], cfg[1], cfg[2], m_new, r_new)
                     if r_old == 0 and self.lag_watchdog.paused and not self.reached:
@@ -5847,11 +5904,23 @@ class CCRTempControlGUI:
                 self.lbl_zone_status.config(text=f"Active zone {idx + 1}: {ztxt}")
                 msg = f"ZONE {idx + 1} at T={temp:.3f} K: {ztxt}"
                 self.log(msg)
-                return msg
+                return self._switch_done(action, msg)
         except Exception as e:
-            self.log(f"ERROR during {kind}: {e}")
-            return f"err:{e}"
+            # HANDOVER-RETRY-1 (23 Dec 2026): the change is kept and finished at
+            # the next reading. A lost link is retried until Stop; settings the
+            # controller refuses end the run at the third try.
+            if isinstance(e, (RuntimeError, ValueError)):
+                action["refused"] = action.get("refused", 0) + 1
+            self.log(f"WARN heater {kind} not finished ({e}); finishing it at the next reading.")
+            return f"{kind}_not_finished: {e}"
+        self._switch = None
         return ""
+
+    def _switch_done(self, action, msg):
+        self._switch = None
+        if action["zones"] is not self.zones:       # table changed meanwhile
+            self.handover_state.active_zone = None
+        return msg
 
     def _run_mout_bleed(self):
         """Write the MOUT ramp-down steps that are due (one short write each)."""

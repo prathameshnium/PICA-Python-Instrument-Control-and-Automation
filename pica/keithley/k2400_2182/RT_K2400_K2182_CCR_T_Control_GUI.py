@@ -1391,6 +1391,34 @@ class LS350Control:
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
+    def retry_handover(self, from_output: int, to_output: int, control_input: str,
+                       pid: Tuple[float, float, float], mout_to: float, range_to: int,
+                       target_k: float, rate_k_min: float, current_temp: float,
+                       carry_sp: float, ramping: bool = True) -> None:
+        """Finish a handover() that lost a command (HANDOVER-RETRY-1, 23 Dec 2026).
+
+        The new heater goes on only after the old one was read back as off, so
+        RANGE? of the new output tells how far it got:
+          on  -> only tidy up the old output; the ramp goes on from the
+                 setpoint the new output has now;
+          off -> send the whole handover again. Without a heater the ramp ran
+                 ahead of the sample: more than 2 K apart, it starts at T.
+        """
+        if self.get_heater_range(to_output) > 0:
+            self.set_heater_range(from_output, 0)
+            self.set_mout(from_output, 0.0)
+            self.pin_idle(from_output, current_temp, stop_ramp_first=True)
+            if ramping and rate_k_min > 0:
+                self.start_ramp_single(to_output, target_k, rate_k_min, self.get_setpoint(to_output))
+            else:
+                self.pin_idle(to_output, target_k, stop_ramp_first=True)
+            return
+        if abs(float(carry_sp) - float(current_temp)) > 2.0:
+            carry_sp = current_temp
+            ramping = ramping or rate_k_min > 0      # back to a held setpoint: at the ramp rate
+        self.handover(from_output, to_output, control_input, pid, mout_to, range_to,
+                      target_k, rate_k_min, current_temp, carry_sp=carry_sp, ramping=ramping)
+
     # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
@@ -4634,6 +4662,60 @@ class K2400K2182CCRTControlGUI:
 
     # ------------------------------------------------------- I/O worker thread
 
+    # LINK-RETRY-1 (23 Dec 2026): a link that is down never ends the run. The
+    # LS350 goes on by itself and no command reaches it, so giving up would
+    # leave its heater on with nobody watching. Seconds between tries; the last
+    # one repeats until Stop. TLIMIT is the only protection meanwhile.
+    LINK_RETRY_S = (1, 2, 5, 10, 30, 60)
+    _source_suspect = False       # after a gap: check OUTP? before a reading counts
+    MAX_SWITCH_REFUSED = 3        # answered, but did not take the settings
+    _link_gap = False             # True until the first whole reading after a gap
+    _link_tries = 0
+
+    def _wait_ls350_back(self, ls350, error):
+        """Keep trying to reach the LS350. True: it answers again. False: Stop.
+
+        Nothing is written: a heater that is off stays off. The session is
+        replaced only by one that opened (_reopen), never set to None, or the
+        heater-off at the end would have nothing to talk to."""
+        tries = 0                     # _link_tries: also over gaps without a whole reading
+        self.data_queue.put(("log", f"LS350 not answering ({error}). ITS HEATER MAY BE ON. No rows until "
+            "it is back; the sample stays energised. Trying again until Stop."))
+        self.data_queue.put(("status", ("LS350 NOT ANSWERING - HEATER MAY BE ON", self.CLR_ACCENT_RED)))
+        while True:
+            pause = self.LINK_RETRY_S[min(self._link_tries, len(self.LINK_RETRY_S) - 1)]
+            tries += 1
+            self._link_tries += 1
+            if self.stop_event.wait(pause):
+                return False
+            try:
+                ls350._reopen()
+                ls350._set_timeout(2000)      # keep Stop quick while it is down
+                idn = ls350._query("*IDN?")
+                if not any(t in idn.upper() for t in LS350Control.MODEL_TOKENS):
+                    raise RuntimeError(f"'{idn}' is not a Lake Shore Model 350")
+                ls350._set_timeout(ls350.timeout_ms)
+                self._source_suspect = True
+                self._link_gap = True         # dwell and stability start afresh
+                self.data_queue.put(("log", f"LS350 answers again after {tries} tries; the run goes on."))
+                self.data_queue.put(("status", ("RUNNING (LS350 LINK IS BACK)", self.CLR_OK_GREEN)))
+                return True
+            except Exception as e:
+                if tries <= 6 or tries % 10 == 0:
+                    self.data_queue.put(("log", f"WARN LS350 try {tries} failed: {e}"))
+
+    def _switch_failed(self, action, error):
+        """A handover / zone / range change was not finished. It is kept and
+        finished at the next reading (HANDOVER-RETRY-1). A lost link is retried
+        until Stop; settings the LS350 refuses end the run at the third try."""
+        if isinstance(error, (RuntimeError, ValueError)):
+            action["refused"] = action.get("refused", 0) + 1
+            if action["refused"] >= self.MAX_SWITCH_REFUSED:
+                raise error
+        self.data_queue.put(("log", f"WARN heater {action['action']} not finished ({error}); "
+            "finishing it at the next reading."))
+        return action
+
     def _run_worker(self, cfg):
         """Owns every VISA session (K2400, K2182A, LS350, LS340) for the entire run."""
         ls350 = LS350Control()
@@ -4816,6 +4898,7 @@ class K2400K2182CCRTControlGUI:
 
             t_start = time.time()
             k_misses = 0
+            k_next_try = 0.0
             k_compliance = k_comp_unknown = False
             ls350_misses = 0
             ls350_invalid = 0
@@ -4823,6 +4906,8 @@ class K2400K2182CCRTControlGUI:
             htr_fault = {1: 0, 2: 0}      # first HTRST? fault of the run, kept
             stable_since = None
             reached = False
+            switch = None                 # heater change that lost a command
+            self._link_gap, self._link_tries = False, 0
 
             while not self.stop_event.is_set():
                 while not self.cmd_queue.empty():
@@ -4846,24 +4931,52 @@ class K2400K2182CCRTControlGUI:
                     ls350_misses += 1
                     self.data_queue.put(("log", f"WARN LS350 read miss {ls350_misses}/{self.MAX_LS350_MISSES}: {le}"))
                     if ls350_misses >= self.MAX_LS350_MISSES:
-                        raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                        if not self._wait_ls350_back(ls350, le):
+                            break
+                        ls350_misses = 0
+                        continue
                     time.sleep(0.5)
                     continue
 
                 k_tripped, k_unknown = False, False
-                try:
-                    voltage = read_k2182_voltage(k2182)
-                    res = voltage / cfg['current']
-                    trip = k2400_compliance_tripped(keithley)
-                    k_tripped, k_unknown = trip is True, trip == "unknown"
-                    k_misses = 0
-                except Exception as ke:
-                    k_misses += 1
-                    k_unknown = k_compliance      # not read: do not log "cleared"
+                if time.monotonic() < k_next_try:
                     voltage, res = math.nan, math.nan
-                    self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}/3: {ke}"))
-                    if k_misses >= 3:
-                        raise RuntimeError(f"Keithley 2182/2182A failed 3 consecutive reads: {ke}")
+                    k_unknown = k_compliance      # not asked
+                else:
+                    try:
+                        if k_misses or self._source_suspect:
+                            # A power cut leaves the source off; the reading
+                            # would look like a real one.
+                            if float(keithley.ask(":OUTP?")) == 0:
+                                raise ConnectionError(
+                                    "the 2400 output is OFF (power cut?); stop and start the run")
+                            self._source_suspect = False
+                        voltage = read_k2182_voltage(k2182)
+                        res = voltage / cfg['current']
+                        trip = k2400_compliance_tripped(keithley)
+                        k_tripped, k_unknown = trip is True, trip == "unknown"
+                        k_misses = 0
+                    except Exception as ke:
+                        k_misses += 1
+                        k_unknown = k_compliance      # not read: do not log "cleared"
+                        voltage, res = math.nan, math.nan
+                        if k_misses in (1, 2, 3) or k_misses % 10 == 0:
+                            self.data_queue.put(("log", f"WARN K2182/2182A miss {k_misses}: {ke}"))
+                        if k_misses == 3:
+                            self.data_queue.put(("log", (
+                                "K2182/2182A not answering: T is still logged, the measured value as "
+                                "NaN, until it is back or Stop. If it lost its power or the "
+                                "USB-GPIB adapter was unplugged, stop and start the run: the "
+                                "link and its settings are not set up again by themselves.")))
+                        if k_misses >= 3:
+                            # Ask less and less often, and drop a late reply, which
+                            # would be read as the answer to the next question.
+                            k_next_try = time.monotonic() + self.LINK_RETRY_S[
+                                min(k_misses - 3, len(self.LINK_RETRY_S) - 1)]
+                            try:
+                                k2182.clear()
+                            except Exception:
+                                pass
                 if k_tripped and not k_compliance:
                     self.data_queue.put(("log", (
                         "WARNING: Keithley 2400 voltage compliance tripped! "
@@ -4886,12 +4999,23 @@ class K2400K2182CCRTControlGUI:
                     rng = {1: ls350.get_heater_range(1), 2: ls350.get_heater_range(2)}
                     ls350_misses = 0
                 except Exception as le:
+                    if math.isfinite(t_before) and t_before >= cfg['cutoff']:
+                        raise RuntimeError(f"SAFETY CUTOFF at {t_before:.3f} K (LS350 replies incomplete)")
                     ls350_misses += 1
                     self.data_queue.put(("log", f"WARN LS350 read miss {ls350_misses}/{self.MAX_LS350_MISSES}: {le}"))
                     if ls350_misses >= self.MAX_LS350_MISSES:
-                        raise RuntimeError(f"LS350 failed {self.MAX_LS350_MISSES} consecutive reads: {le}")
+                        if not self._wait_ls350_back(ls350, le):
+                            break
+                        ls350_misses = 0
+                        continue
                     time.sleep(0.5)
                     continue
+
+                if self._link_gap:            # nothing was seen meanwhile
+                    self._link_gap = False
+                    self._link_tries = 0
+                    stable_since = None
+                    hstate.out1_sat_since = hstate.out2_sat_since = None
 
                 t_mean = 0.5 * (t_before + t_after)
                 dt_read = t_after - t_before
@@ -4947,7 +5071,7 @@ class K2400K2182CCRTControlGUI:
                 heater_trip = ""
                 for n in (1, 2):
                     want = int(hstate.active_range.get(n, 0) or 0)
-                    if want > 0 and rng[n] == 0:
+                    if want > 0 and rng[n] == 0 and switch is None:
                         try:
                             time.sleep(0.05)
                             rng[n] = ls350.get_heater_range(n)      # confirm once
@@ -4968,7 +5092,7 @@ class K2400K2182CCRTControlGUI:
                 cutoff_hit = (t_valid and t_after >= cfg['cutoff'])
                 if t_valid and not cutoff_hit and not heater_trip:
                     # Pin idle output
-                    if hstate.active_output in (1, 2):
+                    if hstate.active_output in (1, 2) and switch is None:
                         idle_out = 2 if hstate.active_output == 1 else 1
                         if idle_out in run_outputs:
                             try:
@@ -4977,7 +5101,8 @@ class K2400K2182CCRTControlGUI:
                                 pass
 
                     # Optional lag watchdog
-                    lag_act, lag_retry = lag_wd.check(t_after, sp, rate) or lag_retry, None
+                    lag_act, lag_retry = ((None, lag_retry) if switch else
+                                          (lag_wd.check(t_after, sp, rate) or lag_retry, None))
                     if lag_act == "pause" and not reached:
                         try:
                             for n in (1, 2):      # a zone may heat with both
@@ -5014,104 +5139,118 @@ class K2400K2182CCRTControlGUI:
                             event_parts.append(f"mout{n_b}_ramped_to_0")
                             self.data_queue.put(("log", f"MOUT {n_b} ramped to 0 %: the PID loop now holds the heater on its own."))
 
-                    action = handover_decision(
+                    action = switch or handover_decision(
                         hstate, zones, t_after, sp, htr,
                         out1_full_w=out1_full_w, out2_full_w=out2_full_w,
                         display_is_power=(disp1, disp2), tol=cfg['tol'],
                     )
                     if action is not None:
-                        kind = action["action"]
-                        if kind == "handover":
-                            f_out, t_out = action["from_output"], action["to_output"]
-                            held = lag_wd.paused and not reached    # setpoint held where it is
-                            ls350.handover(
-                                from_output=f_out, to_output=t_out, control_input=inp,
-                                pid=action["pid"], mout_to=action["mout"], range_to=action["range"],
-                                target_k=sp if held else cfg['target_t'], rate_k_min=rate,
-                                current_temp=t_after, carry_sp=sp, ramping=(not reached and not held),
-                            )
-                            hstate.active_zone = action["zone_idx"]
-                            hstate.active_output = t_out
-                            hstate.active_range[f_out] = 0
-                            hstate.active_range[t_out] = action["range"]
-                            hstate.active_mout[f_out] = 0.0
-                            hstate.active_mout[t_out] = action["mout"]
-                            stop_mout_bleed(hstate, f_out)
-                            if action.get("mout_auto"):
-                                start_mout_bleed(hstate, t_out, action["mout"])
-                            else:
-                                stop_mout_bleed(hstate, t_out)
-                            if f_out == 2 and t_out == 1:
-                                hstate.out2_latched_off = True
-                            hstate.post_switch_remaining = 2
-                            tag = f"handover_O{f_out}_to_O{t_out}"
-                            event_parts.append(tag)
-                            self.data_queue.put(("zone", f"Active zone {action['zone_idx'] + 1} (Out {t_out} R{action['range']})"))
-                            self.data_queue.put(("log", f"HANDOVER {tag} @ {t_after:.3f} K ({action['reason']}), MOUT={action['mout']:g}%"
-                                                 + (f" ramps to 0 over {MOUT_BLEED_S:g} s" if t_out in hstate.mout_bleed else "")))
-                        elif kind == "upshift":
-                            r_old, r_new = action["from_range"], action["to_range"]
-                            p_old, i_old, d_old = ls350.get_pid(1)
-                            p_new = round(bumpless_p(p_old, r_old, r_new, display_is_power=disp1), 2)
-                            m_new = rescale_mout(
-                                hstate.active_mout.get(1, 0.0),
-                                range_power(r_old, out1_full_w),
-                                range_power(r_new, out1_full_w),
-                                display_is_power=disp1,
-                            )
-                            ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
-                            hstate.forced_range_override[1] = r_new
-                            hstate.active_range[1] = r_new
-                            hstate.active_mout[1] = m_new
-                            if 1 in hstate.mout_bleed:
-                                start_mout_bleed(hstate, 1, m_new)
-                            hstate.post_switch_remaining = 2
-                            tag = f"upshift_R{r_old}_to_R{r_new}"
-                            event_parts.append(tag)
-                            self.data_queue.put(("log", f"AUTO-UPSHIFT {tag} @ {t_after:.3f} K"))
-                        elif kind == "zone":
-                            idx = action["zone_idx"]
-                            z = zones[idx]
-                            a_outs = HEATER_OUTPUTS[z[1]]
-                            for n in (1, 2):
-                                if n not in a_outs:
-                                    ls350.set_heater_range(n, 0)
-                                    ls350.set_mout(n, 0.0)
-                                    hstate.active_range[n] = 0
-                                    hstate.active_mout[n] = 0.0
-                                    stop_mout_bleed(hstate, n)
-                            for n in a_outs:
-                                zcfg = z[2] if n == 1 else z[3]
-                                r_old = rng.get(n, hstate.active_range.get(n, zcfg[4]))
-                                r_new = max(int(zcfg[4]), hstate.forced_range_override.get(n, 0))
-                                if zcfg[3] == MOUT_AUTO:
-                                    fw = out1_full_w if n == 1 else out2_full_w
+                        action.setdefault("zones", zones)      # the table and ranges it was decided with
+                        action.setdefault("rng", dict(rng))
+                        try:
+                            kind = action["action"]
+                            if kind == "handover":
+                                f_out, t_out = action["from_output"], action["to_output"]
+                                held = lag_wd.paused and not reached    # setpoint held where it is
+                                (ls350.retry_handover if switch else ls350.handover)(
+                                    from_output=f_out, to_output=t_out, control_input=inp,
+                                    pid=action["pid"], mout_to=action["mout"], range_to=action["range"],
+                                    target_k=sp if held else cfg['target_t'], rate_k_min=rate,
+                                    current_temp=t_after, carry_sp=sp, ramping=(not reached and not held),
+                                )
+                                hstate.active_zone = action["zone_idx"]
+                                hstate.active_output = t_out
+                                hstate.active_range[f_out] = 0
+                                hstate.active_range[t_out] = action["range"]
+                                hstate.active_mout[f_out] = 0.0
+                                hstate.active_mout[t_out] = action["mout"]
+                                stop_mout_bleed(hstate, f_out)
+                                if action.get("mout_auto"):
+                                    start_mout_bleed(hstate, t_out, action["mout"])
+                                else:
+                                    stop_mout_bleed(hstate, t_out)
+                                if f_out == 2 and t_out == 1:
+                                    hstate.out2_latched_off = True
+                                hstate.post_switch_remaining = 2
+                                tag = f"handover_O{f_out}_to_O{t_out}"
+                                event_parts.append(tag)
+                                self.data_queue.put(("zone", f"Active zone {action['zone_idx'] + 1} (Out {t_out} R{action['range']})"))
+                                self.data_queue.put(("log", f"HANDOVER {tag} @ {t_after:.3f} K ({action['reason']}), MOUT={action['mout']:g}%"
+                                                     + (f" ramps to 0 over {MOUT_BLEED_S:g} s" if t_out in hstate.mout_bleed else "")))
+                            elif kind == "upshift":
+                                r_old, r_new = action["from_range"], action["to_range"]
+                                if "settings" not in action:      # P is scaled once, not again at a retry
+                                    p_old, i_old, d_old = ls350.get_pid(1)
+                                    p_new = round(bumpless_p(p_old, r_old, r_new, display_is_power=disp1), 2)
                                     m_new = rescale_mout(
-                                        hstate.active_mout.get(n, 0.0),
-                                        range_power(r_old, fw),
-                                        range_power(r_new, fw),
-                                        display_is_power=(disp1 if n == 1 else disp2),
+                                        hstate.active_mout.get(1, 0.0),
+                                        range_power(r_old, out1_full_w),
+                                        range_power(r_new, out1_full_w),
+                                        display_is_power=disp1,
                                     )
-                                else:
-                                    m_new = float(zcfg[3])
-                                ls350.prepare_output(n, inp)
-                                ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], m_new, r_new)
-                                if r_old == 0 and lag_wd.paused and not reached:
-                                    ls350.pin_idle(n, sp, stop_ramp_first=True)
-                                elif r_old == 0 and not reached:
-                                    ls350.start_ramp_single(n, cfg['target_t'], rate, sp)
-                                hstate.active_range[n] = r_new
-                                hstate.active_mout[n] = m_new
-                                if zcfg[3] == MOUT_AUTO:
-                                    start_mout_bleed(hstate, n, m_new)
-                                else:
-                                    stop_mout_bleed(hstate, n)
-                            hstate.active_zone = idx
-                            hstate.active_output = a_outs[0] if len(a_outs) == 1 else None
-                            hstate.post_switch_remaining = 2
-                            event_parts.append(f"zone_{idx + 1}")
-                            self.data_queue.put(("zone", f"Active zone {idx + 1} (<= {z[0]:g} K)"))
-                            self.data_queue.put(("log", f"ZONE {idx + 1} @ {t_after:.3f} K"))
+                                    action["settings"] = (p_new, i_old, d_old, m_new)
+                                p_new, i_old, d_old, m_new = action["settings"]
+                                ls350.send_output_settings(1, p_new, i_old, d_old, m_new, r_new)
+                                hstate.forced_range_override[1] = r_new
+                                hstate.active_range[1] = r_new
+                                hstate.active_mout[1] = m_new
+                                if 1 in hstate.mout_bleed:
+                                    start_mout_bleed(hstate, 1, m_new)
+                                hstate.post_switch_remaining = 2
+                                tag = f"upshift_R{r_old}_to_R{r_new}"
+                                event_parts.append(tag)
+                                self.data_queue.put(("log", f"AUTO-UPSHIFT {tag} @ {t_after:.3f} K"))
+                            elif kind == "zone":
+                                idx = action["zone_idx"]
+                                z = action["zones"][idx]
+                                a_outs = HEATER_OUTPUTS[z[1]]
+                                for n in (1, 2):
+                                    if n not in a_outs:
+                                        ls350.set_heater_range(n, 0)
+                                        ls350.set_mout(n, 0.0)
+                                        hstate.active_range[n] = 0
+                                        hstate.active_mout[n] = 0.0
+                                        stop_mout_bleed(hstate, n)
+                                for n in a_outs:
+                                    zcfg = z[2] if n == 1 else z[3]
+                                    r_old = action["rng"].get(n, hstate.active_range.get(n, zcfg[4]))
+                                    r_new = max(int(zcfg[4]), hstate.forced_range_override.get(n, 0))
+                                    if zcfg[3] == MOUT_AUTO:
+                                        fw = out1_full_w if n == 1 else out2_full_w
+                                        m_new = rescale_mout(
+                                            hstate.active_mout.get(n, 0.0),
+                                            range_power(r_old, fw),
+                                            range_power(r_new, fw),
+                                            display_is_power=(disp1 if n == 1 else disp2),
+                                        )
+                                    else:
+                                        m_new = float(zcfg[3])
+                                    # scaled once per change, not again when it is finished later
+                                    m_new = action.setdefault("zone_mout", {}).setdefault(n, m_new)
+                                    ls350.prepare_output(n, inp)
+                                    ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], m_new, r_new)
+                                    if r_old == 0 and lag_wd.paused and not reached:
+                                        ls350.pin_idle(n, sp, stop_ramp_first=True)
+                                    elif r_old == 0 and not reached:
+                                        ls350.start_ramp_single(n, cfg['target_t'], rate, sp)
+                                    hstate.active_range[n] = r_new
+                                    hstate.active_mout[n] = m_new
+                                    if zcfg[3] == MOUT_AUTO:
+                                        start_mout_bleed(hstate, n, m_new)
+                                    else:
+                                        stop_mout_bleed(hstate, n)
+                                hstate.active_zone = idx
+                                hstate.active_output = a_outs[0] if len(a_outs) == 1 else None
+                                hstate.post_switch_remaining = 2
+                                event_parts.append(f"zone_{idx + 1}")
+                                self.data_queue.put(("zone", f"Active zone {idx + 1} (<= {z[0]:g} K)"))
+                                self.data_queue.put(("log", f"ZONE {idx + 1} @ {t_after:.3f} K"))
+                            if action["zones"] is not zones:      # table changed meanwhile
+                                hstate.active_zone = None
+                            switch = None
+                        except Exception as e:
+                            switch = self._switch_failed(action, e)
+                            event_parts.append(f"{action['action']}_not_finished")
 
                 elapsed = time.time() - t_start
                 w1 = watts_from_output(htr[1], range_power(rng[1], out1_full_w), display_is_power=disp1)

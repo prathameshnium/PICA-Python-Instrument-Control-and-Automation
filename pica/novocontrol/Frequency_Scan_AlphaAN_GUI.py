@@ -1015,6 +1015,67 @@ def format_cal_age(iso_stamp, now=None):
 # BACKEND CLASS - Instrument Control Logic
 # ===============================================================================
 
+# --- rows are kept while a file is locked (ROWS-KEPT-1, 23 Dec 2026) ----------
+# Same text in every program that has it (tests/test_rows_kept.py).
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._write(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _write(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._write(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._write(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class StopRequested(Exception):
     """Raised internally when the operator presses Stop during an SRQ wait."""
 
@@ -3043,8 +3104,13 @@ class AlphaAN_FreqScan_GUI:
                 idx, row, extra, derived, ref = payload
                 self.sweep_index = idx + 1
                 self.lbl_status.config(text=f"Measuring: {row[0]:,.6g} Hz")
-                self._process_sweep_point(row, extra, derived, ref)
-                self._update_sweep_plot()
+                try:
+                    self._process_sweep_point(row, extra, derived, ref)
+                    self._update_sweep_plot()
+                except Exception:
+                    # One bad point must not stop the pump: the end of the
+                    # sweep switches the AC signal off.
+                    self.log(f"GUI ERROR (sweep goes on): {traceback.format_exc()}")
         except queue.Empty:
             pass
 
@@ -3068,6 +3134,12 @@ class AlphaAN_FreqScan_GUI:
         for name, value in zip(PLOT_COLUMNS, windeta[1:] + pica[1:]):
             store[name].append(value)
 
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
+
     def _write_row(self, row, extra, derived):
         """Append one point to every enabled output file and flush.
 
@@ -3081,10 +3153,7 @@ class AlphaAN_FreqScan_GUI:
             if not path:
                 continue
             line = "\t".join(f"{v:.5e}" for v in values)
-            with open(path, "a", encoding="utf-8", newline="\r\n") as fh:
-                fh.write(line + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            self._keeper().append(path, line + "\n", eol="\r\n")
 
     def _update_sweep_plot(self):
         store = self._plot_storage()
@@ -3179,6 +3248,8 @@ class AlphaAN_FreqScan_GUI:
                      "released.")
         except Exception as e:
             self.log(f"WARNING: error closing instrument: {e}")
+
+        self._keeper().finish()
 
         # No pop-ups at the end of a run (it may be unattended): the status
         # line, the console and a beep say how it ended.
