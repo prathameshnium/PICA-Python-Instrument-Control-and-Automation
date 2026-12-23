@@ -127,6 +127,7 @@ class FakeK2400:
 
     def shutdown(self):
         self.events.append(("shutdown", ()))
+        self.level = 0.0
 
 
 class FakeK6517B:

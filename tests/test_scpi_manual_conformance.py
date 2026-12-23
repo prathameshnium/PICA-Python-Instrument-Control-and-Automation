@@ -155,6 +155,7 @@ NON_VISA_METHOD_CALLS = frozenset({
     ("EnduranceWorker", "protocol", "write_raw"),
     ("EnduranceWorker", "pulse_leg", "write_raw"),
     ("EnduranceWorker", "sweep_leg", "write_raw"),
+    ("RowKeeper", "finish", "_write"),
     ("Tee", "write", "write"),
 })
 
