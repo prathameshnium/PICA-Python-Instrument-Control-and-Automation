@@ -176,6 +176,36 @@ def is_model_350_idn(idn):
 # BACKEND: LAKESHORE 350  (verbatim from R-T template)
 # ===============================================================================
 
+# E4980A :FETC? status codes. Keysight E4980A/AL User's Guide, Edition 16
+# (E4980-90230), p. 265 (codes), p. 446-447 (meaning), p. 117 (what to do).
+#   0  normal
+#   1  overload: no real value, the meter returns 9.9E37
+#      -> check cables and contacts ("check cabling/fixturing", p. 117)
+#   3  signal source overloaded: "the test signal current exceeds" its limit,
+#      the value "is not guaranteed to be valid" (p. 447)
+#      -> lower the AC voltage ("reduce the test signal level")
+#      Limit (data sheet 5989-4435EN, table 11, above 2 Vrms): about 110 mA up
+#      to 1 MHz, about 70 mA above 1 MHz
+#   4  ALC (auto level control) unable to regulate: it "does not work", the
+#      point is measured as with ALC off (p. 446) -> turn ALC off. Likely near
+#      2 Vrms / 20 mArms or below 5 mVrms (p. 94)
+#  -1  no data in the buffer
+E4980A_STATUS_NOTES = {
+    -1: "no data in the buffer; measure this point again",
+    1: "overload, no real value; check cables and contacts",
+    3: "signal source overloaded (test current too high), value not guaranteed; lower the AC voltage",
+    4: "ALC unable to regulate, measured as with ALC off; turn ALC off",
+}
+
+
+def e4980a_status_note(status, overload=False):
+    """What a non-zero :FETC? status means and what to do (log text only)."""
+    if overload and status == 0:
+        status = 1                      # a 9.9E37 value is an overload
+    return E4980A_STATUS_NOTES.get(
+        status, "code not in the manual; treat this point as invalid")
+
+
 class Lakeshore350_Backend:
     """A class to control the Lakeshore Model 350 Temperature Controller."""
 
@@ -1898,7 +1928,7 @@ class Integrated_CT_GUI:
                 ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
                 self.log(
                     f"WARNING: f={int(f)} Hz status={status}{ov_tag} "
-                    f"(non-zero = overload/ALC issue; raw data saved) "
+                    f"({e4980a_status_note(status, overload)}; raw data saved) "
                     f"at T={temp:.3f} K")
 
         last_temp = cycle['points'][-1][0]

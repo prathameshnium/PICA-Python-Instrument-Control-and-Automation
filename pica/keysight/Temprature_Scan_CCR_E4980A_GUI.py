@@ -3009,15 +3009,28 @@ class E4980ADielectric:
     ADDRESS_HINT = None           # no fixed lab address: *IDN? decides
     OK_STATUS = 0                 # :FETC? status 0 = normal measurement
     IDN_KEYS = ("E4980",)
-    # :FETC? status codes (E4980A User Guide, Data Transfer + Warning Messages).
+    # E4980A :FETC? status codes. Keysight E4980A/AL User's Guide, Edition 16
+    # (E4980-90230), p. 265 (codes), p. 446-447 (meaning), p. 117 (what to do).
+    #   0  normal
+    #   1  overload: no real value, the meter returns 9.9E37
+    #      -> check cables and contacts ("check cabling/fixturing", p. 117)
+    #   3  signal source overloaded: "the test signal current exceeds" its limit,
+    #      the value "is not guaranteed to be valid" (p. 447)
+    #      -> lower the AC voltage ("reduce the test signal level")
+    #      Limit (data sheet 5989-4435EN, table 11, above 2 Vrms): about 110 mA up
+    #      to 1 MHz, about 70 mA above 1 MHz
+    #   4  ALC (auto level control) unable to regulate: it "does not work", the
+    #      point is measured as with ALC off (p. 446) -> turn ALC off. Likely near
+    #      2 Vrms / 20 mArms or below 5 mVrms (p. 94)
+    #  -1  no data in the buffer
     STATUS_TEXT = {
         -1: "no data in the buffer",
         0: "normal",
-        1: "overload, no value",
+        1: "overload, no value; check cables and contacts",
         2: "not defined for the E4980A, treated as invalid",
-        3: "signal source overloaded, value not guaranteed valid; NaN in the .txt file, "
-           "value kept in the main CSV",
-        4: "ALC unable to regulate, measured as with ALC off",
+        3: "signal source overloaded, value not guaranteed valid; lower the AC voltage; "
+           "NaN in the .txt file, value kept in the main CSV",
+        4: "ALC unable to regulate, measured as with ALC off; turn ALC off",
     }
     # The .txt files have no status column, so a point that may be wrong is
     # NaN there. The main CSV keeps the status 3 value next to its status.

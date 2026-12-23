@@ -986,6 +986,36 @@ def dwell_from_table(table, target):
     return float(np.interp(target, temps, waits))
 
 
+# E4980A :FETC? status codes. Keysight E4980A/AL User's Guide, Edition 16
+# (E4980-90230), p. 265 (codes), p. 446-447 (meaning), p. 117 (what to do).
+#   0  normal
+#   1  overload: no real value, the meter returns 9.9E37
+#      -> check cables and contacts ("check cabling/fixturing", p. 117)
+#   3  signal source overloaded: "the test signal current exceeds" its limit,
+#      the value "is not guaranteed to be valid" (p. 447)
+#      -> lower the AC voltage ("reduce the test signal level")
+#      Limit (data sheet 5989-4435EN, table 11, above 2 Vrms): about 110 mA up
+#      to 1 MHz, about 70 mA above 1 MHz
+#   4  ALC (auto level control) unable to regulate: it "does not work", the
+#      point is measured as with ALC off (p. 446) -> turn ALC off. Likely near
+#      2 Vrms / 20 mArms or below 5 mVrms (p. 94)
+#  -1  no data in the buffer
+E4980A_STATUS_NOTES = {
+    -1: "no data in the buffer; measure this point again",
+    1: "overload, no real value; check cables and contacts",
+    3: "signal source overloaded (test current too high), value not guaranteed; lower the AC voltage",
+    4: "ALC unable to regulate, measured as with ALC off; turn ALC off",
+}
+
+
+def e4980a_status_note(status, overload=False):
+    """What a non-zero :FETC? status means and what to do (log text only)."""
+    if overload and status == 0:
+        status = 1                      # a 9.9E37 value is an overload
+    return E4980A_STATUS_NOTES.get(
+        status, "code not in the manual; treat this point as invalid")
+
+
 # ============================================================
 # SMART-1: cooldown-end detection for the initial sleep
 # (embedded copy from PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py)
@@ -5002,7 +5032,8 @@ class PPMSSyncGUI:
                 break
             if status != 0:
                 self._put_gui_msg("log",
-                    text=f"⚠️ E4980A status {status} @ {freq:.1f} Hz — row kept, check manual")
+                    text=f"⚠️ E4980A status {status} @ {freq:.1f} Hz — "
+                         f"{e4980a_status_note(status)} (row kept)")
             vals = self.calculate_impedance_parameters(freq, R, X, status)
             # DATA-1: read the probe BEFORE writing the row so each row
             # carries the temperature at which that point was measured;

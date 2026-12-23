@@ -777,9 +777,9 @@ FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
 # ZG4 chart) - we take the lower of the two.
 # ACV is the open-circuit voltage behind the generator's 50 ohm output
 # (novocontrol.de/php/ana_alpha_main.php), so the sample gets only
-# |Z / (Z + 50 ohm)| x ACV: full ACV above a few kohm, but 0.43 V at 1 Vrms on
-# a 37.5 ohm sample (WinDETA recorded the same, 26 Oct 2026). The measured
-# impedance is not affected; only the field on a low-ohm sample is lower.
+# |Z / (Z + 50 ohm)| x ACV: nearly all of it above a few kohm, but only half
+# for a 50 ohm load. The measured impedance is not affected; only the field on
+# a low-impedance sample is lower.
 ACV_MAX_LOW_FREQ = 3.0        # <= 4 MHz
 ACV_MAX_MID_FREQ = 2.0        # 4 - 10 MHz
 ACV_MAX_HIGH_FREQ = 1.0       # > 10 MHz
