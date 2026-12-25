@@ -29,13 +29,13 @@ numbers) rather than local filenames.
 
 Explicit Non-Manual Exception Tables
 ------------------------------------
-1. ``K6221_PENDING_BENCH_EXCEPTIONS`` — pre-existing Keithley 6221 items kept
-   untouched until live 6221 hardware diagnostics complete:
-     * ``SOUR:DELT:PROT`` only in the deliberate compliance diagnostic steps
-       in ``Diagnostics_K6221_Compliance_GUI.py`` (the Delta-mode GUIs send
-       the documented ``SOUR:CURR:COMP``).
-     * Double-quoted ``FUNC "VOLT"`` in deferred Wave-4 legacy
-       ``IV_K6221_DC_Sweep_GUI.py``.
+1. ``K6221_PENDING_BENCH_EXCEPTIONS`` — Keithley 6221 items waiting for a check
+   on live hardware. Empty now: the last one, the 2182A passthrough quoting in
+   ``IV_K6221_DC_Sweep_GUI.py``, follows the manuals.
+   (``SOUR:DELT:PROT``, sent only by the deliberate compliance diagnostic steps
+   in ``Diagnostics_K6221_Compliance_GUI.py``, is not in either table. It is
+   allowed by ``allowed_diag_k6221_prot`` in
+   ``test_command_tables_and_dispatchers_conform_to_manual``.)
 2. ``BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS`` — commands explicitly documented
    in the codebase as either lab-verified firmware quirks absent from the
    printed manual (Cryo-Con 34 ``HEATER:OUTPWR?``), intentional read-only
@@ -574,7 +574,7 @@ K6221_PATTERNS = IEEE488_FULL + [
     r"^:?SENS(?:e)?1?:DATA:FRES(?:h)?\?$",                        # Sec. 5 p. 5-15; Sec. 14 Table 14-5 p. 14-7
     r"^:?UNIT\s+(?:V|OHMS|W|SIEM(?:ens)?|S)$",                    # Sec. 5 Table 5-1 p. 5-17; Sec. 14 p. 14-18
     r"^:?SYST(?:em)?:COMM(?:unicate)?:SER(?:ial)?:ENT(?:er)?\?$", # Sec. 5 pp. 5-28 to 5-29; Sec. 14 p. 14-14
-    r"^:?SYST(?:em)?:COMM(?:unicate)?:SER(?:ial)?:SEND\s+(['\"]).*\1$",  # Sec. 5 pp. 5-28 to 5-29 (inner validated as K2182A)
+    r"^:?SYST(?:em)?:COMM(?:unicate)?:SER(?:ial)?:SEND\s+\"[^\"]+\"$",  # Sec. 5 pp. 5-28 to 5-29; double quotes: Sec. 10 Table 10-2 note 7 p. 10-9 (inner validated as K2182A)
 ]
 
 # Keithley 6517B — Reference Manual, Doc. 6517B-901-01 Rev. E (August 2022), Sec. 2, 11-12
@@ -747,9 +747,7 @@ INSTRUMENT_GRAMMARS: Dict[str, List[re.Pattern]] = {
 # 1. Strictly scoped K6221 pending bench-check exceptions (untouched in pica/)
 # ---------------------------------------------------------------------------
 
-K6221_PENDING_BENCH_EXCEPTIONS: Dict[Tuple[str, str], str] = {
-    ("IV_K6221_DC_Sweep_GUI.py", 'FUNC "VOLT"'): "Wave 4 legacy K2182A passthrough quoting (pending diagnostic)",
-}
+K6221_PENDING_BENCH_EXCEPTIONS: Dict[Tuple[str, str], str] = {}
 
 # ---------------------------------------------------------------------------
 # 2. Documented lab-firmware quirks, deliberate UNDOC diagnostic probes,
@@ -1226,7 +1224,10 @@ def _split_compound_commands(cmd: str, instrument: str = "") -> List[str]:
 
 
 def _unwrap_k6221_serial_send(cmd: str) -> Optional[str]:
-    """Extract the inner 2182A command from ``SYST:COMM:SER:SEND '...'`` or ``\"...\"``."""
+    """Extract the inner 2182A command from ``SYST:COMM:SER:SEND "..."``.
+
+    Single quotes are unwrapped too, so the inner command is still checked;
+    K6221_PATTERNS is what rejects them."""
     m = re.match(r"^:?SYST(?:em)?:COMM(?:unicate)?:SER(?:ial)?:SEND\s+(['\"])(.*)\1$", cmd, re.IGNORECASE)
     if not m:
         return None
@@ -1981,6 +1982,18 @@ def test_extractor_catches_planted_hallucinations_across_patterns():
             "SOUR:DELT:NVP?",
         ),
         (
+            "pica/keithley/delta_mode/IV_K6221_DC_Sweep_GUI.py",
+            "class Backend_Passthrough:\n    def f(self):\n        self.k6221.write(\"SYST:COMM:SER:SEND '*RST'\")\n",
+            "K6221",
+            "SYST:COMM:SER:SEND '*RST'",
+        ),
+        (
+            "pica/keithley/delta_mode/IV_K6221_DC_Sweep_GUI.py",
+            "class Backend_Passthrough:\n    def f(self):\n        self.k6221.write(\"SYST:COMM:SER:SEND 'FAKE:CMD 1'\")\n",
+            "K2182A",
+            "FAKE:CMD 1",
+        ),
+        (
             "pica/keithley/k6517b/High_Resistance/RT_K6517B_CC34_T_Sensing_GUI.py",
             "CRYOCON_HEATER_QUERIES = ('HEATER:NONSENSE?',)\nclass Cryocon34_Backend:\n    def f(self):\n        for q in CRYOCON_HEATER_QUERIES:\n            self.instrument.query(q)\n",
             "CRYOCON34",
@@ -2025,6 +2038,9 @@ def test_extractor_catches_planted_hallucinations_across_patterns():
         ("K6221", "SOUR:DELT:NVP?"),
         ("K6221", "SOUR:FUNC CURR"),
         ("K6221", "SOUR:WAVE:FAKE 1"),
+        ("K6221", "SYST:COMM:SER:SEND '*RST'"),
+        ("K6221", "SYST:COMM:SER:SEND *RST"),
+        ("K6221", 'SYST:COMM:SER:SEND "FUNC "VOLT""'),
         ("E4980A", ":FUNC:SMON:FAKE ON"),
         ("E4980A", ":BIAS:MAGIC 5"),
         ("E4980A", ":DISP:PAGE BOGUS"),

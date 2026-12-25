@@ -404,11 +404,11 @@ class Backend_Passthrough:
         self.k6221.write("*RST"); self.k6221.write("SOUR:CURR:RANG:AUTO ON")
         self.k6221.write(f"SOUR:CURR:COMP {compliance}"); print("  K6221 configured for DC source.")
         print("  Sending commands to K2182 via K6221 RS-232 Port...")
-        self.k6221.write("SYST:COMM:SER:SEND '*RST'"); time.sleep(0.5)
-        self.k6221.write("SYST:COMM:SER:SEND 'FUNC \"VOLT\"'"); time.sleep(0.5)
-        self.k6221.write("SYST:COMM:SER:SEND 'SENS:VOLT:DC:RANG:AUTO ON'"); time.sleep(0.5)
+        self.k6221.write('SYST:COMM:SER:SEND "*RST"'); time.sleep(0.5)
+        self.k6221.write("SYST:COMM:SER:SEND \":SENS:FUNC 'VOLT'\""); time.sleep(0.5)
+        self.k6221.write('SYST:COMM:SER:SEND ":SENS:VOLT:DC:RANG:AUTO ON"'); time.sleep(0.5)
         # --- NEW: Put K2182 into continuous, free-running measurement mode ---
-        self.k6221.write("SYST:COMM:SER:SEND 'INIT:CONT ON'"); time.sleep(0.5)
+        self.k6221.write('SYST:COMM:SER:SEND "INIT:CONT ON"'); time.sleep(0.5)
         print("  K2182 configured and set to free-running measurement mode.")
 
     def set_current(self, current):
@@ -419,7 +419,7 @@ class Backend_Passthrough:
     def read_voltage(self):
         """ Fetches the latest reading from the free-running K2182. """
         # --- NEW: Use FETC? to get the latest reading instead of READ? ---
-        self.k6221.write("SYST:COMM:SER:SEND 'FETC?'")
+        self.k6221.write('SYST:COMM:SER:SEND "FETC?"')
 
         timeout = 2.0; start_poll_time = time.time(); voltage_str = ""
         while time.time() - start_poll_time < timeout:
@@ -446,7 +446,7 @@ class Backend_Passthrough:
     def close(self):
         if self.k6221:
             # Also tell the 2182 to stop continuous measurement
-            try: self.k6221.write("SYST:COMM:SER:SEND 'INIT:CONT OFF'")
+            try: self.k6221.write('SYST:COMM:SER:SEND "INIT:CONT OFF"')
             except: pass
             self.turn_off_output()
             self.k6221.close()

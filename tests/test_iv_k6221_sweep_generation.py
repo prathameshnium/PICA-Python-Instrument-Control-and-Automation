@@ -282,18 +282,25 @@ def test_data_file_loads_in_the_pica_plotter():
 
 def test_setup_sends_only_commands_the_two_units_know():
     """-113 seen in the lab, Dec 2026. Headers from the 6221 manual (622x-901-01
-    Rev. C, Sec. 14) and the 2182 manual (2182A-900-01 Rev. B, Tables 12-1 to 14-12)."""
+    Rev. C, Sec. 14) and the 2182 manual (2182A-900-01 Rev. B, Tables 12-1 to 14-12).
+    What goes on to the 2182 must stand in double quotes (622x-901-01 Rev. C,
+    Table 10-2 note 7, p. 10-9)."""
     known = {"6221": {"*RST", "SOUR:CURR", "SOUR:CURR:RANG:AUTO", "SOUR:CURR:COMP",
                       "OUTP:STAT", "OUTP?", "SYST:COMM:SER:SEND", "SYST:COMM:SER:ENT?"},
-             "2182": {"*RST", "FUNC", "SENS:VOLT:DC:RANG:AUTO", "INIT:CONT", "FETC?"}}
-    refused = []
+             "2182": {"*RST", ":SENS:FUNC", ":SENS:VOLT:DC:RANG:AUTO", "INIT:CONT", "FETC?"}}
+    refused, relayed_all = [], []
 
     class Unit:
         def write(self, command):
             if command.split()[0] not in known["6221"]:
                 refused.append(("6221", -113, command))
             if command.startswith("SYST:COMM:SER:SEND "):
-                relayed = command.split(" ", 1)[1].strip("'")
+                data = command.split(" ", 1)[1]
+                relayed = data[1:-1]
+                if data != f'"{relayed}"' or '"' in relayed:
+                    refused.append(("6221", "not one double-quoted string", command))
+                    return
+                relayed_all.append(relayed)
                 if relayed.split()[0] not in known["2182"]:
                     refused.append(("2182", -113, relayed))
 
@@ -315,6 +322,8 @@ def test_setup_sends_only_commands_the_two_units_know():
     finally:
         M.time.sleep = sleep
     assert refused == []
+    assert relayed_all == ["*RST", ":SENS:FUNC 'VOLT'", ":SENS:VOLT:DC:RANG:AUTO ON",
+                           "INIT:CONT ON", "FETC?", "INIT:CONT OFF"]
 
 
 if __name__ == "__main__":
