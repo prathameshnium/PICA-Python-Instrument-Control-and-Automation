@@ -4254,9 +4254,15 @@ class K6517BCCRSensingGUI:
                 else:
                     try:
                         if k_misses or self._source_suspect:
+                            # Drop a late reply first: read as the answer to the
+                            # next question, the 1 of OUTP? is saved as 1 ohm.
+                            # A clear that fails is a miss like any other: the
+                            # LS350 must not wait for a second timeout.
+                            keithley.clear()
+                            time.sleep(0.2)
                             # A power cut leaves the source off; the reading
                             # would look like a real one.
-                            if float(keithley.ask(":OUTP?")) == 0:
+                            if float(keithley.query(":OUTP?")) == 0:
                                 raise ConnectionError(
                                     "the 6517B output is OFF (power cut?); stop and start the run")
                             self._source_suspect = False
@@ -4276,14 +4282,9 @@ class K6517BCCRSensingGUI:
                                 "USB-GPIB adapter was unplugged, stop and start the run: the "
                                 "link and its settings are not set up again by themselves.")))
                         if k_misses >= 3:
-                            # Ask less and less often, and drop a late reply, which
-                            # would be read as the answer to the next question.
+                            # Ask less and less often.
                             k_next_try = time.monotonic() + self.LINK_RETRY_S[
                                 min(k_misses - 3, len(self.LINK_RETRY_S) - 1)]
-                            try:
-                                keithley.clear()
-                            except Exception:
-                                pass
                 try:
                     t_after = ls350.get_temperature(inp)
                     rdgst350 = ls350.get_reading_status(inp)

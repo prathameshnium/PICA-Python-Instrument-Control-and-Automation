@@ -824,6 +824,120 @@ def test_ccr_heating_never_gives_up(rel, dies, monkeypatch, tmp_path):
         assert "ITS HEATER MAY BE ON" in r.log and r.g._heater_problems
 
 
+# ------------------------- 6517B CCR: the readings come back after a miss
+
+K65_CCR = [r for r in D.KEITHLEY if "RT_K6517B" in r]
+
+
+def _ohms(folder):
+    """The resistance column of a run ("NaN" for a missed reading)."""
+    lines = [x for x in _read(folder / "run.csv").splitlines() if x and x[0] not in '#"']
+    col = next(i for i, name in enumerate(lines[0].split(",")) if name.startswith("Resistance"))
+    return [x.split(",")[col] for x in lines[1:]]
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_reads_again_after_one_missed_reading(rel, monkeypatch, tmp_path):
+    """The output check after a miss used .ask(), which a PyVISA session does
+    not have: it failed every time and the rest of the run was NaN."""
+    real, seen = D.Session.query, []
+
+    def query(self, cmd):
+        if cmd == ":READ?":
+            seen.append(cmd)
+            if len(seen) == 3:
+                raise D.Timeout(cmd)
+        return real(self, cmd)
+    monkeypatch.setattr(D.Session, "query", query)
+    r = D.run_worker(rel, monkeypatch, tmp_path, ())
+    ohms = _ohms(tmp_path)
+    assert ohms.count("NaN") == 1 and ohms[-1] != "NaN", (ohms, r.log)
+    assert "no attribute" not in r.log
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_reads_again_after_an_ls350_outage(rel, monkeypatch, tmp_path):
+    r = D.run_worker(rel, monkeypatch, tmp_path, (D.LS350,),
+                     on_wait=lambda bus, n: bus.dead.clear() if n == 4 else None)
+    assert "LS350 answers again after 4 tries" in r.log
+    ohms = _ohms(tmp_path)
+    assert len(ohms) > 3 and "NaN" not in ohms, (ohms, r.log)
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+@pytest.mark.parametrize("reading", ["1e-3", "+1.000000E-03OHMS,+0000012.5SECS,+00003RDNG#"],
+                         ids=["bare", "with_units"])
+@pytest.mark.parametrize("failed_clears", [0, 1])
+def test_k6517b_late_reply_is_never_saved_as_a_resistance(
+        failed_clears, reading, rel, monkeypatch, tmp_path):
+    """A reply that comes after its timeout stays in the 6517B until it is read
+    or the device is cleared (6517B reference manual, p. 10-3). Left there,
+    every answer is one question late and the "1" of :OUTP? is saved as 1 ohm."""
+    real_query, real_clear = D.Session.query, D.Session.clear
+    late, seen, clears = [], [], []
+
+    def query(self, cmd):
+        reply = real_query(self, cmd)
+        if self.addr != D.SRC:
+            return reply
+        late.append(reading if cmd == ":READ?" else reply)
+        if cmd == ":READ?":
+            seen.append(cmd)
+            if len(seen) == 3:
+                raise D.Timeout(cmd)
+        return late.pop(0)
+
+    def clear(self):
+        real_clear(self)
+        if self.addr == D.SRC:
+            clears.append(1)
+            if len(clears) <= failed_clears:
+                raise D.Timeout("<clear>")
+            late.clear()
+    monkeypatch.setattr(D.Session, "query", query)
+    monkeypatch.setattr(D.Session, "clear", clear)
+    r = D.run_worker(rel, monkeypatch, tmp_path, ())
+    ohms = _ohms(tmp_path)
+    good = {float(x) for x in ohms if x != "NaN"}
+    assert good == {1e-3}, (good, r.log)          # the simulated 6517B reads 1e-3 only
+    assert ohms.count("NaN") == 1 + failed_clears and ohms[-1] != "NaN", (ohms, r.log)
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_dead_meter_costs_one_timeout_between_two_temperatures(rel, monkeypatch, tmp_path):
+    """The LS350 is not read while the program waits for the 6517B (25 s). A
+    clear and a question that both time out would make it 50 s, heater on."""
+    real, times = D.Session.query, []
+
+    def query(self, cmd):
+        if self.addr == D.LS350 and cmd == "KRDG? A":
+            times.append(self.bus.clock.now)
+        return real(self, cmd)
+    monkeypatch.setattr(D.Session, "query", query)
+    r = D.run_worker(rel, monkeypatch, tmp_path, (D.SRC,))
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert 25.0 <= max(gaps) < 30.0 and sum(g >= 25.0 for g in gaps) >= 3, (gaps, r.log)
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_with_its_output_off_never_gives_a_reading(rel, monkeypatch, tmp_path):
+    """Power cut: it answers again, but the source is off."""
+    real, seen = D.Session.query, []
+
+    def query(self, cmd):
+        if cmd == ":READ?":
+            seen.append(cmd)
+            if len(seen) == 3:
+                self.dev.on.discard("out")
+                raise D.Timeout(cmd)
+        return real(self, cmd)
+    monkeypatch.setattr(D.Session, "query", query)
+    r = D.run_worker(rel, monkeypatch, tmp_path, ())
+    ohms = _ohms(tmp_path)
+    assert "NaN" not in ohms[:2] and set(ohms[2:]) == {"NaN"}, (ohms, r.log)
+    assert "output is OFF (power cut?)" in r.log
+
+
 # --------------------------------------------- found in review, 23 Dec 2026
 
 @pytest.mark.parametrize("rel", [r for r in BLOCKS if "Delta_RT" in r and "T_Control" in r], ids=ids)
