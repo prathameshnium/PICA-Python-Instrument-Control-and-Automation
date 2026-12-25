@@ -52,7 +52,8 @@ def library_attributes(kind):
         return set(dir(VISAAdapter)) | {"connection", "manager", "resource_name", "query_delay", "log"}
     if kind.startswith("pm:"):
         from pymeasure.instruments import keithley
-        return set(dir(getattr(keithley, kind[3:]))) | {"adapter", "name", "isShutdown", "SCPI", "log"}
+        return set(dir(getattr(keithley, kind[3:]))) | {"adapter", "name", "isShutdown", "SCPI", "log",
+                                                               "preprocess_reply"}
     return None
 
 

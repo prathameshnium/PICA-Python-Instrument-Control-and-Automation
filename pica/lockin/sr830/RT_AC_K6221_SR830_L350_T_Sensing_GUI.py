@@ -532,7 +532,23 @@ class SR830Lockin:
         """
         reply = self.instrument.query('SNAP? 1,2,3,4').strip()
         parts = [float(value) for value in reply.split(',')]
+        if len(parts) != 4:       # a late or damaged reply: one missed reading
+            raise ValueError("SNAP? 1,2,3,4 was answered with %r" % reply)
         return parts[0], parts[1], parts[2], parts[3]
+
+    def drop_late_replies(self):
+        """Read until nothing is left. The SR830 keeps its replies until they
+        are read (manual p. 5-1), so one that came after its timeout would
+        shift every later answer by one question."""
+        timeout = self.instrument.timeout
+        self.instrument.timeout = 500
+        try:
+            for _ in range(20):
+                self.instrument.read()
+        except Exception:
+            pass                  # nothing left
+        finally:
+            self.instrument.timeout = timeout
 
     def read_lia_status(self):
         """LIAS? clears on read, so one caller only, once per point."""
@@ -2478,8 +2494,12 @@ class ACResistanceTSensingGUI:
         """LINK-RETRY-1: from here on a lost link is waited for until Stop."""
         def log(text):
             self.data_queue.put(('log', text))
-        self.meter = MeterRetry("SR830", log, idle_s=1.0, check=lambda: source_is_on(
-            self.source.instrument.query, "K6221"))
+
+        def check():
+            with self.io_lock:
+                self.detector.drop_late_replies()
+            source_is_on(self.source.instrument.query, "K6221")
+        self.meter = MeterRetry("SR830", log, idle_s=1.0, check=check)
         thermometer = self.thermometer
         if getattr(thermometer, 'instrument', None) is None:
             return None

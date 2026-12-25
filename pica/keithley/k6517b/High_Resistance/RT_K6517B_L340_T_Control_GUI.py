@@ -224,6 +224,15 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
 # "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
 K6517B_OVERFLOW = 9.9e37
+
+
+def is_6517b_overflow(reply):
+    """True for +9.9E37, which comes as a bare number without a unit (6517B
+    reference manual, p. 11-59). +9.91E37 is zero check: not an overflow."""
+    try:
+        return 9.895e37 < abs(float(str(reply).split(",")[0])) < 9.905e37
+    except ValueError:
+        return False
 K6517B_LOW_RANGE_V = 100.0
 K6517B_MAX_VOLTAGE_V = 1000.0
 HV_RAMP_STEP_V = 10.0
@@ -942,8 +951,25 @@ class Combined_Backend:
         print("  Zero Correction Complete.")
 
     def _read_resistance(self):
-        resistance = self.keithley.resistance
-        return float(resistance) if resistance is not None else float('nan')
+        """NaN for an overflow; ValueError (a missed reading) for a reply that
+        is no reading. PyMeasure raises or gives None for both, so its raw
+        reply is kept to tell them apart."""
+        raw = []
+
+        def keep(reply):
+            raw.append(reply)
+            return reply
+        self.keithley.preprocess_reply = keep
+        try:
+            value = self.keithley.resistance
+        except (TypeError, IndexError):
+            value = None
+            raw = raw or ["?"]
+        finally:
+            self.keithley.preprocess_reply = None
+        if value is None and raw and not is_6517b_overflow(raw[-1]):
+            raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        return float(value) if value is not None else float('nan')
 
     def get_measurement(self, stop_event=None):
         """-> (temperature K, heater %, current A, resistance ohm, RDGST? code)."""
@@ -2065,8 +2091,13 @@ class Integrated_RT_GUI:
     def _arm_link(self, stop_ev):
         """LINK-RETRY-1: from here on a lost link is waited for until Stop."""
         b = self.backend
-        b.meter = MeterRetry("K6517B", self.log_from_worker, idle_s=1.0,
-                             check=lambda: source_is_on(b.keithley.ask, "K6517B"))
+
+        def check():
+            # Drop a late reply first: every answer would be one question late.
+            b.keithley.adapter.connection.clear()
+            time.sleep(0.2)
+            source_is_on(b.keithley.ask, "K6517B")
+        b.meter = MeterRetry("K6517B", self.log_from_worker, idle_s=1.0, check=check)
         ls = b.lakeshore
         if getattr(ls, 'instrument', None) is None:
             return None

@@ -160,6 +160,15 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59).
 K6517B_OVERFLOW = 9.9e37
 
+
+def is_6517b_overflow(reply):
+    """True for +9.9E37, which comes as a bare number without a unit (6517B
+    reference manual, p. 11-59). +9.91E37 is zero check: not an overflow."""
+    try:
+        return 9.895e37 < abs(float(str(reply).split(",")[0])) < 9.905e37
+    except ValueError:
+        return False
+
 # Lake Shore 350 RDGST? bit weights.
 RDGST_BITS = (
     (1, "invalid reading"),
@@ -768,8 +777,8 @@ class PyroelectricBackend:
                 except Exception as htr_exc:
                     self.last_heater_status = (
                         -1, f"no HTRST? 1 reply ({htr_exc})")
-                raw_current = (self.meter.read(lambda: self.keithley.current) if self.meter
-                               else self.keithley.current)
+                raw_current = (self.meter.read(self._read_current) if self.meter
+                               else self._read_current())
                 if raw_current is None:
                     current = float('nan')
                 else:
@@ -788,6 +797,27 @@ class PyroelectricBackend:
         """Return (last_reading_status, last_heater_status) safely under _lock."""
         with self._lock:
             return self.last_reading_status, self.last_heater_status
+
+    def _read_current(self):
+        """NaN for an overflow; ValueError (a missed reading) for a reply that
+        is no reading. PyMeasure raises or gives None for both, so its raw
+        reply is kept to tell them apart."""
+        raw = []
+
+        def keep(reply):
+            raw.append(reply)
+            return reply
+        self.keithley.preprocess_reply = keep
+        try:
+            value = self.keithley.current
+        except (TypeError, IndexError):
+            value = None
+            raw = raw or ["?"]
+        finally:
+            self.keithley.preprocess_reply = None
+        if value is None and raw and not is_6517b_overflow(raw[-1]):
+            raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        return float(value) if value is not None else float('nan')
 
     def close_instruments(self):
         """Safely shuts down and disconnects from all instruments.
@@ -1783,7 +1813,12 @@ class PyroelectricAppGUI:
         def log(text):
             # Never root.after() here: Stop waits for _lock on the window's thread.
             self.data_queue.put(f"LOG:{text}")
-        b.meter, b.link_error = MeterRetry("K6517B", log), None
+
+        def check():
+            # Drop a late reply first: every answer would be one question late.
+            b.keithley.adapter.connection.clear()
+            time.sleep(0.2)
+        b.meter, b.link_error = MeterRetry("K6517B", log, check=check), None
         if getattr(b, 'lakeshore', None) is None:
             return None
         b.lakeshore = arm_link(

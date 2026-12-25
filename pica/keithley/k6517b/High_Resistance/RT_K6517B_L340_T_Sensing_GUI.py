@@ -206,6 +206,15 @@ def launch_visa_scanner(needed=None, measurement_active=False):
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
 # "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
 K6517B_OVERFLOW = 9.9e37
+
+
+def is_6517b_overflow(reply):
+    """True for +9.9E37, which comes as a bare number without a unit (6517B
+    reference manual, p. 11-59). +9.91E37 is zero check: not an overflow."""
+    try:
+        return 9.895e37 < abs(float(str(reply).split(",")[0])) < 9.905e37
+    except ValueError:
+        return False
 K6517B_LOW_RANGE_V = 100.0
 K6517B_MAX_VOLTAGE_V = 1000.0
 HV_RAMP_STEP_V = 10.0
@@ -752,11 +761,25 @@ class Combined_Backend:
         print("  Zero Correction Complete.")
 
     def _read_resistance(self):
+        """NaN for an overflow; ValueError (a missed reading) for a reply that
+        is no reading. PyMeasure raises or gives None for both, so its raw
+        reply is kept to tell them apart."""
+        raw = []
+
+        def keep(reply):
+            raw.append(reply)
+            return reply
+        self.keithley.preprocess_reply = keep
         try:
-            resistance = self.keithley.resistance
-        except (TypeError, IndexError) as e:   # PyMeasure, on a reply that is no reading
-            raise ValueError(f"not a 6517B reading ({e})") from None
-        return float(resistance) if resistance is not None else float('nan')
+            value = self.keithley.resistance
+        except (TypeError, IndexError):
+            value = None
+            raw = raw or ["?"]
+        finally:
+            self.keithley.preprocess_reply = None
+        if value is None and raw and not is_6517b_overflow(raw[-1]):
+            raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        return float(value) if value is not None else float('nan')
 
     def get_measurement(self, stop_event=None):
         delay = self.params['delay']

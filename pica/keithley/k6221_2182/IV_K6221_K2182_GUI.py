@@ -596,20 +596,20 @@ def read_k2182_voltage(k2182) -> float:
         k2182.write(":TRAC:CLE")
         voltages = k2182.query_ascii_values(":READ?")
     except Exception as exc:
-        if hasattr(k2182, "clear"):
-            try:
-                k2182.clear()
-            except Exception:
-                pass
-        try:
-            k2182.write(":ABOR")
-        except Exception:
-            pass
+        # 2 s per step: on a dead bus each one would otherwise wait out the
+        # 30 s read timeout before the 6221 output goes off.
         err_detail = ""
-        prev_timeout = getattr(k2182, "timeout", None)
+        prev_timeout = None
         try:
+            prev_timeout = getattr(k2182, "timeout", None)
             if prev_timeout is not None:
                 k2182.timeout = 2000
+            if hasattr(k2182, "clear"):
+                try:
+                    k2182.clear()
+                except Exception:
+                    pass
+            k2182.write(":ABOR")
             err_detail = f" (K2182 :SYST:ERR?: {k2182.query(':SYST:ERR?').strip()})"
         except Exception:
             pass
@@ -1014,6 +1014,7 @@ class IV_Backend:
                 log(f"  Warning: K6221 close failed: {exc}")
         if k2182 is not None:
             try:
+                k2182.timeout = 2000      # a dead 2182 must not hold up the end
                 k2182.write("*RST")
                 k2182.write(":INIT:CONT ON")
             except Exception:
@@ -1033,6 +1034,7 @@ class IV_Backend:
 
 class IV_GUI:
     PROGRAM_VERSION = "1.0"
+    CLOSE_WAIT_S = 45.0       # a silent 2182 takes about 36 s
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG_LIGHT = '#2C2825'
@@ -1726,6 +1728,8 @@ class IV_GUI:
         else:
             msg = f"ABORTED on error after {n_pts} points. Output is OFF. See console."
         problem = getattr(self.backend, 'off_problem', "")
+        if isinstance(problem, str) and not problem.startswith("not connected"):
+            self._output_problem = problem      # "" = read back as off
         if isinstance(problem, str) and problem:
             msg = (f"CRITICAL: K6221 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL "
                    f"({problem}; {outcome} after {n_pts} points)")
@@ -1913,26 +1917,73 @@ class IV_GUI:
         return cb
 
     def _on_closing(self):
+        if getattr(self, '_closing', False):
+            return                    # already waiting for the instruments
         if self.is_running:
             if not messagebox.askyesno(
                     "Exit", "Experiment is running. Stop and exit?"):
                 return
-            # Let the worker take the output off; it owns the instruments.
-            self.stop_event.set()
-            t = self.measurement_thread
-            if t is not None and t.is_alive():
-                t.join(timeout=30)
-            try:
-                if self._pump_after_id is not None:
-                    self.root.after_cancel(self._pump_after_id)
-            except Exception:
-                pass
+            # The worker takes the output off; it owns the instruments. A 2182
+            # that does not answer holds it up for 30 s, so wait without
+            # freezing the window and close when the 6221 has been read back.
+            self._closing = True
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+            self.stop_experiment("window closing")
+            self._poll_close_ready()
+            return
+        self._finish_close()
+
+    def _poll_close_ready(self):
+        t = self.measurement_thread
+        if not self.is_running or t is None or not t.is_alive():
+            self._finish_close()
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: K6221 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL. "
+                     "The worker has not finished its shutdown.")
+            leave = messagebox.askyesno(
+                "K6221 output may still be ON",
+                f"The instruments did not finish shutting down within {self.CLOSE_WAIT_S:g} s, "
+                "so the K6221 is NOT confirmed off.\n\n"
+                "Check its front panel and press OUTPUT if the light is on.\n\n"
+                "Yes: close the window anyway.\nNo: keep waiting.",
+                icon='warning', default='no')
+            if leave:
+                self._finish_close(warned=t.is_alive())
+                return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _cancel_pump(self):
+        try:
+            if self._pump_after_id is not None:
+                self.root.after_cancel(self._pump_after_id)
+        except Exception:
+            pass
+
+    def _finish_close(self, warned=False):
+        self._closing = True
+        self._cancel_pump()
         if self.is_running:
             try:
                 self._process_queue()          # points the worker still queued
             except Exception as e:
                 print(f"last points not saved: {e}")
-        self._keeper().finish()
+        self._cancel_pump()           # _process_queue() may have set a new one
+        try:
+            self._keeper().finish()
+        except Exception as e:        # the window must still close
+            print(f"last rows not saved: {e}")
+        problem = getattr(self, '_output_problem', "")
+        if self.is_running:           # its DONE message was not processed
+            unread = getattr(self.backend, 'off_problem', "")
+            if not unread.startswith("not connected"):
+                problem = unread or problem
+        if problem and not warned:
+            messagebox.showwarning(
+                "K6221 output may still be ON",
+                f"The K6221 is NOT confirmed off ({problem}).\n\n"
+                "Check its front panel and press OUTPUT if the light is on.")
         self.root.destroy()
 
 

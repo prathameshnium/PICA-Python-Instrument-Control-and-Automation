@@ -314,6 +314,9 @@ APPROVED_EDITS = {
 #     for K2400-only R-T, and K2400 configuration/compliance fixes).
 #   25 Dec 2026: RT_K2400_L350_T_{Sensing,Control}_GUI.py again: a late 2400
 #     reply no longer shifts every later voltage (_drop_late_reply).
+#   26 Dec 2026: RT_K6517B_L350_T_{Sensing,Control}, RT_AC_K6221_SR830_L350_T_{Sensing,
+#     Control}, Pyroelectric_K6517B_L350 and Temprature_Scan_E4980A: a late or damaged
+#     meter reply is one missed reading and no longer ends the run.
 #   25 Dec 2026: the four K2400 L350 programs named above: OUTP? is read back
 #     after the shutdown, with a warning if it is not off (SOURCE-OFF-1).
 #   19 Dec 2026: PPMS_Sync_Freq_Scan_E4980A_GUI.py v1.8 -> v1.9 (issue #53 A/B

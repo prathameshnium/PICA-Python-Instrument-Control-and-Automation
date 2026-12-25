@@ -54,6 +54,8 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Docs**: README, User Manual and docs home page note that PICA has been submitted to conda-forge ([staged-recipes #35555](https://github.com/conda-forge/staged-recipes/pull/35555)); pip stays the install route until it is accepted.
 
 ### Fixed
+- **6517B R-T and pyroelectric, SR830 R-T, heated E4980A T-scans (Lakeshore 340 and 350)**: a late or damaged meter reply (E4980A: an incomplete one) is one missed reading (NaN) and no longer ends the run. A 6517B overflow is saved as NaN, and the pyroelectric programs keep the temperature of that row. Tested with simulated instruments only.
+- **K6221 + 2182 I-V**: closing the window while the 2182 does not answer waits until the 6221 is off and read back, without freezing, and warns if that is not confirmed. Tested with simulated instruments only.
 - **K2400, K2400 + 2182 and K6221 + 2182 R-T with Lakeshore 340, 350 or Cryocon 34** (15 programs): the source is read back after Stop. If it is not confirmed off, also after a Stop while the link is lost, the console and the plot title say so, and closing the window warns. Before, there was no clear warning. Tested with simulated instruments only.
 - **K2400 R-T with Lakeshore 340 or 350 (T-Control and T-Sensing)**: a Keithley 2400 reply that comes after its timeout can no longer shift every later voltage by one question until Stop. The 2400 is cleared after a missed answer and its output is checked before the next reading. Tested with simulated instruments only.
 - **PPMS Dielectric Master**: refuses a final cooldown too short to catch a first Fscan step near base.

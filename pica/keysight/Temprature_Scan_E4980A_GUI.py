@@ -794,6 +794,8 @@ class LCR_Backend:
         self.instrument.write(":TRIG:IMM")
         self.instrument.query("*OPC?")  # added for robustness on LAN
         vals = self.instrument.query_ascii_values(":FETC?")
+        if len(vals) < 2:         # a late or damaged reply: one missed reading
+            raise ValueError(f":FETC? was answered with {vals!r}")
         R, X = vals[0], vals[1]
         status = int(vals[2]) if len(vals) > 2 else 0
         return R, X, status
