@@ -10,6 +10,7 @@ thread), and that no message box opens during or after a run. Four runs
 per module:
   run 1  finished sweep           run 3  Custom List with the on-screen example
   run 2  Stop pressed mid-sweep   run 4  instrument error mid-sweep
+The K2400 has a fifth run: the output still reads ON after the shutdown.
 
 Needs a working Tcl/Tk; under pytest the module is skipped when a Tk root
 cannot be created. Runnable as plain Python as well as under pytest.
@@ -90,6 +91,7 @@ def rows_of(path):
 # ---------------------------------------------------------------- fakes
 class FakeK2400:
     R_SAMPLE = 1.0e6
+    stuck_on = False                       # True: OUTPUT OFF has no effect
     instances = []
 
     def __init__(self, address, **kw):
@@ -97,6 +99,7 @@ class FakeK2400:
         self.opened_in = threading.current_thread().name
         self.id = "KEITHLEY INSTRUMENTS INC.,MODEL 2400,FAKE,C32"
         self.level = 0.0
+        self.output_on = False
         self.fail_after_reads = None
         self.reads = 0
         FakeK2400.instances.append(self)
@@ -122,11 +125,23 @@ class FakeK2400:
             raise IOError("simulated GPIB timeout on :READ?")
         return self.level * self.R_SAMPLE
 
-    def ask(self, cmd):
-        return "1" if abs(self.level * self.R_SAMPLE) >= 4.9 else "0"
+    def enable_source(self):
+        self.events.append(("enable_source", ()))
+        self.output_on = True
 
-    def shutdown(self):
+    def ask(self, cmd):
+        if cmd == ":OUTP?":
+            return "1\n" if self.output_on else "0\n"
+        if cmd == ":SENS:VOLT:PROT:TRIP?":
+            return "1\n" if abs(self.level * self.R_SAMPLE) >= 4.9 else "0\n"
+        if cmd == ":SYST:ERR?":
+            return '0,"No error"\n'
+        raise AssertionError(f"unexpected query {cmd!r}")
+
+    def shutdown(self):                    # ramp to 0 A, then OUTPUT OFF
         self.events.append(("shutdown", ()))
+        self.level = 0.0
+        self.output_on = self.stuck_on
 
 
 class FakeK6517B:
@@ -332,6 +347,15 @@ def sim_k2400(tmp):
     _, _, body = rows_of(app.data_filepath)
     check(len(body) == 2, f"2 rows before the error ({len(body)})")
     check("simulated GPIB timeout" in console_text(app) and "Traceback" in console_text(app), "traceback in console")
+
+    # ---- run 5: complete sweep, but :OUTP? still reads 1 after the shutdown
+    FakeK2400.stuck_on = True
+    try:
+        run_case("K2400 run 5: output still ON after the shutdown", app, root, app.start_measurement,
+                 FakeK2400, {'key': 'current', 'banner': 'OUTPUT OFF NOT CONFIRMED'}, mb=m.messagebox)
+    finally:
+        FakeK2400.stuck_on = False
+    check("(:OUTP? = 1; finished after 6 points)" in console_text(app), "console gives the :OUTP? reply")
 
     # ---- pre-run validation still uses a dialog and never starts
     m.messagebox.reset_mock()

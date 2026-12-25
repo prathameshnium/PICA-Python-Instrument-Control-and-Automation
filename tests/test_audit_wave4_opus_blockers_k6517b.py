@@ -847,7 +847,7 @@ def test_blocker4_pyro_start_ramp_failure_aborts_run_and_turns_heater_off(rel_pa
         "pica/keithley/k6517b/Pyroelectricity/Pyroelectric_K6517B_L350_GUI.py",
     ],
 )
-def test_blocker4_pyro_csv_write_error_never_skips_safety_cutoff(rel_path, monkeypatch):
+def test_blocker4_pyro_csv_write_error_never_skips_safety_cutoff(rel_path, monkeypatch, tmp_path):
     """Locked CSV (e.g. open in Excel) MUST NOT prevent safety cutoff from firing."""
     mod = _load(rel_path)
     gui = object.__new__(mod.PyroelectricAppGUI)
@@ -859,7 +859,7 @@ def test_blocker4_pyro_csv_write_error_never_skips_safety_cutoff(rel_path, monke
     gui.stop_event = threading.Event()
     gui.data_queue = queue.Queue()
     gui.measurement_thread = None
-    gui.data_filepath = "locked_by_excel.csv"
+    gui.data_filepath = str(tmp_path / "locked_by_excel.csv")
     gui.data_storage = {"time": [], "temperature": [], "current": []}
     gui.line_main = MagicMock()
     gui.line_sub1 = MagicMock()

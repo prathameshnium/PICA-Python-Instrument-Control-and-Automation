@@ -263,3 +263,26 @@ def test_closing_the_window_saves_kept_rows(rel, lock, tmp_path, monkeypatch):
     g._append_row(*[1.0] * (g._append_row.__code__.co_argcount - 1))
     g._on_closing()
     assert g.root.destroy.called and list(tmp_path.glob("iv_RESCUED_*"))
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+@pytest.mark.parametrize("rel", [r for r in IV if "K6517B" not in r], ids=os.path.basename)
+def test_shutdown_itself_reads_the_output_state(rel, stuck, monkeypatch):
+    """A source that is ON when the shutdown starts: only a real OFF gives ''."""
+    mod = load(rel)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    src = MagicMock(on=True)
+
+    def off(cmd=""):
+        if "OUTP" in cmd.upper() and "OFF" in cmd.upper() and not stuck:
+            src.on = False
+    src.write.side_effect = off
+    src.shutdown.side_effect = lambda: off("OUTPUT OFF")        # pymeasure's 2400
+    src.ask.side_effect = src.query.side_effect = lambda c: str(int(src.on)) if "OUTP?" in c else "0"
+    b = object.__new__(next(v for v in vars(mod).values() if isinstance(v, type)
+                            and (hasattr(v, "shutdown") or hasattr(v, "turn_off_output"))
+                            and "ackend" in v.__name__))
+    b.keithley = b.k2400 = b.k6221 = src
+    b.k2182, b.last_current_a = None, 0.0
+    (getattr(b, "shutdown", None) or b.turn_off_output)()
+    assert (b.off_problem == "") is not stuck, b.off_problem
