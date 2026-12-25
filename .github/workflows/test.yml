@@ -249,7 +249,12 @@ jobs:
         test "${#files[@]}" -eq "${{ matrix.parts }}"
         python -m coverage combine "${files[@]}"
         python -m coverage xml
-        python -m coverage report
+
+    # Codecov gets both reports in full; the table in the log is made on Linux
+    # only, because it costs another 40 s on Windows.
+    - name: Print the coverage table
+      if: ${{ matrix.flag == 'linux' }}
+      run: python -m coverage report
 
     - name: Upload Coverage Report to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
