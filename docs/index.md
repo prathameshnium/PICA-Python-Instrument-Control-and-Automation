@@ -61,6 +61,7 @@ It opens on Advanced Options, every module on one screen (the Home button brings
 - [GitHub Issues](https://github.com/prathameshnium/PICA-Python-Instrument-Control-and-Automation/issues)
 - [Releases](https://github.com/prathameshnium/PICA-Python-Instrument-Control-and-Automation/releases)
 - [Preprint](https://prathameshnium.github.io/PICA-Python-Instrument-Control-and-Automation/publications/)
+- Listed in: [Python lab automation landscape](https://pymeasure.github.io/python-lab-automation-landscape/) (PyMeasure)
 
 ---
 
