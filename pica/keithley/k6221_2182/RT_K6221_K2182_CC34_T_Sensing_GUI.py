@@ -955,12 +955,25 @@ def read_k2182_voltage(k2182) -> float:
 
 
 
+def output_off_problem(ask, command="OUTP?"):
+    """'' when the source reads back as off, else what is wrong."""
+    try:
+        reply = str(ask(command)).strip().upper()
+        return "" if reply == "OFF" or float(reply) == 0 else f"{command} = {reply}"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+
+
 class VT_Backend_Passive:
     """ Manages communication for passive monitoring. """
 
     # Cryocon input channel used for thermometry (fixed, as on the
     # Lakeshore version which always reads input A).
     CC_CHANNEL = 'A'
+
+    # '' or why the K6221 is not known to be off. Set only when it is switched
+    # off or its link is lost, so that a Start that fails later keeps the warning.
+    source_problem = ""
 
     def __init__(self):
         self.k6221, self.k2182, self.cryocon = None, None, None
@@ -1004,8 +1017,7 @@ class VT_Backend_Passive:
                 k2182.close()
             except Exception:
                 pass
-            shutdown_k6221(self.k6221, close=True)
-            self.k6221 = None
+            self.source_problem = self._source_off(print)
             raise
         self.k2182 = k2182
         print(f"  K2182/2182A Connected: {k2182_idn}")
@@ -1029,8 +1041,7 @@ class VT_Backend_Passive:
             except Exception:
                 pass
             self.k2182 = None
-            shutdown_k6221(self.k6221, close=True)
-            self.k6221 = None
+            self.source_problem = self._source_off(print)
             raise
 
     def _verify_units(self):
@@ -1134,6 +1145,8 @@ class VT_Backend_Passive:
         comm failure a shutdown() would only add VISA timeouts, and
         configure_instruments() resets both Keithleys anyway."""
         if self.k6221 is not None:
+            # Stop during the reconnect tries has no handle left to ask.
+            self.source_problem = "the link was lost during the run"
             try:
                 self.k6221.write("OUTP OFF")
             except Exception:
@@ -1151,12 +1164,42 @@ class VT_Backend_Passive:
                     pass
         self.k6221, self.k2182, self.cryocon = None, None, None
 
+    def _source_off(self, log):
+        """Ramp to 0, output off, read back, close (SOURCE-OFF-1, 25 Dec 2026).
+        Returns '' or why the 6221 is not known to be off; never raises."""
+        k, problem = self.k6221, ""
+        for attempt in range(2):
+            try:
+                problem = ""
+                try:
+                    k.timeout = 2000      # a dead bus must not hold up the rest
+                    # Before the off commands, as it could drop one still
+                    # waiting. After it no late "0" can pass for "off".
+                    k.clear()
+                    time.sleep(0.2)
+                except Exception as exc:
+                    problem = f"device clear failed: {exc}"
+                for prob in shutdown_k6221(k, last_current_a=self.last_current_a, close=False):
+                    log(f"  WARN: {prob}")
+                self.last_current_a = 0.0
+                problem = problem or output_off_problem(k.query)
+            except BaseException as exc:  # a Ctrl+C too: the output must go off
+                problem = str(exc) or type(exc).__name__
+            if not problem:
+                break
+        try:
+            k.close()
+        except Exception as exc:
+            log(f"  WARN: K6221 close failed: {exc}")
+        self.k6221 = None
+        return problem
+
     def shutdown(self):
         self.last_compliance_tripped = False
+        if self.k6221:                # stays if a Ctrl+C ends this early
+            self.source_problem = "switching off was not finished"
         if self.k6221:
-            shutdown_k6221(self.k6221, last_current_a=self.last_current_a, close=True)
-            self.k6221 = None
-            self.last_current_a = 0.0
+            self.source_problem = self._source_off(print)
         if self.k2182:
             try:
                 self.k2182.write("*RST")
@@ -1761,10 +1804,22 @@ class VT_GUI_Passive:
         except Exception as e:
             self._set_keep_awake(False)
             self.backend.shutdown()
+            self._set_banner(self._source_warning() or "Start failed.")
             self.log(f"ERROR: {traceback.format_exc()}")
             # Pre-run and user-initiated (Start was just clicked), so a
             # dialog is fine here; nothing after this point opens one.
             messagebox.showerror("Start Failed", f"{e}")
+
+    def _source_warning(self):
+        """After a shutdown: log it if the K6221 is not known to be off. Returns
+        the text for the banner ('' if it is off). No dialog: the run may
+        have been unattended."""
+        problem = getattr(self.backend, 'source_problem', '')
+        if not (problem and isinstance(problem, str)):
+            return ""
+        text = "K6221 OUTPUT NOT CONFIRMED OFF - CHECK ITS FRONT PANEL"
+        self.log(f"CRITICAL: {text} ({problem})")
+        return text
 
     def stop_experiment(self, reason=""):
         if not self.is_running:
@@ -1780,9 +1835,10 @@ class VT_GUI_Passive:
             self.log(f"WARNING: {len(self._pending_rows)} buffered row(s) "
                      f"could not be written to {self.data_filepath}.")
         self.backend.shutdown()
+        source_on = self._source_warning()
         self._set_keep_awake(False)  # allow system sleep again
         self.set_ui_state(running=False)
-        self._set_banner("Logging stopped.")   # window and plot title
+        self._set_banner(source_on or "Logging stopped.")   # window and plot title
         if reason:
             # UNATTENDED POLICY: no message box -- log, title and a beep.
             self.log(f"Experiment finished. Reason: {reason}")
@@ -2030,12 +2086,18 @@ class VT_GUI_Passive:
         return cb
 
     def _on_closing(self):
-        if self.is_running and messagebox.askyesno(
-                "Exit", "Experiment is running. Stop and exit?"):
+        if self.is_running:
+            if not messagebox.askyesno(
+                    "Exit", "Experiment is running. Stop and exit?"):
+                return
             self.stop_experiment("Application closed by user.")
-            self.root.destroy()
-        elif not self.is_running:
-            self.root.destroy()
+        problem = getattr(self.backend, 'source_problem', '')
+        if problem and isinstance(problem, str):
+            messagebox.showwarning(
+                "K6221 OUTPUT NOT CONFIRMED OFF",
+                f"Could not confirm that the K6221 output is off:\n\n{problem}\n\n"
+                "Check its front panel before you touch the sample or leave.")
+        self.root.destroy()
 
 
 if __name__ == '__main__':

@@ -997,6 +997,15 @@ def source_is_on(ask, name, command="OUTP?"):
 # === end of LINK RETRY BLOCK =================================================
 
 
+def output_off_problem(ask, command="OUTP?"):
+    """'' when the source reads back as off, else what is wrong."""
+    try:
+        reply = str(ask(command)).strip().upper()
+        return "" if reply == "OFF" or float(reply) == 0 else f"{command} = {reply}"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+
+
 class VT_Backend_Passive:
     """ Manages communication for passive monitoring.
 
@@ -1007,6 +1016,9 @@ class VT_Backend_Passive:
     MODEL_TOKENS = ("MODEL340", "MODEL 340")
 
     meter = None      # MeterRetry during a run (LINK-RETRY-1)
+    # '' or why the K6221 is not known to be off. Set only when it is switched
+    # off, so that a Start that fails later does not wipe the warning.
+    source_problem = ""
 
     def __init__(self):
         self.k6221, self.k2182, self.lakeshore = None, None, None
@@ -1049,8 +1061,7 @@ class VT_Backend_Passive:
                 k2182.close()
             except Exception:
                 pass
-            shutdown_k6221(self.k6221, close=True)
-            self.k6221 = None
+            self.source_problem = self._source_off(print)
             raise
         self.k2182 = k2182
         print(f"  K2182/2182A Connected: {k2182_idn}")
@@ -1079,8 +1090,7 @@ class VT_Backend_Passive:
             except Exception:
                 pass
             self.k2182 = None
-            shutdown_k6221(self.k6221, close=True)
-            self.k6221 = None
+            self.source_problem = self._source_off(print)
             raise
         self.lakeshore = lakeshore
         self.lakeshore_idn = ls_idn
@@ -1148,13 +1158,43 @@ class VT_Backend_Passive:
         self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage, status
 
+    def _source_off(self, log):
+        """Ramp to 0, output off, read back, close (SOURCE-OFF-1, 25 Dec 2026).
+        Returns '' or why the 6221 is not known to be off; never raises."""
+        k, problem = self.k6221, ""
+        for attempt in range(2):
+            try:
+                problem = ""
+                try:
+                    k.timeout = 2000      # a dead bus must not hold up the rest
+                    # Before the off commands, as it could drop one still
+                    # waiting. After it no late "0" can pass for "off".
+                    k.clear()
+                    time.sleep(0.2)
+                except Exception as exc:
+                    problem = f"device clear failed: {exc}"
+                for prob in shutdown_k6221(k, last_current_a=self.last_current_a, close=False):
+                    log(f"  WARN: {prob}")
+                self.last_current_a = 0.0
+                problem = problem or output_off_problem(k.query)
+            except BaseException as exc:  # a Ctrl+C too: the output must go off
+                problem = str(exc) or type(exc).__name__
+            if not problem:
+                break
+        try:
+            k.close()
+        except Exception as exc:
+            log(f"  WARN: K6221 close failed: {exc}")
+        self.k6221 = None
+        return problem
+
     def shutdown(self):
         end_link(self.lakeshore)
         self.last_compliance_tripped = False
+        if self.k6221:                # stays if a Ctrl+C ends this early
+            self.source_problem = "switching off was not finished"
         if self.k6221:
-            shutdown_k6221(self.k6221, last_current_a=self.last_current_a, close=True)
-            self.k6221 = None
-            self.last_current_a = 0.0
+            self.source_problem = self._source_off(print)
         if self.k2182:
             try:
                 self.k2182.write("*RST")
@@ -1682,6 +1722,7 @@ class VT_GUI_Passive:
             self.root.after(100, self._experiment_loop)
         except Exception as e:
             self.backend.shutdown()
+            self._source_warning()
             self.log(f"ERROR: {traceback.format_exc()}")
             messagebox.showerror("Start Failed", f"{e}")
 
@@ -1729,6 +1770,17 @@ class VT_GUI_Passive:
         except OSError as e:
             self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
 
+    def _source_warning(self):
+        """After a shutdown: log it if the K6221 is not known to be off. Returns
+        the text for the plot title ('' if it is off). No dialog: the run may
+        have been unattended."""
+        problem = getattr(self.backend, 'source_problem', '')
+        if not (problem and isinstance(problem, str)):
+            return ""
+        text = "K6221 OUTPUT NOT CONFIRMED OFF - CHECK ITS FRONT PANEL"
+        self.log(f"CRITICAL: {text} ({problem})")
+        return text
+
     def stop_experiment(self, reason=""):
         if not self.is_running:
             return
@@ -1736,9 +1788,12 @@ class VT_GUI_Passive:
             f"Stopping... {reason}" if reason else "Stopping by user request.")
         self.is_running = False
         self.backend.shutdown()
+        source_on = self._source_warning()
         self.set_ui_state(running=False)
         self._rescue_pending_rows()
         self.ax_main.set_title("Logging stopped.")
+        if source_on:
+            self.ax_main.set_title(source_on)
         self.canvas.draw_idle()
         if reason:
             self.log(f"Experiment finished: {reason}")
@@ -1957,12 +2012,18 @@ class VT_GUI_Passive:
         return cb
 
     def _on_closing(self):
-        if self.is_running and messagebox.askyesno(
-                "Exit", "Experiment is running. Stop and exit?"):
+        if self.is_running:
+            if not messagebox.askyesno(
+                    "Exit", "Experiment is running. Stop and exit?"):
+                return
             self.stop_experiment("Application closed by user.")
-            self.root.destroy()
-        elif not self.is_running:
-            self.root.destroy()
+        problem = getattr(self.backend, 'source_problem', '')
+        if problem and isinstance(problem, str):
+            messagebox.showwarning(
+                "K6221 OUTPUT NOT CONFIRMED OFF",
+                f"Could not confirm that the K6221 output is off:\n\n{problem}\n\n"
+                "Check its front panel before you touch the sample or leave.")
+        self.root.destroy()
 
 
 if __name__ == '__main__':

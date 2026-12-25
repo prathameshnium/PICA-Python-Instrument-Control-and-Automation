@@ -1347,4 +1347,4 @@ def test_k2400_stop_right_after_a_miss_still_ramps_down(cmd, rel, monkeypatch):
     r = _k2400_run(rel, monkeypatch, k, until=1006.5)
     assert len(r.rows) == 4, r.rows
     r.b.shutdown()
-    assert k.sent[-1] == "ramp to 0, output off" and not k.on
+    assert k.sent[-2:] == ["ramp to 0, output off", "OUTP?"] and not k.on

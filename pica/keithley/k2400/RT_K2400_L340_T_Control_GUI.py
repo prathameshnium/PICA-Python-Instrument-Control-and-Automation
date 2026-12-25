@@ -651,6 +651,15 @@ def source_is_on(ask, name, command="OUTP?"):
 # === end of LINK RETRY BLOCK =================================================
 
 
+def output_off_problem(ask, command="OUTP?"):
+    """'' when the source reads back as off, else what is wrong."""
+    try:
+        reply = str(ask(command)).strip().upper()
+        return "" if reply == "OFF" or float(reply) == 0 else f"{command} = {reply}"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+
+
 class RT_Backend_Active:
     """ Manages communication with the K2400 and Lakeshore 340. """
 
@@ -673,6 +682,9 @@ class RT_Backend_Active:
     RAMP_RANGE = 5  # the module's fixed heater range for the ramp
 
     meter = None      # MeterRetry during a run (LINK-RETRY-1)
+    # '' or why the K2400 is not known to be off. Set only when it is switched
+    # off, so that a Start that fails later does not wipe the warning.
+    source_problem = ""
 
     def __init__(self):
         self.k2400, self.lakeshore = None, None
@@ -976,9 +988,34 @@ class RT_Backend_Active:
         self.last_compliance_tripped = self._check_compliance_tripped()
         return temperature, voltage, rd_status
 
+    def _source_off(self):
+        """Ramp to 0, output off, read back (SOURCE-OFF-1, 25 Dec 2026).
+        Returns '' or why the 2400 is not known to be off; never raises."""
+        k, problem = self.k2400, ""
+        for attempt in range(2):
+            try:
+                if attempt:               # drop a late reply, then once more
+                    k.adapter.connection.clear()
+                    time.sleep(0.2)
+                k.shutdown()
+                # Asked only here: shutdown() got its own answers, so this one
+                # is not an old "0" that came late.
+                problem = output_off_problem(k.ask)
+            except BaseException as exc:  # a Ctrl+C too: the output must go off
+                problem = str(exc) or type(exc).__name__
+                try:
+                    k.write("OUTPUT OFF")     # at once, without the ramp
+                except BaseException:
+                    pass
+            if not problem:
+                break
+        return problem
+
     def shutdown(self):
         end_link(self.lakeshore)
         self.last_compliance_tripped = False
+        if self.k2400:                # stays if a Ctrl+C ends this early
+            self.source_problem = "switching off was not finished"
         # The heater goes off first; no other step can delay or skip it.
         self.heater_problem = ""
         if self.lakeshore:
@@ -986,13 +1023,7 @@ class RT_Backend_Active:
             if self.heater_problem:
                 print(f"  HEATER STATE UNKNOWN - CHECK LS340: {self.heater_problem}")
         if self.k2400:
-            try:
-                self.k2400.shutdown()
-            except BaseException:
-                try:
-                    self.k2400.write("OUTPUT OFF")
-                except BaseException:
-                    pass
+            self.source_problem = self._source_off()
         if self.lakeshore:
             try:
                 self.lakeshore.close()
@@ -1555,6 +1586,7 @@ class RT_GUI_Active:
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
             self.backend.shutdown()   # before the dialog, which blocks
+            self._source_warning()
             messagebox.showerror("Start Failed", f"{e}")
 
     # LOCKED-FILE-1 (23 Dec 2026): a data file that is open in Excel must not
@@ -1601,6 +1633,17 @@ class RT_GUI_Active:
         except OSError as e:
             self.log(f"WARN: {len(rows)} row(s) could not be written: {e}")
 
+    def _source_warning(self):
+        """After a shutdown: log it if the K2400 is not known to be off. Returns
+        the text for the plot title ('' if it is off). No dialog: the run may
+        have been unattended."""
+        problem = getattr(self.backend, 'source_problem', '')
+        if not (problem and isinstance(problem, str)):
+            return ""
+        text = "K2400 OUTPUT NOT CONFIRMED OFF - CHECK ITS FRONT PANEL"
+        self.log(f"CRITICAL: {text} ({problem})")
+        return text
+
     def stop_experiment(self, reason=""):
         if self.experiment_state == 'idle':
             return
@@ -1609,6 +1652,7 @@ class RT_GUI_Active:
         self.experiment_state = 'idle'
         self._cancel_timers()
         self.backend.shutdown()
+        source_on = self._source_warning()
         problem = getattr(self.backend, 'heater_problem', '')
         if problem and isinstance(problem, str):
             self.log(f"CRITICAL: HEATER STATE UNKNOWN - CHECK LS340 ({problem})")
@@ -1618,6 +1662,8 @@ class RT_GUI_Active:
         self._refresh_plot()
         self.ax_main.set_title(
             f"Experiment stopped. {reason}" if reason else "Experiment stopped.")
+        if source_on:
+            self.ax_main.set_title(source_on)
         self.canvas.draw_idle()
         if reason:
             # Unattended-safe: no dialog after a run. Console + title + beep.
@@ -2030,6 +2076,12 @@ class RT_GUI_Active:
                 "HEATER STATE UNKNOWN",
                 f"Could not confirm Lake Shore heater OFF:\n\n{problem}\n\n"
                 "Check the Lake Shore 340 front panel before leaving.")
+        problem = getattr(self.backend, 'source_problem', '')
+        if problem and isinstance(problem, str):
+            messagebox.showwarning(
+                "K2400 OUTPUT NOT CONFIRMED OFF",
+                f"Could not confirm that the K2400 output is off:\n\n{problem}\n\n"
+                "Check its front panel before you touch the sample or leave.")
         self._cancel_timers()
         self.root.destroy()
 

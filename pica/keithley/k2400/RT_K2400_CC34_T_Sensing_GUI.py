@@ -518,12 +518,25 @@ def open_k2400_checked(address):
     return dev, idn
 
 
+def output_off_problem(ask, command="OUTP?"):
+    """'' when the source reads back as off, else what is wrong."""
+    try:
+        reply = str(ask(command)).strip().upper()
+        return "" if reply == "OFF" or float(reply) == 0 else f"{command} = {reply}"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+
+
 class RT_Backend_Passive:
     """ Manages communication for passive monitoring. """
 
     # Cryocon input channel used for thermometry (fixed, as on the
     # Lakeshore version which always reads input A).
     CC_CHANNEL = 'A'
+
+    # '' or why the K2400 is not known to be off. Set only when it is switched
+    # off or its link is lost, so that a Start that fails later keeps the warning.
+    source_problem = ""
 
     def __init__(self):
         self.k2400, self.cryocon = None, None
@@ -679,6 +692,8 @@ class RT_Backend_Passive:
         a comm failure a shutdown() would only add VISA timeouts, and the
         reset in configure_instruments() puts the K2400 in a known state."""
         if self.k2400 is not None:
+            # Stop during the reconnect tries has no handle left to ask.
+            self.source_problem = "the link was lost during the run"
             try:
                 self.k2400.adapter.close()
             except Exception:
@@ -690,16 +705,35 @@ class RT_Backend_Passive:
                 pass
         self.k2400, self.cryocon = None, None
 
-    def shutdown(self):
-        self.last_compliance_tripped = False
-        if self.k2400:
+    def _source_off(self):
+        """Ramp to 0, output off, read back (SOURCE-OFF-1, 25 Dec 2026).
+        Returns '' or why the 2400 is not known to be off; never raises."""
+        k, problem = self.k2400, ""
+        for attempt in range(2):
             try:
-                self.k2400.shutdown()
-            except BaseException:
+                if attempt:               # drop a late reply, then once more
+                    k.adapter.connection.clear()
+                    time.sleep(0.2)
+                k.shutdown()
+                # Asked only here: shutdown() got its own answers, so this one
+                # is not an old "0" that came late.
+                problem = output_off_problem(k.ask)
+            except BaseException as exc:  # a Ctrl+C too: the output must go off
+                problem = str(exc) or type(exc).__name__
                 try:
-                    self.k2400.write("OUTPUT OFF")
+                    k.write("OUTPUT OFF")     # at once, without the ramp
                 except BaseException:
                     pass
+            if not problem:
+                break
+        return problem
+
+    def shutdown(self):
+        self.last_compliance_tripped = False
+        if self.k2400:                # stays if a Ctrl+C ends this early
+            self.source_problem = "switching off was not finished"
+        if self.k2400:
+            self.source_problem = self._source_off()
         if self.cryocon:
             try:
                 # Passive: close the session only. No STOP and no heater or
@@ -1386,10 +1420,22 @@ class RT_GUI_Passive:
         except Exception as e:
             self.log(f"ERROR: {traceback.format_exc()}")
             self.backend.shutdown()
+            self._set_banner(self._source_warning() or "Start failed.")
             self._set_keep_awake(False)
             # Pre-run and user-initiated (Start was just clicked), so a
             # dialog is fine here AFTER instruments are safely shut down.
             messagebox.showerror("Start Failed", f"{e}")
+
+    def _source_warning(self):
+        """After a shutdown: log it if the K2400 is not known to be off. Returns
+        the text for the banner ('' if it is off). No dialog: the run may
+        have been unattended."""
+        problem = getattr(self.backend, 'source_problem', '')
+        if not (problem and isinstance(problem, str)):
+            return ""
+        text = "K2400 OUTPUT NOT CONFIRMED OFF - CHECK ITS FRONT PANEL"
+        self.log(f"CRITICAL: {text} ({problem})")
+        return text
 
     def stop_experiment(self, reason=""):
         if not self.is_running:
@@ -1405,11 +1451,12 @@ class RT_GUI_Passive:
             self.log(f"WARNING: {len(self._pending_rows)} buffered row(s) "
                      f"could not be written to {self.data_filepath}.")
         self.backend.shutdown()
+        source_on = self._source_warning()
         self._set_keep_awake(False)  # allow system sleep again
         self.set_ui_state(running=False)
         if getattr(self, '_plot_dirty', False):
             self._refresh_plot(force=True)
-        self._set_banner("Logging stopped.")   # window and plot title
+        self._set_banner(source_on or "Logging stopped.")   # window and plot title
         if reason:
             # UNATTENDED POLICY: no message box -- log, title and a beep.
             self.log(f"Experiment finished. Reason: {reason}")
@@ -1686,12 +1733,18 @@ class RT_GUI_Passive:
         return cb
 
     def _on_closing(self):
-        if self.is_running and messagebox.askyesno(
-                "Exit", "Experiment is running. Stop and exit?"):
+        if self.is_running:
+            if not messagebox.askyesno(
+                    "Exit", "Experiment is running. Stop and exit?"):
+                return
             self.stop_experiment("Application closed by user.")
-            self.root.destroy()
-        elif not self.is_running:
-            self.root.destroy()
+        problem = getattr(self.backend, 'source_problem', '')
+        if problem and isinstance(problem, str):
+            messagebox.showwarning(
+                "K2400 OUTPUT NOT CONFIRMED OFF",
+                f"Could not confirm that the K2400 output is off:\n\n{problem}\n\n"
+                "Check its front panel before you touch the sample or leave.")
+        self.root.destroy()
 
 
 if __name__ == '__main__':
