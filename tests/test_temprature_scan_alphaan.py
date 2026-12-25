@@ -1246,9 +1246,10 @@ def test_stop_during_the_reset_rejoin_closes_without_shutdown_commands():
         combined = mod.Combined_Backend()
         combined.lcr = backend
         combined.lakeshore = None
-        started = time.monotonic()
-        combined.close_instruments()      # runs on the Tk thread in the GUI
-        assert time.monotonic() - started < 0.5
+        waits = []                        # it runs on the Tk thread in the GUI
+        with patch.object(mod.time, "sleep", waits.append):
+            combined.close_instruments()
+        assert waits == []
         assert fake.commands[sent:] == [], fake.commands[sent:]
         assert "*RST" in fake.commands and "MODE=IMP" not in fake.commands
         assert fake.closed and backend.instrument is None
