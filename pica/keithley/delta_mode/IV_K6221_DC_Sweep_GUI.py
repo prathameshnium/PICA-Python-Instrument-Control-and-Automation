@@ -398,7 +398,10 @@ class Backend_Passthrough:
 
     def configure_instruments(self, compliance):
         print("\n--- [Backend] Configuring Instruments via Passthrough ---")
-        self.k6221.write("*RST"); self.k6221.write("SOUR:FUNC CURR"); self.k6221.write("SOUR:CURR:RANG:AUTO ON")
+        # SOUR:FUNC CURR was sent here until 25 Dec 2026. The 6221 only sources current and
+        # has no such command (Reference Manual 622x-901-01 Rev. C, Table 14-6, p. 14-8), so
+        # every Start put "-113 Undefined header" on its display. Nothing else depended on it.
+        self.k6221.write("*RST"); self.k6221.write("SOUR:CURR:RANG:AUTO ON")
         self.k6221.write(f"SOUR:CURR:COMP {compliance}"); print("  K6221 configured for DC source.")
         print("  Sending commands to K2182 via K6221 RS-232 Port...")
         self.k6221.write("SYST:COMM:SER:SEND '*RST'"); time.sleep(0.5)

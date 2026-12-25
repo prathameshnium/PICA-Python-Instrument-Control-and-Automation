@@ -280,6 +280,43 @@ def test_data_file_loads_in_the_pica_plotter():
             assert np.all(np.isnan(arr[zero, 2])) and np.all(np.isfinite(arr[~zero, 2]))
 
 
+def test_setup_sends_only_commands_the_two_units_know():
+    """-113 seen in the lab, Dec 2026. Headers from the 6221 manual (622x-901-01
+    Rev. C, Sec. 14) and the 2182 manual (2182A-900-01 Rev. B, Tables 12-1 to 14-12)."""
+    known = {"6221": {"*RST", "SOUR:CURR", "SOUR:CURR:RANG:AUTO", "SOUR:CURR:COMP",
+                      "OUTP:STAT", "OUTP?", "SYST:COMM:SER:SEND", "SYST:COMM:SER:ENT?"},
+             "2182": {"*RST", "FUNC", "SENS:VOLT:DC:RANG:AUTO", "INIT:CONT", "FETC?"}}
+    refused = []
+
+    class Unit:
+        def write(self, command):
+            if command.split()[0] not in known["6221"]:
+                refused.append(("6221", -113, command))
+            if command.startswith("SYST:COMM:SER:SEND "):
+                relayed = command.split(" ", 1)[1].strip("'")
+                if relayed.split()[0] not in known["2182"]:
+                    refused.append(("2182", -113, relayed))
+
+        def query(self, command):
+            self.write(command)
+            return "0" if command == "OUTP?" else "+1.0E-03"
+
+        def close(self):
+            pass
+
+    sleep, M.time.sleep = M.time.sleep, lambda s: None
+    try:
+        backend = object.__new__(M.Backend_Passthrough)
+        backend.k6221 = Unit()
+        backend.configure_instruments(10.0)
+        backend.set_current(1e-6)
+        assert backend.read_voltage() == 1e-3
+        backend.close()
+    finally:
+        M.time.sleep = sleep
+    assert refused == []
+
+
 if __name__ == "__main__":
     failures = 0
     for name in [n for n in list(globals()) if n.startswith("test_")]:

@@ -34,8 +34,8 @@ Explicit Non-Manual Exception Tables
      * ``SOUR:DELT:PROT`` only in the deliberate compliance diagnostic steps
        in ``Diagnostics_K6221_Compliance_GUI.py`` (the Delta-mode GUIs send
        the documented ``SOUR:CURR:COMP``).
-     * ``SOUR:FUNC CURR`` and double-quoted ``FUNC "VOLT"`` in deferred Wave-4
-       legacy ``IV_K6221_DC_Sweep_GUI.py``.
+     * Double-quoted ``FUNC "VOLT"`` in deferred Wave-4 legacy
+       ``IV_K6221_DC_Sweep_GUI.py``.
 2. ``BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS`` — commands explicitly documented
    in the codebase as either lab-verified firmware quirks absent from the
    printed manual (Cryo-Con 34 ``HEATER:OUTPWR?``), intentional read-only
@@ -748,7 +748,6 @@ INSTRUMENT_GRAMMARS: Dict[str, List[re.Pattern]] = {
 # ---------------------------------------------------------------------------
 
 K6221_PENDING_BENCH_EXCEPTIONS: Dict[Tuple[str, str], str] = {
-    ("IV_K6221_DC_Sweep_GUI.py", "SOUR:FUNC CURR"): "Wave 4 legacy K6221 file (pending diagnostic)",
     ("IV_K6221_DC_Sweep_GUI.py", 'FUNC "VOLT"'): "Wave 4 legacy K2182A passthrough quoting (pending diagnostic)",
 }
 
