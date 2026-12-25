@@ -688,6 +688,25 @@ class TurnaroundDetector:
                 and (self.max_T - self.last_T) >= fall_k)
 
 
+# DIP-1: the probe does not settle straight to base. After falling
+# through 30 K it dips to about 14 K, comes back to about 23 K within
+# 32 min and only then drifts to about 20 K. That rebound is not the
+# warm-up, so at base a rise counts only this long after the probe first
+# got cold: about twice the time of the rebound, and well inside the
+# 100 min at base of the shortest (3 h) lab cooldown. Until then a rise
+# counts only once T is above the base arm again; the rebound never is.
+BASE_SETTLED_S = 60.0 * 60.0
+# TOP-1: a fall this large after a clear warm-up ends a Tscan even when
+# the top itself was never read (link lost around it).
+TOP_MISSED_K = 30.0
+# It must hold this long, so that a few minutes of wrong readings cannot
+# pass for the end of the run.
+TOP_MISSED_HOLD_S = 30.0 * 60.0
+# Time without a reading for longer than this (lost link, 0 K readings,
+# Pause) does not count towards it.
+TOP_MISSED_GAP_S = 10.0 * 60.0
+
+
 class SustainedCondition:
     """A condition must hold CONTINUOUSLY for hold_s seconds before it
     counts. The master only changes phase when it is definitely sure:
@@ -1466,7 +1485,7 @@ class PPMSMasterGUI:
         self._scan_est_s = 0.0
 
         # Durable-write buffer (worker thread only)
-        self._pending_rows = deque()
+        self._pending_rows = {}      # path -> rows waiting for that file
         self._write_error_logged = False
         self.tlog_path = None
         self.timing_path = None
@@ -3752,6 +3771,10 @@ class PPMSMasterGUI:
         banner = self._phase_banner(idx)
         start = time.time()
         last_warn = 0.0
+        # DIP-1 (see BASE_SETTLED_S). `det` follows the whole phase, `base`
+        # only what comes after the dip.
+        arm = cfg["base_arm"]
+        cold_from = base = None
         self._bg_open_session(self._bg_segment_tag(idx, ph))
         try:
             while self.is_running:
@@ -3767,6 +3790,17 @@ class PPMSMasterGUI:
                 if not self.is_running:
                     return "stopped"
                 now = time.time()
+                # Followed during a Pause too: the PPMS does not pause.
+                det.update(temp)
+                if cold_from is None and det.min_T <= arm:
+                    cold_from = now
+                if (base is None and cold_from is not None and temp <= arm
+                        and now - cold_from >= BASE_SETTLED_S):
+                    base = TurnaroundDetector()
+                if base is not None:
+                    base.update(temp)
+                    if len(base._raw) < base.MEDIAN_N:
+                        base.min_T = float("inf")   # no minimum from one reading
                 if self._paused:
                     self._put_gui_msg("status",
                         text=f"{banner} — PAUSED (cooldown wait before "
@@ -3774,8 +3808,12 @@ class PPMSMasterGUI:
                         color=self.CLR_ACCENT_GOLD)
                     time.sleep(p["delay"])
                     continue
-                det.update(temp)
-                inst = det.warming_started(cfg["base_arm"], cfg["rise_k"])
+                # At base once the dip is over; before that once T has been
+                # cold and has left the base region again.
+                inst = ((base is not None
+                         and base.warming_started(arm, cfg["rise_k"]))
+                        or (det.last_T > arm
+                            and det.warming_started(arm, cfg["rise_k"])))
                 if confirm.update(inst, now):
                     self._put_gui_msg("log",
                         text=f"WARMING CONFIRMED: T reached "
@@ -3906,6 +3944,11 @@ class PPMSMasterGUI:
         det = TurnaroundDetector()
         confirm = SustainedCondition(cfg["confirm_s"])
         top_arm = cfg["top_temp"] - cfg["top_arm_off"]
+        past_top = TurnaroundDetector()   # TOP-1: fed once warming is clear
+        missed_k = min(TOP_MISSED_K, (cfg["top_temp"] - cfg["base_temp"]) / 2)
+        unseen = SustainedCondition(max(cfg["confirm_s"], TOP_MISSED_HOLD_S))
+        lowest = float("inf")             # since that fall, see below
+        checked = read_at = time.time()
         expected_s = ph["expected_s"]
         start = time.time()
         last_warn = 0.0
@@ -3956,6 +3999,11 @@ class PPMSMasterGUI:
                     if not self.is_running:
                         return "stopped"
                     det.update(temp)
+                    if math.isfinite(temp):
+                        read_at = time.time()
+                    if (math.isfinite(past_top.last_T)
+                            or det.last_T - det.min_T >= missed_k):
+                        past_top.update(temp)
                     res = self._lcr_measure_forever(f)
                     if res is None:
                         return "stopped"
@@ -3995,7 +4043,23 @@ class PPMSMasterGUI:
 
                 now = time.time()
                 inst = det.cooling_started(top_arm, cfg["fall_k"])
-                if confirm.update(inst, now):
+                # TOP-1: far below the highest reading for 30 min, and not
+                # rising: after a false high reading T goes on warming.
+                lowest = min(lowest, past_top.last_T)
+                fell = past_top.max_T - past_top.last_T >= missed_k
+                if (not fell or past_top.last_T - lowest >= cfg["fall_k"]
+                        or now - min(checked, read_at) > TOP_MISSED_GAP_S):
+                    unseen.update(False, now)
+                    lowest = past_top.last_T
+                checked = now
+                if confirm.update(inst, now) or unseen.update(fell, now):
+                    if det.max_T < top_arm:
+                        self._put_gui_msg("log",
+                            text=f"⚠️ Tscan {label}: the top was not seen "
+                                 "(no reading around it), but T has fallen "
+                                 f"{missed_k:g} K after the warm-up, so "
+                                 "the PPMS has moved on. Check this run's "
+                                 "data near the top.")
                     self._put_gui_msg("log",
                         text=f"TSCAN {label} COMPLETE: T peaked at "
                              f"{det.max_T:.2f} K (arm ≥ {top_arm:g} K), now "
@@ -4688,6 +4752,15 @@ class PPMSMasterGUI:
         if not sweep_temps:
             return None
         med_T = float(np.median(sweep_temps))
+        self._flush_pending_rows()
+        if fpath in self._pending_rows:
+            # Renaming now would split the scan into two files.
+            self._put_gui_msg("log",
+                text=f"⚠️ {os.path.basename(fpath)} is locked (open in "
+                     "Excel?) — it keeps its provisional name and gets its "
+                     "remaining rows when it is closed; median for this "
+                     f"sweep: {med_T:.4f} K.")
+            return None
         line = (f"# T_sample_median = {med_T:.4f} K over "
                 f"{len(sweep_temps)} readings | T_set = {target_temp} K "
                 f"| deviation = {med_T - target_temp:+.4f} K\n")
@@ -4695,11 +4768,11 @@ class PPMSMasterGUI:
         new_fname = (f"{safe_sample}_"
                      f"{fmt_temp_p(med_T)}K_{stamp}_FreqScan.txt")
         new_path = os.path.join(self.fscan_dir, new_fname)
+        tmp = fpath + ".tmp"
         try:
             with open(fpath, "r", encoding="utf-8") as fh:
                 lines = fh.readlines()
             lines.insert(1, line)
-            tmp = fpath + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.writelines(lines)
                 fh.flush()
@@ -4716,6 +4789,10 @@ class PPMSMasterGUI:
                      f"{med_T - target_temp:+.3f} K).")
             return new_fname
         except OSError as e:
+            try:
+                os.remove(tmp)           # no half-made copy left behind
+            except OSError:
+                pass
             self._put_gui_msg("log",
                 text=f"⚠️ Could not finalize the scan file ({e}) — data "
                      f"is intact under its provisional name; median for "
@@ -4808,25 +4885,35 @@ class PPMSMasterGUI:
     @staticmethod
     def _durable_append(path, text):
         """Append text and force it to the physical disk immediately, so
-        a sudden power cut cannot lose OS-buffered rows."""
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
+        a sudden power cut cannot lose OS-buffered rows. A write that
+        fails half-way (disk full) is taken back before it is retried."""
+        data = memoryview(text.replace("\n", os.linesep).encode("utf-8"))
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                while data:
+                    data = data[fh.write(data):]
+            except OSError:
+                fh.truncate(start)       # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass      # already written: keeping it would write it twice
 
     def _write_or_buffer(self, path, text):
         """Write a row durably; on a disk/share hiccup, buffer it for
         retry on the next write so measured data is never silently
-        dropped. While rows are pending, new rows join the buffer to
-        preserve per-file ordering."""
+        dropped. While a file has rows pending, its new rows join the
+        buffer to preserve per-file ordering."""
         self._flush_pending_rows()
-        if self._pending_rows:
-            self._pending_rows.append((path, text))
+        if path in self._pending_rows:
+            self._pending_rows[path].append(text)
             return
         try:
             self._durable_append(path, text)
         except OSError as e:
-            self._pending_rows.append((path, text))
+            self._pending_rows[path] = [text]
             if not self._write_error_logged:
                 self._write_error_logged = True
                 self._put_gui_msg("log",
@@ -4834,17 +4921,53 @@ class PPMSMasterGUI:
                          "retrying on every subsequent write.")
 
     def _flush_pending_rows(self):
-        while self._pending_rows:
-            path, text = self._pending_rows[0]
+        """Write the rows that were held back, file by file and in order. A
+        file that is still locked keeps its own rows and no others."""
+        for path in list(self._pending_rows):
             try:
-                self._durable_append(path, text)
+                with open(path, "ab"):
+                    pass         # still locked: leave before joining rows
+                self._durable_append(path, "".join(self._pending_rows[path]))
             except OSError:
-                return   # still failing; keep buffer, retry next write
-            self._pending_rows.popleft()
-        if self._write_error_logged:
+                continue         # still failing; retry next write
+            del self._pending_rows[path]
+        if self._write_error_logged and not self._pending_rows:
             self._write_error_logged = False
             self._put_gui_msg("log",
                 text="Write path recovered; buffered rows flushed.")
+
+    def _rescue_pending_rows(self):
+        """A data file is still locked at Stop (open in Excel?): put its
+        buffered rows into a new file beside it instead of losing them."""
+        rows, self._pending_rows = self._pending_rows, {}
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for path, texts in rows.items():
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{stamp}{ext}"
+            # The header of the locked file ('#' lines and column names)
+            # goes on top; Excel still lets others read the file.
+            head = ""
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        head += line
+                        if not line.startswith("#"):
+                            break
+            except OSError:
+                pass
+            if (not head and path.endswith("_FreqScan.txt")
+                    and not texts[0].startswith("#")):
+                head = LCR_Backend.FSCAN_DATA_HEADER + "\n"
+            try:
+                self._durable_append(rescue, head + "".join(texts))
+                self._put_gui_msg("log",
+                    text=f"WARNING: {os.path.basename(path)} was still "
+                         f"locked. Its last {len(texts)} row(s) are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as e:
+                self._put_gui_msg("log",
+                    text=f"WARNING: {len(texts)} row(s) for {path} could "
+                         f"not be written: {e}")
 
     def _write_runstate(self, status, detail=""):
         """Crash/restart aid: OVERWRITE a tiny RUNSTATE file on every
@@ -5222,11 +5345,8 @@ class PPMSMasterGUI:
             self._flush_pending_rows()
         except Exception:
             pass
-        n = len(self._pending_rows)
-        if n:
-            self._put_gui_msg("log",
-                text=f"WARNING: {n} data row(s) could not be written "
-                     "(disk error) — see the first WRITE ERROR above.")
+        if self._pending_rows:
+            self._rescue_pending_rows()
         else:
             self._put_gui_msg("log", text="All data rows are on disk.")
 

@@ -14,12 +14,15 @@ hardware):
 Runnable as plain python too:  python tests/test_ppms_sync_hardening.py
 """
 
+import importlib
+import inspect
 import os
 import shutil
 import sys
 import tempfile
-from collections import deque
 from unittest.mock import patch
+
+import pytest
 
 # Setup path
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -37,7 +40,7 @@ class WriteHarness:
     _flush_pending_rows = m.PPMSSyncGUI._flush_pending_rows
 
     def __init__(self):
-        self._pending_rows = deque()
+        self._pending_rows = {}
         self._write_error_logged = False
         self.msgs = []
 
@@ -111,13 +114,13 @@ def test_write_failure_buffers_then_recovery_flushes_in_order():
         # Failing path: rows buffer, error logged ONCE, nothing raised
         h._write_or_buffer(bad, "row1\n")
         h._write_or_buffer(bad, "row2\n")
-        assert len(h._pending_rows) == 2
+        assert h._pending_rows == {bad: ["row1\n", "row2\n"]}
         errs = [t for t in h.msgs if "WRITE ERROR" in t]
         assert len(errs) == 1, h.msgs
 
-        # While rows pend, even good-path rows join the buffer (ordering)
+        # A good path is written at once: only `bad` keeps its rows
         h._write_or_buffer(good, "late\n")
-        assert len(h._pending_rows) == 3
+        assert list(h._pending_rows) == [bad]
 
         # Disk 'recovers' -> next write flushes everything in order
         os.makedirs(baddir)
@@ -486,9 +489,231 @@ def test_sync_ppms1_ppms2_ppms4_ppms8_ppms11_e4980a():
         assert "sweep_temps.append(temp)" in sw_src, label
 
 
+SIBLINGS = [importlib.import_module(
+    f"pica.keysight.PPMS_Sync_Freq_Scan_{key}E4980A_GUI")
+    for key in ("", "L340_", "CC34_")]
+all_siblings = pytest.mark.parametrize(
+    "mod", SIBLINGS, ids=["L350", "L340", "CC34"])
+
+
+# ------------------------------------------------------------------
+# Locked files (open in Excel): every file keeps its own waiting rows
+# ------------------------------------------------------------------
+class LockedFiles:
+    """The real writing methods; paths in `locked` refuse every write, and
+    every change of name, the way Excel does. Reading still works."""
+
+    def __init__(self, mod, monkeypatch, folder):
+        gui = self.gui = object.__new__(mod.PPMSSyncGUI)
+        self.mod, self.locked, self.folder = mod, set(), str(folder)
+        gui._pending_rows, gui._write_error_logged = {}, False
+        self.msgs = []
+        gui._put_gui_msg = lambda kind, **kw: self.msgs.append(
+            kw.get("text", kind))
+        gui.save_dir = gui.fscan_dir = self.folder
+        gui.lcr_params = {"sample_name": "SimSample"}
+
+        def guarded_open(path, mode="r", **kw):
+            if path in self.locked and "r" not in mode:
+                raise PermissionError(13, "Permission denied", path)
+            return open(path, mode, **kw)
+        monkeypatch.setattr(mod, "open", guarded_open, raising=False)
+
+    def path(self, name):
+        return os.path.join(self.folder, name)
+
+    def text(self, name):
+        with open(self.path(name), encoding="utf-8") as fh:
+            return fh.read()
+
+    def names(self):
+        return sorted(os.listdir(self.folder))
+
+
+@all_siblings
+def test_one_locked_file_holds_back_only_its_own_rows(
+        mod, monkeypatch, tmp_path):
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    log, data = lf.path("TempLog.csv"), lf.path("Run-1000Hz.txt")
+    lf.gui._write_or_buffer(log, "t0\n")
+    lf.locked.add(log)
+    for n in range(1, 4):
+        lf.gui._write_or_buffer(log, f"t{n}\n")
+        lf.gui._write_or_buffer(data, f"d{n}\n")
+    assert lf.text("Run-1000Hz.txt") == "d1\nd2\nd3\n"
+    assert lf.text("TempLog.csv") == "t0\n"
+    assert sum("WRITE ERROR" in s for s in lf.msgs) == 1, lf.msgs
+    lf.locked.clear()                          # Excel closed
+    lf.gui._write_or_buffer(data, "d4\n")
+    assert lf.text("TempLog.csv") == "t0\nt1\nt2\nt3\n"
+    assert lf.text("Run-1000Hz.txt") == "d1\nd2\nd3\nd4\n"
+    assert not lf.gui._pending_rows
+    lf.gui._close_data_file()
+    assert lf.msgs[-1] == "All data rows are on disk."
+    assert lf.names() == ["Run-1000Hz.txt", "TempLog.csv"]
+
+
+@all_siblings
+def test_rows_of_a_file_still_locked_at_the_end_are_rescued(
+        mod, monkeypatch, tmp_path):
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    log = lf.path("TempLog.csv")
+    lf.gui._write_or_buffer(log, "Timestamp,T_K\n")
+    lf.gui._write_or_buffer(log, "t0\n")
+    lf.locked.add(log)
+    lf.gui._write_or_buffer(log, "t1\n")
+    lf.gui._write_or_buffer(log, "t2\n")
+    lf.gui._close_data_file()
+    rescued = [n for n in lf.names() if n.startswith("TempLog_RESCUED_")]
+    assert len(rescued) == 1 and rescued[0].endswith(".csv"), lf.names()
+    assert lf.text("TempLog.csv") == "Timestamp,T_K\nt0\n"
+    assert lf.text(rescued[0]) == "Timestamp,T_K\nt1\nt2\n"   # with header
+    assert "Its last 2 row(s) are in " + rescued[0] in lf.msgs[-1], lf.msgs
+
+
+@all_siblings
+def test_a_failed_sync_to_disk_does_not_write_a_row_twice(
+        mod, monkeypatch, tmp_path):
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+
+    def no_sync(fd):
+        raise OSError(5, "network share")
+    monkeypatch.setattr(mod.os, "fsync", no_sync)
+    lf.gui._write_or_buffer(lf.path("TempLog.csv"), "t1\n")
+    lf.gui._write_or_buffer(lf.path("TempLog.csv"), "t2\n")
+    assert lf.text("TempLog.csv") == "t1\nt2\n"
+
+
+@all_siblings
+def test_half_written_row_is_taken_back(mod, monkeypatch, tmp_path):
+    """Disk full in the middle of a row: no half row, nothing twice."""
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    log, room = lf.path("TempLog.csv"), [12]
+    real_open = mod.open
+
+    class SmallDisk:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def __getattr__(self, name):
+            return getattr(self.fh, name)
+
+        def write(self, data):
+            part = data[:max(0, room[0])]
+            room[0] -= len(part)
+            done = self.fh.write(part)
+            self.fh.flush()
+            if len(part) < len(data) and not part:
+                raise OSError(28, "No space left on device")
+            return done
+    monkeypatch.setattr(mod, "open", lambda path, mode="r", **kw: (
+        SmallDisk(real_open(path, mode, **kw)) if "a" in mode
+        else real_open(path, mode, **kw)))
+    lf.gui._write_or_buffer(log, "row1-abc\n")
+    lf.gui._write_or_buffer(log, "row2-abc\n")
+    assert lf.text("TempLog.csv") == "row1-abc\n"
+    room[0] = 999
+    lf.gui._write_or_buffer(log, "row3-abc\n")
+    assert lf.text("TempLog.csv") == "row1-abc\nrow2-abc\nrow3-abc\n"
+
+
+@all_siblings
+def test_waiting_rows_do_not_slow_down_every_write(
+        mod, monkeypatch, tmp_path):
+    """A night with one file open in Excel: the rows are not joined again
+    for each write while that file cannot even be opened."""
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    log = lf.path("TempLog.csv")
+    lf.locked.add(log)
+    lf.gui._write_or_buffer(log, "t\n")
+    tried = []
+    lf.gui._durable_append = lambda path, text: tried.append(path)
+    for n in range(20):
+        lf.gui._write_or_buffer(log, "t\n")
+        lf.gui._write_or_buffer(lf.path("Run-1000Hz.txt"), "d\n")
+    assert log not in tried and len(tried) == 20
+
+
+@all_siblings
+def test_failed_finalize_leaves_no_tmp_file(mod, monkeypatch, tmp_path):
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    name = "SimSample_60p20K_20261225_120000_FreqScan.txt"
+    lf.gui._write_or_buffer(lf.path(name), SCAN_HEAD + "1000\t1\n")
+
+    def refuse(a, b):
+        raise PermissionError(13, "Permission denied", b)
+    monkeypatch.setattr(mod.os, "replace", refuse)
+    assert lf.gui._finalize_scan_header(
+        lf.path(name), 60.0, [60.0], "20261225_120000") is None
+    assert lf.names() == [name]
+    assert lf.text(name) == SCAN_HEAD + "1000\t1\n"
+
+
+SCAN_HEAD = "# Sample: SimSample | T_set = 60.0 K\nFrequency\tQ\n"
+
+
+@all_siblings
+@pytest.mark.parametrize("closed_later", [True, False])
+def test_locked_frequency_scan_is_never_split_without_a_header(
+        mod, monkeypatch, tmp_path, closed_later):
+    """The scan file is opened in Excel in the middle of the sweep."""
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    name = "SimSample_60p20K_20261225_120000_FreqScan.txt"
+    scan = lf.path(name)
+    lf.gui._write_or_buffer(scan, SCAN_HEAD)
+    lf.gui._write_or_buffer(scan, "1000\t1\n")
+    lf.locked.add(scan)
+    lf.gui._write_or_buffer(scan, "2000\t2\n")
+    assert lf.gui._finalize_scan_header(
+        scan, 60.0, [60.0, 60.1], "20261225_120000") is None
+    assert lf.names() == [name], "the scan was split"
+    assert any("locked" in s and "60.0500 K" in s for s in lf.msgs), lf.msgs
+    if closed_later:
+        lf.locked.clear()
+        lf.gui._close_data_file()
+        assert lf.names() == [name]
+        assert lf.text(name) == SCAN_HEAD + "1000\t1\n2000\t2\n"
+        return
+    lf.gui._close_data_file()
+    rescued = [n for n in lf.names() if "_RESCUED_" in n]
+    assert len(rescued) == 1, lf.names()
+    lines = lf.text(rescued[0]).splitlines()
+    assert lines == SCAN_HEAD.splitlines() + ["2000\t2"]
+
+
+@all_siblings
+def test_other_locked_file_does_not_split_a_frequency_scan(
+        mod, monkeypatch, tmp_path):
+    lf = LockedFiles(mod, monkeypatch, tmp_path)
+    log = lf.path("TempLog.csv")
+    lf.gui._write_or_buffer(log, "t0\n")
+    lf.locked.add(log)
+    lf.gui._write_or_buffer(log, "t1\n")
+    scan = lf.path("SimSample_60p20K_20261225_120000_FreqScan.txt")
+    lf.gui._write_or_buffer(scan, SCAN_HEAD)
+    lf.gui._write_or_buffer(scan, "1000\t1\n")
+    lf.gui._write_or_buffer(scan, "2000\t2\n")
+    final = lf.gui._finalize_scan_header(
+        scan, 60.0, [60.0, 60.1], "20261225_120000")
+    assert final == "SimSample_60p05K_20261225_120000_FreqScan.txt"
+    lf.locked.clear()
+    lf.gui._close_data_file()
+    assert lf.names() == [final, "TempLog.csv"]
+    lines = lf.text(final).splitlines()
+    assert lines[1].startswith("# T_sample_median")
+    assert lines[3:] == ["1000\t1", "2000\t2"]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
+        if name.startswith("test_") and callable(fn) \
+                and not inspect.signature(fn).parameters:
             fn()
             print(f"PASS: {name}")
     print("\nALL TESTS PASSED")

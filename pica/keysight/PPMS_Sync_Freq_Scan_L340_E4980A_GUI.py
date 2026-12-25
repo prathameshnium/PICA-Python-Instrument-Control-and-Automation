@@ -1567,7 +1567,7 @@ class PPMSSyncGUI:
 
         # HARD-1: rows a failing disk could not take yet (worker thread
         # only) — retried before every subsequent write, order preserved.
-        self._pending_rows = deque()
+        self._pending_rows = {}      # path -> rows waiting for that file
         self._write_error_logged = False
         self.tlog_path = None
         self.timing_path = None
@@ -4486,25 +4486,35 @@ class PPMSSyncGUI:
     @staticmethod
     def _durable_append(path, text):
         """Append text and force it to the physical disk immediately, so
-        a sudden power cut cannot lose OS-buffered rows."""
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
+        a sudden power cut cannot lose OS-buffered rows. A write that
+        fails half-way (disk full) is taken back before it is retried."""
+        data = memoryview(text.replace("\n", os.linesep).encode("utf-8"))
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                while data:
+                    data = data[fh.write(data):]
+            except OSError:
+                fh.truncate(start)       # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass      # already written: keeping it would write it twice
 
     def _write_or_buffer(self, path, text):
         """Write a row durably; on a disk/share hiccup, buffer it for
         retry on the next write so measured data is never silently
-        dropped. While rows are pending, new rows join the buffer to
-        preserve per-file ordering."""
+        dropped. While a file has rows pending, its new rows join the
+        buffer to preserve per-file ordering."""
         self._flush_pending_rows()
-        if self._pending_rows:
-            self._pending_rows.append((path, text))
+        if path in self._pending_rows:
+            self._pending_rows[path].append(text)
             return
         try:
             self._durable_append(path, text)
         except OSError as e:
-            self._pending_rows.append((path, text))
+            self._pending_rows[path] = [text]
             if not self._write_error_logged:
                 self._write_error_logged = True
                 self._put_gui_msg("log",
@@ -4512,17 +4522,53 @@ class PPMSSyncGUI:
                          "retrying on every subsequent write.")
 
     def _flush_pending_rows(self):
-        while self._pending_rows:
-            path, text = self._pending_rows[0]
+        """Write the rows that were held back, file by file and in order. A
+        file that is still locked keeps its own rows and no others."""
+        for path in list(self._pending_rows):
             try:
-                self._durable_append(path, text)
+                with open(path, "ab"):
+                    pass         # still locked: leave before joining rows
+                self._durable_append(path, "".join(self._pending_rows[path]))
             except OSError:
-                return   # still failing; keep buffer, retry next write
-            self._pending_rows.popleft()
-        if self._write_error_logged:
+                continue         # still failing; retry next write
+            del self._pending_rows[path]
+        if self._write_error_logged and not self._pending_rows:
             self._write_error_logged = False
             self._put_gui_msg("log",
                 text="Write path recovered; buffered rows flushed.")
+
+    def _rescue_pending_rows(self):
+        """A data file is still locked at Stop (open in Excel?): put its
+        buffered rows into a new file beside it instead of losing them."""
+        rows, self._pending_rows = self._pending_rows, {}
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for path, texts in rows.items():
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{stamp}{ext}"
+            # The header of the locked file ('#' lines and column names)
+            # goes on top; Excel still lets others read the file.
+            head = ""
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        head += line
+                        if not line.startswith("#"):
+                            break
+            except OSError:
+                pass
+            if (not head and path.endswith("_FreqScan.txt")
+                    and not texts[0].startswith("#")):
+                head = LCR_Backend.DATA_HEADER + "\n"
+            try:
+                self._durable_append(rescue, head + "".join(texts))
+                self._put_gui_msg("log",
+                    text=f"WARNING: {os.path.basename(path)} was still "
+                         f"locked. Its last {len(texts)} row(s) are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as e:
+                self._put_gui_msg("log",
+                    text=f"WARNING: {len(texts)} row(s) for {path} could "
+                         f"not be written: {e}")
 
     # ------------------------------------------------------------
     # HARD-2: retry-forever comm recovery (worker thread only)
@@ -4826,6 +4872,15 @@ class PPMSSyncGUI:
         if not sweep_temps:
             return None
         med_T = float(np.median(sweep_temps))
+        self._flush_pending_rows()
+        if fpath in self._pending_rows:
+            # Renaming now would split the scan into two files.
+            self._put_gui_msg("log",
+                text=f"⚠️ {os.path.basename(fpath)} is locked (open in "
+                     "Excel?) — it keeps its provisional name and gets its "
+                     "remaining rows when it is closed; median for this "
+                     f"sweep: {med_T:.4f} K.")
+            return None
         line = (f"# T_sample_median = {med_T:.4f} K over "
                 f"{len(sweep_temps)} readings | T_set = {target_temp} K "
                 f"| deviation = {med_T - target_temp:+.4f} K\n")
@@ -4833,11 +4888,11 @@ class PPMSSyncGUI:
         new_fname = (f"{safe_sample}_"
                      f"{fmt_temp_p(med_T)}K_{stamp}_FreqScan.txt")
         new_path = os.path.join(self.save_dir, new_fname)
+        tmp = fpath + ".tmp"
         try:
             with open(fpath, "r", encoding="utf-8") as fh:
                 lines = fh.readlines()
             lines.insert(1, line)
-            tmp = fpath + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.writelines(lines)
                 fh.flush()
@@ -4854,6 +4909,10 @@ class PPMSSyncGUI:
                      f"{med_T - target_temp:+.3f} K).")
             return new_fname
         except OSError as e:
+            try:
+                os.remove(tmp)           # no half-made copy left behind
+            except OSError:
+                pass
             self._put_gui_msg("log",
                 text=f"⚠️ Could not finalize the scan file ({e}) — data "
                      f"is intact under its provisional name; median for "
@@ -4894,11 +4953,8 @@ class PPMSSyncGUI:
             self._flush_pending_rows()
         except Exception:
             pass
-        n = len(self._pending_rows)
-        if n:
-            self._put_gui_msg("log",
-                text=f"WARNING: {n} data row(s) could not be written "
-                     "(disk error) — see the first WRITE ERROR above.")
+        if self._pending_rows:
+            self._rescue_pending_rows()
         else:
             self._put_gui_msg("log", text="All data rows are on disk.")
 

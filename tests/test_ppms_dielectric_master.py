@@ -480,7 +480,6 @@ def test_synthetic_trace_transitions_fire_in_order():
 # ------------------------------------------------------------------
 def test_write_buffer_mechanics():
     import tempfile
-    from collections import deque
 
     class H:
         _csv_line = staticmethod(m.PPMSMasterGUI._csv_line)
@@ -489,7 +488,7 @@ def test_write_buffer_mechanics():
         _flush_pending_rows = m.PPMSMasterGUI._flush_pending_rows
 
         def __init__(self):
-            self._pending_rows = deque()
+            self._pending_rows = {}
             self._write_error_logged = False
             self.msgs = []
 
@@ -505,8 +504,8 @@ def test_write_buffer_mechanics():
     h._write_or_buffer(bad, "b\n")               # fails -> buffered
     assert h._pending_rows
     assert any("WRITE ERROR" in s for s in h.msgs)
-    h._write_or_buffer(good, "c\n")              # joins buffer (ordering)
-    assert len(h._pending_rows) == 2
+    h._write_or_buffer(good, "c\n")              # another file: not held
+    assert len(h._pending_rows) == 1
 
     os.makedirs(os.path.dirname(bad))            # path recovers
     h._write_or_buffer(good, "d\n")              # flushes buffer first

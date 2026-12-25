@@ -789,6 +789,8 @@ def open_thermometer(kind, address, channel="A", log=None):
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
+    bias_uncertain = False   # True from bias on until read back off
+
     def __init__(self):
         self.instrument = None
         self.params = {}
@@ -899,8 +901,10 @@ class LCR_Backend:
         if abs(p["dc_bias"]) < 1e-9:
             inst.write(":BIAS:VOLT 0")
             inst.write(":BIAS:STAT OFF")
+            self.bias_uncertain = False
         else:
             inst.write(":BIAS:VOLT 0")
+            self.bias_uncertain = True
             inst.write(":BIAS:STAT ON")
             time.sleep(0.5)
             if self.has_opt001:
@@ -970,6 +974,13 @@ class LCR_Backend:
             if attempt(":BIAS:VOLT 0", lambda: inst.write(":BIAS:VOLT 0")):
                 time.sleep(0.5)
         attempt(":BIAS:STAT OFF", lambda: inst.write(":BIAS:STAT OFF"))
+
+        def read_back():
+            if float(inst.query(":BIAS:STAT?")) != 0:
+                raise RuntimeError("the DC bias still reads ON")
+            self.bias_uncertain = False
+        if self.bias_uncertain:
+            attempt("DC bias read-back", read_back)
         attempt(":DISP:PAGE MEAS", lambda: inst.write(":DISP:PAGE MEAS"))
         time.sleep(0.2)
         try:
@@ -2191,6 +2202,7 @@ class FieldStepFreqScanGUI:
                     except Exception:
                         pass
                     self._post("scan_failed", str(e))
+                    self._w_warn_bias_not_off()
                 elif kind == "poll_T":
                     self._post("temp", None, f"comm error: {e}")
         try:
@@ -2379,6 +2391,7 @@ class FieldStepFreqScanGUI:
         self._post("status", "CONNECTING to the E4980A...", self.CLR_ACCENT_GOLD)
         if not self._w_connect_lcr(p):
             self._post("scan_failed", "E4980A not connected")
+            self._w_warn_bias_not_off()
             return
 
         t_start, raw = self._w_read_T_tolerant()
@@ -2502,7 +2515,8 @@ class FieldStepFreqScanGUI:
 
         try:
             self.lcr.close_instrument()
-            self.log("E4980A: bias off, session closed.")
+            if not getattr(self.lcr, "bias_uncertain", False):
+                self.log("E4980A: bias off, session closed.")
         except Exception as e:
             self.log(f"WARNING while closing the E4980A: {e}")
 
@@ -2514,6 +2528,17 @@ class FieldStepFreqScanGUI:
             "t_start": t_start, "t_end": t_end, "file": path,
             "status": status_word, "points": idx,
         })
+        self._w_warn_bias_not_off()      # after scan_done: its banner stays
+
+    def _w_warn_bias_not_off(self):
+        """After the E4980A was closed: say so if the DC bias was on and
+        its OFF was never read back (link lost). Log, banner and beep."""
+        if getattr(self.lcr, "bias_uncertain", False):
+            self.log("CRITICAL: LCR closed, but the DC bias was NOT confirmed off. "
+                     "Check the E4980A before touching the sample.")
+            self._post("status", "DC BIAS NOT CONFIRMED OFF - check the E4980A",
+                       self.CLR_ACCENT_RED)
+            self._post("beep", 3)
 
     # ------------------------------------------------------------------
     # Shutdown

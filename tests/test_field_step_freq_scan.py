@@ -811,6 +811,91 @@ def test_registered_in_launchers():
         assert "pica.keysight.Field_Step_Freq_Scan_E4980A_GUI" in fh.read()
 
 
+def test_bias_off_is_only_said_after_the_read_back():
+    """Real E4980A backend on a fake link. Link lost in the sweep, then
+    Stop: the bias stays on, and the program must not say it is off."""
+    import types
+    from unittest.mock import patch
+
+    def run(dc_bias, lose_link_after):
+        inst = types.SimpleNamespace(stat=0, volt=0.0, points=0, sent=[])
+
+        def write(cmd):
+            if inst.points >= lose_link_after:
+                raise OSError("no reply")
+            inst.sent.append(cmd)
+            if cmd.startswith(":BIAS:STAT "):
+                inst.stat = int(cmd.endswith("ON"))
+            elif cmd.startswith(":BIAS:VOLT "):
+                inst.volt = float(cmd.split()[-1])
+            elif cmd == ":TRIG:IMM":
+                inst.points += 1
+
+        def query(cmd):
+            write(cmd)
+            return {"*IDN?": "Keysight,E4980A,SIM,A.02", "*OPT?": "001",
+                    ":SYST:ERR?": '+0,"No error"', "*OPC?": "1",
+                    ":FUNC:IMP?": "RX", ":BIAS:VOLT?": str(inst.volt),
+                    ":BIAS:STAT?": str(inst.stat),
+                    ":FETC?": "+1.00000E+01,-1.00000E+03,+0"}[cmd]
+        inst.write, inst.query = write, query
+        inst.close = lambda: None
+
+        gui = object.__new__(m.FieldStepFreqScanGUI)
+        with patch.object(m, "pyvisa", None):
+            gui.lcr = m.LCR_Backend()
+
+        def open_resource(address):
+            if inst.points >= lose_link_after:
+                raise OSError("no instrument")
+            return inst
+        gui.lcr.rm = types.SimpleNamespace(open_resource=open_resource)
+        gui.thermo, gui.stop_event = None, m.threading.Event()
+        logs, events = [], []
+        gui.log, gui._post = logs.append, lambda *ev: events.append(ev)
+        calls = []
+
+        def backoff(attempt):               # Stop after one failed reconnect
+            calls.append(attempt)
+            if len(calls) > 1:
+                gui.stop_event.set()
+            return not gui.stop_event.is_set()
+        gui._w_wait_backoff = backoff
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(m.time, "sleep", lambda s: None):
+            gui._w_measure({
+                "sample": "S1", "t_nominal": 300.0, "field_oe": 0.0,
+                "field_idx": 0, "run_index": 1, "save_dir": d,
+                "params": {"ac_bias": 1.0, "dc_bias": dc_bias, "delay": 0.0,
+                           "aper": "MED", "alc_enabled": True,
+                           "corr_enabled": True, "cable_len": "1",
+                           "lcr_visa": "GPIB0::17::INSTR"},
+                "frequencies": [100.0, 200.0, 300.0, 400.0],
+                "thermo_kind": m.THERMO_NONE, "thermo_channel": "A"})
+        return inst, logs, [ev for ev in events if ev[0] != "point"]
+
+    said = "E4980A: bias off, session closed."
+    # Normal scan with bias: read back, then said.
+    inst, logs, events = run(1.0, 99)
+    assert inst.stat == 0 and said in logs, logs
+    assert ":BIAS:STAT?" in inst.sent
+    assert events[-1][0] == "scan_done", events[-1]
+    assert events[-1][1]["status"] == "complete", events[-1]
+    assert events[-1][1]["points"] == inst.points == 4
+    # Link lost with the bias on: a log line, and the banner comes last.
+    inst, logs, events = run(1.0, 2)
+    assert inst.stat == 1 and inst.volt == 1.0
+    assert said not in logs, logs
+    assert any("NOT confirmed off" in s for s in logs), logs
+    assert [ev[0] for ev in events[-3:]] == ["scan_done", "status", "beep"]
+    assert "BIAS NOT CONFIRMED OFF" in events[-2][1]
+    # No bias used: nothing to warn about, and nothing extra is sent.
+    inst, logs, events = run(0.0, 2)
+    assert not any("confirmed off" in s for s in logs), logs
+    inst, logs, events = run(0.0, 99)
+    assert ":BIAS:STAT?" not in inst.sent and said in logs
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):
