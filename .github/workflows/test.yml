@@ -36,6 +36,9 @@ concurrency:
 # (and the Linux jobs draw into Xvfb), so every job here opts back in.
 env:
   PICA_REAL_WINDOWS: "1"
+  # One pytest worker per CPU core. "loadgroup" keeps every test that opens a
+  # window on the same worker (tests/conftest.py).
+  PYTEST_SPLIT: "-n auto --dist loadgroup"
 
 jobs:
   test:
@@ -63,12 +66,12 @@ jobs:
         sudo apt-get install -y --no-install-recommends python3-tk xvfb
 
     - name: Install Python and Project Dependencies
-      run: uv pip install --system pytest "pytest-cov>=7.0" -e .
+      run: uv pip install --system pytest pytest-xdist "pytest-cov>=7.0" -e .
 
     - name: Run All Tests and Generate Reports
       run: |
         echo "Running tests with coverage within a virtual display..."
-        xvfb-run --auto-servernum pytest --cov=pica --cov-report=xml --cov-report=term --junitxml=junit.xml -o junit_family=legacy tests/
+        xvfb-run --auto-servernum pytest $PYTEST_SPLIT --cov=pica --cov-report=xml --cov-report=term --junitxml=junit.xml -o junit_family=legacy tests/
 
     - name: Upload Coverage Report to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -122,19 +125,19 @@ jobs:
 
     - name: Install Python and Project Dependencies (with coverage)
       if: ${{ matrix.python-version == '3.10' }}
-      run: uv pip install --system pytest "pytest-cov>=7.0" -e .
+      run: uv pip install --system pytest pytest-xdist "pytest-cov>=7.0" -e .
 
     - name: Install Python and Project Dependencies
       if: ${{ matrix.python-version != '3.10' }}
-      run: uv pip install --system pytest -e .
+      run: uv pip install --system pytest pytest-xdist -e .
 
     - name: Run All Tests (with coverage)
       if: ${{ matrix.python-version == '3.10' }}
-      run: python -B -m pytest -p no:cacheprovider --cov=pica --cov-report=xml --cov-report=term --junitxml=junit-windows.xml -o junit_family=legacy tests/
+      run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} --cov=pica --cov-report=xml --cov-report=term --junitxml=junit-windows.xml -o junit_family=legacy tests/
 
     - name: Run All Tests
       if: ${{ matrix.python-version != '3.10' }}
-      run: python -B -m pytest -p no:cacheprovider tests/
+      run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} tests/
 
     - name: Upload Windows Coverage Report to Codecov
       if: ${{ matrix.python-version == '3.10' }}

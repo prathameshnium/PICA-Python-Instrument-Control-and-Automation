@@ -1,5 +1,6 @@
 # tests/conftest.py
 import os
+import re
 import pytest
 from unittest.mock import MagicMock, patch
 import sys
@@ -48,7 +49,27 @@ def pytest_configure(config):
                    "with PICA_REAL_WINDOWS=1")
 
 
+# Files that open real Tk windows. When the suite is split over several
+# processes (CI: pytest-xdist, "-n auto --dist loadgroup") they all go to one
+# worker, so two windows never compete for keyboard focus or the clipboard.
+_OPENS_WINDOWS = re.compile(
+    r"\bTk\(|real_windows|tk_scenarios|PICA_REAL_WINDOWS")
+
+
+def _keep_window_tests_on_one_worker(items):
+    opens = {}
+    for item in items:
+        path = str(item.path)
+        if path not in opens:
+            with open(path, encoding="utf-8") as handle:
+                opens[path] = bool(_OPENS_WINDOWS.search(handle.read()))
+        if opens[path]:
+            item.add_marker(pytest.mark.xdist_group("windows"))
+
+
 def pytest_collection_modifyitems(config, items):
+    if config.pluginmanager.hasplugin("xdist"):
+        _keep_window_tests_on_one_worker(items)
     if REAL_WINDOWS:
         return
     skip = pytest.mark.skip(reason=_NO_WINDOWS_REASON)
