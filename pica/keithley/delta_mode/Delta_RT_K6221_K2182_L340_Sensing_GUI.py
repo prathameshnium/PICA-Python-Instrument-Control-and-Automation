@@ -1822,6 +1822,8 @@ class MeasurementAppGUI(K6221GuiMixin):
         self.sensor_cb = ttk.Combobox(
             frame, font=self.FONT_BASE, state='readonly',
             textvariable=self.sensor_var, values=['A', 'B', 'C', 'D'])
+        # The mouse wheel would change B to C or D without a click.
+        self.sensor_cb.bind('<MouseWheel>', lambda e: 'break')
         self.sensor_cb.grid(
             row=7, column=0, padx=(
                 10, 5), pady=(

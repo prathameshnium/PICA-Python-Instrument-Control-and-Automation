@@ -1474,3 +1474,40 @@ def test_opus_low8_working_cli_idn_rejection_writes_nothing_and_iv_l350_reports_
     ls_cli.close()
     captured = capsys.readouterr().out.lower()
     assert "heater off not confirmed" in captured
+
+
+def test_l340_sensing_goes_on_after_a_late_6517b_reply(monkeypatch):
+    """A reply that comes after its timeout made every answer one question late;
+    the 1 of OUTP? was then read as a reading, and its TypeError ended the run."""
+    mod = _load("pica/keithley/k6517b/High_Resistance/RT_K6517B_L340_T_Sensing_GUI.py")
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    late, reads = [], []
+
+    class K:
+        """Answers in order, like the 6517B's output queue."""
+        def _answer(self, reply, lost=False):
+            late.append(reply)
+            if lost:
+                raise OSError("VI_ERROR_TMO")
+            return late.pop(0)
+
+        def ask(self, _cmd):
+            return self._answer("1")
+
+        @property
+        def resistance(self):
+            reads.append(1)
+            reply = self._answer("5e9,1,2", lost=len(reads) == 2)
+            if "," not in reply:
+                raise TypeError("'float' object is not subscriptable")
+            return float(reply.split(",")[0])
+    k = K()
+    k.adapter = types.SimpleNamespace(connection=types.SimpleNamespace(clear=late.clear))
+    b = object.__new__(next(v for n, v in vars(mod).items()
+                            if isinstance(v, type) and hasattr(v, "_read_resistance")))
+    b.keithley, b.lakeshore = k, types.SimpleNamespace(instrument=None)
+    gui = object.__new__(mod.Integrated_RT_GUI)
+    gui.backend, gui.log_from_worker = b, lambda *_a: None
+    gui._arm_link(threading.Event())
+    got = [b.meter.read(b._read_resistance) for _ in range(4)]
+    assert math.isnan(got[1]) and got[0] == got[2] == got[3] == 5e9, got

@@ -1567,6 +1567,8 @@ class Integrated_RT_GUI:
         self.input_cb = ttk.Combobox(
             frame, textvariable=self.input_var, font=self.FONT_BASE,
             values=['A', 'B', 'C', 'D'], state='readonly', width=4)
+        # The mouse wheel would change B to C or D without a click.
+        self.input_cb.bind('<MouseWheel>', lambda e: 'break')
         self.input_cb.grid(
             row=12, column=1, padx=(5, 10), pady=pady_val, sticky='w')
         self.start_button = ttk.Button(

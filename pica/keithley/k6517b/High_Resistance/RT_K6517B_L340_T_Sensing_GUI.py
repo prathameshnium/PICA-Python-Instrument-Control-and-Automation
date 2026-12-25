@@ -752,7 +752,10 @@ class Combined_Backend:
         print("  Zero Correction Complete.")
 
     def _read_resistance(self):
-        resistance = self.keithley.resistance
+        try:
+            resistance = self.keithley.resistance
+        except (TypeError, IndexError) as e:   # PyMeasure, on a reply that is no reading
+            raise ValueError(f"not a 6517B reading ({e})") from None
         return float(resistance) if resistance is not None else float('nan')
 
     def get_measurement(self, stop_event=None):
@@ -1291,6 +1294,8 @@ class Integrated_RT_GUI:
         self.sensor_cb = ttk.Combobox(
             frame, font=self.FONT_BASE, state='readonly',
             textvariable=self.sensor_var, values=['A', 'B', 'C', 'D'])
+        # The mouse wheel would change B to C or D without a click.
+        self.sensor_cb.bind('<MouseWheel>', lambda e: 'break')
         self.sensor_cb.grid(
             row=7, column=0, padx=(
                 10, 5), pady=(
@@ -1667,8 +1672,13 @@ class Integrated_RT_GUI:
     def _arm_link(self, stop_ev):
         """LINK-RETRY-1: from here on a lost link is waited for until Stop."""
         b = self.backend
-        b.meter = MeterRetry("K6517B", self.log_from_worker, idle_s=1.0,
-                             check=lambda: source_is_on(b.keithley.ask, "K6517B"))
+
+        def check():
+            # Drop a late reply first: every answer would be one question late.
+            b.keithley.adapter.connection.clear()
+            time.sleep(0.2)
+            source_is_on(b.keithley.ask, "K6517B")
+        b.meter = MeterRetry("K6517B", self.log_from_worker, idle_s=1.0, check=check)
         ls = b.lakeshore
         if getattr(ls, 'instrument', None) is None:
             return None
