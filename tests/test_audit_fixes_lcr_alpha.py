@@ -807,7 +807,7 @@ def test_h5_08_h5_17_h5_18_alphaan_cli_timeout_geometry_and_single_safe_state():
 
     # H5-08: point_timeout_s scales above 120 s at low frequency
     assert mod.point_timeout_s(1000.0, 0.5) == 120.0
-    assert mod.point_timeout_s(0.01, 0.5) == pytest.approx(460.0)
+    assert mod.point_timeout_s(0.01, 0.5) == pytest.approx(1860.0)
 
     # H5-17: rejects inf / nan geometry and parameters
     with pytest.raises(ValueError):

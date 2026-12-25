@@ -1,4 +1,10 @@
-"""Reviewed Option 1B Parameter API maps for novocontrol non-CCR modules."""
+"""Reviewed Option 1B Parameter API maps for novocontrol non-CCR modules.
+
+Limits for the Alpha-AN with a ZG4 (Alpha-A User's Manual, Issue 7/2019
+Rev. 3.5): AC up to 3 Vrms and less above 4 MHz (p. 99 and p. 173), 3 uHz to
+20 MHz (p. 103). DC bias +/-20 V and integration time 1000 s are PICA's own
+caps. The programs check the AC limit again for each frequency.
+"""
 
 from pica.utils.api_maps._spec import (
     attr_getter,
@@ -37,9 +43,8 @@ NOVOCONTROL_MODULES = {
                 'list',
                 attr_getter('where_cb'),
                 choices=(
-                    'Sample cell assembled, room temperature',
-                    'Cell inside the cryostat, cold',
-                    'Bench cell at the ZG4',
+                    'On the bench, room temperature',
+                    'At the cryostat, cables off',
                     'Other (type)',
                 ),
             ),
@@ -72,7 +77,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec('ZG4 wire mode', 'var_choice', attr_getter('wire_var'), choices=('2', '3', '4')),
             field_spec('Show Cmds', 'bool_var', attr_getter('show_cmds')),
@@ -102,7 +107,7 @@ NOVOCONTROL_MODULES = {
                 dict_getter('entries', 'v_start'),
                 unit='V',
                 numeric='float',
-                max_abs=40.0,
+                max_abs=20.0,
             ),
             field_spec(
                 'V Stop (V)',
@@ -110,7 +115,7 @@ NOVOCONTROL_MODULES = {
                 dict_getter('entries', 'v_stop'),
                 unit='V',
                 numeric='float',
-                max_abs=40.0,
+                max_abs=20.0,
             ),
             field_spec(
                 'V Step (V)',
@@ -118,7 +123,7 @@ NOVOCONTROL_MODULES = {
                 dict_getter('entries', 'v_step'),
                 unit='V',
                 numeric='float',
-                max_abs=40.0,
+                max_abs=20.0,
             ),
             field_spec(
                 'AC Bias (V)',
@@ -127,7 +132,8 @@ NOVOCONTROL_MODULES = {
                 unit='V',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Frequency List (Hz)',
@@ -135,8 +141,8 @@ NOVOCONTROL_MODULES = {
                 dict_getter('entries', 'freq_list'),
                 unit='Hz',
                 numeric_list=True,
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec(
                 'Poll Delay (s)',
@@ -157,7 +163,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'No. of Cycles',
@@ -173,7 +179,7 @@ NOVOCONTROL_MODULES = {
                 dict_getter('entries', 'ladder'),
                 numeric_list=True,
                 unit='V',
-                max_abs=40.0,
+                max_abs=20.0,
             ),
             field_spec(
                 'Pause between ladder entries (s)',
@@ -248,7 +254,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration Time (s)',
@@ -259,7 +266,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Electrode Diameter (mm)',
@@ -301,8 +308,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('custom_freq_text'),
                 numeric_list=True,
                 unit='Hz',
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('VISA Address', 'list', attr_getter('visa_combobox'), allow_unlisted=True, is_visa=True),
             field_spec(
@@ -576,7 +583,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration (s)',
@@ -586,7 +594,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Freq Delay (s)',
@@ -673,8 +681,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('custom_freq_text'),
                 numeric_list=True,
                 unit='Hz',
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('P', 'entry', attr_getter('pid_p_entry'), numeric='float', min_val=0.0, max_val=1000.0),
             field_spec('I', 'entry', attr_getter('pid_i_entry'), numeric='float', min_val=0.0, max_val=1000.0),
@@ -884,7 +892,8 @@ NOVOCONTROL_MODULES = {
                 unit='V',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration (s)',
@@ -894,7 +903,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Freq Delay (s)',
@@ -980,8 +989,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('custom_freq_text'),
                 numeric_list=True,
                 unit='Hz',
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('P', 'entry', attr_getter('pid_p_entry'), numeric='float', min_val=0.0, max_val=1000.0),
             field_spec('I', 'entry', attr_getter('pid_i_entry'), numeric='float', min_val=0.0, max_val=1000.0),
@@ -1105,7 +1114,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration Time (s)',
@@ -1116,7 +1126,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Delay per Freq (s)',
@@ -1152,8 +1162,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('freq_text'),
                 unit='Hz',
                 numeric_list=True,
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('Lakeshore VISA', 'list', attr_getter('lakeshore_cb'), allow_unlisted=True, is_visa=True),
             field_spec('LCR VISA', 'list', attr_getter('lcr_cb'), allow_unlisted=True, is_visa=True),
@@ -1237,7 +1247,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration Time (s)',
@@ -1248,7 +1259,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Delay per Freq (s)',
@@ -1284,8 +1295,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('freq_text'),
                 unit='Hz',
                 numeric_list=True,
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec(
                 'Lakeshore 340 Input (CSET / KRDG?)',
@@ -1332,7 +1343,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration Time (s)',
@@ -1343,7 +1355,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Delay per Freq (s)',
@@ -1380,8 +1392,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('freq_text'),
                 unit='Hz',
                 numeric_list=True,
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('Lakeshore VISA', 'list', attr_getter('lakeshore_cb'), allow_unlisted=True, is_visa=True),
             field_spec('LCR VISA', 'list', attr_getter('lcr_cb'), allow_unlisted=True, is_visa=True),
@@ -1422,7 +1434,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration Time (s)',
@@ -1433,7 +1446,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Delay per Freq (s)',
@@ -1471,8 +1484,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('freq_text'),
                 unit='Hz',
                 numeric_list=True,
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('Cryo-con 34 VISA', 'list', attr_getter('cryocon_cb'), allow_unlisted=True, is_visa=True),
             field_spec('LCR VISA', 'list', attr_getter('lcr_cb'), allow_unlisted=True, is_visa=True),
@@ -1513,7 +1526,8 @@ NOVOCONTROL_MODULES = {
                 unit='Vrms',
                 numeric='float',
                 min_val=0.0,
-                max_val=40.0,
+                strict_min=True,
+                max_val=3.0,
             ),
             field_spec(
                 'Integration Time (s)',
@@ -1524,7 +1538,7 @@ NOVOCONTROL_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=86400.0,
+                max_val=1000.0,
             ),
             field_spec(
                 'Delay per Freq (s)',
@@ -1562,8 +1576,8 @@ NOVOCONTROL_MODULES = {
                 attr_getter('freq_text'),
                 unit='Hz',
                 numeric_list=True,
-                min_val=1e-05,
-                max_val=40000000.0,
+                min_val=3e-06,
+                max_val=20000000.0,
             ),
             field_spec('Lakeshore VISA', 'list', attr_getter('lakeshore_cb'), allow_unlisted=True, is_visa=True),
             field_spec('LCR VISA', 'list', attr_getter('lcr_cb'), allow_unlisted=True, is_visa=True),

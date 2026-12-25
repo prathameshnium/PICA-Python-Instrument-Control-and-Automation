@@ -320,13 +320,13 @@ def test_freq_tag_keeps_sub_hz_frequencies_apart():
 def test_point_timeout_scales_with_mtm_and_period():
     base = mod.SRQ_TIMEOUT_MEASURE_S
     assert mod.point_timeout_s(1e3, 0.5) == base
-    assert mod.point_timeout_s(1e-3, 0.5) == 4.0 * 1000.0 + 60.0
-    assert mod.point_timeout_s(1e3, 100.0) == 4.0 * 100.0 + 60.0
+    assert mod.point_timeout_s(1e-3, 0.5) == 18.0 * 1000.0 + 60.0
+    assert abs(mod.point_timeout_s(1e3, 100.0) - 460.0) < 0.1
     backend, fake = connected_backend(mod)
     backend.params = {"mtm": 100.0}
     backend.measure_point(1e3)
     waits = [t for k, t in fake.traffic if k == "wait_for_srq"]
-    assert waits == [int(460.0 * 1000)]
+    assert waits == [460014]
 
 
 def test_non_valid_status_rows_are_discarded_but_counted():

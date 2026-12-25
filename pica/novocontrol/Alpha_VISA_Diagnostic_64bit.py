@@ -23,8 +23,8 @@ Lab analyzer (WinALPHA auto-detect, 22 Oct 2026):
              6.25_200_40_284_ANB_16012009_G2
   Model      ANB = 20 MHz mainframe (AN) with dc bias option B
              (novocontrol.de/php/ana_alpha_main.php)
-  DC bias    +/-40 V, 70 mA; not measured on this unit. TO SETTLE: confirm
-             in the Alpha manual
+  DC bias    +/-40 V, 70 mA; not measured on this unit. Limits:
+             Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 
 Everything is printed and written to AlphaVisaDiag_<date>_<time>.log next
 to this file (or in the working / home folder if this one is read-only).
@@ -156,14 +156,16 @@ def open_alpha(rm, address):
             return inst, False
         if idn is None:
             idn = r.strip()
+            if "ALPHA" not in idn.upper():
+                # e.g. the E4991B at GPIB0::17: it gets *IDN? (every
+                # instrument knows it) and nothing else.
+                log(f"STOP: device at {address} is not an Alpha "
+                    f"(IDN={idn!r})")
+                return inst, False
     try:
         log(f"  status byte: 0x{inst.read_stb():02X}")
     except Exception as e:
         log(f"  read_stb failed: {describe(e)}")
-    if "ALPHA" not in idn.upper():
-        # e.g. the E4991B at GPIB0::17: never send *RST to it.
-        log(f"STOP: device at {address} is not an Alpha (IDN={idn!r})")
-        return inst, False
     return inst, True
 
 

@@ -95,8 +95,8 @@ def test_dc_bias_commands_are_formed_in_one_method_only():
                     and id(node) not in allowed):
                 hits.append((node.lineno, text))
         assert hits == [], (path, hits)
-        assert "UNVERIFIED against the Alpha manual" in inspect.getsource(
-            gui.AlphaAN_Backend._dc_bias_command)
+        source = inspect.getsource(gui.AlphaAN_Backend._dc_bias_command)
+        assert "p. 101" in source and "p. 102" in source     # manual pages
 
 
 def test_dc_bias_command_strings_and_cap():
@@ -188,9 +188,9 @@ def test_complete_run_rows_columns_f_actual_and_bias_off_before_safe_state():
     # the bias followed the waveform: every row was measured at its own voltage
     assert len(trailer) == 1 and trailer[0].startswith("END reason=complete | points=%d" % len(rows))
     events = log_lines(log_path)
-    assert events[0].startswith("START module=CV_AlphaAN_GUI v1.0")
+    assert events[0].startswith("START module=CV_AlphaAN_GUI v1.1")
     assert events[-1].startswith("END reason=complete")
-    assert any("UNVERIFIED" in m[1] for m in msgs if m[0] == "log")
+    assert any("V1 input: DC coupled" in m[1] for m in msgs if m[0] == "log")
     _assert_bias_off_before_safe_state(fake)
     assert msgs[-1] == ("done", "complete")
 
@@ -213,7 +213,9 @@ def test_bias_comes_on_at_zero_and_is_ramped_in_half_volt_steps():
     worker, _, _, _, _ = run_cv(fake, folder, cycle_mode=False, v_start=-2.0, v_stop=2.0, v_step=2.0)
     assert worker.end_reason == "complete"
     cmds = bias_commands(fake)
-    assert cmds[:3] == ["DCV=0.000", "DCE=1", "DCV=0.000"], cmds[:3]
+    # DCV= is refused before DCE=1 and *RST leaves 0 V (Alpha-A manual, p. 102)
+    assert cmds[:2] == ["DCE=1", "DCV=0.000"], cmds[:2]
+    assert fake.bias_history[0] == (0.0, True)
     # *RST (in configure) came before the first bias byte
     assert fake.commands.index("*RST") < fake.commands.index("DCV=0.000")
     levels = [float(c[4:]) for c in cmds if c.startswith("DCV=")]
@@ -363,11 +365,12 @@ def test_header_states_everything_a_reader_needs():
     worker, _, files, log_path, _ = run_cv(FakeCVAlpha(), folder, n_cycles=2, mtm=1.5, wire_mode="4")
     header, _, rows, _ = read_data_file(files[0])
     joined = "\n".join(header)
-    for needle in ("PICA CV_AlphaAN_GUI v1.0", "[instrument] idn=ALPHA Analyzer", "interface_code=5",
+    for needle in ("PICA CV_AlphaAN_GUI v1.1", "[instrument] idn=ALPHA Analyzer", "interface_code=5",
                    "visa=GPIB0::10::INSTR", "[sample] name=Sample_A", "mode=cycle",
                    "shape=positive first", "v_max_v=1", "points_per_file=%d" % len(rows),
                    "ramp_step_v=0.5", "v_abs_max_v=20", "[alpha] acv_vrms_set=1", "acv_ceiling_vrms=3",
-                   "mtm_s=1.5", "wire_mode=4", "UNVERIFIED", "monitors=none", "f_actual(Hz)",
+                   "mtm_s=1.5", "wire_mode=4", "dc_bias=DCE/DCV", "v1_coupling=DC (IAC=0 1)",
+                   "v1_peak_v=2.414", "monitors=none", "f_actual(Hz)",
                    "status: 2 valid", "6 source disconnected", "waveform: DC staircase 0 -> +1 -> 0",
                    "log_file=" + os.path.basename(log_path)):
         assert needle in joined, needle
@@ -452,7 +455,7 @@ def test_script_twin_runs_the_same_fake():
     assert worker.end_reason == "complete"
     header, columns, _, trailer = read_data_file(files[0])
     assert columns == gui.COLUMN_ROW.split("\t")
-    assert header[0].startswith("PICA CV_AlphaAN_Simple_Instrument_Control v1.0")
+    assert header[0].startswith("PICA CV_AlphaAN_Simple_Instrument_Control v1.1")
     assert trailer[0].startswith("END reason=complete")
     _assert_bias_off_before_safe_state(fake)
     p = script.params_from_user_input()
@@ -475,9 +478,140 @@ def test_source_hygiene():
         assert "V_ABS_MAX = 20.0" in text and "pymeasure" not in text
         assert "never uses DC bias" not in text and "Not yet run on the hardware" in text
         assert "SN 284" in text and "6.25_200_40_284_ANB_16012009_G2" in text
-        assert "UNVERIFIED" in text
+        assert "UNVERIFIED" not in text and "TO SETTLE" not in text
     open(SCRIPT_PATH, "rb").read().decode("ascii")
     assert install_pyvisa is not None
+
+
+# -- V1 coupling for DC bias (Alpha-A User's Manual, Issue 7/2019 Rev. 3.5,
+#    pp. 85-87 and p. 107) ---------------------------------------------------------
+
+def test_v1_coupling_follows_bias_plus_ac_peak():
+    for mod in MODULES:
+        assert not mod.v1_needs_ac_coupling(2.7, 1.0)       # 2.7 + 1.414 = 4.11 V
+        assert mod.v1_needs_ac_coupling(2.8, 1.0)           # 4.21 V
+        assert mod.v1_needs_ac_coupling(-2.8, 1.0)          # the sign does not matter
+        assert mod.v1_needs_ac_coupling(0.0, 3.0)           # AC alone: 4.24 V
+        assert not mod.v1_needs_ac_coupling(4.0, 0.1)
+        assert mod.V1_DC_COUPLED_MAX_PEAK_V < 4.24          # never above the manual
+
+
+def test_coupling_is_set_and_read_back_before_generator_and_bias():
+    folder = _tmp()
+    for mod in MODULES:
+        for v_stop, want in ((1.0, "IAC=0 1"), (10.0, "IAC=1 1")):
+            fake = FakeCVAlpha()
+            worker, msgs, files, _, _ = run_cv(fake, folder, mod=mod, v_stop=v_stop, v_step=v_stop)
+            assert worker.end_reason == "complete"
+            cmds = fake.commands
+            assert [c for c in cmds if c.startswith("IAC=")] == [want]   # once per run
+            assert fake.kind_of(want) == "query"
+            assert (cmds.index("*RST") < cmds.index(want) < cmds.index("IAC?")
+                    < cmds.index("ACV=1") < cmds.index("DCE=1") < cmds.index("MST"))
+            header = "\n".join(read_data_file(files[0])[0])
+            assert f"({want})" in header
+
+
+def test_unconfirmed_coupling_stops_before_any_voltage():
+    folder = _tmp()
+    for mod in MODULES:
+        # a leftover answer of another query must not pass for the coupling
+        for answer in ("IAC=0 0", "UC", "OK", "", "ZTSTAT=1 3", "DRS=1 0", "IAC=1"):
+            fake = FakeCVAlpha()
+            fake.answers["IAC?"] = answer
+            worker, _, files, _, _ = run_cv(fake, folder, mod=mod, v_stop=10.0, v_step=10.0)
+            assert worker.end_reason.startswith("error") and "coupling" in worker.end_reason
+            assert bias_commands(fake) == [] and "ACV=1" not in fake.commands
+            assert "MST" not in fake.commands and files == [] and fake.closed
+
+
+def test_ac_coupling_refuses_below_1_hz_and_warns_below_1_khz():
+    folder = _tmp()
+    for mod in MODULES:
+        high = dict(v_stop=10.0, v_step=10.0)
+        _expect(ValueError, lambda: mod.validate_params(base_params(folder, freq_list="0.5, 1000", **high)))
+        # the same frequency is fine while the bias is small
+        assert mod.validate_params(base_params(folder, freq_list="0.5"))["low_accuracy_hz"] == []
+        p = mod.validate_params(base_params(folder, freq_list="5, 100, 1000", **high))
+        assert p["low_accuracy_hz"] == [5.0, 100.0]
+        worker, msgs, _, _, _ = run_cv(FakeCVAlpha(), folder, mod=mod, freq_list="5", **high)
+        assert worker.end_reason == "complete"
+        assert any("reduced accuracy at 5 Hz" in m[1] for m in msgs if m[0] == "log")
+
+
+def test_ac_coupled_bias_steps_get_time_to_settle():
+    """V1 has a 0.5 Hz high-pass filter when AC coupled (WinDETA 6.07 manual,
+    Issue 12/2020, p. 570): each new bias waits at least 2 s, and DC coupled
+    runs keep the user's delay."""
+    folder = _tmp()
+    for mod in MODULES:
+        tau = 1.0 / (2.0 * math.pi * 0.5)
+        assert math.exp(-mod.V1_AC_SETTLE_S / tau) < 0.005
+        for v_stop, delay, want in ((10.0, 0.2, 2.0), (10.0, 5.0, 5.0), (1.0, 0.2, 0.2)):
+            waits = []
+            real = mod.wait_with_stop
+            mod.wait_with_stop = lambda s, *a, **k: waits.append(s) and False
+            try:
+                worker, _, files, _, _ = run_cv(FakeCVAlpha(), folder, mod=mod, delay=delay,
+                                                cycle_mode=False, v_start=0.0, v_stop=v_stop,
+                                                v_step=v_stop / 2)
+            finally:
+                mod.wait_with_stop = real
+            assert worker.end_reason == "complete"
+            points = [w for w in waits if w != mod.RAMP_DWELL_S]
+            assert points == [want] * 3, (v_stop, points)
+            header = "\n".join(read_data_file(files[0])[0])
+            assert f"wait_after_bias_step_s={want:g}" in header
+            assert f"hold {want:g} s" in header
+
+
+def test_the_second_file_settles_after_the_ramp_back_to_zero():
+    folder = _tmp()
+    for mod in MODULES:
+        waits = []
+        real = mod.wait_with_stop
+        mod.wait_with_stop = lambda s, *a, **k: waits.append(s) and False
+        try:
+            run_cv(FakeCVAlpha(), folder, mod=mod, delay=0.2, cycle_mode=False, v_start=0.0,
+                   v_stop=20.0, v_step=20.0, freq_list="1000, 2000")
+        finally:
+            mod.wait_with_stop = real
+        assert [w for w in waits if w != mod.RAMP_DWELL_S] == [2.0] * 4
+
+
+def test_four_wire_with_ac_coupling_is_warned_about():
+    folder = _tmp()
+    for mod in MODULES:
+        for wires, v_stop, told in (("4", 10.0, True), ("2", 10.0, False), ("4", 1.0, False)):
+            _, msgs, _, _, _ = run_cv(FakeCVAlpha(), folder, mod=mod, wire_mode=wires,
+                                      v_stop=v_stop, v_step=v_stop)
+            assert any("4-wire mode with AC" in m[1] for m in msgs if m[0] == "log") is told
+
+
+def test_start_dialog_tells_the_user_about_ac_coupling():
+    mod = MODULES[0]
+    assert mod.v1_coupling_notice(2.0, 0.1, []) == ""
+    good = mod.v1_coupling_notice(10.0, 0.1, [])
+    assert "AC coupling will be used" in good and "REDUCED" not in good
+    low = mod.v1_coupling_notice(10.0, 0.1, [10.0, 100.0])
+    assert "REDUCED ACCURACY at 10, 100 Hz" in low and "0.05 at 10 Hz" in low
+
+
+def test_the_log_says_the_sample_may_still_be_charged():
+    folder = _tmp()
+    for mod in MODULES:
+        for v_stop, told in ((2.0, True), (0.0, True)):
+            _, msgs, _, _, _ = run_cv(FakeCVAlpha(), folder, mod=mod, cycle_mode=False,
+                                      v_start=-1.0, v_stop=v_stop, v_step=1.0)
+            logs = [m[1] for m in msgs if m[0] == "log"]
+            assert (mod.SAMPLE_CHARGE_TEXT in logs) is told
+        _, msgs, _, _, _ = run_cv(FakeCVAlpha(), folder, mod=mod, cycle_mode=False,
+                                  v_start=0.0, v_stop=0.0, v_step=1.0)
+        assert mod.SAMPLE_CHARGE_TEXT not in [m[1] for m in msgs if m[0] == "log"]
+        # a point at 0 V that fails after 20 V has not discharged the sample
+        _, msgs, _, _, _ = run_cv(FakeCVAlpha(fail_at=(1,)), folder, mod=mod, cycle_mode=False,
+                                  v_start=20.0, v_stop=0.0, v_step=20.0)
+        assert mod.SAMPLE_CHARGE_TEXT in [m[1] for m in msgs if m[0] == "log"]
 
 
 # -- pre-lab fixes, 23 Oct 2026 ---------------------------------------------------------
@@ -485,18 +619,19 @@ def test_source_hygiene():
 def test_point_timeout_scales_with_mtm_and_period_and_measure_point_uses_it():
     for mod in MODULES:
         assert mod.point_timeout_s(1000.0, 0.5) == mod.SRQ_TIMEOUT_MEASURE_S
-        assert mod.point_timeout_s(0.01, 0.5) == 4.0 * 100.0 + 60.0      # period-bound
-        assert mod.point_timeout_s(1000.0, 100.0) == 4.0 * 100.0 + 60.0  # MTM-bound
+        assert mod.point_timeout_s(0.01, 0.5) == 18.0 * 100.0 + 60.0     # period-bound
+        assert abs(mod.point_timeout_s(1000.0, 100.0) - 460.0) < 0.1     # MTM-bound
     backend, fake = _backend(FakeCVAlpha())
     backend.params = {"mtm": 100.0}
     backend.measure_point(1000.0)
-    assert ("wait_for_srq", 460000) in fake.traffic
+    assert ("wait_for_srq", 460014) in fake.traffic
 
 
-def test_stop_window_covers_the_worst_point_and_a_full_bias_ramp():
+def test_stop_window_covers_a_full_bias_ramp_and_does_not_grow_with_the_point():
     for mod in MODULES:
-        need = mod.point_timeout_s(0.01, 0.5) + mod.ramp_time_s(2 * mod.V_ABS_MAX) + 15.0
-        assert mod.stop_wait_s([1000.0, 0.01], 0.5) >= need
+        # Stop aborts a running point, so a slow one must not hold the
+        # "bias not confirmed off" banner back for hours.
+        assert mod.stop_wait_s([1000.0, 1e-3], 0.5) == mod.stop_wait_s([1000.0], 0.5) < 300.0
         assert mod.stop_wait_s([1000.0], 0.5) >= 120.0 + mod.ramp_time_s(40.0) + 15.0
         assert mod.stop_wait_s([1000.0], 0.5) > mod.RESET_READY_TIMEOUT_S
 
@@ -663,7 +798,7 @@ def test_window_stop_waits_the_full_window_without_touching_the_link():
         before = time.time()
         w.stop_sweep()
         need = gui.stop_wait_s([1000.0, 0.01], 0.5)
-        assert w._stop_deadline - before >= need - 1.0 and need > 475.0
+        assert w._stop_deadline - before >= need - 1.0 and need > 120.0
         assert spy.calls == [] and w.root.after_calls == [200]      # polling, link untouched
         w._poll_worker_stopped("")
         assert spy.calls == []
@@ -965,15 +1100,16 @@ def test_script_ctrl_c_with_a_hung_worker_forces_the_bias_off_and_exits_non_zero
             hung.set()
             release.wait(20)
     fake.on_measure = hang
-    saved = script.stop_wait_s
+    saved, saved_extra = script.stop_wait_s, script.DEAD_BUS_SHUTDOWN_S
     script.stop_wait_s = lambda freqs, mtm: 0.5
+    script.DEAD_BUS_SHUTDOWN_S = 0.5
     try:
         rc, worker = _script_main(fake, at_v=float("inf"), now=hung)
         assert rc == 2
         assert fake.v == 0.0 and not fake.bias_on and fake.closed   # forced from main()
         assert "*RST" in fake.commands
     finally:
-        script.stop_wait_s = saved
+        script.stop_wait_s, script.DEAD_BUS_SHUTDOWN_S = saved, saved_extra
         release.set()
     deadline = time.time() + 20
     while not worker.end_reason and time.time() < deadline:

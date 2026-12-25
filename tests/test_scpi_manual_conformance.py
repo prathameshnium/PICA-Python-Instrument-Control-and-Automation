@@ -38,10 +38,11 @@ Explicit Non-Manual Exception Tables
    ``test_command_tables_and_dispatchers_conform_to_manual``.)
 2. ``BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS`` — commands explicitly documented
    in the codebase as either lab-verified firmware quirks absent from the
-   printed manual (Cryo-Con 34 ``HEATER:OUTPWR?``), intentional read-only
-   ``UNDOC``/syntax diagnostic probes, or Novocontrol Alpha-A commands tagged
-   as unverified against the proprietary Alpha-A manual (``ZTSTAT?``, ``MBK``,
-   ``ZCONSPL=0``, ``DCV=``, ``DCE=``, ``RSTH``).
+   printed manual (Cryo-Con 34 ``HEATER:OUTPWR?``) or intentional read-only
+   ``UNDOC``/syntax diagnostic probes. The Novocontrol Alpha-A commands that
+   used to be listed here (``ZTSTAT?``, ``MBK``, ``ZCONSPL=0``, ``DCV=``,
+   ``DCE=``, ``RSTH``) were checked against the printed manual on 26 Dec 2026
+   and are now in ``ALPHA_AN_PATTERNS`` with their page numbers.
 
 Any unresolved instrument I/O call or any command outside the manual grammars
 and these two exact, non-stale exception tables fails the test suite.
@@ -235,8 +236,9 @@ MANUAL_REFERENCES: Dict[str, str] = {
     "ALPHA_AN": (
         "Novocontrol Technologies GmbH & Co. KG, Alpha-A High Resolution "
         "Dielectric, Conductivity, Impedance and Gain Phase Modular Measurement "
-        "System User's Manual (Issue 9/2010, 182 pp.; proprietary manual not "
-        "archived in repository)"
+        "System User's Manual, Issue 7/2019 Rev. 3.5, Ch. 21 (general and "
+        "impedance commands), pp. 94-138 (error codes pp. 170-171; proprietary manual not archived "
+        "in repository)"
     ),
     "SR830": (
         "Stanford Research Systems, Inc., Model SR830 DSP Lock-In Amplifier "
@@ -322,8 +324,8 @@ IEEE488_SR830 = [
 
 # Novocontrol Alpha-A documented IEEE-488.2 commands
 IEEE488_ALPHA = [
-    r"^\*IDN\?$",
-    r"^\*RST$",
+    r"^\*IDN\?$",                                                 # Sec. 21.5.3.2, p. 98
+    r"^\*RST$",                                                  # Sec. 21.5.3.3, p. 98
 ]
 
 # ---------------------------------------------------------------------------
@@ -640,24 +642,29 @@ E4980A_PATTERNS = IEEE488_FULL + [
     rf"^:TRIG(?:ger)?:SOUR(?:ce)?\s+(?:INT(?:ernal)?|HOLD|EXT(?:ernal)?|BUS|{ARG})$",  # Ch. 10, p. 378
 ]
 
-# Novocontrol Alpha-AN — Alpha-A User's Manual (Issue 9/2010, proprietary;
-# core measurement & calibration commands). Commands explicitly tagged as
-# unverified in source (ZTSTAT?, MBK, ZCONSPL=0, DCV=, DCE=, RSTH) are NOT in
-# this grammar; they are tracked separately in BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS.
+# Novocontrol Alpha-AN — Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Ch. 21.
+# Page numbers are the printed ones. Checked command by command, 26 Dec 2026.
 ALPHA_AN_PATTERNS = IEEE488_ALPHA + [
-    r"^MST$",                                                     # Start impedance measurement
-    r"^ZRE\?$",                                                   # Read complex impedance result
-    r"^INTTYP\?$",                                                # Query test interface type (ZG4=5)
-    r"^MODE=IMP$",                                                # Select impedance measurement mode
-    rf"^ACV={NUM}$",                                              # Set generator AC voltage amplitude
-    rf"^GFR(?:={NUM}|\?)$",                                       # Generator frequency set / query
-    rf"^MTM={NUM}$",                                              # Measurement integration time
-    rf"^FRS=(?:[0-3]|{ARG})$",                                    # Front-end 2/4-wire reference switch
-    r"^DRS=0\s+0$",                                               # Default DC/AC reference switch
-    rf"^ZREFMODE=(?:-[1-9]|{NUM})$",                              # Internal reference capacitor mode
-    rf"^ZLLCOR={BOOL_NUM}$",                                      # Low-loss / load correction enable
-    rf"^ZSLCAL={BOOL_NUM}$",                                      # Short/load calibration enable
-    rf"^ZRUNCAL=(?:REF|REF_INIT|OPEN|SHOR|LOAD|SL_INIT|{ARG})$",  # Calibration sequence command
+    r"^INTTYP\?$",                                                # Sec. 21.5.3.4, p. 98 (ZG4 = 5)
+    r"^RSTH$",                                                    # Sec. 21.5.3.5, p. 99 (hardware reset)
+    rf"^ACV={NUM}$",                                              # Sec. 21.5.4.1, p. 99 (Vrms; limits also p. 173)
+    r"^DCE=[01]$",                                                # Sec. 21.5.4.5, p. 101 (DC bias off / on)
+    rf"^DCV={NUM}$",                                              # Sec. 21.5.4.7, p. 102 (only after DCE=1)
+    rf"^GFR(?:={NUM}|\?)$",                                       # Sec. 21.5.4.9-10, pp. 103-104 (Hz)
+    r"^DRS=[01]\s+[01]$",                                         # Sec. 21.5.5.1, p. 105 (driven shields)
+    rf"^FRS(?:=(?:[2-4]|{ARG})|\?)$",                             # Sec. 21.5.5.3-4, p. 106 (2-, 3-, 4-wire)
+    rf"^IAC(?:=(?:[01]|{ARG})\s+[12]|\?)$",                       # Sec. 21.5.5.5-6, p. 107 (V1/V2 coupling)
+    r"^MODE=IMP$",                                                # Sec. 21.5.6.1, p. 111 (impedance mode)
+    r"^MST$",                                                     # Sec. 21.5.6.3, p. 112 (start a measurement)
+    r"^MBK$",                                                     # Sec. 21.5.6.4, p. 113 (abort)
+    rf"^MTM={NUM}$",                                              # Sec. 21.5.6.5, p. 114 (integration time, s)
+    r"^ZCONSPL=[01]$",                                            # Sec. 21.5.8.2, pp. 119-120 (current input)
+    rf"^ZLLCOR={BOOL_NUM}$",                                      # Sec. 21.5.8.14, p. 128 (low loss correction)
+    r"^ZRE\?$",                                                   # Sec. 21.5.8.20, p. 131 (impedance result)
+    r"^ZREFMODE=(?:-[1-6]|0|[1-9]|[1-5]\d|6[0-3])$",              # Sec. 21.5.8.21, pp. 132-133 (reference mode)
+    rf"^ZRUNCAL=(?:REF_INIT|REF|SL_INIT|SL_SHORT|SL_100|{ARG})$", # Sec. 21.5.8.23, pp. 134-135 (calibration)
+    rf"^ZSLCAL={BOOL_NUM}$",                                      # Sec. 21.5.8.24, p. 136 (load-short on/off)
+    r"^ZTSTAT\?$",                                                # Sec. 21.5.8.28, p. 138 (task result)
 ]
 
 # Stanford Research Systems SR830 — Operating & Service Manual, Rev. 2.5 (Oct. 2011), Ch. 5
@@ -750,8 +757,7 @@ INSTRUMENT_GRAMMARS: Dict[str, List[re.Pattern]] = {
 K6221_PENDING_BENCH_EXCEPTIONS: Dict[Tuple[str, str], str] = {}
 
 # ---------------------------------------------------------------------------
-# 2. Documented lab-firmware quirks, deliberate UNDOC diagnostic probes,
-#    and Alpha-AN commands tagged UNVERIFIED against the proprietary manual
+# 2. Documented lab-firmware quirks and deliberate UNDOC diagnostic probes
 # ---------------------------------------------------------------------------
 
 BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS: Dict[Tuple[str, str], str] = {
@@ -781,24 +787,7 @@ BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS: Dict[Tuple[str, str], str] = {
     ("Sensor_Curve_Viewer_CC34_GUI.py", "INPUT C:USENIX?"): "Optional Model 32 firmware probe alongside documented SENIX?",
     ("Sensor_Curve_Viewer_CC34_GUI.py", "INPUT D:ISENIX?"): "Optional Model 32 firmware probe alongside documented SENIX?",
     ("Sensor_Curve_Viewer_CC34_GUI.py", "INPUT D:USENIX?"): "Optional Model 32 firmware probe alongside documented SENIX?",
-    # Novocontrol Alpha-AN DC bias commands explicitly tagged UNVERIFIED in the two CV modules ONLY
-    ("CV_AlphaAN_GUI.py", "DCE=0"): "Tagged UNVERIFIED in CV_AlphaAN_GUI.py (pending manual/bench check)",
-    ("CV_AlphaAN_GUI.py", "DCE=1"): "Tagged UNVERIFIED in CV_AlphaAN_GUI.py (pending manual/bench check)",
-    ("CV_AlphaAN_GUI.py", "DCV={ARG}"): "Tagged UNVERIFIED in CV_AlphaAN_GUI.py (pending manual/bench check)",
-    ("CV_AlphaAN_Simple_Instrument_Control.py", "DCE=0"): "Tagged UNVERIFIED in CV_AlphaAN_Simple_Instrument_Control.py (pending manual/bench check)",
-    ("CV_AlphaAN_Simple_Instrument_Control.py", "DCE=1"): "Tagged UNVERIFIED in CV_AlphaAN_Simple_Instrument_Control.py (pending manual/bench check)",
-    ("CV_AlphaAN_Simple_Instrument_Control.py", "DCV={ARG}"): "Tagged UNVERIFIED in CV_AlphaAN_Simple_Instrument_Control.py (pending manual/bench check)",
 }
-
-# Novocontrol Alpha-AN commands explicitly tagged UNVERIFIED in source
-# (Alpha_GPIB_Diagnostic_32bit.py Sec. 7 & safe-park/reset paths across Alpha modules).
-# Checked for non-staleness in test_exception_tables_are_exact_and_non_stale().
-ALPHA_AN_UNVERIFIED_COMMANDS = frozenset({
-    "ZTSTAT?",
-    "MBK",
-    "ZCONSPL=0",
-    "RSTH",
-})
 
 
 # ---------------------------------------------------------------------------
@@ -1565,8 +1554,6 @@ def _is_allowed_exception(base: str, inst: str, cmd: str) -> bool:
         return True
     if (base, cmd) in BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS:
         return True
-    if inst == "ALPHA_AN" and cmd in ALPHA_AN_UNVERIFIED_COMMANDS:
-        return True
     return False
 
 
@@ -1616,10 +1603,6 @@ def test_exception_tables_are_exact_and_non_stale():
 
     stale_quirks = [pair for pair in BENCH_QUIRK_AND_DIAGNOSTIC_EXCEPTIONS if pair not in seen_pairs]
     assert not stale_quirks, f"Stale bench/diagnostic exceptions: {stale_quirks}"
-
-    seen_alpha_cmds = {cmd for _, _, _, inst, cmd in records if inst == "ALPHA_AN"}
-    stale_alpha = [cmd for cmd in ALPHA_AN_UNVERIFIED_COMMANDS if cmd not in seen_alpha_cmds]
-    assert not stale_alpha, f"Stale ALPHA_AN_UNVERIFIED_COMMANDS entries: {stale_alpha}"
 
 
 def test_the_cryocon_settings_test_commands_conform():
@@ -1826,8 +1809,6 @@ def test_command_tables_and_dispatchers_conform_to_manual():
                 for el in cmds_node.elts:
                     if isinstance(el, ast.Constant) and isinstance(el.value, str):
                         primary_off_cmds += 1
-                        if p_inst == "ALPHA_AN" and el.value in ALPHA_AN_UNVERIFIED_COMMANDS:
-                            continue
                         assert _matches_instrument(p_inst, el.value), (
                             f"Invalid PrimaryOff command {el.value!r} for {p_inst} in {rel}"
                         )
@@ -1835,8 +1816,6 @@ def test_command_tables_and_dispatchers_conform_to_manual():
                 for el in chks_node.elts:
                     if isinstance(el, ast.Tuple) and el.elts and isinstance(el.elts[0], ast.Constant) and isinstance(el.elts[0].value, str):
                         primary_off_cmds += 1
-                        if p_inst == "ALPHA_AN" and el.elts[0].value in ALPHA_AN_UNVERIFIED_COMMANDS:
-                            continue
                         assert _matches_instrument(p_inst, el.elts[0].value), (
                             f"Invalid PrimaryOff check query {el.elts[0].value!r} for {p_inst} in {rel}"
                         )
@@ -2075,6 +2054,14 @@ def test_extractor_catches_planted_hallucinations_across_patterns():
         ("ALPHA_AN", "NOTAREALCMD?"),
         ("ALPHA_AN", "MODE=FAKE"),
         ("ALPHA_AN", "*OPT?"),
+        ("ALPHA_AN", "FRS=1"),             # only 2, 3 or 4 (p. 106)
+        ("ALPHA_AN", "IAC=1"),             # the channel is required (p. 107)
+        ("ALPHA_AN", "IAC=1 3"),
+        ("ALPHA_AN", "DCE=2"),
+        ("ALPHA_AN", "ZREFMODE=-9"),       # -6 .. 63 (p. 132)
+        ("ALPHA_AN", "ZREFMODE=64"),
+        ("ALPHA_AN", "ZRUNCAL=OPEN"),      # no such calibration (p. 134)
+        ("ALPHA_AN", "ZRUNCAL=SHOR"),
         ("LS340", "RANGE 1,0"),
         ("LS340", "RANGE? 1"),
         ("LS340", "OUTMODE 1,1,1,0"),

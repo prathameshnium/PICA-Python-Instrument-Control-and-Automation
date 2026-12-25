@@ -71,7 +71,8 @@ def test_ref_calibration_is_the_frequency_scan_sequence():
                                  "ZRUNCAL=REF_INIT"]
     assert fake.kind_of("ZRUNCAL=REF_INIT") == "query"     # immediate ack
     tail = [k for k, _ in _calls_after(fake, "ZRUNCAL=REF")]
-    assert tail == ["write", "wait_for_srq", "read"]       # ack after SRQ
+    assert tail == ["write", "wait_for_srq", "read", "query"]
+    assert fake.commands[-1] == "ZTSTAT?"      # result asked once, after SRQ
     assert not backend._task_may_be_running
 
 
@@ -111,15 +112,15 @@ def test_ref_time_is_shared_with_the_frequency_scan_module():
 def test_load_short_sequence():
     backend, fake = connected_backend(mod)
     with _NoSleep():
-        backend.begin_load_short_calibration()
+        backend.begin_load_short_calibration("2")
         backend.run_load_short_step("SL_SHORT")
         backend.run_load_short_step("SL_100")
-    assert fake.commands[:5] == ["*RST", "*IDN?", "MODE=IMP", "INTTYP?",
-                                 "ZRUNCAL=SL_INIT"]
+    assert fake.commands[:7] == ["*RST", "*IDN?", "MODE=IMP", "INTTYP?",
+                                 "FRS=2", "FRS?", "ZRUNCAL=SL_INIT"]
     assert fake.kind_of("ZRUNCAL=SL_INIT") == "query"
     for step in ("ZRUNCAL=SL_SHORT", "ZRUNCAL=SL_100"):
-        assert [k for k, _ in _calls_after(fake, step)][:3] == [
-            "write", "wait_for_srq", "read"]
+        assert [k for k, _ in _calls_after(fake, step)][:4] == [
+            "write", "wait_for_srq", "read", "query"]
     assert fake.commands.index("ZRUNCAL=SL_SHORT") < fake.commands.index(
         "ZRUNCAL=SL_100")
 
@@ -176,45 +177,155 @@ def test_srq_timeout_aborts_the_calibration_with_mbk():
     else:
         raise AssertionError("an SRQ timeout must raise")
     assert "MBK" in fake.commands
-    assert ("read", None) not in fake.traffic
+    assert fake.commands[-2:] == ["MBK", "ZTSTAT?"]
 
 
-def test_an_immediate_error_ack_is_read_at_once_not_after_an_hour():
-    # ZRUNCAL refused at once: the answer sits in the buffer (MAV) and no
-    # SRQ ever comes. One wait slice, then the ack is read and raised.
-    fake = _StbAlpha(stb=mod.STB_MAV, answers={"__read__": "IP"})
-    backend, _ = connected_backend(mod, fake)
-    t0 = time.monotonic()
+def test_nothing_is_sent_or_polled_while_a_calibration_runs():
+    """Only MBK may be sent during a calibration, or its accuracy may suffer
+    (Alpha and Beta User's Manual, Issue 4/2014 Rev. 3.40, p. 67 and p. 94)."""
+    polls = []
+
+    class _Slow(FakeAlpha):
+        slices = 0
+
+        def read_stb(self):
+            polls.append(self.slices)
+            return 0x41
+
+        def wait_for_srq(self, timeout_ms=25000):
+            super().wait_for_srq(timeout_ms)
+            self.slices += 1
+            if self.slices < 5:
+                raise TimeoutError("not yet")
+    backend, fake = connected_backend(mod, _Slow())
+    backend.run_load_short_step("SL_SHORT")
+    assert polls == [0, 5]              # before the start and after the SRQ
+    assert [k for k, _ in _calls_after(fake, "ZRUNCAL=SL_SHORT")] == (
+        ["write"] + ["wait_for_srq"] * 5 + ["read", "query"])
+
+
+def test_a_bus_error_during_the_wait_ends_it_at_once():
+    class _Dead(FakeAlpha):
+        def wait_for_srq(self, timeout_ms=25000):
+            super().wait_for_srq(timeout_ms)
+            raise OSError("link lost")
+    backend, fake = connected_backend(mod, _Dead())
     try:
-        backend.run_load_short_step("SL_SHORT")       # default 3600 s budget
-    except RuntimeError as exc:
-        assert "IP" in str(exc) and "SL_SHORT" in str(exc)
+        backend.run_load_short_step("SL_SHORT")
+    except TimeoutError as exc:
+        assert "link lost" in str(exc)
     else:
-        raise AssertionError("an immediate error ack must raise")
-    assert time.monotonic() - t0 < mod.CAL_WAIT_SLICE_S + 1.0
-    assert len(_waits(fake)) == 1
-    assert _waits(fake)[0] <= mod.CAL_WAIT_SLICE_S * 1000
-    assert "MBK" not in fake.commands                 # nothing to abort
-    assert not backend._task_may_be_running
+        raise AssertionError("a lost link must raise")
+    assert len(_waits(fake)) == 1 and "MBK" in fake.commands
 
 
-def test_an_immediate_error_ack_on_ref_is_read_at_once():
-    fake = _StbAlpha(stb=mod.STB_MAV, answers={"__read__": "EC"})
-    backend, _ = connected_backend(mod, fake)
-    with _NoSleep():
+def test_calibration_result_is_taken_from_ztstat():
+    """ZTSTAT? states: Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 138."""
+    fscan, _ = load_port("Frequency_Scan_AlphaAN_GUI.py")
+    fscan32, _ = load_port("Frequency_Scan_AlphaAN_32bit_GUI.py")
+    runs = [(m, "REF", lambda b: b.run_reference_calibration())
+            for m in (mod, fscan, fscan32)]
+    runs += [(mod, s, lambda b, s=s: b.run_load_short_step(s))
+             for s in ("SL_SHORT", "SL_100")]
+    for m, step, run in runs:
+        task = {"REF": 3, "SL_SHORT": 7, "SL_100": 8}[step]
+        for answer in (f"ZTSTAT={task} 1", f"ZTSTAT={task} 2", f"ZTSTAT={task} 5",
+                       f"ZTSTAT={task} 7", f"ZTSTAT={task} 0", "ZTSTAT=9 2",
+                       "ZTSTAT=1 3", "OK", "UC", "", "ZTSTAT=", "ZTSTAT=x y"):
+            backend, fake = connected_backend(m, FakeAlpha({"ZTSTAT?": answer}))
+            with _NoSleep():
+                try:
+                    run(backend)
+                except RuntimeError as exc:
+                    assert step in str(exc)
+                else:
+                    raise AssertionError(f"{step}: {answer!r} taken as a success")
+            # still running: the park must abort it first
+            assert backend._task_may_be_running == answer.endswith(" 5")
+        backend, _ = connected_backend(m, FakeAlpha({"ZTSTAT?": f"ZTSTAT={task} 3\x10"}))
+        with _NoSleep():
+            assert run(backend) == ""
+        backend, _ = connected_backend(m, FakeAlpha({"ZTSTAT?": f"ZTSTAT={task} 6"}))
+        with _NoSleep():
+            text = run(backend)                            # saved, but a warning
+        assert "expected limits" in text
+        # load-short must never be repeated with nothing connected
+        assert ("cables off" in text) is (step == "REF")
+        assert ("with them connected" in text) is (step != "REF")
+
+
+def test_a_refused_calibration_names_the_reason():
+    """A refusal raises no SRQ; its code is read before MBK overwrites it."""
+    for code, words in (("NI", "_INIT"), ("OK", "had accepted")):
+        backend, fake = connected_backend(
+            mod, FakeAlpha({"__read__": code}, srq_raises=True))
+        fake.timeout = 60000
         try:
-            backend.run_reference_calibration()
-        except RuntimeError as exc:
-            assert "EC" in str(exc)
+            backend.run_load_short_step("SL_SHORT", timeout_s=0)
+        except TimeoutError as exc:
+            assert words in str(exc)
         else:
-            raise AssertionError("an immediate REF error ack must raise")
-    assert len(_waits(fake)) == 1
+            raise AssertionError("must raise")
+        kinds = _calls_after(fake, "ZRUNCAL=SL_SHORT")
+        assert kinds.index(("read", None)) < kinds.index(("query", "MBK"))
+        assert fake.timeout == 60000
+
+
+def test_the_generator_is_parked_before_anything_is_reconnected():
+    """A calibration may change ACV and DCE (Alpha-A User's Manual, Issue
+    7/2019 Rev. 3.5, p. 135)."""
+    import queue as _queue
+    for run, parked in (("ref", True), (0, False), (1, True)):
+        s = _GuiStub()
+        g = s.gui
+        g.queue = _queue.Queue()
+        g.stop_event = threading.Event()
+        g.progress_sl = g.progress_ref = None
+        g.backend, fake = connected_backend(mod)
+        with _NoSleep(), _TempHome():
+            g._worker_ref() if run == "ref" else g._worker_load_short(run)
+        assert (fake.commands[-2:] == ["ACV=0", "ZCONSPL=0"]) is parked, run
+
+
+def test_load_short_is_done_in_the_chosen_wire_mode():
+    """Each wire mode has its own data set and *RST returns to 2-wire (Alpha-A
+    User's Manual, Issue 7/2019 Rev. 3.5, p. 81 and p. 106)."""
+    for wires in mod.WIRE_MODES:
+        backend, fake = connected_backend(mod)
+        with _NoSleep():
+            backend.begin_load_short_calibration(wires)
+        c = fake.commands
+        assert (c.index("*RST") < c.index("MODE=IMP") < c.index(f"FRS={wires}")
+                < c.index("FRS?") < c.index("ZRUNCAL=SL_INIT")), c
+        assert set(mod.LOAD_SHORT_CONNECT) == set(mod.OPEN_CONNECT) == set(mod.WIRE_MODES)
+    # an unknown mode sends nothing at all
+    backend, fake = connected_backend(mod)
+    try:
+        backend.begin_load_short_calibration("5")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("wire mode 5 accepted")
+    assert fake.traffic == []
+
+
+def test_unconfirmed_wire_mode_never_starts_the_load_short():
+    for answer in ("FRS=2", "UC", "OK", ""):
+        backend, fake = connected_backend(mod, FakeAlpha({"FRS?": answer}))
+        with _NoSleep():
+            try:
+                backend.begin_load_short_calibration("4")
+            except RuntimeError as exc:
+                assert "unchanged" in str(exc)
+            else:
+                raise AssertionError(f"{answer!r} accepted")
+        assert not any(x.startswith("ZRUNCAL") for x in fake.commands)
 
 
 def test_a_stale_task_bit_alone_does_not_end_the_wait():
-    # Bit 0 may be left over from the immediately-acked *_INIT; without
-    # RQS or MAV there is nothing to read, so the wait goes on (here: to
-    # its timeout) instead of a read() that would hang.
+    # Bit 0 may be left over from the immediately-acked *_INIT; without an
+    # SRQ there is nothing to read, so the wait goes on (here: to its
+    # timeout) instead of a read() that would hang.
     fake = _StbAlpha(stb=mod.STB_TASK_DONE)
     backend, _ = connected_backend(mod, fake)
     try:
@@ -223,7 +334,7 @@ def test_a_stale_task_bit_alone_does_not_end_the_wait():
         pass
     else:
         raise AssertionError("bit 0 alone must not count as finished")
-    assert ("read", None) not in fake.traffic
+    assert "MBK" in fake.commands
 
 
 def test_cancel_aborts_the_task_with_mbk_and_reads_nothing():
@@ -258,7 +369,10 @@ def test_cancel_works_on_the_ref_wait_too():
 
 
 class _ReadTimesOut(_StbAlpha):
-    """Status byte says a response waits, but read() times out."""
+    """The SRQ comes, but reading the ack times out."""
+
+    def wait_for_srq(self, timeout_ms=25000):
+        self.traffic.append(("wait_for_srq", timeout_ms))
 
     def read(self):
         self.traffic.append(("read", None))
@@ -266,9 +380,8 @@ class _ReadTimesOut(_StbAlpha):
 
 
 def test_a_failed_ack_read_still_aborts_the_task_before_parking():
-    # Bit 4 meaning MAV is unconfirmed on the Alpha: if it ends the wait but
-    # nothing comes, the task may still run, so the park must MBK first.
-    fake = _ReadTimesOut(stb=mod.STB_MAV)
+    # If the ack never comes the task may still run: the park must MBK first.
+    fake = _ReadTimesOut(stb=mod.STB_RQS)
     backend, _ = connected_backend(mod, fake)
     try:
         backend.run_load_short_step("SL_SHORT")
@@ -289,7 +402,7 @@ def test_a_task_that_finished_as_cancel_was_pressed_is_read_not_aborted():
     backend, _ = connected_backend(mod, fake)
     backend.run_load_short_step("SL_100", stop_event=stop)   # no raise
     assert "MBK" not in fake.commands
-    assert fake.traffic[-1] == ("read", None)
+    assert fake.traffic[-2:] == [("read", None), ("query", "ZTSTAT?")]
     assert not backend._task_may_be_running
 
 
@@ -364,7 +477,7 @@ def test_open_file_round_trip_and_ascii():
     rows = [mod.open_row(1000.0, 1e9, -1e8, 1001.0, 2, 1),
             mod.open_row(2000.0, 5e8, -5e7, 2000.0, 4, 1)]
     meta = {"written": "2026-10-22T12:00:00", "idn": "ALPHA",
-            "cell": mod.ascii_text("cell at 300 K, → open µ")}
+            "place": mod.ascii_text("cell at 300 K, → open µ")}
     text = mod.format_open_file(rows, meta)
     text.encode("ascii")                         # cp1252-safe
     got_meta, got_rows = mod.parse_open_file(text)
@@ -373,12 +486,14 @@ def test_open_file_round_trip_and_ascii():
     for a, b in zip(rows, got_rows):
         for k in a:
             assert math.isclose(a[k], b[k], rel_tol=1e-8), k
-    try:
-        mod.parse_open_file("# format: something else\n")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("a foreign file must be refused")
+    # v1 files held the whole empty cell: applying one removes C0 as well
+    for other in ("something else", "PICA_ALPHAAN_ZOPEN v1"):
+        try:
+            mod.parse_open_file(f"# format: {other}\n")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{other}: must be refused")
 
 
 def test_apply_open_correction_recovers_the_sample():
@@ -441,6 +556,8 @@ class _GuiStub:
         g.busy = False
         g.sl_phase = 0
         g.sl_dirty = False
+        g.sl_wires = "2"
+        g.sl_warning = ""
         g._close_requested = False
         g.log = self.logs.append
         g._advance = lambda step, outcome: self.advanced.append((step, outcome))
@@ -689,7 +806,7 @@ def test_cancel_before_the_task_command_sends_no_zruncal():
                 if call == "ref":
                     backend.run_reference_calibration(stop_event=stop)
                 elif call == "sl_init":
-                    backend.begin_load_short_calibration(stop_event=stop)
+                    backend.begin_load_short_calibration("2", stop_event=stop)
                 else:
                     backend.run_load_short_step("SL_SHORT", stop_event=stop)
             except mod.CalibrationCancelled as exc:
@@ -744,6 +861,9 @@ def test_close_warning_alone_does_not_fail_a_good_ref():
 
     class _Backend:
         def run_reference_calibration(self, stop_event=None):
+            pass
+
+        def safe_state(self):
             pass
     g.backend = _Backend()
     written = []
@@ -940,14 +1060,75 @@ def _plan_stub(acv="1", mtm="0.5", temp="300"):
 def test_input_errors_name_the_box_and_temperature_must_be_finite():
     # F8
     for kw, word in ((dict(acv="1,0"), "AC level"), (dict(mtm="abc"), "MTM"),
-                     (dict(temp="abc"), "Temperature"),
-                     (dict(temp="nan"), "Temperature"),
-                     (dict(temp="inf"), "Temperature")):
+                     (dict(temp="abc"), "temperature"),
+                     (dict(temp="nan"), "temperature"),
+                     (dict(temp="inf"), "temperature")):
         s, g = _plan_stub(**kw)
         assert g.plan == [], kw
         assert any(word in m for m in s.logs), (kw, s.logs)
     s, g = _plan_stub()
     assert g.plan == [g.STEP_OPEN]
+
+
+def test_the_plan_takes_the_wire_mode_for_load_short_too():
+    s, g = _plan_stub()
+    g.do_sl_var, g.wire_var = _Var(True), _Var("3")
+    g._go_plan()
+    assert g.plan == [g.STEP_SL, g.STEP_OPEN]
+    assert g.sl_wires == "3" and g.open_params["wire_mode"] == "3"
+
+
+def test_out_of_limits_is_shown_as_a_warning_not_as_done():
+    import queue as _queue
+    for phase, task in ((1, 8), (0, 7)):
+        s = _GuiStub()
+        g = s.gui
+        g.queue = _queue.Queue()
+        g.stop_event = threading.Event()
+        g.progress_sl = None
+        g.backend, _ = connected_backend(
+            mod, FakeAlpha({"ZTSTAT?": f"ZTSTAT={task} 6"}))
+        with _NoSleep():
+            g._worker_load_short(phase)
+        assert g.sl_warning
+        if phase == 0:                 # remembered until the 100 Ohm part
+            g.backend, _ = connected_backend(mod)
+            g._worker_load_short(1)
+        items = _queued(g)
+        (_, outcome), = [p for k, p in items if k == "advance"]
+        assert "WARNING" in outcome and "2-wire" in outcome
+        assert [p for k, p in items if k == "headline"][-1][1] is False
+        g.results = {"x": outcome}
+        assert g._results_have_warnings()
+
+
+def test_open_step_notices_a_cable_or_cell_still_connected():
+    """The open ZG4 shows about 30 fF (Alpha-A User's Manual, Issue 7/2019
+    Rev. 3.5, p. 82); an empty cell shows pF."""
+    import queue as _queue
+    for x_ohm, warned in ((-1.0 / (2 * math.pi * 1e3 * 30e-15), False),
+                          (-1.0 / (2 * math.pi * 1e3 * 20e-12), True)):
+        s = _GuiStub()
+        g = s.gui
+        g.queue = _queue.Queue()
+        g.stop_event = threading.Event()
+        g.progress_open = None
+        g.open_rows = []
+        g.idn = "ALPHA"
+        g.paths = {"open": os.path.join(tempfile.mkdtemp(), "x.txt")}
+        g.backend, _ = connected_backend(
+            mod, FakeAlpha({"ZRE?": f"ZRE=1E3 {x_ohm:.6E} 1000.0 2 1"}))
+        with _NoSleep(), _TempHome():
+            g._worker_open({"frequencies": [1e3], "acv": 1.0, "mtm": 0.5,
+                            "wire_mode": "4"}, "bench", "300")
+        items = _queued(g)
+        assert any(k == "log" and "do not use this file" in p
+                   for k, p in items) is warned
+        assert [p for k, p in items if k == "headline"][-1][1] is (not warned)
+        meta, _rows = mod.parse_open_file(
+            open(g.paths["open"], encoding="utf-8").read())
+        assert "cables off" in meta["open_setup"] and "4-wire" in meta["open_setup"]
+        assert (meta["complete"] == "yes") is (not warned), meta["complete"]
 
 
 def test_connect_with_a_vanished_or_unwritable_folder_is_reported():

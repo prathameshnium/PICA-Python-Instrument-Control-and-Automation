@@ -1153,7 +1153,8 @@ def test_initialisation_refuses_an_unsafe_parameter_set_before_connecting():
 
 def test_every_alpha_program_names_the_lab_analyzer_model():
     """Each Alpha program carries the lab unit's *IDN? model string, what ANB
-    means, and the open point about the DC bias range (user, 23 Dec 2026)."""
+    means, and where the DC bias range is written (Alpha-A User's Manual,
+    Issue 7/2019 Rev. 3.5, p. 173; an open point until 26 Dec 2026)."""
     import glob
     import os
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
@@ -1164,8 +1165,54 @@ def test_every_alpha_program_names_the_lab_analyzer_model():
     for path in paths:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
-        for needed in ("6.25_200_40_284_ANB_16012009_G2", "option B", "TO SETTLE"):
+        for needed in ("6.25_200_40_284_ANB_16012009_G2", "option B",
+                       "p. 173"):
             assert needed in text, f"{os.path.basename(path)}: {needed!r} missing"
+
+
+def _alpha_measuring_programs():
+    import glob
+    import importlib.util
+    import os
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                        "pica", "novocontrol")
+    found = []
+    for path in sorted(glob.glob(os.path.join(root, "**", "*.py"),
+                                 recursive=True)):
+        with open(path, encoding="utf-8") as fh:
+            if "def point_timeout_s" not in fh.read():
+                continue
+        name = "alpha_limits_" + os.path.basename(path)[:-3].lower()
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        found.append((os.path.basename(path), module))
+    assert len(found) == 16, [n for n, _ in found]
+    return found
+
+
+def test_every_alpha_program_waits_long_enough_at_low_frequency():
+    """One point takes 4 to 6 periods below 1 Hz (Alpha-A User's Manual, Issue
+    7/2019 Rev. 3.5, pp. 89-90) plus about one per decade of current range
+    (p. 122; about 11 decades, p. 173). The same limits in all 16 copies."""
+    for name, mod in _alpha_measuring_programs():
+        for freq in (1e-3, 3e-3, 0.01, 0.03, 0.1, 0.5, 1.0):
+            for mtm in (0.01, 0.5, 100.0):
+                need = max(6.0 / freq, 4.0 * mtm) + 11.0 / freq
+                assert mod.point_timeout_s(freq, mtm) >= need, (name, freq, mtm)
+        assert mod.point_timeout_s(1000.0, 0.5) == 120.0, name
+        # The lowest frequency still fits a 32-bit VISA timeout.
+        assert mod.FREQ_HW_MIN == 3e-6 and mod.FREQ_HW_MAX == 20e6, name
+        assert 6.0 / 3e-6 < mod.point_timeout_s(3e-6, 0.5) < 2 ** 32 / 1000.0, name
+
+
+def test_every_alpha_program_knows_every_error_code_of_the_manual():
+    """Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Tab. 22, pp. 170-171."""
+    codes = "AR CA CR CN EC ER HR II IM IP MR NA NC NI NO RE UC".split()
+    for name, mod in _alpha_measuring_programs():
+        assert set(codes) <= set(mod.CMD_ERROR_MEANINGS), name
+        assert "range" in mod.CMD_ERROR_MEANINGS["RE"].lower(), name
 
 
 if __name__ == "__main__":

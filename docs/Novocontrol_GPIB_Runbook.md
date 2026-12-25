@@ -69,12 +69,34 @@ explainable after the fact. All PICA tooling therefore follows these rules:
 - EOI-only framing: no newline terminators in either direction (the GUI
   auto-selects Term = EOI for GPIB addresses). Responses are padded with
   CR/NUL/DLE bytes; the tools strip them.
+- Commands, limits and error codes are in the *Alpha-A User's Manual*,
+  Novocontrol Technologies, Issue 7/2019 Rev. 3.5: GPIB basics and the commands PICA
+  uses pp. 94-138, error codes pp. 170-171, technical data pp. 172-175. It covers serial numbers
+  above 700; for older units compare the *Alpha and Beta User's Manual*,
+  Issue 4/2014 Rev. 3.40.
 - It answers IEEE-488.2 common commands (`*IDN?`, `*RST`) plus the
   proprietary set from the Alpha manual (`INTTYP?`, `GFR=`, `MST`, `ZRE?` …)
   used by `pica/novocontrol/`.
 - `*RST` parks the generator and **preserves** the stored calibration tables
   (per the Alpha manual and `pica/novocontrol`) — but like every
   state-changing write it requires an explicit yes before it is sent.
+- **Very low frequencies take long.** Below 1 Hz one point needs 4 to 6 signal
+  periods, plus about one more for each decade of current range the Alpha has
+  to switch (Alpha-A manual, pp. 89-90 and p. 122). At 0.01 Hz that is 10
+  minutes or more per point. PICA waits up to 18 periods + 60 s (fewer
+  periods below 4.5 uHz). Sweeps that
+  start at a high frequency settle on the right range faster (p. 122).
+- **Load-short calibration belongs to one wire mode.** The Alpha keeps separate
+  data for 2-, 3- and 4-wire (p. 81). Calibrate in the mode you will scan in.
+- **C-V and the V1 input.** When DC bias plus AC peak passes about 4.15 V, the
+  C-V program switches the V1 input to AC coupling (`IAC=1 1`, pp. 85-87 and
+  p. 107). It then waits at least 2 s after each bias step, and tan delta may
+  be off by up to about 0.5/f (0.05 at 10 Hz, 0.0005 at 1 kHz).
+- **C-V samples can stay charged.** After a point the Alpha normally opens its
+  current input (p. 120), so the sample sees the bias only while a point is
+  measured, and ramping the bias to 0 V may not discharge it. Short the sample
+  before touching it. Use 2-wire mode above about 4 V until 4-wire has been
+  compared with a known capacitor.
 - In the lifeline terminal, `:safe` parks the analyzer with the documented
   sequence `MBK, ACV=0, ZCONSPL=0` (same order as
   `pica/novocontrol` `safe_state()`).

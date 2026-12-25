@@ -110,7 +110,6 @@ def test_files_are_converted_with_the_actual_frequency():
     seen = []
     gui.calculate_impedance_parameters = (
         lambda f, R, X: seen.append(f) or [0.0] * 18)
-    gui._flush_pending_rows = lambda: None
     rows = []
     gui._write_or_buffer = lambda path, row: rows.append((path, row))
     gui.freq_filepaths = {1000.0: "f1000"}
@@ -308,12 +307,12 @@ def test_freq_tag_keeps_sub_hz_frequencies_apart():
 def test_point_timeout_scales_with_mtm_and_period():
     t = mod.point_timeout_s
     assert t(1000.0, 0.5) == mod.SRQ_TIMEOUT_MEASURE_S
-    assert t(0.001, 0.5) == 4 * 1000.0 + 60.0
-    assert t(1000.0, 100.0) == 460.0
+    assert t(0.001, 0.5) == 18.0 * 1000.0 + 60.0
+    assert abs(t(1000.0, 100.0) - 460.0) < 0.1
     backend, fake = connected_backend(mod)
     backend.params = {"mtm": 100.0}
     backend.measure_point(1000.0)
-    assert ("wait_for_srq", 460000) in fake.traffic
+    assert ("wait_for_srq", 460014) in fake.traffic
 
 
 def test_stop_waits_for_the_longest_point():
@@ -369,7 +368,6 @@ def test_plot_dropdown_maps_by_index_not_by_label():
 def test_non_valid_points_are_discarded_but_the_kill_row_is_kept():
     gui = _bare_gui()
     gui.calculate_impedance_parameters = lambda f, R, X: [1.0] * 18
-    gui._flush_pending_rows = lambda: None
     rows = []
     gui._write_or_buffer = lambda path, row: rows.append(path)
     gui.freq_filepaths = {1.0: "f1", 2.0: "f2", 3.0: "f3"}
@@ -420,8 +418,6 @@ def _files(tmp, **over):
     gui.file_location_path = tmp
     gui.frequencies = params["frequencies"]
     gui.c0_farads = mod.c0_from_params(params)
-    gui._pending_rows = mod.deque(maxlen=20000)
-    gui._write_error_logged = False
     gui._create_per_frequency_files(params)
     return gui
 
@@ -528,17 +524,17 @@ def test_a_buffered_windeta_row_keeps_its_crlf_framing():
         z = 1 / (1j * 2 * math.pi * 1000.0 * c0 * (13 - 2j))
         point = (423.15, 1000.0, z.real, z.imag,
                  mod.STATUS_RESULT_VALID, 1000.0)
-        real_write = gui._durable_write
+        real_write = mod.RowKeeper._save_bytes
 
-        def failing(path, text):
-            raise OSError("share went away")
-        gui._durable_write = failing
+        def locked(path, data):
+            raise PermissionError("open in Excel")
+        gui._keeper()._save_bytes = locked
         gui._save_cycle_to_files({"points": [point]})
-        assert len(gui._pending_rows) == 1
-        assert any("WRITE ERROR" in m for m in gui.logged)
-        gui._durable_write = real_write
+        assert len(gui._keeper().waiting) == 1
+        assert any("rows are kept" in m for m in gui.logged)
+        gui._keeper()._save_bytes = real_write
         gui._save_cycle_to_files({"points": [point]})
-        assert not gui._pending_rows
+        assert not gui._keeper().waiting
         raw = open(gui.windeta_filepaths[1000.0], "rb").read()
     row = b"1.50000e+02\t1.30000e+01\t2.00000e+00\t1.53846e-01\t-8.12538e+01"
     assert raw.split(b"\r\n")[4:] == [row, row, b""]
@@ -1206,14 +1202,12 @@ def test_a_same_name_t_log_is_never_truncated():
         assert gui.t_log_path != old
 
 
-def test_start_retries_last_runs_rows_before_dropping_them():
+def test_start_retries_last_runs_rows_and_keeps_the_rest():
     with tempfile.TemporaryDirectory() as tmp:
         target = os.path.join(tmp, "old-1000Hz_pica_format.dat")
         gui = _start_gui(tmp)
-        gui._pending_rows = mod.deque([(target, "row\n"),
-                                       (os.path.join(tmp, "gone", "x"),
-                                        "lost\n")])
-        gui._write_error_logged = True
+        gui._keeper().waiting = {target: b"row\n",
+                                 os.path.join(tmp, "gone", "x"): b"lost\n"}
         gui.windeta_filepaths = {}
 
         def _stop_here(params):
@@ -1230,8 +1224,8 @@ def test_start_retries_last_runs_rows_before_dropping_them():
         else:
             raise AssertionError("the file step was expected to stop it")
         assert open(target).read() == "row\n"
-    assert not gui._pending_rows
-    assert any("1 row(s) from the previous run" in m for m in gui.logged)
+    assert list(gui._keeper().waiting.values()) == [b"lost\n"]     # kept
+    assert any("still in memory" in m for m in gui.logged)
 
 
 def test_auto_scale_never_hides_negative_points():
@@ -1299,8 +1293,6 @@ def _connect_gui(**attrs):
     gui.stop_event = threading.Event()
     gui._files_ready = threading.Event()
     gui.data_queue = queue.Queue()
-    gui._pending_rows = mod.deque()
-    gui._write_error_logged = False
     gui._stopping = gui._close_after_stop = False
     gui.is_running = gui.is_stabilizing = False
     gui.frequencies = [1000.0]

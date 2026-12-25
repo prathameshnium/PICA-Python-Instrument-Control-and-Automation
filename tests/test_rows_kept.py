@@ -56,7 +56,7 @@ def lock(monkeypatch):
 
 
 def test_copies_are_the_same():
-    assert len(COPIES) == 25, sorted(COPIES)
+    assert len(COPIES) == 28, sorted(COPIES)
     assert len(set(COPIES.values())) == 1
 
 
@@ -77,6 +77,61 @@ def test_rows_come_back_in_order_or_go_to_a_second_file(lock, tmp_path):
     keep.finish()
     rescued = list(tmp_path.glob("a_RESCUED_*.csv"))
     assert len(rescued) == 1 and rescued[0].read_bytes() == b"5\n" and not keep.waiting
+
+
+PASSIVE = [r for r in COPIES if "Temprature_Scan_Passive" in r]
+
+
+@pytest.mark.parametrize("rel", PASSIVE, ids=os.path.basename)
+def test_passive_scan_one_file_open_in_excel(rel, monkeypatch, tmp_path):
+    """Only the locked file waits; at Stop its rows go to a second file."""
+    mod = load(rel)
+    real = mod.RowKeeper._save_bytes
+
+    def write(path, data):
+        if os.path.basename(path) == "a.dat":
+            raise PermissionError("open in Excel")
+        real(path, data)
+    monkeypatch.setattr(mod.RowKeeper, "_save_bytes", staticmethod(write))
+    g, logs = object.__new__(mod.Integrated_CT_GUI), []
+    g.log, g.data_queue = logs.append, queue.Queue()
+    a, b = str(tmp_path / "a.dat"), str(tmp_path / "b.dat")
+    for i in range(3):
+        g._write_or_buffer(a, f"{i}\n")
+        g._write_or_buffer(b, f"{i}\n")
+    assert (tmp_path / "b.dat").read_text() == "0\n1\n2\n"
+    g._drain_queue_at_stop()
+    rescued = list(tmp_path.glob("a_RESCUED_*.dat"))
+    assert len(rescued) == 1 and rescued[0].read_text() == "0\n1\n2\n"
+    assert len(PASSIVE) == 3 and not g._keeper().waiting
+
+
+@pytest.mark.parametrize("rel", PASSIVE, ids=os.path.basename)
+def test_passive_scan_keeps_rows_when_the_disk_is_full(rel, monkeypatch, tmp_path):
+    mod = load(rel)
+    real, full = mod.RowKeeper._save_bytes, MagicMock(on=True)
+
+    def write(path, data):
+        if full.on:
+            raise OSError(28, "No space left on device")
+        real(path, data)
+    monkeypatch.setattr(mod.RowKeeper, "_save_bytes", staticmethod(write))
+    g, logs = object.__new__(mod.Integrated_CT_GUI), []
+    g.log, g.data_queue, g.root = logs.append, queue.Queue(), MagicMock()
+    path = str(tmp_path / "a.dat")
+    g._write_or_buffer(path, "1\n")
+    g._write_or_buffer(path, "2\n")
+    g._drain_queue_at_stop()
+    assert len(g._keeper().waiting) == 1 and any("still in memory" in t for t in logs)
+    ask = MagicMock(return_value=False)
+    monkeypatch.setattr(mod.messagebox, "askyesno", ask)
+    g._close_window()                            # still full: asks, stays open
+    assert ask.called and not g.root.destroy.called
+    full.on = False
+    g._close_window()                            # space again: saved, closes
+    assert g.root.destroy.called and ask.call_count == 1
+    assert (tmp_path / "a.dat").read_text() == "1\n2\n"
+    assert len(list(tmp_path.iterdir())) == 1
 
 
 FSCAN = [r for r in COPIES if "/Frequency_Scan" in r and "K6221" not in r]

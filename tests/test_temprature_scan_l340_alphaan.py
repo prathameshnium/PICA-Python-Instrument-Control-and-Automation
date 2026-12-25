@@ -263,8 +263,8 @@ def test_freq_tag_keeps_sub_hz_frequencies_apart():
 def test_point_timeout_scales_with_mtm_and_period():
     base = mod.SRQ_TIMEOUT_MEASURE_S
     assert mod.point_timeout_s(1000.0, 0.5) == base
-    assert mod.point_timeout_s(0.01, 0.5) == 4.0 * 100.0 + 60.0
-    assert mod.point_timeout_s(1000.0, 100.0) == 4.0 * 100.0 + 60.0
+    assert mod.point_timeout_s(0.01, 0.5) == 18.0 * 100.0 + 60.0
+    assert abs(mod.point_timeout_s(1000.0, 100.0) - 460.0) < 0.1
     assert mod.point_timeout_s(1e6, 0.0) >= base
 
 

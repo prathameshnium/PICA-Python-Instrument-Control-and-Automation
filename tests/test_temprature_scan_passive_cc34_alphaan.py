@@ -425,12 +425,12 @@ def test_freq_tag_keeps_sub_hz_frequencies_apart():
 def test_point_timeout_scales_with_mtm_and_period():
     base = mod.SRQ_TIMEOUT_MEASURE_S
     assert mod.point_timeout_s(1e3, 0.5) == base
-    assert mod.point_timeout_s(0.001, 0.5) == 4.0 * 1000.0 + 60.0
-    assert mod.point_timeout_s(1e3, 100.0) == 4.0 * 100.0 + 60.0
+    assert mod.point_timeout_s(0.001, 0.5) == 18.0 * 1000.0 + 60.0
+    assert abs(mod.point_timeout_s(1e3, 100.0) - 460.0) < 0.1
     backend, fake = _connected_alpha()
     backend.params = {"mtm": 100.0}
     backend.measure_point(1e3)
-    assert ("wait_for_srq", 460000) in fake.traffic, fake.traffic
+    assert ("wait_for_srq", 460014) in fake.traffic, fake.traffic
 
 
 def _connected_alpha(fake=None):
@@ -460,8 +460,6 @@ def test_a_wrong_idn_gets_no_shutdown_commands():
 
 def test_non_valid_points_are_discarded_but_the_kill_row_is_kept():
     gui = object.__new__(mod.Integrated_CT_GUI)
-    gui._pending_rows = mod.deque()
-    gui._write_error_logged = False
     lines = []
     gui.log = lines.append
     gui.var_plot_thin = type("V", (), {"get": lambda self: False})()
@@ -589,8 +587,6 @@ def test_release_for_reconnect_parks_without_reset():
 
 def test_points_are_converted_at_f_actual_and_filed_by_requested_f():
     gui = object.__new__(mod.Integrated_CT_GUI)
-    gui._pending_rows = mod.deque()
-    gui._write_error_logged = False
     gui.log = lambda msg: None
     with tempfile.TemporaryDirectory() as tmpdir:
         path = os.path.join(tmpdir, "x-1000Hz_pica_format.dat")
@@ -864,8 +860,6 @@ def _files(tmp, **over):
     gui.file_location_path = tmp
     gui.frequencies = params["frequencies"]
     gui.log = lambda msg: None
-    gui._pending_rows = mod.deque()
-    gui._write_error_logged = False
     gui.backend = types.SimpleNamespace(
         cryocon=types.SimpleNamespace(heater_query=None),
         params={"channel": params["channel"]})
@@ -984,15 +978,19 @@ def test_a_windeta_write_failure_is_buffered_and_replayed_as_cp1252_crlf():
         z = 1 / y
         point = (300.0, 1000.0, z.real, z.imag, mod.STATUS_RESULT_VALID,
                  1000.0)
-        real_write = gui._durable_write
-        gui._durable_write = lambda *a, **k: (_ for _ in ()).throw(
-            OSError("share gone"))
+        real_write = mod.RowKeeper._save_bytes
+
+        def locked(path, data):
+            raise PermissionError("open in Excel")
+        gui._keeper()._save_bytes = locked
         gui._save_cycle_to_files({"points": [point]})
-        assert len(gui._pending_rows) == 2             # PICA + WinDETA row
-        assert [r[2] for r in gui._pending_rows] == [False, True]
-        gui._durable_write = real_write
-        gui._save_cycle_to_files({"points": []})       # next cycle flushes
-        assert not gui._pending_rows
+        waiting = gui._keeper().waiting                # PICA + WinDETA row
+        assert [d.endswith(b"\r\n") for d in waiting.values()][1]
+        assert len(waiting) == 2
+        gui._keeper()._save_bytes = real_write
+        gui._finish_rows()                             # free again at stop
+        assert not waiting and not [n for n in os.listdir(tmp)
+                                    if "_RESCUED_" in n]
         raw = open(gui.windeta_filepaths[1000.0], "rb").read()
     assert raw.endswith(b"2.68500e+01\t1.30000e+01\t2.00000e+00"
                         b"\t1.53846e-01\t-8.12538e+01\r\n")
@@ -1086,7 +1084,6 @@ def _start_gui(geometry="1.0", save_pica=True, save_windeta=True,
     gui = object.__new__(mod.Integrated_CT_GUI)
     gui.data_queue = queue.Queue()
     gui.data_storage = {}
-    gui._pending_rows = mod.deque()
     gui._decade_ylims = {}
     gui.line_main = gui.line_sub1 = gui.line_sub2 = widget
     gui.canvas = widget
@@ -1533,7 +1530,7 @@ def test_the_400k_kill_still_fires_while_the_alpha_is_unreachable():
     assert cryo.queries == []
 
 
-def test_start_retries_last_runs_rows_and_counts_any_it_drops():
+def test_start_retries_last_runs_rows_and_keeps_the_rest():
     def _var(value):
         return types.SimpleNamespace(get=lambda: value)
 
@@ -1579,18 +1576,16 @@ def test_start_retries_last_runs_rows_and_counts_any_it_drops():
         gui._files_ready = threading.Event()
         gui._set_keep_awake = lambda on: None
         gui.root = types.SimpleNamespace(after=lambda *a: None)
-        gui._write_error_logged = True
-        gui._pending_rows = mod.deque([
-            (ok_path, "row 1\n", False),
-            (os.path.join(tmp, "gone", "x.dat"), "row 2\n", False)])
+        gui._keeper().waiting = {
+            ok_path: b"row 1\n", os.path.join(tmp, "gone", "x.dat"): b"row 2\n"}
         with _fake_threads():
             gui.start_measurement()
         written = open(ok_path, encoding="utf-8").read()
         assert statuses[-1].startswith("CONNECTING"), statuses
         gui._on_connected()                       # what CONNECTED does
     assert written == "row 1\n"                  # retried, not discarded
-    assert any("1 row(s) from the previous run" in m for m in lines), lines
-    assert not gui._pending_rows and locked == [False]
+    assert any("still in memory" in m for m in lines), lines
+    assert list(gui._keeper().waiting.values()) == [b"row 2\n"] and locked == [False]
     assert statuses[-1] == "RUNNING"
     assert gui.is_running and not gui.is_stabilizing
     assert gui._files_ready.is_set()
@@ -1802,7 +1797,7 @@ def test_a_connect_failure_resets_the_ui_and_shows_error():
         is_running=False, is_stabilizing=True, _stopping=False,
         _close_after_stop=False, frequencies=[1000.0],
         start_button=button, stop_button=button, scan_button=button,
-        _pending_rows=mod.deque(), _set_inputs_enabled=unlocked.append)
+        _finish_rows=lambda: None, _set_inputs_enabled=unlocked.append)
     gui.measurement_thread = threading.Thread(
         target=gui._run_worker, args=(_params(),), daemon=True)
     gui.measurement_thread.start()
@@ -1993,7 +1988,7 @@ def _closing_gui(events, thread):
     gui = _connect_gui(
         types.SimpleNamespace(
             close_instruments=lambda: events.append("close")),
-        _close_after_stop=True, _stopping=True, _pending_rows=mod.deque(),
+        _close_after_stop=True, _stopping=True, _finish_rows=lambda: None,
         start_button=button, scan_button=button,
         _set_inputs_enabled=lambda on: None, measurement_thread=thread)
     gui.root.destroy = lambda: events.append("destroy")

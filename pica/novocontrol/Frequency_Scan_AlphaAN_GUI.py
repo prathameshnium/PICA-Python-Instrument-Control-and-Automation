@@ -5,7 +5,7 @@
                GPIB. Sweeps one of three frozen series (20 Hz - 1 MHz,
                20 Hz - 10 MHz, or the E4980A's 40 Hz - 2 MHz list) or a
                comma-separated list the user
-               types (each value checked against the 3e-5 Hz - 20 MHz
+               types (each value checked against the 3e-6 Hz - 20 MHz
                generator span), converts the measured complex impedance to permittivity,
                electric modulus and AC conductivity, and writes a
                WinDETA-compatible file alongside a PICA .dat for the
@@ -32,8 +32,8 @@
                             Keysight E4991B shares that bus at 17
                  DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
                             dc bias option B (novocontrol.de/php/ana_alpha_main.php);
-                            not measured on this unit. TO SETTLE: confirm
-                            in the Alpha manual
+                            not measured on this unit. Limits:
+                            Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 '''
 
 import tkinter as tk
@@ -223,9 +223,10 @@ except ImportError:
 # SAFETY CONSTANTS - hardware ceilings. NEVER raise these to "make it work".
 # ===============================================================================
 
-# Alpha-AN generator span, from the manual. Every requested frequency is
+# Alpha-AN generator span, 3 uHz - 20 MHz (Alpha-A User's Manual, Issue
+# 7/2019 Rev. 3.5, p. 103 and p. 173). Every requested frequency is
 # checked against this before a single byte reaches the bus.
-FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
+FREQ_HW_MIN, FREQ_HW_MAX = 3e-6, 20e6
 
 # Generator AC amplitude ceiling (Vrms), from the ZG4 spec: 3 Vrms up to
 # 4 MHz, 2 Vrms from 4 to 10 MHz (ZG4 technical data chart), 1 Vrms above
@@ -269,41 +270,105 @@ STATUS_MEANINGS = {
 # Acknowledgment strings a Novocontrol executable command leaves in the
 # result buffer. Every set command (ACV=, MTM=, GFR=, FRS=, ...) answers
 # "OK" on success or one of these codes on failure, and that response MUST
-# be read - otherwise it desynchronizes every later query. (MST is the
-# exception: it leaves no buffered ack; completion is SRQ + ZRE?.)
+# be read - otherwise it desynchronizes every later query. MST is sent
+# without reading an answer. The manual lists "OK" for it (p. 112), but its
+# own example program goes straight from MST to the SRQ and then ZRE?
+# (App. B, p. 183 and p. 188), and PICA does the same. TO CHECK on the instrument: when
+# that "OK" arrives. Until then a refused MST shows up as an SRQ timeout.
+# Codes: Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Tab. 22, pp. 170-171
+# (the command pages also write "CE" for the connection test, p. 99).
 CMD_ERROR_MEANINGS = {
+    "AR": "POT/GAL only: the current exceeds the fixed current range",
     "CA": "Cannot execute during an active calibration",
+    "CE": "System connection test (CONCHECK) required",
     "CR": "Required test-interface calibration does not exist (Recalibrate)",
     "CN": "Unavailable while the CE output of a POT/GAL interface is "
           "connected",
     "EC": "System connection test (CONCHECK) required",
     "ER": "General command error",
+    "HR": "The REF calibration of the IMP_HV150 mode is invalid",
     "II": "Command not supported by the connected test interface",
-    "IM": "Measurement type not supported in the current mode",
+    "IM": "Command not available in the current mode (MODE=)",
     "IP": "Invalid command parameter",
     "MR": "Not allowed while a measurement/calibration is running",
-    "RE": "Command error (see manual)",
+    "NA": "DC bias is not activated (DCE=1 must come first)",
+    "NC": "Unavailable while the CE output of a POT/GAL interface is not "
+          "connected",
+    "NI": "Calibration started without its _INIT command",
+    "NO": "The DC bias option is not installed in this mainframe",
+    "RE": "Range error: a parameter is outside the allowed range",
     "UC": "Unknown command",
 }
+
+# How a calibration ended: ZTSTAT? answers "ZTSTAT=<task> <state>" (Alpha-A
+# User's Manual, Issue 7/2019 Rev. 3.5, p. 138). Only state 3 is a success;
+# 6 is saved but suspicious (p. 171).
+CAL_TASK_IDS = {"REF": 3, "SL_SHORT": 7, "SL_100": 8}
+CAL_STATE_DONE = 3
+CAL_STATE_OUT_OF_LIMITS = 6
+CAL_STATE_MEANINGS = {
+    0: "not activated",
+    1: "stopped by a user break (MBK)",
+    2: "stopped by an error",
+    3: "successfully terminated",
+    4: "paused",
+    5: "still running",
+    6: "finished and saved, but internal calibration standards were "
+       "measured outside their expected limits",
+    7: "the signal source could not be connected, or was disconnected",
+}
+
+
+def parse_ztstat(response):
+    """'ZTSTAT=3 3' -> (task, state). Raises ValueError on anything else."""
+    text = response.strip(" \t\r\n\x00\x10")
+    name, sep, values = text.partition("=")
+    fields = values.split()
+    if name.strip() != "ZTSTAT" or not sep or len(fields) != 2:
+        raise ValueError(f"unexpected ZTSTAT? answer {response!r}")
+    return int(fields[0]), int(fields[1])
+
 
 # ZG4 interface code reported by INTTYP? (the ZG4 is code 5, not a string).
 ZG4_INTERFACE_CODE = 5
 
 # Timeouts (s) for the SRQ waits. A REF calibration takes ~30 s.
 SRQ_TIMEOUT_MEASURE_S = 120.0
+# VISA timeouts are 32-bit milliseconds, so no wait may pass 4.29e6 s.
+SRQ_TIMEOUT_MAX_S = 4.0e6
 SRQ_TIMEOUT_CAL_S = 300.0
 
 
 def point_timeout_s(freq_hz, mtm_s):
-    """SRQ budget for one point.
+    """How long to wait for one point before calling it failed (seconds).
 
-    A point integrates the sample and (reference mode "Always") the
-    reference, each for at least MTM and at least one signal period. A fixed
-    120 s budget is too short below ~0.02 Hz or above MTM ~55 s, so scale it;
-    never go below SRQ_TIMEOUT_MEASURE_S.
+    Only the Novocontrol programs need a limit that grows this much. The
+    Alpha-AN measures down to 3 uHz (Alpha-A User's Manual, Issue 7/2019
+    Rev. 3.5, p. 103 and p. 173), where one signal period lasts minutes to
+    days. The LCR meter programs in PICA start at 20 Hz (one period is
+    50 ms), so a short fixed limit is enough there.
+
+    Signal periods one point can need (same manual):
+      - 4 to 6 below 1 Hz with the reference measurement on (Tab. 18 and
+        Tab. 20, pp. 89-90);
+      - about 1 more for each decade of current range the Alpha switches
+        (p. 122). Auto ranging is always on in impedance mode (p. 108) and
+        is left alone here, so the current range is still chosen by the
+        Alpha; the ZG4 ranges run from 40 mA to 1.5 pA, about 11 decades
+        (p. 173).
+    6 + 11 + 1 spare = 18 periods, plus 60 s for commands and settling. A
+    long integration time (MTM) counts 4 times, for the sample and the
+    reference measurement with their delays.
+
+    Below about 4.5 uHz the VISA limit (SRQ_TIMEOUT_MAX_S) allows fewer, 12 at
+    3 uHz.
+
+    This is only a ceiling: the SRQ ends the wait as soon as the point is
+    done, so good points are never slowed down.
     """
-    return max(SRQ_TIMEOUT_MEASURE_S,
-               4.0 * max(float(mtm_s), 1.0 / float(freq_hz)) + 60.0)
+    period_s = 1.0 / float(freq_hz)
+    budget_s = 4.0 * max(float(mtm_s), period_s) + 14.0 * period_s + 60.0
+    return min(SRQ_TIMEOUT_MAX_S, max(SRQ_TIMEOUT_MEASURE_S, budget_s))
 
 # After *RST the Alpha drops off the GPIB bus while it reinitializes (no
 # listener: every write fails with VI_ERROR_NLISTENERS, NI-488.2's ENOL) and
@@ -1209,9 +1274,8 @@ class AlphaAN_Backend:
         Every Novocontrol set command (ACV=, MTM=, GFR=, FRS=, ...) writes
         'OK' (or an error code) into the result buffer, and that response
         MUST be read - unread acks desynchronize every later query, e.g.
-        ZRE? would return a stale 'OK' instead of data. MST is the one
-        exception (no buffered ack; completion is SRQ + ZRE?) and is
-        written directly, never through here.
+        ZRE? would return a stale 'OK' instead of data. MST is
+        written directly, never through here (see CMD_ERROR_MEANINGS).
         """
         resp = self.instrument.query(cmd).strip(" \t\r\n\x00\x10")
         if resp != "OK":
@@ -1229,19 +1293,32 @@ class AlphaAN_Backend:
         which put nothing on the bus. Through 64-bit Keysight VISA the write
         hangs until the session timeout instead (VI_ERROR_TMO). Both are
         retried: each try runs on a short timeout, a timed-out try is
-        followed by a device clear (flushes any half-received command), and
+        followed by a device clear (after *RST; while
+        connecting only once the instrument has said it is the Alpha), and
         the session timeout is restored afterwards. Any other error is
         raised at once.
         Returns the *IDN? answer.
         """
         inst = self.instrument
         start = time.monotonic()
+        clear_due = False
         session_timeout = inst.timeout
         inst.timeout = RESET_POLL_TIMEOUT_MS
         try:
             while True:
                 try:
-                    return inst.query("*IDN?")
+                    idn = inst.query("*IDN?")
+                    if clear_due and any(k in idn.upper() for k in
+                                         ("ALPHA", "NOVOCONTROL")):
+                        # It is the Alpha: drop what the timed-out tries
+                        # left behind and ask once more.
+                        clear_due = False
+                        try:
+                            inst.clear()
+                        except Exception as clear_exc:
+                            print(f"  Device clear failed: {clear_exc}")
+                        idn = inst.query("*IDN?")
+                    return idn
                 except Exception as exc:
                     code = visa_error_code(exc)
                     if code not in (VI_ERROR_NLISTENERS, VI_ERROR_TMO):
@@ -1251,7 +1328,12 @@ class AlphaAN_Backend:
                             else "timeout")
                     print(f"  Waiting for the Alpha {situation}: "
                           f"{elapsed:.1f} s, {kind}.")
-                    if code == VI_ERROR_TMO:
+                    if code == VI_ERROR_TMO and not getattr(
+                            self, "_alpha_rebooting", False):
+                        # Connecting: not known to be the Alpha yet, so no
+                        # device clear until it has identified itself.
+                        clear_due = True
+                    elif code == VI_ERROR_TMO:
                         try:
                             inst.clear()
                         except Exception as clear_exc:
@@ -1263,7 +1345,10 @@ class AlphaAN_Backend:
                             f"{exc}") from exc
                 time.sleep(RESET_RETRY_INTERVAL_S)
         finally:
-            inst.timeout = session_timeout
+            try:
+                inst.timeout = session_timeout
+            except Exception as exc:     # must not hide the real error
+                print(f"  Warning: session timeout not restored: {exc}")
 
     def _reset_and_set_impedance_mode(self,
                                       timeout_s=RESET_READY_TIMEOUT_S):
@@ -1388,6 +1473,51 @@ class AlphaAN_Backend:
 
     # --- calibration ----------------------------------------------------
 
+    def _check_calibration_result(self, step):
+        """Ask the Alpha how calibration `step` ended.
+
+        The "OK" of ZRUNCAL= only says the command was accepted; the result
+        is in ZTSTAT? (Alpha-A manual, p. 135 and p. 138). Sent once, after
+        the SRQ: while a calibration runs nothing but MBK may be sent, or
+        its accuracy may suffer (Alpha/Beta User's Manual, p. 94 and p. 96).
+
+        Returns "" on success, or a warning text when the Alpha saved the
+        calibration but found its standards outside the expected limits.
+        Raises RuntimeError for every other answer.
+        """
+        reply = self.instrument.query("ZTSTAT?")
+        try:
+            task, state = parse_ztstat(reply)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"{step} calibration: the result could not be confirmed "
+                f"({exc}). Treat it as failed and repeat it.") from exc
+        meaning = CAL_STATE_MEANINGS.get(state, "unknown state")
+        if state in (4, 5):
+            # Not over yet: the shutdown path must send MBK first.
+            self._task_may_be_running = True
+        if (task != CAL_TASK_IDS[step]
+                or state not in (CAL_STATE_DONE, CAL_STATE_OUT_OF_LIMITS)):
+            raise RuntimeError(
+                f"{step} calibration FAILED: the Alpha reports task {task}, "
+                f"state {state} ({meaning}); expected task "
+                f"{CAL_TASK_IDS[step]}, state {CAL_STATE_DONE}."
+                + (" The manual does not explain 'paused'; if it comes back "
+                   "every time, note it down before trying again."
+                   if state == 4 else ""))
+        if state == CAL_STATE_OUT_OF_LIMITS:
+            again = ("Repeat it with the cables off the ZG4"
+                     if step == "REF" else
+                     "Check the short and the 100 Ohm standard and their "
+                     "connections, then repeat the whole load-short "
+                     "calibration with them connected")
+            return (f"{step} calibration was saved, but the Alpha measured "
+                    f"calibration standards outside the expected limits "
+                    f"(ZTSTAT state 6). {again}. If it comes back, contact "
+                    f"Novocontrol: it may be a device fault (Alpha-A "
+                    f"manual, p. 171).")
+        return ""
+
     def run_reference_calibration(self, timeout_s=SRQ_TIMEOUT_CAL_S):
         """Run ZRUNCAL REF. The SAMPLE MUST BE DISCONNECTED.
 
@@ -1396,6 +1526,8 @@ class AlphaAN_Backend:
         converter calibration (~1 h, monthly maintenance, not done here).
 
         CONCHECK runs automatically ahead of REF - do NOT invoke it here.
+
+        Returns "" or a warning text (see _check_calibration_result).
         """
         inst = self.instrument
 
@@ -1412,10 +1544,11 @@ class AlphaAN_Backend:
             raise ConnectionError(f"ZG4 not present (INTTYP code {code}).")
 
         # REF_INIT acknowledges IMMEDIATELY (no SRQ) - it only arms the
-        # calibration. REF is the actual task: its 'OK'/error ack is written
-        # to the buffer only when the task finishes, signalled by SRQ.
+        # calibration. REF is the actual task: the SRQ says it has ended.
+        # Its ack is read after the SRQ, then ZTSTAT? gives the result.
         self._exec("ZRUNCAL=REF_INIT")
 
+        inst.read_stb()        # clear stale status before the task starts
         self._task_may_be_running = True
         inst.write("ZRUNCAL=REF")
         self._wait_for_srq(timeout_s, "REF calibration")
@@ -1425,6 +1558,7 @@ class AlphaAN_Backend:
             raise RuntimeError(
                 f"REF calibration finished with {ack!r} ({meaning})."
             )
+        return self._check_calibration_result("REF")
 
     # --- measurement setup ----------------------------------------------
 
@@ -1502,8 +1636,9 @@ class AlphaAN_Backend:
         # point cannot let wait_for_srq latch onto a leftover completion.
         inst.read_stb()
         self._task_may_be_running = True
-        # MST leaves NO buffered ack (unlike set commands): completion is
-        # signalled by SRQ and the result is fetched with ZRE?.
+        # MST: the answer is not read (see CMD_ERROR_MEANINGS). Completion
+        # is signalled by SRQ and the result is fetched with ZRE?
+        # (Alpha-A manual, p. 88).
         inst.write("MST")
         self._wait_for_srq(timeout_s, f"measurement at {freq:.6g} Hz")
 
@@ -1532,8 +1667,10 @@ class AlphaAN_Backend:
         if self._task_may_be_running:
             if self._exec_tolerant("MBK"):
                 self._task_may_be_running = False
+        parked = True
         for cmd in ("ACV=0", "ZCONSPL=0"):
-            self._exec_tolerant(cmd)
+            parked = self._exec_tolerant(cmd) and parked
+        return parked
 
     def close_instrument(self):
         """Safe-state, reset, release the session. Never leaves output live."""
@@ -2741,8 +2878,9 @@ class AlphaAN_FreqScan_GUI:
             "calibration.\n"
             "  - Takes about 30 seconds. Start is locked until it ends.\n\n"
             "Before you press OK:\n"
-            "  - DISCONNECT the sample from the ZG4. Nothing may be "
-            "connected to the sample interface.\n"
+            "  - DISCONNECT the sample: take the cables off the ZG4's "
+            "I high and I low terminals (Alpha-A manual, p. 78). Nothing "
+            "may be connected to the sample interface.\n"
             "  - Close WinALPHA / WinDETA so nothing else uses the GPIB "
             "bus.\n\n"
             "Afterwards: reconnect the sample before starting a sweep.\n\n"
@@ -2769,23 +2907,31 @@ class AlphaAN_FreqScan_GUI:
         """Worker thread: connect, calibrate, disconnect. Never raises out."""
         try:
             self.backend.connect(visa_addr)
-            self.backend.run_reference_calibration()
-            self.cal_queue.put(("CAL_DONE", None))
+            warning = self.backend.run_reference_calibration()
+            # A calibration may leave its own ACV and DCE behind (Alpha-A
+            # manual, p. 135).
+            if self.backend.safe_state() is False:
+                warning = ("The generator could not be confirmed off. Check "
+                           "the Alpha before you reconnect the sample. "
+                           + (warning or ""))
+            result = ("CAL_DONE", warning)
         except Exception as e:
             self.backend.safe_state()
-            self.cal_queue.put(("CAL_ERROR", (e, traceback.format_exc())))
+            result = ("CAL_ERROR", (e, traceback.format_exc()))
         finally:
             try:
                 self.backend.close_instrument()
             except Exception:
                 pass
+        # Only now: the window tells the user to reconnect the sample.
+        self.cal_queue.put(result)
 
     def _poll_cal_queue(self):
         try:
             while not self.cal_queue.empty():
                 kind, payload = self.cal_queue.get_nowait()
                 if kind == "CAL_DONE":
-                    self._finish_calibration(None)
+                    self._finish_calibration(None, payload)
                     return
                 if kind == "CAL_ERROR":
                     self._finish_calibration(payload)
@@ -2796,7 +2942,7 @@ class AlphaAN_FreqScan_GUI:
         if self.is_calibrating:
             self.root.after(200, self._poll_cal_queue)
 
-    def _finish_calibration(self, error):
+    def _finish_calibration(self, error, warning=""):
         self.is_calibrating = False
         self.cal_button.config(state="normal")
         self.start_button.config(state="normal")
@@ -2816,6 +2962,11 @@ class AlphaAN_FreqScan_GUI:
         stamp = write_last_ref_cal()
         self.cal_age_str = format_cal_age(stamp)
         self.lbl_cal_age.config(text=self.cal_age_str)
+        if warning:
+            self.lbl_status.config(text="Calibration: SAVED, CHECK IT")
+            self.log(f"CALIBRATION WARNING: {warning}")
+            messagebox.showwarning("Calibration saved, but check it", warning)
+            return
         self.lbl_status.config(text="Calibration: DONE")
         self.log(f"Reference calibration complete. {self.cal_age_str}")
         messagebox.showinfo(
@@ -3217,13 +3368,10 @@ class AlphaAN_FreqScan_GUI:
             self.log("Sweep stopped by user.")
         self.log("Waiting for worker thread to finish...")
 
-        # The worker only sees stop_event between points, so give it the
-        # longest single point plus margin before the session is closed
-        # under it.
-        mtm = self.backend.params.get('mtm', 0.0)
-        worst = max((point_timeout_s(f, mtm) for f in self.sweep_frequencies),
-                    default=SRQ_TIMEOUT_MEASURE_S)
-        self._stop_deadline = time.time() + worst + 15.0
+        # Stop aborts a running point within about 1 s, so the slowest thing
+        # to wait for is an Alpha that is restarting or not answering. Only
+        # a warning follows; the session is never closed under the worker.
+        self._stop_deadline = time.time() + RESET_READY_TIMEOUT_S + 75.0
         self._stop_overdue_logged = False
         self._poll_worker_stopped(reason)
 

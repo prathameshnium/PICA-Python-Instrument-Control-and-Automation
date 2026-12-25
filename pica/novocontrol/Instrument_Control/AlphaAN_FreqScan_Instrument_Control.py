@@ -25,8 +25,8 @@ Instrument: the lab system this script was written for, read from
                       E4991B shares that bus at 17
            DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
                       dc bias option B (novocontrol.de/php/ana_alpha_main.php);
-                      not measured on this unit. TO SETTLE: confirm
-                      in the Alpha manual
+                      not measured on this unit. Limits:
+                      Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 
          This script is deliberately self-contained (PICA convention): it
          duplicates the conversion and safety logic from
@@ -49,7 +49,9 @@ import pyvisa
 
 
 # --- Safety constants. NEVER raise these to "make it work". -----------------
-FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
+# Generator span 3 uHz - 20 MHz: Alpha-A User's Manual, Issue 7/2019
+# Rev. 3.5, p. 103 and p. 173.
+FREQ_HW_MIN, FREQ_HW_MAX = 3e-6, 20e6
 # ZG4 AC-voltage ceiling: 3 Vrms up to 4 MHz, 2 Vrms from 4 to 10 MHz (ZG4
 # technical data chart - conservative reading), 1 Vrms above 10 MHz.
 # Frequency-dependent, so enforced per-point.
@@ -77,18 +79,41 @@ STATUS_MEANINGS = {
 }
 ZG4_INTERFACE_CODE = 5          # INTTYP? reports a numeric code, not "ZG4"
 SRQ_TIMEOUT_MEASURE_S = 120.0
+# VISA timeouts are 32-bit milliseconds, so no wait may pass 4.29e6 s.
+SRQ_TIMEOUT_MAX_S = 4.0e6
 _REBOOTING_INSTS = set()
 
 
 def point_timeout_s(freq_hz, mtm_s):
-    """SRQ budget for one point.
+    """How long to wait for one point before calling it failed (seconds).
 
-    A point integrates the sample and (reference mode 'Always') the
-    reference, each for at least MTM and at least one signal period. Scale
-    above SRQ_TIMEOUT_MEASURE_S for slow low-frequency points or long MTM.
+    Only the Novocontrol programs need a limit that grows this much. The
+    Alpha-AN measures down to 3 uHz (Alpha-A User's Manual, Issue 7/2019
+    Rev. 3.5, p. 103 and p. 173), where one signal period lasts minutes to
+    days. The LCR meter programs in PICA start at 20 Hz (one period is
+    50 ms), so a short fixed limit is enough there.
+
+    Signal periods one point can need (same manual):
+      - 4 to 6 below 1 Hz with the reference measurement on (Tab. 18 and
+        Tab. 20, pp. 89-90);
+      - about 1 more for each decade of current range the Alpha switches
+        (p. 122). Auto ranging is always on in impedance mode (p. 108) and
+        is left alone here, so the current range is still chosen by the
+        Alpha; the ZG4 ranges run from 40 mA to 1.5 pA, about 11 decades
+        (p. 173).
+    6 + 11 + 1 spare = 18 periods, plus 60 s for commands and settling. A
+    long integration time (MTM) counts 4 times, for the sample and the
+    reference measurement with their delays.
+
+    Below about 4.5 uHz the VISA limit (SRQ_TIMEOUT_MAX_S) allows fewer, 12 at
+    3 uHz.
+
+    This is only a ceiling: the SRQ ends the wait as soon as the point is
+    done, so good points are never slowed down.
     """
-    return max(SRQ_TIMEOUT_MEASURE_S,
-               4.0 * max(float(mtm_s), 1.0 / float(freq_hz)) + 60.0)
+    period_s = 1.0 / float(freq_hz)
+    budget_s = 4.0 * max(float(mtm_s), period_s) + 14.0 * period_s + 60.0
+    return min(SRQ_TIMEOUT_MAX_S, max(SRQ_TIMEOUT_MEASURE_S, budget_s))
 
 
 def _still_resetting(inst):
@@ -97,20 +122,33 @@ def _still_resetting(inst):
 
 # Every Novocontrol executable command (ACV=, MTM=, GFR=, FRS=, ...) writes
 # 'OK' or one of these error codes into the result buffer; the response MUST
-# be read or later queries desynchronize. MST is the exception (no buffered
-# ack; completion is SRQ + ZRE?).
+# be read - otherwise it desynchronizes every later query. MST is sent
+# without reading an answer. The manual lists "OK" for it (p. 112), but its
+# own example program goes straight from MST to the SRQ and then ZRE?
+# (App. B, p. 183 and p. 188), and PICA does the same. TO CHECK on the instrument: when
+# that "OK" arrives. Until then a refused MST shows up as an SRQ timeout.
+# Codes: Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Tab. 22, pp. 170-171
+# (the command pages also write "CE" for the connection test, p. 99).
 CMD_ERROR_MEANINGS = {
+    "AR": "POT/GAL only: the current exceeds the fixed current range",
     "CA": "Cannot execute during an active calibration",
+    "CE": "System connection test (CONCHECK) required",
     "CR": "Required test-interface calibration does not exist (Recalibrate)",
     "CN": "Unavailable while the CE output of a POT/GAL interface is "
           "connected",
     "EC": "System connection test (CONCHECK) required",
     "ER": "General command error",
+    "HR": "The REF calibration of the IMP_HV150 mode is invalid",
     "II": "Command not supported by the connected test interface",
-    "IM": "Measurement type not supported in the current mode",
+    "IM": "Command not available in the current mode (MODE=)",
     "IP": "Invalid command parameter",
     "MR": "Not allowed while a measurement/calibration is running",
-    "RE": "Command error (see manual)",
+    "NA": "DC bias is not activated (DCE=1 must come first)",
+    "NC": "Unavailable while the CE output of a POT/GAL interface is not "
+          "connected",
+    "NI": "Calibration started without its _INIT command",
+    "NO": "The DC bias option is not installed in this mainframe",
+    "RE": "Range error: a parameter is outside the allowed range",
     "UC": "Unknown command",
 }
 
@@ -394,8 +432,22 @@ def abort_and_diagnose(inst):
 
 def wait_for_srq(inst, timeout_s, context):
     """Block until SRQ, then clear the request. Abort + diagnose on timeout."""
+    left = float(timeout_s)
     try:
-        inst.wait_for_srq(int(timeout_s * 1000))
+        # 1 s slices: Python sees Ctrl+C only between two VISA calls, and a
+        # point below 1 Hz can last minutes or hours.
+        while True:
+            step = min(1.0, left)
+            try:
+                inst.wait_for_srq(max(1, int(step * 1000)))
+                break
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError)
+                        or visa_error_code(exc) == VI_ERROR_TMO):
+                    raise
+            left -= step
+            if left <= 0:
+                raise TimeoutError("no SRQ")
     except Exception as exc:
         state = abort_and_diagnose(inst)
         raise TimeoutError(
@@ -685,7 +737,8 @@ def main():
         for i, freq in enumerate(freqs, 1):
             exec_cmd(inst, f"GFR={freq:.6e}")
             inst.read_stb()   # clear stale status before triggering
-            # MST leaves NO buffered ack: completion is SRQ + ZRE?.
+            # MST: the answer is not read (see CMD_ERROR_MEANINGS);
+            # completion is SRQ + ZRE? (Alpha-A manual, p. 88).
             inst.write("MST")
             wait_for_srq(inst, point_timeout_s(freq, args.mtm),
                          f"measurement at {freq:.6g} Hz")

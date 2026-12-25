@@ -32,10 +32,17 @@ def load_port(file_name, subdir=""):
     return module, path
 
 
+CAL_TASKS = {"REF_INIT": 2, "REF": 3, "SL_INIT": 6, "SL_SHORT": 7,
+             "SL_100": 8}
+
+
 class FakeAlpha:
     """Records every byte sent. Answers 'OK' to set commands by default.
 
-    ZRE? answers with a valid capacitive point unless told otherwise.
+    ZRE? answers with a valid capacitive point unless told otherwise. FRS?
+    and IAC? answer what was last set (*RST: 2-wire, DC coupling) and ZTSTAT?
+    reports the last ZRUNCAL task as successful, as in the Alpha-A manual
+    (Issue 7/2019 Rev. 3.5, pp. 106, 107 and 138).
     """
 
     def __init__(self, answers=None, srq_raises=False):
@@ -60,12 +67,31 @@ class FakeAlpha:
         self.traffic.append(("query", command))
         if command == "*IDN?":
             self.idn_timeouts.append(self.timeout)
-        answer = self.answers.get(command, "OK")
+        answer = self.answers.get(command, self._state_answer(command))
         if isinstance(answer, list):
             answer = answer.pop(0) if answer else "OK"
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def _state_answer(self, command):
+        """The answer to a query about a setting or task; "OK" otherwise."""
+        def last(prefix, default):
+            value = default
+            for cmd in self.commands:
+                if cmd == "*RST":
+                    value = default
+                elif cmd.startswith(prefix):
+                    value = cmd[len(prefix):]
+            return value
+        if command == "FRS?":
+            return "FRS=" + last("FRS=", "2")
+        if command == "IAC?":
+            return "IAC=" + last("IAC=", "0 1").split()[0] + " 0"
+        if command == "ZTSTAT?":
+            task = CAL_TASKS.get(last("ZRUNCAL=", ""), 1)
+            return f"ZTSTAT={task} 3"
+        return "OK"
 
     def clear(self):
         self.traffic.append(("clear", None))
@@ -254,14 +280,27 @@ def check_reset_raises_any_other_error_at_once(module):
 def check_connect_waits_for_an_alpha_still_resetting(module):
     """Start pressed a moment after a park (*RST): connect must wait."""
     fake = FakeAlpha({"*IDN?": [FakeVisaError(module.VI_ERROR_TMO),
-                                ALPHA_IDN]})
+                                ALPHA_IDN, ALPHA_IDN]})
     backend, _ = connected_backend(module, fake)
     backend.instrument = None
     with patch.object(module.time, "sleep"):
         backend.connect("GPIB0::10::INSTR")
     assert backend.instrument is fake
-    assert fake.commands[:2] == ["*IDN?", "*IDN?"] and fake.clears == 1
+    assert fake.commands[:3] == ["*IDN?"] * 3 and fake.clears == 1
     assert fake.timeout == 60000, "session timeout restored"
+    # Another instrument, slow to answer: *IDN? only, no device clear.
+    fake = FakeAlpha({"*IDN?": [FakeVisaError(module.VI_ERROR_TMO),
+                                "Keysight Technologies,E4991B,MY1,A.01"]})
+    backend, _ = connected_backend(module, fake)
+    backend.instrument = None
+    with patch.object(module.time, "sleep"):
+        try:
+            backend.connect("GPIB0::17::INSTR")
+        except ConnectionError as exc:
+            assert "not a Novocontrol Alpha" in str(exc)
+        else:
+            raise AssertionError("a non-Alpha was accepted")
+    assert fake.commands == ["*IDN?"] * 2 and fake.clears == 0
 
 
 def run_common_backend_checks(module, path, dc_bias_allowed=False):

@@ -114,6 +114,13 @@ def test_alpha_that_answers_is_reported_in_one_sentence():
     assert inst.closed and rm.closed
 
 
+def test_another_instrument_gets_idn_only():
+    inst = FakeInstrument({"*IDN?": "Keysight Technologies,E4991B,MY1,A.01"})
+    ok, headline, _, rm = _run(inst)
+    assert not ok and "is not an Alpha" in headline and "E4991B" in headline
+    assert inst.sent == ["*IDN?"] and inst.closed and rm.closed
+
+
 def test_only_queries_reach_the_instrument():
     inst = FakeInstrument(ANSWERS)
     _run(inst)

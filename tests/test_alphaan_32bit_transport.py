@@ -11,6 +11,7 @@ Runnable as plain Python as well as under pytest.
 import importlib.util
 import os
 import sys
+import types
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODULE_PATH = os.path.join(REPO_ROOT, "pica", "novocontrol",
@@ -256,12 +257,18 @@ class _ResettingAlpha:
         self.misses = misses
         self.iberr = iberr
         self.commands = []
+        self.timeout, self.timeouts_seen, self.clears = 60000, [], 0
+
+    def clear(self):
+        self.clears += 1
 
     def write(self, command):
         self.commands.append(command)
 
     def query(self, command):
         self.commands.append(command)
+        if command == "*IDN?":
+            self.timeouts_seen.append(self.timeout)
         if command == "*IDN?" and self.misses:
             self.misses -= 1
             raise alpha.GpibError("ENOL", iberr=self.iberr)
@@ -301,14 +308,85 @@ def test_connect_idn_waits_for_an_alpha_still_resetting():
     assert inst.commands == ["*IDN?"] * 3
 
 
+def test_reset_waits_through_a_timeout_too():
+    """EABO: addressed but silent. Short tries, device clear after each."""
+    inst = _ResettingAlpha(misses=3, iberr=alpha.EABO_CODE)
+    old_sleep = alpha.time.sleep
+    alpha.time.sleep = lambda s: None
+    try:
+        _backend_with(inst)._reset_and_set_impedance_mode()
+    finally:
+        alpha.time.sleep = old_sleep
+    assert inst.commands == ["*RST"] + ["*IDN?"] * 4 + ["MODE=IMP"]
+    assert inst.clears == 3 and inst.timeout == 60000
+    assert inst.timeouts_seen == [alpha.RESET_POLL_TIMEOUT_MS] * 4
+
+
+def test_a_timed_out_read_says_eabo_and_clear_reaches_the_driver():
+    driver, session = _session()
+    driver.ibrd = lambda *a: alpha.ERR | alpha.TIMO
+    driver.error_code = lambda: 6
+    driver.ibclr = lambda handle: driver.calls.append(("ibclr", handle)) or 0
+    try:
+        session.read()
+    except alpha.GpibError as exc:
+        assert exc.iberr == alpha.EABO_CODE
+    else:
+        raise AssertionError("a failed read returned")
+    session.clear()
+    assert ("ibclr", 7) in driver.calls
+
+
+def test_connecting_sends_no_device_clear_before_the_identity_is_known():
+    old_sleep = alpha.time.sleep
+    alpha.time.sleep = lambda s: None
+    try:
+        for idn, clears in (("ALPHA Analyzer", 1), ("Keysight,E4991B", 0)):
+            inst = _ResettingAlpha(misses=2, iberr=alpha.EABO_CODE)
+            real, order = inst.query, []
+
+            def query(command, real=real, idn=idn, order=order):
+                real(command)
+                order.append(idn)
+                return idn
+            inst.query = query
+            inst.clear = lambda inst=inst, order=order: (
+                order.append("clear"), setattr(inst, "clears", inst.clears + 1))
+            assert _backend_with(inst)._query_idn_until_answered(
+                15.0, "while connecting") == idn
+            assert inst.clears == clears and order[0] == idn, order
+            assert inst.timeout == 60000
+    finally:
+        alpha.time.sleep = old_sleep
+
+
+def test_calibration_is_parked_and_closed_before_the_user_is_told():
+    for path in (MODULE_PATH, VISA_EDITION_PATH):
+        mod = _load("cal_order", path)
+        for parked in (True, False):
+            order = []
+            gui = object.__new__(mod.AlphaAN_FreqScan_GUI)
+            gui.backend = types.SimpleNamespace(
+                connect=lambda a: order.append("connect"),
+                run_reference_calibration=lambda: order.append("ref") or "",
+                safe_state=lambda: order.append("park") or parked,
+                close_instrument=lambda: order.append("close"))
+            gui.cal_queue = types.SimpleNamespace(put=order.append)
+            gui._cal_loop("GPIB0::10::INSTR")
+            assert order[:4] == ["connect", "ref", "park", "close"]
+            kind, warning = order[4]
+            assert kind == "CAL_DONE"
+            assert ("could not be confirmed off" in warning) is not parked
+
+
 def test_idn_wait_raises_any_other_error_at_once():
-    inst = _ResettingAlpha(misses=5, iberr=6)    # EABO, not ENOL
+    inst = _ResettingAlpha(misses=5, iberr=1)    # ECIC: not a reset wait
     try:
         _backend_with(inst)._query_idn_until_answered(15.0, "while connecting")
     except alpha.GpibError as exc:
-        assert exc.iberr == 6
+        assert exc.iberr == 1
     else:
-        raise AssertionError("a non-ENOL error was retried")
+        raise AssertionError("another error was retried")
     assert inst.commands == ["*IDN?"]
 
 
@@ -338,7 +416,7 @@ def test_both_editions_share_the_safety_ceilings():
         raw_source = handle.read()
     with open(VISA_EDITION_PATH, encoding="utf-8") as handle:
         visa_source = handle.read()
-    for marker in ("FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6",
+    for marker in ("FREQ_HW_MIN, FREQ_HW_MAX = 3e-6, 20e6",
                    "ZG4_INTERFACE_CODE"):
         assert marker in raw_source and marker in visa_source
 

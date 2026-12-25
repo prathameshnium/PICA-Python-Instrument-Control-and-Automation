@@ -88,6 +88,7 @@ class FakeAlpha:
             cmd, "OK")
 
     def poll(self):
+        self.sent.append("poll")
         return 0
 
     def wait_srq(self, code):
@@ -132,6 +133,7 @@ def test_gpib_reset_retries_after_eabo():
 def test_gpib_identify_refuses_a_non_alpha():
     alpha = FakeAlpha(idn="Keysight Technologies,E4991B,MY1,A.01")
     assert gpib.identify(alpha) is False
+    assert alpha.sent == ["*IDN?"]
     assert "not an Alpha" in _gpib_log()
     assert gpib.identify(FakeAlpha()) is True
 
@@ -318,7 +320,7 @@ def _run_visa_main(argv, inst):
 def test_visa_non_alpha_is_not_reset():
     inst = FakeInst(idn="Keysight Technologies,E4991B,MY1,A.01\n")
     _run_visa_main(["--address", "GPIB0::17::INSTR", "--reset-test"], inst)
-    assert "*RST" not in inst.sent and inst.closed
+    assert inst.sent == ["*IDN?"] and inst.closed
 
 
 def test_visa_failed_idn_is_not_reset():

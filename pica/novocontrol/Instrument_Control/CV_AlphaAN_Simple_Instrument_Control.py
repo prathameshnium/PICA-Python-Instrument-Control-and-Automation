@@ -21,10 +21,13 @@
                checked before any byte is sent), switched on at 0 V, ramped
                in 0.5 V steps, and at the end, on error and on Ctrl-C
                ramped to 0 V and switched off BEFORE the generator safe
-               state (MBK, ACV=0, ZCONSPL=0) and *RST. The DCV/DCE syntax
-               is UNVERIFIED against the Alpha manual (see
-               AlphaAN_Backend._dc_bias_command, the only place a bias
-               command is formed).
+               state (MBK, ACV=0, ZCONSPL=0) and *RST. The bias
+               commands follow the Alpha-A User's Manual, Issue 7/2019
+               Rev. 3.5, pp. 101-102 (see AlphaAN_Backend.
+               _dc_bias_command, the only place one is formed). When bias +
+               AC peak passes 4.15 V the V1 input is AC coupled (pp. 85-87
+               and 107); then frequencies below 1 Hz are refused and below
+               1 kHz warned.
 
  INSTRUMENT:   The lab system this module was written for, read from
                WinALPHA's auto-detect on 22 Oct 2026:
@@ -36,8 +39,8 @@
                             E4991B shares that bus at 17
                  DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
                             dc bias option B (novocontrol.de/php/ana_alpha_main.php);
-                            not measured on this unit. TO SETTLE: confirm
-                            in the Alpha manual
+                            not measured on this unit. Limits:
+                            Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 
  The pure functions, backend, link and worker are copied from the GUI
  module (PICA programs are self-contained; nothing is imported between
@@ -82,7 +85,7 @@ MTM_S = 0.5                  # integration time (s); the Alpha never integrates 
 WIRE_MODE = "2"              # ZG4 wire mode (FRS): "2" | "3" | "4"
 # ---------------------------------------------------------------
 
-VERSION = "1.0"
+VERSION = "1.1"
 MODULE_NAME = "CV_AlphaAN_Simple_Instrument_Control"
 
 # --- Absolute hardware safety limits (Alpha-AN DC bias) ---
@@ -146,6 +149,12 @@ class BusError(Exception):
     """A VISA failure while opening the link. No retry (gentle GPIB): the
     worker ends the run on it, with the bias ramped to 0 V and off."""
 
+
+SAMPLE_CHARGE_TEXT = (
+    "NOTE: the sample may still hold charge from the last bias. The Alpha "
+    "normally opens its current input after a point, so ramping the bias to "
+    "0 V may not discharge it (Alpha-A manual, p. 120). Short the sample "
+    "before touching or removing it.")
 
 BIAS_OFF_FAILED_TEXT = (
     "BIAS_OFF_FAILED: the DC bias could NOT be confirmed 0 V and off. "
@@ -497,6 +506,8 @@ def validate_params(p):
         p["v_step"], int(p["n_cycles"]), p["ladder"],
     )
     check_bias_cap(p["waveform"])
+    p["low_accuracy_hz"] = check_v1_coupling(
+        max(abs(v) for _, _, v in p["waveform"]), p["ac_bias"], p["freqs"])
     return p
 
 
@@ -511,7 +522,7 @@ def check_bias_cap(waveform):
 
 def freq_tag(freq):
     """Frequency for the file name: whole Hz as before, sub-Hz frequencies
-    (the Alpha goes down to 30 uHz) written so they stay distinct."""
+    (the Alpha goes down to 3 uHz) written so they stay distinct."""
     if freq >= 1.0:
         return f"{freq:.0f}"
     return f"{freq:g}".replace(".", "p")
@@ -525,9 +536,10 @@ def freq_tag(freq):
 # SAFETY CONSTANTS - hardware ceilings. NEVER raise these to "make it work".
 # ===============================================================================
 
-# Alpha-AN generator span, from the manual. Every requested frequency is
+# Alpha-AN generator span, 3 uHz - 20 MHz (Alpha-A User's Manual, Issue
+# 7/2019 Rev. 3.5, p. 103 and p. 173). Every requested frequency is
 # checked against this before a single byte reaches the bus.
-FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
+FREQ_HW_MIN, FREQ_HW_MAX = 3e-6, 20e6
 
 # Generator AC amplitude ceiling (Vrms), from the ZG4 spec: 3 Vrms up to
 # 4 MHz, 2 Vrms from 4 to 10 MHz (ZG4 technical data chart), 1 Vrms above
@@ -571,20 +583,33 @@ STATUS_MEANINGS = {
 # Acknowledgment strings a Novocontrol executable command leaves in the
 # result buffer. Every set command (ACV=, MTM=, GFR=, FRS=, ...) answers
 # "OK" on success or one of these codes on failure, and that response MUST
-# be read - otherwise it desynchronizes every later query. (MST is the
-# exception: it leaves no buffered ack; completion is SRQ + ZRE?.)
+# be read - otherwise it desynchronizes every later query. MST is sent
+# without reading an answer. The manual lists "OK" for it (p. 112), but its
+# own example program goes straight from MST to the SRQ and then ZRE?
+# (App. B, p. 183 and p. 188), and PICA does the same. TO CHECK on the instrument: when
+# that "OK" arrives. Until then a refused MST shows up as an SRQ timeout.
+# Codes: Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Tab. 22, pp. 170-171
+# (the command pages also write "CE" for the connection test, p. 99).
 CMD_ERROR_MEANINGS = {
+    "AR": "POT/GAL only: the current exceeds the fixed current range",
     "CA": "Cannot execute during an active calibration",
+    "CE": "System connection test (CONCHECK) required",
     "CR": "Required test-interface calibration does not exist (Recalibrate)",
     "CN": "Unavailable while the CE output of a POT/GAL interface is "
           "connected",
     "EC": "System connection test (CONCHECK) required",
     "ER": "General command error",
+    "HR": "The REF calibration of the IMP_HV150 mode is invalid",
     "II": "Command not supported by the connected test interface",
-    "IM": "Measurement type not supported in the current mode",
+    "IM": "Command not available in the current mode (MODE=)",
     "IP": "Invalid command parameter",
     "MR": "Not allowed while a measurement/calibration is running",
-    "RE": "Command error (see manual)",
+    "NA": "DC bias is not activated (DCE=1 must come first)",
+    "NC": "Unavailable while the CE output of a POT/GAL interface is not "
+          "connected",
+    "NI": "Calibration started without its _INIT command",
+    "NO": "The DC bias option is not installed in this mainframe",
+    "RE": "Range error: a parameter is outside the allowed range",
     "UC": "Unknown command",
 }
 
@@ -593,19 +618,41 @@ ZG4_INTERFACE_CODE = 5
 
 # Timeouts (s) for the SRQ waits. A REF calibration takes ~30 s.
 SRQ_TIMEOUT_MEASURE_S = 120.0
+# VISA timeouts are 32-bit milliseconds, so no wait may pass 4.29e6 s.
+SRQ_TIMEOUT_MAX_S = 4.0e6
 SRQ_TIMEOUT_CAL_S = 300.0
 
 
 def point_timeout_s(freq_hz, mtm_s):
-    """SRQ budget for one point.
+    """How long to wait for one point before calling it failed (seconds).
 
-    A point integrates the sample and (reference mode "Always") the
-    reference, each for at least MTM and at least one signal period. A fixed
-    120 s budget is too short below ~0.02 Hz or above MTM ~55 s, so scale it;
-    never go below SRQ_TIMEOUT_MEASURE_S.
+    Only the Novocontrol programs need a limit that grows this much. The
+    Alpha-AN measures down to 3 uHz (Alpha-A User's Manual, Issue 7/2019
+    Rev. 3.5, p. 103 and p. 173), where one signal period lasts minutes to
+    days. The LCR meter programs in PICA start at 20 Hz (one period is
+    50 ms), so a short fixed limit is enough there.
+
+    Signal periods one point can need (same manual):
+      - 4 to 6 below 1 Hz with the reference measurement on (Tab. 18 and
+        Tab. 20, pp. 89-90);
+      - about 1 more for each decade of current range the Alpha switches
+        (p. 122). Auto ranging is always on in impedance mode (p. 108) and
+        is left alone here, so the current range is still chosen by the
+        Alpha; the ZG4 ranges run from 40 mA to 1.5 pA, about 11 decades
+        (p. 173).
+    6 + 11 + 1 spare = 18 periods, plus 60 s for commands and settling. A
+    long integration time (MTM) counts 4 times, for the sample and the
+    reference measurement with their delays.
+
+    Below about 4.5 uHz the VISA limit (SRQ_TIMEOUT_MAX_S) allows fewer, 12 at
+    3 uHz.
+
+    This is only a ceiling: the SRQ ends the wait as soon as the point is
+    done, so good points are never slowed down.
     """
-    return max(SRQ_TIMEOUT_MEASURE_S,
-               4.0 * max(float(mtm_s), 1.0 / float(freq_hz)) + 60.0)
+    period_s = 1.0 / float(freq_hz)
+    budget_s = 4.0 * max(float(mtm_s), period_s) + 14.0 * period_s + 60.0
+    return min(SRQ_TIMEOUT_MAX_S, max(SRQ_TIMEOUT_MEASURE_S, budget_s))
 
 
 def stop_wait_s(freqs, mtm_s):
@@ -615,15 +662,14 @@ def stop_wait_s(freqs, mtm_s):
     within STOP_POLL_S during the *RST rejoin wait, but a bias ramp (up to
     -20 -> +20 V) or one *IDN? try still runs to its end; then the running
     point is aborted (MBK), the bias ramped down and the link closed. This
-    window is far longer than that on purpose: it still allows the longest
-    single point, so the STOP OVERDUE banner only appears when the Alpha
-    has really stopped answering. Every window shorter than the real
-    shutdown lets the window thread touch the VISA session while the
-    worker still uses it.
+    window is far longer than that on purpose, so the STOP OVERDUE banner
+    only appears when the Alpha has really stopped answering.
+
+    It does not grow with the point: Stop aborts a running point, and at
+    very low frequency point_timeout_s would keep the "bias not confirmed
+    off" banner back for hours. freqs and mtm_s are kept for the callers.
     """
-    worst = max((point_timeout_s(f, mtm_s) for f in freqs),
-                default=SRQ_TIMEOUT_MEASURE_S)
-    return worst + ramp_time_s(2 * V_ABS_MAX) + 15.0
+    return SRQ_TIMEOUT_MEASURE_S + ramp_time_s(2 * V_ABS_MAX) + 15.0
 
 # After *RST the Alpha drops off the GPIB bus while it reinitializes (no
 # listener: every write fails with VI_ERROR_NLISTENERS, NI-488.2's ENOL) and
@@ -645,7 +691,7 @@ RESET_RETRY_INTERVAL_S = 0.5
 RESET_POLL_TIMEOUT_MS = 3000
 CONNECT_READY_TIMEOUT_S = 15.0
 # Stop during a point or a rejoin wait (CV-2, 27 Oct 2026): a point's SRQ
-# wait (460 s at 0.01 Hz, hours at 1e-4 Hz) is waited in SRQ_SLICE_S slices
+# wait (1860 s at 0.01 Hz, hours at 1e-4 Hz) is waited in SRQ_SLICE_S slices
 # and the settle/retry sleeps in STOP_POLL_S slices, with the Stop flag
 # checked between slices. Waiting for SRQ is a local driver wait: no byte
 # goes on the bus, so the slices cannot disturb the measurement.
@@ -670,6 +716,34 @@ DEFAULT_ALPHA_PAD = 10
 
 EPS0_SI = 8.8541878128e-12   # F/m  - used for the geometric capacitance C0
 EPS0_CM = 8.8541878128e-14   # F/cm - used only so sigma lands in S/cm
+
+# --- V1 input coupling for DC bias (Alpha-A User's Manual, Issue 7/2019
+# Rev. 3.5, pp. 85-87 and p. 107; the Alpha/Beta User's Manual says the same,
+# p. 61) ---
+# The Alpha measures the voltage on the sample at its V1 input. With DC
+# coupling V1 sees the bias as well, and with a ZG4 it takes only about
+# 4.5 V peak. The Alpha does not detect an overload by itself (p. 87).
+# With AC coupling a capacitor in front of V1 removes the DC part, so only the
+# AC signal is measured; the bias on the sample is not reduced. It is an RC
+# high-pass filter with a 0.5 Hz cutoff that the Alpha does not correct for
+# (WinDETA 6.07 manual, Issue 12/2020, p. 570; Alpha-A manual, p. 65). So:
+#   - below about 1 Hz V1 is suppressed (p. 86): refused here;
+#   - the filter shifts the phase by about 0.5 Hz / f, so tan delta may be off
+#     by up to that much: 0.05 at 10 Hz, 0.0005 at 1 kHz. Warned below 1 kHz.
+#     (The reference measurement may cancel it, p. 68; TO CHECK on the
+#     instrument: one capacitor at 0 V, first IAC=0 1, then IAC=1 1.)
+#   - its time constant is 1 / (2 pi 0.5 Hz) = 0.32 s, so after each bias step
+#     V1 needs time: 2 s leave about 0.2 % of the step.
+# The manual asks for AC coupling above 4.24 V (p. 107) and gives 4.5 V as the
+# range (p. 85). The limit here is lower, so that the real peak stays below
+# 4.5 V at every frequency with the generator's tolerance: bias +/-10 mV,
+# AC +/-(1 % + 1 % per MHz) (p. 173); the worst case is 2 Vrms at 10 MHz.
+# With AC coupling the ZG4 input takes +/-45 V in total (Tab. 16, p. 85).
+# The most this program can apply is V_ABS_MAX (20 V) + 4.24 V AC peak.
+V1_DC_COUPLED_MAX_PEAK_V = 4.15
+V1_AC_COUPLED_WARN_HZ = 1000.0
+V1_AC_COUPLED_MIN_HZ = 1.0
+V1_AC_SETTLE_S = 2.0
 
 # Wire modes exposed by the ZG4 interface.
 WIRE_MODES = ("2", "3", "4")
@@ -771,6 +845,52 @@ def validate_alpha_parameters(frequencies, acv, mtm, wire_mode):
         raise ValueError(f"Wire mode must be one of {WIRE_MODES}.")
 
 
+def v1_peak_voltage(max_bias_v, acv_vrms):
+    """Highest voltage at V1 over a run: |bias| plus the AC peak (V)."""
+    return abs(float(max_bias_v)) + math.sqrt(2.0) * float(acv_vrms)
+
+
+def v1_needs_ac_coupling(max_bias_v, acv_vrms):
+    """True when bias + AC peak is more than V1 takes with DC coupling."""
+    return v1_peak_voltage(max_bias_v, acv_vrms) > V1_DC_COUPLED_MAX_PEAK_V
+
+
+def v1_coupling_text(max_bias_v, acv_vrms):
+    """One line for the log: which V1 coupling this run uses and why."""
+    peak = v1_peak_voltage(max_bias_v, acv_vrms)
+    if v1_needs_ac_coupling(max_bias_v, acv_vrms):
+        return (f"V1 input: AC coupled (IAC=1 1), because bias + AC peak "
+                f"reaches {peak:.2f} V and DC coupling allows only "
+                f"{V1_DC_COUPLED_MAX_PEAK_V:g} V.")
+    return (f"V1 input: DC coupled (IAC=0 1); bias + AC peak reaches "
+            f"{peak:.2f} V, within {V1_DC_COUPLED_MAX_PEAK_V:g} V.")
+
+
+def v1_settle_s(max_bias_v, acv_vrms, delay_s):
+    """Wait after a bias step (s): the user's delay, but at least
+    V1_AC_SETTLE_S when V1 is AC coupled."""
+    if v1_needs_ac_coupling(max_bias_v, acv_vrms):
+        return max(float(delay_s), V1_AC_SETTLE_S)
+    return float(delay_s)
+
+
+def check_v1_coupling(max_bias_v, acv_vrms, frequencies):
+    """Raise ValueError when a frequency is too low for the AC coupling this
+    bias needs. Returns the frequencies measured with reduced accuracy."""
+    if not v1_needs_ac_coupling(max_bias_v, acv_vrms):
+        return []
+    low = [f for f in frequencies if f < V1_AC_COUPLED_MIN_HZ]
+    if low:
+        raise ValueError(
+            f"{', '.join(f'{f:g}' for f in low)} Hz cannot be measured with "
+            f"this bias: bias + AC peak is "
+            f"{v1_peak_voltage(max_bias_v, acv_vrms):.2f} V, so the Alpha's "
+            f"V1 input must be AC coupled, and that suppresses signals below "
+            f"about {V1_AC_COUPLED_MIN_HZ:g} Hz. Use a higher frequency, or "
+            f"keep bias + AC peak at or below {V1_DC_COUPLED_MAX_PEAK_V:g} V.")
+    return [f for f in frequencies if f < V1_AC_COUPLED_WARN_HZ]
+
+
 class AlphaAN_Backend:
     """All GPIB traffic with the Novocontrol Alpha-AN mainframe.
 
@@ -791,8 +911,8 @@ class AlphaAN_Backend:
         # DC bias state (C-V module only). _bias_touched is set before the
         # first bias byte is sent and cleared once the bias is confirmed 0 V
         # and off, so every shutdown path knows whether bias-off is needed.
-        # _bias_level is the last level the Alpha acknowledged (no DCV? read
-        # back is used: its syntax is unverified).
+        # _bias_level is the last level the Alpha acknowledged (DCV? is not
+        # used).
         self._bias_touched = False
         self._bias_level = 0.0
         # True from the *RST write in _reset_and_set_impedance_mode until
@@ -911,9 +1031,8 @@ class AlphaAN_Backend:
         Every Novocontrol set command (ACV=, MTM=, GFR=, FRS=, ...) writes
         'OK' (or an error code) into the result buffer, and that response
         MUST be read - unread acks desynchronize every later query, e.g.
-        ZRE? would return a stale 'OK' instead of data. MST is the one
-        exception (no buffered ack; completion is SRQ + ZRE?) and is
-        written directly, never through here.
+        ZRE? would return a stale 'OK' instead of data. MST is
+        written directly, never through here (see CMD_ERROR_MEANINGS).
         """
         resp = self.instrument.query(cmd).strip(" \t\r\n\x00\x10")
         if resp != "OK":
@@ -931,19 +1050,32 @@ class AlphaAN_Backend:
         which put nothing on the bus. Through 64-bit Keysight VISA the write
         hangs until the session timeout instead (VI_ERROR_TMO). Both are
         retried: each try runs on a short timeout, a timed-out try is
-        followed by a device clear (flushes any half-received command), and
+        followed by a device clear (after *RST; while
+        connecting only once the instrument has said it is the Alpha), and
         the session timeout is restored afterwards. Any other error is
         raised at once.
         Returns the *IDN? answer.
         """
         inst = self.instrument
         start = time.monotonic()
+        clear_due = False
         session_timeout = inst.timeout
         inst.timeout = RESET_POLL_TIMEOUT_MS
         try:
             while True:
                 try:
-                    return inst.query("*IDN?")
+                    idn = inst.query("*IDN?")
+                    if clear_due and any(k in idn.upper() for k in
+                                         ("ALPHA", "NOVOCONTROL")):
+                        # It is the Alpha: drop what the timed-out tries
+                        # left behind and ask once more.
+                        clear_due = False
+                        try:
+                            inst.clear()
+                        except Exception as clear_exc:
+                            print(f"  Device clear failed: {clear_exc}")
+                        idn = inst.query("*IDN?")
+                    return idn
                 except Exception as exc:
                     code = visa_error_code(exc)
                     if code not in (VI_ERROR_NLISTENERS, VI_ERROR_TMO):
@@ -953,7 +1085,12 @@ class AlphaAN_Backend:
                             else "timeout")
                     print(f"  Waiting for the Alpha {situation}: "
                           f"{elapsed:.1f} s, {kind}.")
-                    if code == VI_ERROR_TMO:
+                    if code == VI_ERROR_TMO and not getattr(
+                            self, "_alpha_rebooting", False):
+                        # Connecting: not known to be the Alpha yet, so no
+                        # device clear until it has identified itself.
+                        clear_due = True
+                    elif code == VI_ERROR_TMO:
                         try:
                             inst.clear()
                         except Exception as clear_exc:
@@ -965,7 +1102,10 @@ class AlphaAN_Backend:
                             f"{exc}") from exc
                 self._pause(RESET_RETRY_INTERVAL_S)
         finally:
-            inst.timeout = session_timeout
+            try:
+                inst.timeout = session_timeout
+            except Exception as exc:     # must not hide the real error
+                print(f"  Warning: session timeout not restored: {exc}")
 
     def _reset_and_set_impedance_mode(self,
                                       timeout_s=RESET_READY_TIMEOUT_S):
@@ -1156,6 +1296,7 @@ class AlphaAN_Backend:
         # it, so the mes_def's "Off" is matched by construction.
         self._exec(f"FRS={p['wire_mode']}")
         self._exec("DRS=0 0")       # driven shields off
+        self._set_v1_coupling(p["max_bias_v"], p["acv"])
 
         self._exec(f"ACV={p['acv']:.6g}")
         self._exec(f"MTM={p['mtm']:.6g}")
@@ -1165,6 +1306,25 @@ class AlphaAN_Backend:
 
         print(f"  Configured: ACV={p['acv']} Vrms, MTM={p['mtm']} s, "
               f"FRS={p['wire_mode']}-wire")
+
+    def _set_v1_coupling(self, max_bias_v, acv_vrms):
+        """IAC=<1 AC | 0 DC> 1 for the whole run, read back (Alpha-A manual,
+        p. 86 and p. 107). *RST leaves DC coupling. Sent before the generator
+        and the bias are switched on. One setting per run, chosen from the
+        largest bias, so no step can appear inside a loop. A read-back that
+        does not match raises: the data would be wrong without any status."""
+        want = 1 if v1_needs_ac_coupling(max_bias_v, acv_vrms) else 0
+        self._exec(f"IAC={want} 1")
+        answer = self.instrument.query("IAC?").strip(" \t\r\n\x00\x10")
+        name, _, values = answer.partition("=")
+        fields = values.split()
+        if (name.strip() != "IAC" or len(fields) != 2
+                or fields[0] != str(want) or fields[1] not in ("0", "1")):
+            raise RuntimeError(
+                f"V1 coupling not confirmed: sent IAC={want} 1, IAC? answered "
+                f"{answer!r}.")
+        print(f"  V1 coupling: {'AC' if want else 'DC'} (bias + AC peak up "
+              f"to {v1_peak_voltage(max_bias_v, acv_vrms):.2f} V).")
 
     # --- per-point -------------------------------------------------------
 
@@ -1185,8 +1345,9 @@ class AlphaAN_Backend:
         # point cannot let wait_for_srq latch onto a leftover completion.
         inst.read_stb()
         self._task_may_be_running = True
-        # MST leaves NO buffered ack (unlike set commands): completion is
-        # signalled by SRQ and the result is fetched with ZRE?.
+        # MST: the answer is not read (see CMD_ERROR_MEANINGS). Completion
+        # is signalled by SRQ and the result is fetched with ZRE?
+        # (Alpha-A manual, p. 88).
         inst.write("MST")
         self._wait_for_srq(timeout_s, f"measurement at {freq:.6g} Hz")
 
@@ -1198,24 +1359,14 @@ class AlphaAN_Backend:
     def _dc_bias_command(self, action, volts=0.0, tolerant=False):
         """THE ONLY PLACE THIS PROGRAM FORMS A DC BIAS COMMAND.
 
-        UNVERIFIED against the Alpha manual. What the public sources settle
-        (checked 22 Oct 2026):
-          - JUMP (github.com/JMoVS/JUMP, MeasurementHardware.py, class
-            ALPHA) never sends a bias command, but its ack parser maps the
-            answer "NA" to "DC bias is not activated ... use DCE=1 to
-            activate it": so DCE=1 enables the bias, and a bias-dependent
-            command answers NA while it is off.
-          - Novocontrol's Alpha-A technical data (rev. C): dc bias range
-            +/-40 V with mainframe option B, 1 mV resolution, +/-10 mV
-            accuracy, current limit about +/-70 mA, 50 ohm output impedance.
-        TO SETTLE with the Alpha manual (still missing, 23 Dec 2026; the
-        public Novocontrol pages do not show these commands).
-        NOT settled: the DCV value format and unit (assumed volts, written
-        with 3 decimals = the 1 mV resolution), whether DCE=0 is "off",
-        whether DCV must come before or after DCE=1, and what *RST does to
-        either (the copied close path assumes *RST leaves DCE=0). If the
-        manual says otherwise, correct the three command strings below and
-        nothing else.
+        Alpha-A User's Manual, Issue 7/2019 Rev. 3.5:
+          - DCE=1 / DCE=0 (p. 101): switches the bias generator on / off.
+            DCE=0 also sets the bias to 0 V and disconnects the generator.
+          - DCV=<volts> (p. 102): accepted only after DCE=1, else "NA".
+            Range +/-40 V with a ZG4.
+          - Resolution 1 mV, accuracy +/-10 mV, limit about +/-70 mA,
+            50 ohm output (p. 173).
+          - *RST leaves the bias disabled and at 0 V (p. 101 and p. 102).
 
         action: "level" (DCV=<volts>), "enable" (DCE=1), "disable" (DCE=0).
         The 20 V cap is checked here, before the command is formed.
@@ -1228,11 +1379,11 @@ class AlphaAN_Backend:
                 raise ValueError(
                     f"Bias {volts} V blocked by the hardcoded "
                     f"{V_ABS_MAX:g} V cutoff.")
-            cmd = f"DCV={volts:.3f}"           # UNVERIFIED syntax
+            cmd = f"DCV={volts:.3f}"           # p. 102
         elif action == "enable":
-            cmd = "DCE=1"                      # enable: confirmed by JUMP's NA text
+            cmd = "DCE=1"                      # p. 101
         elif action == "disable":
-            cmd = "DCE=0"                      # UNVERIFIED (assumed the inverse)
+            cmd = "DCE=0"                      # p. 101: 0 V and disconnected
         else:
             raise ValueError(f"unknown DC bias action {action!r}")
         self._bias_touched = True
@@ -1248,11 +1399,11 @@ class AlphaAN_Backend:
     def dc_bias_on(self):
         """Switch the DC bias on at 0 V. Raises on a refused command.
 
-        The level is zeroed first (tolerated: with the bias still off the
-        Alpha may answer NA), then enabled, then zeroed again strictly, so
-        the bias never comes on at a stale level.
+        Runs only after the *RST of initialize_instrument, which leaves the
+        level at 0 V (Alpha-A manual, p. 102), so the bias comes on at 0 V.
+        DCV= is refused before DCE=1 (same page), so the level is written
+        and checked right after it.
         """
-        self._dc_bias_command("level", 0.0, tolerant=True)
         self._dc_bias_command("enable")
         self._dc_bias_command("level", 0.0)
 
@@ -1358,9 +1509,9 @@ class AlphaAN_Backend:
             if not bias_off:
                 self.dc_bias_off()
             try:
-                # *RST parks the generator (ACV=0, DCE=0 - the DCE part is
-                # unverified, hence the explicit bias-off above) and
-                # preserves the stored calibration tables.
+                # *RST parks the generator (ACV=0, DCE=0: Alpha-A manual,
+                # p. 99 and p. 101) and preserves the stored calibration
+                # tables. The bias was already switched off above.
                 self.instrument.write("*RST")
                 time.sleep(0.2)
             except Exception as e:
@@ -1454,7 +1605,8 @@ class AlphaANLink:
         then the DC bias on at 0 V. Every command's "OK" is read."""
         self.config = dict(p)
         self.backend.initialize_instrument(
-            {"acv": p["ac_bias"], "mtm": p["mtm"], "wire_mode": p["wire_mode"]})
+            {"acv": p["ac_bias"], "mtm": p["mtm"], "wire_mode": p["wire_mode"],
+             "max_bias_v": max(abs(v) for _, _, v in p["waveform"])})
         # CV mode: start at 0 V with bias output enabled; sweep sets values.
         self.backend.dc_bias_on()
         self.sleep(BIAS_ON_SETTLE_S)
@@ -1541,8 +1693,9 @@ class AlphaANLink:
         return zr, zi, status, f_act
 
     def fetch_monitors(self):
-        """Vdc, Idc, Vac, Iac: no verified Alpha query exists for them, so
-        nothing is sent and the columns are NaN (kept for the file format)."""
+        """Vdc, Idc, Vac, Iac: not read, so the columns are NaN (kept for
+        the file format). The Alpha can report them with ZDCA? and ZEXTRE?
+        (Alpha-A manual, p. 124 and p. 126); PICA does not use them yet."""
         return (float("nan"),) * 4
 
 
@@ -1689,6 +1842,7 @@ class CVWorker:
             return f"{value:g}" if isinstance(value, float) else str(value)
 
         v_max_txt = f"{p['v_max']:g}" if p["cycle_mode"] else "n/a"
+        max_bias = max(abs(v) for _, _, v in p["waveform"])
         lines = [
             f"# PICA {MODULE_NAME} v{VERSION} | file {k + 1} of {len(freqs)}",
             f"# [instrument] idn={header_value(self.link.idn)} | "
@@ -1709,15 +1863,22 @@ class CVWorker:
             f"mtm_s={p['mtm']:g} | wire_mode={header_value(p['wire_mode'])} | "
             f"settings=acknowledged OK, not read back | "
             f"zrefmode=-3 | zllcor=1 | zslcal=1 | drs=0 0 | mode=IMP | "
-            f"dc_bias=DCV/DCE (syntax UNVERIFIED against the Alpha manual) | "
+            f"dc_bias=DCE/DCV | "
+            f"v1_coupling={'AC (IAC=1 1)' if v1_needs_ac_coupling(max_bias, p['ac_bias']) else 'DC (IAC=0 1)'} | "
+            f"v1_peak_v={v1_peak_voltage(max_bias, p['ac_bias']):.3f} | "
+            f"wait_after_bias_step_s={v1_settle_s(max_bias, p['ac_bias'], p['delay']):g} | "
             f"monitors=none (Vdc/Idc/Vac/Iac columns NaN) | "
             f"trigger=MST + SRQ | result=ZRE? (Zs', Zs'', f_actual, status)",
             f"# [timing] run_start={self.start_iso} | file_start={iso_now()} | t_s=seconds since run_start",
-            f"# waveform: {header_value(waveform_text(p, freq))}",
+            f"# waveform: {header_value(waveform_text(dict(p, delay=v1_settle_s(max_bias, p['ac_bias'], p['delay'])), freq))}",
             f"# segments: {segment_text(p['cycle_mode'], p['shape'])}; Cycle counts from 1",
             "# note: Alpha-A technical data: dc bias +/-40 V with option B, current limit about +/-70 mA, "
             "50 ohm output impedance; this unit is type ANB (has option B) and this program caps at +/-20 V; "
             "no DC current is measured",
+            "# note: with v1_coupling=AC, tan delta may be off by up to about 0.5/f, and G by that times "
+            "omega*Cp (0.5 Hz filter in front of V1, not corrected by the Alpha)",
+            "# note: between points the Alpha normally opens its current input, so the sample is at the bias "
+            "only while a point is measured; a longer delay does not polarise it (Alpha-A manual, p. 120)",
             "# columns: R_raw = Zs' and X_raw = Zs'' (ohm, series) from ZRE?; the 18 derived columns use "
             "f_actual(Hz), the frequency the Alpha produced; Frequency is the requested one",
             "# status: 2 valid | 0 no result | 1 still measuring | 3 V1 out of range (sample) | "
@@ -1787,14 +1948,27 @@ class CVWorker:
             # before the link is opened and before any byte is sent.
             validate_alpha_parameters(p["freqs"], p["ac_bias"], p["mtm"], p["wire_mode"])
             check_bias_cap(p["waveform"])
+            max_bias = max(abs(v) for _, _, v in p["waveform"])
+            low_hz = check_v1_coupling(max_bias, p["ac_bias"], p["freqs"])
+            settle_s = v1_settle_s(max_bias, p["ac_bias"], p["delay"])
             self.status("CONNECTING")
             self.link.stop_event = self.stop_event
             self.once(self.link.open, "open")
             self.once(self.link.identify, "identify")
             self.log(f"Connected: {self.link.idn} | ZG4 interface code {self.link.interface_code}")
-            self.log("DC bias commands DCV/DCE are UNVERIFIED against the Alpha manual; "
-                     "the bias is ramped in "
+            self.log("DC bias is ramped in "
                      f"{RAMP_STEP_V:g} V steps and capped at {V_ABS_MAX:g} V.")
+            self.log(v1_coupling_text(max_bias, p["ac_bias"]))
+            if low_hz:
+                self.log("WARNING: reduced accuracy at "
+                         f"{', '.join(f'{f:g}' for f in low_hz)} Hz: with AC "
+                         "coupling tan delta may be off by up to about 0.5/f "
+                         f"({0.5 / min(low_hz):.2g} at {min(low_hz):g} Hz).")
+            if p["wire_mode"] == "4" and v1_needs_ac_coupling(max_bias, p["ac_bias"]):
+                self.log("WARNING: 4-wire mode with AC coupling: V low can follow the "
+                         "bias between points and settle only while a point is measured. "
+                         "Not yet checked on the instrument; use 2-wire mode, or compare "
+                         "with a known capacitor first.")
             self.once(lambda: self.link.configure(p), "configure")
             snap = self.once(self.link.snapshot, "snapshot")
             self.log(f"Alpha-AN configured (ACV {p['ac_bias']:g} Vrms, MTM {p['mtm']:g} s, "
@@ -1819,9 +1993,18 @@ class CVWorker:
                                        f"next_v={p['ladder'][cycle - 1]:g}")
                         if wait_with_stop(p["ladder_pause"], self.stop_event, sleep=self.sleep):
                             raise StopRequested()
+                    # The first point of a file also settles: the ramp back
+                    # to 0 V after the previous file was a bias step too.
+                    moved = (last_cycle is None
+                             or abs(v - self.link.bias_voltage()) >= RAMP_SKIP_V)
                     last_cycle = cycle
+                    # Not cleared by a point at 0 V: one short point may not
+                    # discharge the sample (see SAMPLE_CHARGE_TEXT).
+                    if abs(v) >= RAMP_SKIP_V:
+                        self.last_bias = v
                     self.once(lambda v=v: self.link.ramp_bias(v), "set bias")
-                    if wait_with_stop(p["delay"], self.stop_event, sleep=self.sleep):
+                    if wait_with_stop(settle_s if moved else p["delay"],
+                                      self.stop_event, sleep=self.sleep):
                         raise StopRequested()
                     R, X, status, f_act = self.once(self.link.trigger_and_fetch, "measure")
                     mons = self.once(self.link.fetch_monitors, "monitors")
@@ -1858,6 +2041,8 @@ class CVWorker:
             bias_ok = False
             try:
                 self.status("DISCHARGING")
+                if abs(getattr(self, "last_bias", 0.0)) >= RAMP_SKIP_V:
+                    self.log(SAMPLE_CHARGE_TEXT)
                 try:
                     bias_ok = bool(self.link.force_zero_bias())
                 except Exception:
@@ -1931,6 +2116,11 @@ def params_from_user_input():
     })
 
 
+# A shutdown on a dead bus: about 15 commands, each waiting out the 60 s
+# session timeout.
+DEAD_BUS_SHUTDOWN_S = 900.0
+
+
 def main():
     if pyvisa is None:
         print("PyVISA is not installed. Run: pip install pyvisa")
@@ -1997,7 +2187,17 @@ def main():
         # Wait as long as the worker may need (current point, bias ramp,
         # discharge, close); a second Ctrl-C must not cut the discharge.
         deadline = time.monotonic() + stop_wait_s(p["freqs"], p["mtm"])
-        while t.is_alive() and time.monotonic() < deadline:
+        warned = False
+        # Past the deadline the Alpha has probably stopped answering, and the
+        # worker still waits out one bus timeout per shutdown command. Two
+        # threads on one session would mix up the answers, so it gets that
+        # time first; only a worker that is truly stuck is overruled.
+        while t.is_alive() and time.monotonic() < deadline + DEAD_BUS_SHUTDOWN_S:
+            if not warned and time.monotonic() >= deadline:
+                warned = True
+                print("WARNING: the Alpha may not be answering, and the DC bias "
+                      "is NOT confirmed off. Still waiting for the shutdown. Do "
+                      "not touch the sample.")
             try:
                 t.join(0.2)
                 drain()

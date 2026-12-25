@@ -43,8 +43,8 @@ INSTRUMENT:         The lab system this module was written for, read from
                                  a Keysight E4991B shares that bus at 17
                       DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
                                  dc bias option B (novocontrol.de/php/ana_alpha_main.php);
-                                 not measured on this unit. TO SETTLE: confirm
-                                 in the Alpha manual
+                                 not measured on this unit. Limits:
+                                 Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 
 History of the E4980A source (Cryocon side, carried over unchanged):
                      V: 1.8  (v1.3 multi-day hardening: 400 K kill
@@ -127,7 +127,6 @@ import platform
 import traceback
 import atexit
 from datetime import datetime
-from collections import deque
 import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -850,9 +849,10 @@ class Cryocon34_Backend:
 # SAFETY CONSTANTS - hardware ceilings. NEVER raise these to "make it work".
 # ===============================================================================
 
-# Alpha-AN generator span, from the manual. Every requested frequency is
+# Alpha-AN generator span, 3 uHz - 20 MHz (Alpha-A User's Manual, Issue
+# 7/2019 Rev. 3.5, p. 103 and p. 173). Every requested frequency is
 # checked against this before a single byte reaches the bus.
-FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
+FREQ_HW_MIN, FREQ_HW_MAX = 3e-6, 20e6
 
 # Generator AC amplitude ceiling (Vrms), from the ZG4 spec: 3 Vrms up to
 # 4 MHz, 2 Vrms from 4 to 10 MHz (ZG4 technical data chart), 1 Vrms above
@@ -896,20 +896,33 @@ STATUS_MEANINGS = {
 # Acknowledgment strings a Novocontrol executable command leaves in the
 # result buffer. Every set command (ACV=, MTM=, GFR=, FRS=, ...) answers
 # "OK" on success or one of these codes on failure, and that response MUST
-# be read - otherwise it desynchronizes every later query. (MST is the
-# exception: it leaves no buffered ack; completion is SRQ + ZRE?.)
+# be read - otherwise it desynchronizes every later query. MST is sent
+# without reading an answer. The manual lists "OK" for it (p. 112), but its
+# own example program goes straight from MST to the SRQ and then ZRE?
+# (App. B, p. 183 and p. 188), and PICA does the same. TO CHECK on the instrument: when
+# that "OK" arrives. Until then a refused MST shows up as an SRQ timeout.
+# Codes: Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Tab. 22, pp. 170-171
+# (the command pages also write "CE" for the connection test, p. 99).
 CMD_ERROR_MEANINGS = {
+    "AR": "POT/GAL only: the current exceeds the fixed current range",
     "CA": "Cannot execute during an active calibration",
+    "CE": "System connection test (CONCHECK) required",
     "CR": "Required test-interface calibration does not exist (Recalibrate)",
     "CN": "Unavailable while the CE output of a POT/GAL interface is "
           "connected",
     "EC": "System connection test (CONCHECK) required",
     "ER": "General command error",
+    "HR": "The REF calibration of the IMP_HV150 mode is invalid",
     "II": "Command not supported by the connected test interface",
-    "IM": "Measurement type not supported in the current mode",
+    "IM": "Command not available in the current mode (MODE=)",
     "IP": "Invalid command parameter",
     "MR": "Not allowed while a measurement/calibration is running",
-    "RE": "Command error (see manual)",
+    "NA": "DC bias is not activated (DCE=1 must come first)",
+    "NC": "Unavailable while the CE output of a POT/GAL interface is not "
+          "connected",
+    "NI": "Calibration started without its _INIT command",
+    "NO": "The DC bias option is not installed in this mainframe",
+    "RE": "Range error: a parameter is outside the allowed range",
     "UC": "Unknown command",
 }
 
@@ -918,19 +931,41 @@ ZG4_INTERFACE_CODE = 5
 
 # Timeouts (s) for the SRQ waits. A REF calibration takes ~30 s.
 SRQ_TIMEOUT_MEASURE_S = 120.0
+# VISA timeouts are 32-bit milliseconds, so no wait may pass 4.29e6 s.
+SRQ_TIMEOUT_MAX_S = 4.0e6
 SRQ_TIMEOUT_CAL_S = 300.0
 
 
 def point_timeout_s(freq_hz, mtm_s):
-    """SRQ budget for one point.
+    """How long to wait for one point before calling it failed (seconds).
 
-    A point integrates the sample and (reference mode "Always") the
-    reference, each for at least MTM and at least one signal period. A fixed
-    120 s budget is too short below ~0.02 Hz or above MTM ~55 s, so scale it;
-    never go below SRQ_TIMEOUT_MEASURE_S.
+    Only the Novocontrol programs need a limit that grows this much. The
+    Alpha-AN measures down to 3 uHz (Alpha-A User's Manual, Issue 7/2019
+    Rev. 3.5, p. 103 and p. 173), where one signal period lasts minutes to
+    days. The LCR meter programs in PICA start at 20 Hz (one period is
+    50 ms), so a short fixed limit is enough there.
+
+    Signal periods one point can need (same manual):
+      - 4 to 6 below 1 Hz with the reference measurement on (Tab. 18 and
+        Tab. 20, pp. 89-90);
+      - about 1 more for each decade of current range the Alpha switches
+        (p. 122). Auto ranging is always on in impedance mode (p. 108) and
+        is left alone here, so the current range is still chosen by the
+        Alpha; the ZG4 ranges run from 40 mA to 1.5 pA, about 11 decades
+        (p. 173).
+    6 + 11 + 1 spare = 18 periods, plus 60 s for commands and settling. A
+    long integration time (MTM) counts 4 times, for the sample and the
+    reference measurement with their delays.
+
+    Below about 4.5 uHz the VISA limit (SRQ_TIMEOUT_MAX_S) allows fewer, 12 at
+    3 uHz.
+
+    This is only a ceiling: the SRQ ends the wait as soon as the point is
+    done, so good points are never slowed down.
     """
-    return max(SRQ_TIMEOUT_MEASURE_S,
-               4.0 * max(float(mtm_s), 1.0 / float(freq_hz)) + 60.0)
+    period_s = 1.0 / float(freq_hz)
+    budget_s = 4.0 * max(float(mtm_s), period_s) + 14.0 * period_s + 60.0
+    return min(SRQ_TIMEOUT_MAX_S, max(SRQ_TIMEOUT_MEASURE_S, budget_s))
 
 
 def freq_tag(freq_hz):
@@ -1456,9 +1491,8 @@ class AlphaAN_Backend:
         Every Novocontrol set command (ACV=, MTM=, GFR=, FRS=, ...) writes
         'OK' (or an error code) into the result buffer, and that response
         MUST be read - unread acks desynchronize every later query, e.g.
-        ZRE? would return a stale 'OK' instead of data. MST is the one
-        exception (no buffered ack; completion is SRQ + ZRE?) and is
-        written directly, never through here.
+        ZRE? would return a stale 'OK' instead of data. MST is
+        written directly, never through here (see CMD_ERROR_MEANINGS).
         """
         resp = self.instrument.query(cmd).strip(" \t\r\n\x00\x10")
         if resp != "OK":
@@ -1476,19 +1510,32 @@ class AlphaAN_Backend:
         which put nothing on the bus. Through 64-bit Keysight VISA the write
         hangs until the session timeout instead (VI_ERROR_TMO). Both are
         retried: each try runs on a short timeout, a timed-out try is
-        followed by a device clear (flushes any half-received command), and
+        followed by a device clear (after *RST; while
+        connecting only once the instrument has said it is the Alpha), and
         the session timeout is restored afterwards. Any other error is
         raised at once.
         Returns the *IDN? answer.
         """
         inst = self.instrument
         start = time.monotonic()
+        clear_due = False
         session_timeout = inst.timeout
         inst.timeout = RESET_POLL_TIMEOUT_MS
         try:
             while True:
                 try:
-                    return inst.query("*IDN?")
+                    idn = inst.query("*IDN?")
+                    if clear_due and any(k in idn.upper() for k in
+                                         ("ALPHA", "NOVOCONTROL")):
+                        # It is the Alpha: drop what the timed-out tries
+                        # left behind and ask once more.
+                        clear_due = False
+                        try:
+                            inst.clear()
+                        except Exception as clear_exc:
+                            print(f"  Device clear failed: {clear_exc}")
+                        idn = inst.query("*IDN?")
+                    return idn
                 except Exception as exc:
                     code = visa_error_code(exc)
                     if code not in (VI_ERROR_NLISTENERS, VI_ERROR_TMO):
@@ -1498,7 +1545,12 @@ class AlphaAN_Backend:
                             else "timeout")
                     print(f"  Waiting for the Alpha {situation}: "
                           f"{elapsed:.1f} s, {kind}.")
-                    if code == VI_ERROR_TMO:
+                    if code == VI_ERROR_TMO and not getattr(
+                            self, "_alpha_rebooting", False):
+                        # Connecting: not known to be the Alpha yet, so no
+                        # device clear until it has identified itself.
+                        clear_due = True
+                    elif code == VI_ERROR_TMO:
                         try:
                             inst.clear()
                         except Exception as clear_exc:
@@ -1510,7 +1562,10 @@ class AlphaAN_Backend:
                             f"{exc}") from exc
                 self._pause(RESET_RETRY_INTERVAL_S)
         finally:
-            inst.timeout = session_timeout
+            try:
+                inst.timeout = session_timeout
+            except Exception as exc:     # must not hide the real error
+                print(f"  Warning: session timeout not restored: {exc}")
 
     def _pause(self, seconds):
         """Stop-aware sleep for the connect and *RST waits.
@@ -1717,8 +1772,9 @@ class AlphaAN_Backend:
         # point cannot let wait_for_srq latch onto a leftover completion.
         inst.read_stb()
         self._task_may_be_running = True
-        # MST leaves NO buffered ack (unlike set commands): completion is
-        # signalled by SRQ and the result is fetched with ZRE?.
+        # MST: the answer is not read (see CMD_ERROR_MEANINGS). Completion
+        # is signalled by SRQ and the result is fetched with ZRE?
+        # (Alpha-A manual, p. 88).
         inst.write("MST")
         self._wait_for_srq(timeout_s, f"measurement at {freq:.6g} Hz")
 
@@ -2107,6 +2163,66 @@ class Combined_Backend:
 # FRONT END (GUI)
 # ===============================================================================
 
+
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._save_bytes(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _save_bytes(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._save_bytes(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._save_bytes(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class Integrated_CT_GUI:
     """
     Main GUI application for Temperature-Dependent Dielectric Measurement.
@@ -2211,8 +2327,7 @@ class Integrated_CT_GUI:
 
         # Rows that failed to reach disk (network share / disk hiccup);
         # retried every cycle so measured data is never silently dropped.
-        self._pending_rows = deque(maxlen=20000)
-        self._write_error_logged = False
+        self._row_keeper = RowKeeper(self.log)
 
         # --- Data storage (Appendix A.4: keyed per frequency) ---
         # Plain lists: when plot thinning is enabled they are halved in
@@ -3123,16 +3238,8 @@ class Integrated_CT_GUI:
                 f: {'T': [], 'v': []} for f in self.frequencies}
             self.data_storage['g'] = {
                 f: {'T': [], 'v': []} for f in self.frequencies}
-            # Rows the last run could not write carry their own (old-run)
-            # paths: one more try now, and a count of any that are lost.
-            if self._pending_rows:
-                self._flush_pending_rows()
-                if self._pending_rows:
-                    self.log(f"WARNING: {len(self._pending_rows)} row(s) "
-                             "from the previous run still could not be "
-                             "written and are dropped.")
-            self._pending_rows.clear()
-            self._write_error_logged = False
+            # Rows the last run could not write: one more try (said in the log).
+            self._finish_rows()
             self._decade_ylims.clear()  # fresh dataset re-snaps decades
 
             for line in (self.line_main, self.line_sub1, self.line_sub2):
@@ -3628,16 +3735,7 @@ class Integrated_CT_GUI:
             except Exception:
                 self.log("GUI ERROR while saving the last sweep: "
                          f"{traceback.format_exc()}")
-        try:
-            self._flush_pending_rows()
-        except Exception:
-            self.log("GUI ERROR while flushing buffered rows: "
-                     f"{traceback.format_exc()}")
-        if self._pending_rows:
-            self.log(f"WARNING: {len(self._pending_rows)} row(s) could not "
-                     "be written (disk / share unavailable). They stay in "
-                     "memory and are tried once more at the next Start; "
-                     "closing the program loses them.")
+        self._finish_rows()
 
     def _process_data_queue(self):
         terminal = None
@@ -3730,49 +3828,62 @@ class Integrated_CT_GUI:
     # Appendix A.3: Safe per-point file writing (open / append / close)
     # + fsync so a sudden power cut cannot lose OS-buffered rows
     # ==================================================================
-    def _durable_write(self, path, text, windeta=False):
-        """Append text and force it to the physical disk immediately.
-        windeta=True writes a WinDETA file: cp1252 with CRLF line ends."""
-        if windeta:
-            fh = open(path, 'a', encoding='cp1252', newline='\r\n')
-        else:
-            fh = open(path, 'a', encoding='utf-8')
-        with fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = self._row_keeper = RowKeeper(self.log)
+        return keeper
 
     def _write_or_buffer(self, path, row_str, windeta=False):
-        """Write a row durably; on disk/share hiccup, buffer it for
-        retry next cycle so measured data is never silently dropped.
-        While rows are pending, new rows go straight to the buffer to
-        preserve per-file ordering."""
-        if self._pending_rows:
-            self._pending_rows.append((path, row_str, windeta))
-            return
-        try:
-            self._durable_write(path, row_str, windeta)
-        except OSError as e:
-            self._pending_rows.append((path, row_str, windeta))
-            if not self._write_error_logged:
-                self._write_error_logged = True
-                self.log(f"WRITE ERROR: {e} — buffering rows and "
-                         "retrying every cycle.")
+        """Append one row and fsync it. A file another program holds open
+        (Excel) keeps only its own rows waiting, in order; every other file
+        is still written. A WinDETA file is cp1252 with CRLF line ends."""
+        if windeta:
+            self._keeper().append(path, row_str, eol='\r\n',
+                                  encoding='cp1252')
+        else:
+            self._keeper().append(path, row_str)
 
-    def _flush_pending_rows(self):
-        while self._pending_rows:
-            path, row, windeta = self._pending_rows[0]
-            try:
-                self._durable_write(path, row, windeta)
-            except OSError:
-                return   # still failing; keep buffer, retry next cycle
-            self._pending_rows.popleft()
-        if self._write_error_logged:
-            self._write_error_logged = False
-            self.log("Write path recovered; buffered rows flushed.")
+    def _finish_rows(self):
+        """At stop: a file that is still locked gets its last rows in a
+        second file (_RESCUED_) next to it. Rows that cannot be written there
+        either (disk full, share or USB stick gone) stay in memory and are
+        tried again at the next Start and Stop and when the window closes.
+        Returns True when nothing is left in memory."""
+        keeper = self._keeper()
+        if not keeper.waiting:
+            return True
+        waiting, saved = dict(keeper.waiting), []
+        save = keeper._save_bytes
+
+        def save_and_note(path, data):
+            save(path, data)
+            saved.append(data)
+        keeper._save_bytes = save_and_note
+        try:
+            keeper.finish()
+        finally:
+            keeper._save_bytes = save
+        keeper.waiting = {path: data for path, data in waiting.items()
+                          if not any(data is done for done in saved)}
+        if keeper.waiting:
+            self.log(f"WARNING: the last rows of {len(keeper.waiting)} "
+                     "file(s) are still in memory (disk full or folder not "
+                     "reachable?). Free or reconnect it: they are tried "
+                     "again at the next Start and when this window closes.")
+        return not keeper.waiting
+
+    def _close_window(self):
+        """Close now, after one more try to save rows still in memory."""
+        if not self._finish_rows() and not messagebox.askyesno(
+                "Rows not saved",
+                "Some measured rows could not be written yet (see the "
+                "console). They are lost if you close now.\n\nClose anyway?",
+                icon="warning", default="no"):
+            return
+        self.root.destroy()
 
     def _save_cycle_to_files(self, cycle):
-        self._flush_pending_rows()
         for (temp, f, R, X, status, f_act) in cycle['points']:
             # Not a valid result: discard, as Frequency_Scan_AlphaAN does
             # (-1 is the safety-kill NaN row, which is kept).
@@ -4202,7 +4313,7 @@ class Integrated_CT_GUI:
                 self._close_when_worker_exits(
                     time.time() + self.CLOSE_WAIT_S)
         else:
-            self.root.destroy()
+            self._close_window()
 
     CLOSE_WAIT_S = 90.0   # > Alpha connect (15 s) + *RST rejoin (60 s)
 

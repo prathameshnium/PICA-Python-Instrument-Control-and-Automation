@@ -25,8 +25,8 @@ analyzer SN 284 ("ALPHA, BETA Analyzer") with ZG4 interface SN 284-0;
 6.25_200_40_284_ANB_16012009_G2"; GPIB address 10, Keysight E4991B at 17 on
 the same bus. ANB = 20 MHz mainframe (AN) with dc bias
 option B (novocontrol.de/php/ana_alpha_main.php): +/-40 V, 70 mA, not
-measured on this unit. TO SETTLE: confirm in the Alpha manual. This tool
-never sends DCV/DCE.
+measured on this unit. Limits: Alpha-A User's Manual, Issue 7/2019
+Rev. 3.5, p. 173. This tool never sends DCV/DCE.
 
 Everything is printed and written to AlphaDiag_<date>_<time>.log next to
 this file (or in the working / home folder if this one is read-only).
@@ -66,7 +66,10 @@ LOG_PATH = None                 # chosen by the first log() call
 _log_file = None
 T0 = time.monotonic()
 # Longest single --measure point allowed: it must finish inside the T300S
-# SRQ wait. Estimate = MTM + 3 signal periods.
+# SRQ wait. Same estimate as point_timeout_s in the scans, without its 60 s:
+# 4 to 6 periods below 1 Hz with the reference measurement on, plus about 1
+# per decade of current range
+# (Alpha-A manual, pp. 89-90 and p. 122).
 MEASURE_BUDGET_S = 250.0
 
 
@@ -310,19 +313,20 @@ def census(g, board):
 
 def identify(alpha):
     section("5. ALPHA IDENTITY (read-only queries)")
-    alpha.poll()
+    # No serial poll yet: it would clear a request of another instrument.
     idn = alpha.query("*IDN?")
-    inttyp = alpha.query("INTTYP?")
-    alpha.query("GFR?")
     log(f"IDN: {idn!r}")
-    log(f"INTTYP: {inttyp!r}  (ZG4 = code 5)")
-    alpha.poll()
     if idn is None:
         return False
     if "ALPHA" not in idn.upper():
-        # e.g. the E4991B at 17: never send *RST or set commands to it.
+        # e.g. the E4991B at 17: it gets *IDN? (every instrument knows it)
+        # and nothing else - no Alpha query, *RST or set command.
         log(f"STOP: device at {alpha.pad} is not an Alpha (IDN={idn!r})")
         return False
+    inttyp = alpha.query("INTTYP?")
+    alpha.query("GFR?")
+    log(f"INTTYP: {inttyp!r}  (ZG4 = code 5)")
+    alpha.poll()
     return True
 
 
@@ -356,7 +360,9 @@ def reset_test(alpha, timeout_s=60):
 
 
 def probe_unverified(alpha):
-    section("7. COMMANDS NOT VERIFIED AGAINST THE MANUAL (idle analyzer)")
+    # In the Alpha-A User's Manual, Issue 7/2019 Rev. 3.5 (pp. 138, 113 and
+    # 119-120), but not yet tried on this analyzer.
+    section("7. COMMANDS NOT YET TRIED ON THIS ANALYZER (idle analyzer)")
     for cmd in ("ZTSTAT?", "MBK", "ZCONSPL=0"):
         r = alpha.query(cmd)
         log(f"  {cmd:10} -> {r!r}")
@@ -366,11 +372,11 @@ def measure_problem(a):
     """STOP line for an unusable --acv / --freq / --mtm, else None."""
     if not (math.isfinite(a.acv) and 0 < a.acv <= 3.0):
         return "STOP: --acv must be above 0 and <= 3 V here."
-    if not (math.isfinite(a.freq) and 3e-5 <= a.freq <= 4e6):
-        return "STOP: --freq must be 30 uHz..4 MHz here."
+    if not (math.isfinite(a.freq) and 3e-6 <= a.freq <= 4e6):
+        return "STOP: --freq must be 3 uHz..4 MHz here."
     if not (math.isfinite(a.mtm) and a.mtm > 0):
         return "STOP: --mtm must be above 0 s."
-    if a.mtm + 3.0 / a.freq > MEASURE_BUDGET_S:
+    if 4.0 * max(a.mtm, 1.0 / a.freq) + 14.0 / a.freq > MEASURE_BUDGET_S:
         return (f"STOP: --freq {a.freq:g} / --mtm {a.mtm:g} need over "
                 f"{MEASURE_BUDGET_S:.0f} s, past the 300 s SRQ wait.")
     return None

@@ -229,6 +229,70 @@ def test_main_writes_the_11_column_file_for_the_requested_list():
         assert c["Phi"] < 0
 
 
+class _SlowSrq(_FakeAlpha):
+    """The SRQ comes after `slices` waits; `error` is raised until then."""
+
+    def __init__(self, slices, error=TimeoutError):
+        super().__init__()
+        self.left, self.error, self.waits = slices, error, []
+
+    def wait_for_srq(self, timeout_ms):
+        self.waits.append(timeout_ms)
+        self.left -= 1
+        if self.left > 0:
+            raise self.error("not yet")
+
+
+def test_a_slow_point_is_waited_for_in_one_second_slices():
+    fake = _SlowSrq(5)
+    assert cli.wait_for_srq(fake, 1860.0, "test") & 0x01
+    assert fake.waits == [1000] * 5 and fake.sent == []
+
+
+def test_the_slices_end_at_the_time_limit_and_abort_the_point():
+    fake = _SlowSrq(99)
+    try:
+        cli.wait_for_srq(fake, 2.5, "test")
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("must time out")
+    assert fake.waits == [1000, 1000, 500]
+    assert fake.sent == ["MBK", "ZTSTAT?"]
+
+
+def test_a_lost_link_is_not_waited_out():
+    fake = _SlowSrq(99, error=OSError)
+    try:
+        cli.wait_for_srq(fake, 1860.0, "test")
+    except TimeoutError as exc:
+        assert "not yet" in str(exc)
+    else:
+        raise AssertionError("must raise")
+    assert len(fake.waits) == 1
+
+
+def test_ctrl_c_during_a_slow_point_still_parks_the_generator():
+    fake = _SlowSrq(99, error=KeyboardInterrupt)
+    tmp = tempfile.mkdtemp()
+    old = (cli.pyvisa.ResourceManager, sys.argv, cli.time.sleep)
+    cli.pyvisa.ResourceManager = lambda *a, **k: _FakeRM(fake)
+    cli.time.sleep = lambda s: None
+    sys.argv = ["cli", "--diameter", "10", "--thickness", "1", "--path", tmp,
+                "--delay", "0", "--start", "0.01", "--end", "1", "--factor", "10"]
+    try:
+        cli.main()
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("Ctrl+C must reach the caller")
+    finally:
+        cli.pyvisa.ResourceManager, sys.argv, cli.time.sleep = old
+        shutil.rmtree(tmp, ignore_errors=True)
+    tail = fake.sent[fake.sent.index("MST") + 1:]
+    assert tail[:3] == ["MBK", "ACV=0", "ZCONSPL=0"] and "*RST" in tail
+
+
 if __name__ == "__main__":
     failed = 0
     for test_name, fn in sorted(globals().items()):

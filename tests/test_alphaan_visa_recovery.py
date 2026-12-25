@@ -214,7 +214,8 @@ def test_sweep_initialisation_and_calibration_both_use_the_wait():
     for run in (lambda b: b.initialize_instrument(params),
                 lambda b: b.run_reference_calibration()):
         fake = FakeAlpha({"*IDN?": [NO_LISTENER, ALPHA_IDN],
-                          "INTTYP?": "INTTYP=5 284"})
+                          "INTTYP?": "INTTYP=5 284",
+                          "ZTSTAT?": "ZTSTAT=3 3"})
         with patch.object(alpha.time, "sleep"):
             run(_backend(fake))
         assert fake.commands[:4] == ["*RST", "*IDN?", "*IDN?", "MODE=IMP"]
@@ -280,14 +281,15 @@ def test_connect_does_not_clear_the_interface_on_other_errors():
 
 def test_connect_waits_for_an_alpha_still_resetting():
     # Start pressed a moment after the previous sweep parked with *RST.
-    fake = FakeAlpha({"*IDN?": [VI_ERROR_TMO, NO_LISTENER, ALPHA_IDN],
+    fake = FakeAlpha({"*IDN?": [VI_ERROR_TMO, NO_LISTENER, ALPHA_IDN,
+                                ALPHA_IDN],     # asked again after the clear
                       "INTTYP?": "INTTYP=5 284"})
     backend, rm = _connect(fake)
     with patch.object(alpha.time, "sleep"):
         backend.connect("GPIB0::10::INSTR")
-    assert fake.commands[:3] == ["*IDN?"] * 3
+    assert fake.commands[:4] == ["*IDN?"] * 4
     assert fake.clears == 1
-    assert fake.timeouts_seen == [alpha.RESET_POLL_TIMEOUT_MS] * 3
+    assert fake.timeouts_seen == [alpha.RESET_POLL_TIMEOUT_MS] * 4
     assert fake.timeout == 60000
     assert rm.ifc == []
 

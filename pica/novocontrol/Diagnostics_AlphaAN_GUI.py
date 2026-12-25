@@ -25,8 +25,8 @@
               6.25_200_40_284_ANB_16012009_G2
    Model      ANB = 20 MHz mainframe (AN) with dc bias option B
               (novocontrol.de/php/ana_alpha_main.php)
-   DC bias    +/-40 V, 70 mA; not measured on this unit. TO SETTLE: confirm
-              in the Alpha manual
+   DC bias    +/-40 V, 70 mA; not measured on this unit. Limits:
+              Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 
  DEPENDENCIES:
    Standard library and Tkinter; pyvisa is imported when Run is pressed, so a
@@ -228,6 +228,12 @@ def run_checks(address, emit, visa=None, find_windows=None):
                         if getattr(exc, "error_code", None) == VI_ERROR_TMO
                         else "")
                 return False, f"The Alpha did not answer {cmd}.{busy}"
+            if cmd == "*IDN?" and "ALPHA" not in answers[cmd].upper():
+                # e.g. the E4991B at 17: it gets *IDN? (every instrument
+                # knows it) and no Alpha query.
+                emit("  STOP: not an Alpha; nothing else was sent.")
+                return False, (f"{address} is not an Alpha. It answered: "
+                               f"{answers[cmd]}. Check the address.")
         # No read_stb(): a serial poll is not a "?" query and clears RQS.
         return True, f"The Alpha answered: {answers['*IDN?']}"
     finally:

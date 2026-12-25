@@ -144,7 +144,7 @@ class FakeCVAlpha(FakeAlpha):
             return f"ZRE={self.r:.9E} {x:.9E} {f_act:.9E} {status} 1"
         if cmd in self.answers:
             return self.answers[cmd]
-        return "OK"
+        return self._state_answer(cmd)
 
 
 def install_pyvisa(mod, fake):

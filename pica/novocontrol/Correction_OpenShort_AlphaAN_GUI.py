@@ -3,8 +3,8 @@ Module:             Correction_OpenShort_AlphaAN_GUI.py
 Purpose:            Guided calibration of the Novocontrol Alpha-AN with a
                     ZG4 sample interface: check what is connected, run the
                     REF calibration, optionally the load-short calibration,
-                    and measure the empty cell for a host-side open
-                    correction, one screen at a time, keeping a full record
+                    and measure the open ZG4 inputs for a host-side
+                    open correction, one screen at a time, keeping a full record
                     of every command.
                     Alpha-AN analogue of keysight/Correction_OpenShort_E4980A_GUI.py
                     v1.0: same layout, step strip, headline banner, log,
@@ -12,7 +12,12 @@ Purpose:            Guided calibration of the Novocontrol Alpha-AN with a
                     correction is replaced by what the Alpha actually does
                     (see "What changed" below).
 Author:             Prathamesh Deshmukh (PICA).
-Version:            V: 1.0 (Alpha-AN port, 22 Oct 2026). Not yet run on the
+Version:            V: 1.1 (26 Dec 2026): checked against the Alpha-A
+                    User's Manual (Issue 7/2019 Rev. 3.5; page numbers below
+                    are its own). Load-short is done for the chosen wire
+                    mode, ZTSTAT? confirms every calibration, the open step
+                    measures the ZG4 with its cables off.
+                    V: 1.0 (Alpha-AN port, 22 Oct 2026). Not yet run on the
                     hardware.
 
 SAFETY:             This module never uses DC bias. DCV/DCE are never
@@ -37,34 +42,40 @@ INSTRUMENT:         The lab system this module was written for, read from
                                  a Keysight E4991B shares that bus at 17
                       DC bias    +/-40 V, 70 mA: ANB = 20 MHz mainframe (AN) with
                                  dc bias option B (novocontrol.de/php/ana_alpha_main.php);
-                                 not measured on this unit. TO SETTLE: confirm
-                                 in the Alpha manual
+                                 not measured on this unit. Limits:
+                                 Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, p. 173
 
 What changed from the E4980A module (the instrument swap forces all of it):
   * The E4980A measures OPEN/SHORT tables inside the meter. The Alpha has
     three different things, each its own step here:
       A. REF calibration (step 3). ZRUNCAL=REF_INIT (acknowledged at once),
          then ZRUNCAL=REF written, completion by SRQ, then its "OK" ack is
-         read. The SAMPLE MUST BE DISCONNECTED. About 30 s. The sequence is
+         read and ZTSTAT? must report success (p. 138). The cables must be
+         OFF the I high and I low terminals (p. 78). About 30 s. The sequence is
          Frequency_Scan_AlphaAN_GUI.py's, including the *RST + MODE=IMP +
-         INTTYP? check in front of it; only the SRQ wait differs (sliced:
-         an immediate error ack is read at once, Cancel works). On success the
+         INTTYP? check in front of it; only the SRQ wait differs (sliced,
+         so Cancel works). On success the
          time is written to ~/.pica/alphaan_cal.json in exactly the
          frequency-scan module's format ({"last_ref_cal": ISO-8601 UTC}),
          so every Alpha module shows the same calibration age.
-      B. Load-short calibration (step 4, opt-in, off by default). The
-         command arguments come from JUMP (github.com/JMoVS/JUMP,
-         MeasurementHardware.py, ALPHA._calibrate_alpha; read only, no code
-         copied): ZRUNCAL=SL_INIT (acknowledged at once), then
-         ZRUNCAL=SL_SHORT with the short standard connected and
+      B. Load-short calibration (step 4, opt-in, off by default), pp. 79-81
+         and 134-135: *RST, FRS=<wires>, ZRUNCAL=SL_INIT (acknowledged at
+         once), then ZRUNCAL=SL_SHORT with the short standard connected and
          ZRUNCAL=SL_100 with the 100 Ohm load standard connected, each
-         completed by SRQ followed by its ack. NOT yet checked against the
-         Alpha manual (none in the repo) and not yet run on the hardware.
-         The analyzer stores the result; the scan modules apply it with
-         ZSLCAL=1 (parse_zre's 'CR' answer means none is stored).
+         completed by SRQ, its ack, and ZTSTAT? = success. The Alpha keeps a
+         SEPARATE load-short set for 2-, 3- and 4-wire mode, and *RST goes
+         back to 2-wire (p. 106), so the wire mode is set and read back
+         before SL_INIT. Not yet run on the hardware. The analyzer stores
+         the result; the scan modules apply it with ZSLCAL=1 (parse_zre's
+         'CR' answer means none is stored).
       C. Open (low-capacity) correction (step 5). The Alpha has NO analyzer
-         command for it: WinDETA measures the empty cell and corrects on
-         the PC. This step measures Z_open over the chosen frequency list
+         command for it: WinDETA measures it and corrects on the PC. It
+         removes only the ZG4's own stray capacitance, about 30 fF, so the
+         cables must be OFF the ZG4 and the terminals set as in Tab. 15
+         (pp. 82-84, see OPEN_CONNECT). An empty cell must NOT stay
+         connected: subtracting it would also remove the cell's C0 and make
+         eps' about 1 too low. This step measures Z_open over the chosen
+         frequency list
          with the scan modules' settings (ZREFMODE=-3, ZLLCOR=1, ZSLCAL=1,
          FRS=<wires>, DRS=0 0, ACV, MTM) and writes it to a file (format
          below). No other module applies it yet.
@@ -78,20 +89,22 @@ What changed from the E4980A module (the instrument swap forces all of it):
     every overwrite is announced and logged instead.
 
 Files written (one timestamp tag, chosen folder):
-  <tag>_open_Zopen.txt  empty-cell impedance, format below (step 5 only)
+  <tag>_open_Zopen.txt  open ZG4 impedance, format below (step 5 only)
   <tag>_log.txt         the module's own log (what you saw on screen)
   <tag>_console.txt     every command sent and every reply received
 
-Open-correction file format (<tag>_open_Zopen.txt), "PICA_ALPHAAN_ZOPEN v1":
+Open-correction file format (<tag>_open_Zopen.txt), "PICA_ALPHAAN_ZOPEN v2":
+  (v1 files, written before 26 Dec 2026, held the whole empty cell with its
+  cables; parse_open_file refuses them. Measure again.)
   ASCII, UTF-8. Lines starting with '#' are 'key: value' metadata
   (format, written, idn, acv_Vrms, mtm_s, wire_mode, instrument_settings,
-  cell, temperature_K, last_ref_cal). Then one tab-separated header line
+  open_setup, temperature_K, last_ref_cal). Then one tab-separated header line
       Freq_Hz  F_actual_Hz  Zopen_re_Ohm  Zopen_im_Ohm  Gopen_S  Bopen_S
       Copen_F  Status  Ref
   and one row per requested frequency, in measurement order:
       Freq_Hz        the REQUESTED frequency: the key a scan matches on
       F_actual_Hz    the frequency the analyzer actually used
-      Zopen_re/im    series impedance of the empty cell, as ZRE? reports it
+      Zopen_re/im    series impedance of the open ZG4, as ZRE? reports it
       Gopen/Bopen    Yopen = 1/Zopen = Gopen + j*Bopen
       Copen_F        Bopen / (2*pi*F_actual), the stray capacitance
       Status, Ref    ZRE? status (2 = valid) and reference number
@@ -178,31 +191,53 @@ except ImportError:            # pragma: no cover
 # ===============================================================================
 # CONSTANTS
 # ===============================================================================
-PROGRAM_VERSION = "1.0"
+PROGRAM_VERSION = "1.1"
 
-# Load-short calibration steps, in order (arguments from JUMP, see the
-# module docstring). Nothing outside this tuple is ever sent as ZRUNCAL=.
-# TO SETTLE with the Alpha manual (still missing, 23 Dec 2026): SL_INIT,
-# SL_SHORT, SL_100, their order, and the 100 Ohm load value.
+# Load-short calibration steps, in order (Alpha-A User's Manual, Issue 7/2019
+# Rev. 3.5, p. 79 and p. 134: *RST, SL_INIT, SL_SHORT, SL_100). Nothing
+# outside this tuple is ever sent as ZRUNCAL= (besides REF and the _INITs).
 LOAD_SHORT_STEPS = ("SL_SHORT", "SL_100")
 LOAD_SHORT_LABELS = {"SL_SHORT": "SHORT standard",
                      "SL_100": "100 Ohm LOAD standard"}
 
-# The load-short duration is not documented in any source we have, so the
-# SRQ wait is generous (an MBK mid-task may leave half-replaced data, and
-# the operator is present anyway). On timeout the task is aborted with MBK.
-# The elapsed time of every part is logged, so the real duration is learned.
-SRQ_TIMEOUT_SL_S = 3600.0
+# How the standards are connected, per wire mode (Alpha-A manual, p. 81).
+LOAD_SHORT_CONNECT = {
+    "2": "2-wire: connect I high and I low to the standard, one to one. "
+         "Leave V high and V low open at the ZG4 and at the standard. With "
+         "a BDS 1200 cell, leave the cell connected and put the short, then "
+         "the 100 Ohm standard, between its electrodes instead.",
+    "3": "3-wire: connect I high, V high and I low to the standard, one to "
+         "one. Leave V low open at the ZG4 and at the standard.",
+    "4": "4-wire: connect I high, V high, V low and I low to the standard, "
+         "one to one.",
+}
 
-# A calibration task's SRQ wait is cut into slices of this length. Between
-# slices the status byte is serial-polled (a poll is not a query: no command
-# byte reaches the analyzer) and the Cancel flag is checked, so an
-# immediate error ack (message available, no SRQ) is read at once instead of
-# hanging for SRQ_TIMEOUT_SL_S, and Cancel answers within one slice.
+# How the ZG4 terminals are set for the open step, cables off (Alpha-A
+# manual, Tab. 15, p. 83; the same table is in the WinDETA manual).
+OPEN_CONNECT = {
+    "2": "2-wire: leave I high, V high, V low and I low open.",
+    "3": "3-wire: connect I high to V high. Leave V low and I low open.",
+    "4": "4-wire: connect I high to V high, and V low to I low.",
+}
+# The ZG4's own stray capacitance is about 30 fF (p. 82); the electrodes and
+# their wires in a ZGS cell add about 1 pF (p. 83), so more than this means a cable or the cell
+# is still connected.
+OPEN_STRAY_WARN_F = 1.0e-12
+
+# The manual gives about 5 minutes for the load-short calibration (p. 135).
+# The SRQ wait is four times that; on timeout the task is aborted with MBK.
+SRQ_TIMEOUT_SL_S = 1200.0
+
+# A calibration task's SRQ wait is cut into slices of this length, so Cancel
+# answers within one slice. Nothing is sent and the status byte is not polled
+# between slices: while a calibration runs only MBK may be sent, or its
+# accuracy may suffer (Alpha/Beta User's Manual, p. 67 and p. 94; Alpha-A
+# manual, p. 96). A refused ZRUNCAL raises no SRQ and has no status bit of its
+# own (bits 3, 4, 5 and 7 are unused, Alpha-A manual, p. 95), so it ends as a
+# timeout or with Cancel.
 CAL_WAIT_SLICE_S = 2.0
-# IEEE-488.2 status-byte bits looked at between slices.
-STB_TASK_DONE = 0x01     # Alpha: task finished (only checked after SRQ)
-STB_MAV = 0x10           # message available: a response is already waiting
+# Status-byte bits (Alpha-A manual, Tab. 21, p. 95).
+STB_TASK_DONE = 0x01     # measurement or calibration finished
 STB_RQS = 0x40           # service requested (SRQ raised)
 
 # Forced window close: the worker gets this long to abort (MBK) and park the
@@ -223,12 +258,12 @@ class CalibrationCancelled(RuntimeError):
         self.before_start = before_start
 
 
-# Defaults for the open (empty-cell) measurement: the scan modules' own.
+# Defaults for the open measurement: the scan modules' own.
 DEFAULT_OPEN_ACV = 1.0
 DEFAULT_OPEN_MTM = 0.5
 DEFAULT_OPEN_WIRES = "2"
 
-OPEN_FILE_FORMAT = "PICA_ALPHAAN_ZOPEN v1"
+OPEN_FILE_FORMAT = "PICA_ALPHAAN_ZOPEN v2"
 OPEN_HEADER = ("Freq_Hz\tF_actual_Hz\tZopen_re_Ohm\tZopen_im_Ohm\tGopen_S\t"
                "Bopen_S\tCopen_F\tStatus\tRef")
 
@@ -237,9 +272,10 @@ OPEN_HEADER = ("Freq_Hz\tF_actual_Hz\tZopen_re_Ohm\tZopen_im_Ohm\tGopen_S\t"
 # SAFETY CONSTANTS - hardware ceilings. NEVER raise these to "make it work".
 # ===============================================================================
 
-# Alpha-AN generator span, from the manual. Every requested frequency is
+# Alpha-AN generator span, 3 uHz - 20 MHz (Alpha-A User's Manual, Issue
+# 7/2019 Rev. 3.5, p. 103 and p. 173). Every requested frequency is
 # checked against this before a single byte reaches the bus.
-FREQ_HW_MIN, FREQ_HW_MAX = 3e-5, 20e6
+FREQ_HW_MIN, FREQ_HW_MAX = 3e-6, 20e6
 
 # Generator AC amplitude ceiling (Vrms), from the ZG4 spec: 3 Vrms up to
 # 4 MHz, 2 Vrms from 4 to 10 MHz (ZG4 technical data chart), 1 Vrms above
@@ -283,40 +319,104 @@ STATUS_MEANINGS = {
 # Acknowledgment strings a Novocontrol executable command leaves in the
 # result buffer. Every set command (ACV=, MTM=, GFR=, FRS=, ...) answers
 # "OK" on success or one of these codes on failure, and that response MUST
-# be read - otherwise it desynchronizes every later query. (MST is the
-# exception: it leaves no buffered ack; completion is SRQ + ZRE?.)
+# be read - otherwise it desynchronizes every later query. MST is sent
+# without reading an answer. The manual lists "OK" for it (p. 112), but its
+# own example program goes straight from MST to the SRQ and then ZRE?
+# (App. B, p. 183 and p. 188), and PICA does the same. TO CHECK on the instrument: when
+# that "OK" arrives. Until then a refused MST shows up as an SRQ timeout.
+# Codes: Alpha-A User's Manual, Issue 7/2019 Rev. 3.5, Tab. 22, pp. 170-171
+# (the command pages also write "CE" for the connection test, p. 99).
 CMD_ERROR_MEANINGS = {
+    "AR": "POT/GAL only: the current exceeds the fixed current range",
     "CA": "Cannot execute during an active calibration",
+    "CE": "System connection test (CONCHECK) required",
     "CR": "Required test-interface calibration does not exist (Recalibrate)",
     "CN": "Unavailable while the CE output of a POT/GAL interface is "
           "connected",
     "EC": "System connection test (CONCHECK) required",
     "ER": "General command error",
+    "HR": "The REF calibration of the IMP_HV150 mode is invalid",
     "II": "Command not supported by the connected test interface",
-    "IM": "Measurement type not supported in the current mode",
+    "IM": "Command not available in the current mode (MODE=)",
     "IP": "Invalid command parameter",
     "MR": "Not allowed while a measurement/calibration is running",
-    "RE": "Command error (see manual)",
+    "NA": "DC bias is not activated (DCE=1 must come first)",
+    "NC": "Unavailable while the CE output of a POT/GAL interface is not "
+          "connected",
+    "NI": "Calibration started without its _INIT command",
+    "NO": "The DC bias option is not installed in this mainframe",
+    "RE": "Range error: a parameter is outside the allowed range",
     "UC": "Unknown command",
 }
+
+# How a calibration ended: ZTSTAT? answers "ZTSTAT=<task> <state>" (Alpha-A
+# User's Manual, Issue 7/2019 Rev. 3.5, p. 138). Only state 3 is a success;
+# 6 is saved but suspicious (p. 171).
+CAL_TASK_IDS = {"REF": 3, "SL_SHORT": 7, "SL_100": 8}
+CAL_STATE_DONE = 3
+CAL_STATE_OUT_OF_LIMITS = 6
+CAL_STATE_MEANINGS = {
+    0: "not activated",
+    1: "stopped by a user break (MBK)",
+    2: "stopped by an error",
+    3: "successfully terminated",
+    4: "paused",
+    5: "still running",
+    6: "finished and saved, but internal calibration standards were "
+       "measured outside their expected limits",
+    7: "the signal source could not be connected, or was disconnected",
+}
+
+
+def parse_ztstat(response):
+    """'ZTSTAT=3 3' -> (task, state). Raises ValueError on anything else."""
+    text = response.strip(" \t\r\n\x00\x10")
+    name, sep, values = text.partition("=")
+    fields = values.split()
+    if name.strip() != "ZTSTAT" or not sep or len(fields) != 2:
+        raise ValueError(f"unexpected ZTSTAT? answer {response!r}")
+    return int(fields[0]), int(fields[1])
+
 
 # ZG4 interface code reported by INTTYP? (the ZG4 is code 5, not a string).
 ZG4_INTERFACE_CODE = 5
 
 # Timeouts (s) for the SRQ waits. A REF calibration takes ~30 s.
 SRQ_TIMEOUT_MEASURE_S = 120.0
+# VISA timeouts are 32-bit milliseconds, so no wait may pass 4.29e6 s.
+SRQ_TIMEOUT_MAX_S = 4.0e6
 
 
 def point_timeout_s(freq_hz, mtm_s):
-    """SRQ budget for one point.
+    """How long to wait for one point before calling it failed (seconds).
 
-    A point integrates the sample and (reference mode "Always") the
-    reference, each for at least MTM and at least one signal period. A fixed
-    120 s budget is too short below ~0.02 Hz or above MTM ~55 s, so scale it;
-    never go below SRQ_TIMEOUT_MEASURE_S.
+    Only the Novocontrol programs need a limit that grows this much. The
+    Alpha-AN measures down to 3 uHz (Alpha-A User's Manual, Issue 7/2019
+    Rev. 3.5, p. 103 and p. 173), where one signal period lasts minutes to
+    days. The LCR meter programs in PICA start at 20 Hz (one period is
+    50 ms), so a short fixed limit is enough there.
+
+    Signal periods one point can need (same manual):
+      - 4 to 6 below 1 Hz with the reference measurement on (Tab. 18 and
+        Tab. 20, pp. 89-90);
+      - about 1 more for each decade of current range the Alpha switches
+        (p. 122). Auto ranging is always on in impedance mode (p. 108) and
+        is left alone here, so the current range is still chosen by the
+        Alpha; the ZG4 ranges run from 40 mA to 1.5 pA, about 11 decades
+        (p. 173).
+    6 + 11 + 1 spare = 18 periods, plus 60 s for commands and settling. A
+    long integration time (MTM) counts 4 times, for the sample and the
+    reference measurement with their delays.
+
+    Below about 4.5 uHz the VISA limit (SRQ_TIMEOUT_MAX_S) allows fewer, 12 at
+    3 uHz.
+
+    This is only a ceiling: the SRQ ends the wait as soon as the point is
+    done, so good points are never slowed down.
     """
-    return max(SRQ_TIMEOUT_MEASURE_S,
-               4.0 * max(float(mtm_s), 1.0 / float(freq_hz)) + 60.0)
+    period_s = 1.0 / float(freq_hz)
+    budget_s = 4.0 * max(float(mtm_s), period_s) + 14.0 * period_s + 60.0
+    return min(SRQ_TIMEOUT_MAX_S, max(SRQ_TIMEOUT_MEASURE_S, budget_s))
 
 SRQ_TIMEOUT_CAL_S = 300.0
 
@@ -618,10 +718,10 @@ def format_cal_age(iso_stamp, now=None):
     )
 
 
-# --- Open (empty-cell) correction ------------------------------------------
+# --- Open correction (ZG4, cables off) ------------------------------------------
 
 def open_row(freq_req, zr, zi, f_actual, status, ref):
-    """One empty-cell point -> dict with the admittance and C_open.
+    """One open point -> dict with the admittance and C_open.
 
     Yopen = 1/Zopen = (zr - j*zi) / |Z|^2; Copen = Bopen / (2*pi*f_actual).
     The conversion uses f_actual, the row is keyed by the requested freq.
@@ -639,9 +739,10 @@ def open_row(freq_req, zr, zi, f_actual, status, ref):
 
 
 def apply_open_correction(zr_mes, zi_mes, zr_open, zi_open):
-    """Remove the empty cell: 1/Zs = 1/Zmes - 1/Zopen. Returns (Zs', Zs'').
+    """Remove the ZG4's stray capacitance: 1/Zs = 1/Zmes - 1/Zopen (Alpha-A
+    manual, eq. 49, p. 84). Returns (Zs', Zs'').
 
-    The open cell is in PARALLEL with the sample, so its admittance is
+    The stray capacitance is in PARALLEL with the sample, so its admittance is
     subtracted. Raises ZeroDivisionError if Zmes equals Zopen (nothing is
     left of the sample).
     """
@@ -651,8 +752,8 @@ def apply_open_correction(zr_mes, zi_mes, zr_open, zi_open):
 
 
 def format_open_file(rows, meta):
-    """Text of a PICA_ALPHAAN_ZOPEN v1 file (see the module docstring)."""
-    lines = [f"# Alpha-AN open (empty-cell) correction data "
+    """Text of a PICA_ALPHAAN_ZOPEN v2 file (see the module docstring)."""
+    lines = [f"# Alpha-AN open correction data (ZG4 inputs, cables off) "
              f"(PICA Correction_OpenShort_AlphaAN v{PROGRAM_VERSION})",
              f"# format: {OPEN_FILE_FORMAT}"]
     for k, v in meta.items():
@@ -703,7 +804,7 @@ def parse_open_file(text):
 
 def measure_open_cell(backend, freqs, on_point=None, stop_event=None,
                       rows=None):
-    """Measure the empty cell at every requested frequency.
+    """Measure the open ZG4 inputs at every requested frequency.
 
     `backend` must already be initialised (initialize_instrument). Returns
     the list of open_row dicts. Status 6 (signal source disconnected) aborts
@@ -951,9 +1052,8 @@ class AlphaAN_Backend:
         Every Novocontrol set command (ACV=, MTM=, GFR=, FRS=, ...) writes
         'OK' (or an error code) into the result buffer, and that response
         MUST be read - unread acks desynchronize every later query, e.g.
-        ZRE? would return a stale 'OK' instead of data. MST is the one
-        exception (no buffered ack; completion is SRQ + ZRE?) and is
-        written directly, never through here.
+        ZRE? would return a stale 'OK' instead of data. MST is
+        written directly, never through here (see CMD_ERROR_MEANINGS).
         """
         resp = self.instrument.query(cmd).strip(" \t\r\n\x00\x10")
         if resp != "OK":
@@ -971,19 +1071,32 @@ class AlphaAN_Backend:
         which put nothing on the bus. Through 64-bit Keysight VISA the write
         hangs until the session timeout instead (VI_ERROR_TMO). Both are
         retried: each try runs on a short timeout, a timed-out try is
-        followed by a device clear (flushes any half-received command), and
+        followed by a device clear (after *RST; while
+        connecting only once the instrument has said it is the Alpha), and
         the session timeout is restored afterwards. Any other error is
         raised at once.
         Returns the *IDN? answer.
         """
         inst = self.instrument
         start = time.monotonic()
+        clear_due = False
         session_timeout = inst.timeout
         inst.timeout = RESET_POLL_TIMEOUT_MS
         try:
             while True:
                 try:
-                    return inst.query("*IDN?")
+                    idn = inst.query("*IDN?")
+                    if clear_due and any(k in idn.upper() for k in
+                                         ("ALPHA", "NOVOCONTROL")):
+                        # It is the Alpha: drop what the timed-out tries
+                        # left behind and ask once more.
+                        clear_due = False
+                        try:
+                            inst.clear()
+                        except Exception as clear_exc:
+                            print(f"  Device clear failed: {clear_exc}")
+                        idn = inst.query("*IDN?")
+                    return idn
                 except Exception as exc:
                     code = visa_error_code(exc)
                     if code not in (VI_ERROR_NLISTENERS, VI_ERROR_TMO):
@@ -993,7 +1106,12 @@ class AlphaAN_Backend:
                             else "timeout")
                     print(f"  Waiting for the Alpha {situation}: "
                           f"{elapsed:.1f} s, {kind}.")
-                    if code == VI_ERROR_TMO:
+                    if code == VI_ERROR_TMO and not getattr(
+                            self, "_alpha_rebooting", False):
+                        # Connecting: not known to be the Alpha yet, so no
+                        # device clear until it has identified itself.
+                        clear_due = True
+                    elif code == VI_ERROR_TMO:
                         try:
                             inst.clear()
                         except Exception as clear_exc:
@@ -1005,7 +1123,10 @@ class AlphaAN_Backend:
                             f"{exc}") from exc
                 time.sleep(RESET_RETRY_INTERVAL_S)
         finally:
-            inst.timeout = session_timeout
+            try:
+                inst.timeout = session_timeout
+            except Exception as exc:     # must not hide the real error
+                print(f"  Warning: session timeout not restored: {exc}")
 
     def _reset_and_set_impedance_mode(self,
                                       timeout_s=RESET_READY_TIMEOUT_S):
@@ -1123,35 +1244,30 @@ class AlphaAN_Backend:
                 f"no calibration command was sent.", before_start=True)
 
     def _wait_for_cal_task(self, timeout_s, context, stop_event=None):
-        """SRQ wait for a calibration task (REF, SL_SHORT, SL_100) that
-        cannot hang: the wait runs in CAL_WAIT_SLICE_S slices, and between
-        slices
-          * the status byte is serial-polled: RQS ends the wait like an
-            SRQ caught in a slice, and MAV (a response already waiting - e.g. an
-            immediate error ack to a refused ZRUNCAL, which may never raise
-            SRQ) ends it too, so the caller reads that ack at once;
-          * stop_event (the screen's Cancel) aborts the task with MBK and
-            raises CalibrationCancelled; the caller's error path then parks
-            the generator (ACV=0, ZCONSPL=0).
-        On the overall timeout it aborts and raises TimeoutError, as
-        _wait_for_srq does. Measurements keep _wait_for_srq (no polling
-        while a point integrates)."""
+        """SRQ wait for a calibration task (REF, SL_SHORT, SL_100).
+
+        The wait runs in CAL_WAIT_SLICE_S slices so that stop_event (the
+        screen's Cancel) can abort the task with MBK and raise
+        CalibrationCancelled; the caller's error path then parks the
+        generator (ACV=0, ZCONSPL=0). Between slices nothing is sent and the
+        status byte is not polled (see CAL_WAIT_SLICE_S). On the overall
+        timeout it aborts and raises TimeoutError, as _wait_for_srq does."""
         inst = self.instrument
         deadline = time.monotonic() + timeout_s
         # _task_may_be_running stays True on every return from here: the
         # caller clears it only once the ack read() has returned, so a read
-        # that times out (MAV's meaning is unconfirmed on the Alpha) still
-        # goes through safe_state()'s MBK before ACV=0 / ZCONSPL=0.
+        # that times out still goes through safe_state()'s MBK before
+        # ACV=0 / ZCONSPL=0.
         while True:
             if stop_event is not None and stop_event.is_set():
-                # Status byte FIRST: if the task finished just as Cancel was
-                # pressed, its ack is waiting - read it normally rather than
-                # let MBK's query consume it and put the acks out of step.
+                # Status byte FIRST (once): if the task finished just as
+                # Cancel was pressed, its ack is waiting - read it normally
+                # rather than let MBK's query consume it.
                 try:
                     stb = inst.read_stb()
                 except Exception:
                     stb = 0
-                if stb & (STB_RQS | STB_MAV):
+                if stb & STB_RQS:
                     print(f"  {context}: finished as Cancel was pressed "
                           f"(STB=0x{stb:02X}); reading its ack.")
                     return stb
@@ -1163,34 +1279,47 @@ class AlphaAN_Backend:
             slice_ms = max(1, int(min(CAL_WAIT_SLICE_S, remaining) * 1000))
             try:
                 inst.wait_for_srq(slice_ms)
-            except Exception:
-                pass          # no SRQ in this slice: look at the status byte
+            except Exception as exc:
+                if not (isinstance(exc, TimeoutError)
+                        or visa_error_code(exc) == VI_ERROR_TMO):
+                    state = self.abort_and_diagnose()
+                    raise TimeoutError(
+                        f"The SRQ wait failed during {context}. Aborted "
+                        f"(MBK). ZTSTAT? reports: {state}. Underlying: "
+                        f"{exc}") from exc
             else:
                 stb = inst.read_stb()
                 if not stb & STB_TASK_DONE:
                     print(f"  WARNING: SRQ during {context} with "
                           f"STB=0x{stb:02X} (bit 0 not set).")
                 return stb
-            try:
-                stb = inst.read_stb()
-            except Exception as exc:
-                state = self.abort_and_diagnose()
-                raise TimeoutError(
-                    f"Status poll failed during {context}. Aborted (MBK). "
-                    f"ZTSTAT? reports: {state}. Underlying: {exc}")
-            # Bit 0 alone is NOT trusted here (it may be stale from the
-            # immediately-acknowledged *_INIT); RQS or MAV both mean there
-            # is an answer to read, so the caller's read() cannot hang.
-            if stb & (STB_RQS | STB_MAV):
-                if not stb & STB_RQS:
-                    print(f"  {context}: a response is waiting without SRQ "
-                          f"(STB=0x{stb:02X}); reading it now.")
-                return stb
             if time.monotonic() >= deadline:
+                answer = self._read_waiting_answer()
                 state = self.abort_and_diagnose()
                 raise TimeoutError(
                     f"No SRQ within {timeout_s:.0f} s during {context}. "
-                    f"Aborted (MBK). ZTSTAT? reports: {state}.")
+                    f"{answer} Aborted (MBK). ZTSTAT? reports: {state}.")
+
+    def _read_waiting_answer(self, timeout_ms=2000):
+        """After an SRQ timeout and before MBK overwrites it: the answer the
+        Alpha gave to the command, as text for the error message. A refusal
+        (e.g. "NI") raises no SRQ, so this is the only place it shows."""
+        inst = self.instrument
+        previous = inst.timeout
+        try:
+            inst.timeout = timeout_ms
+            code = inst.read().strip(" \t\r\n\x00\x10")
+        except Exception:
+            return "No answer to the command was waiting."
+        finally:
+            try:
+                inst.timeout = previous
+            except Exception as exc:     # the abort (MBK) must still follow
+                print(f"  Warning: session timeout not restored: {exc}")
+        if code == "OK":
+            return "The Alpha had accepted the command (OK)."
+        meaning = CMD_ERROR_MEANINGS.get(code, "unrecognized response")
+        return f"The Alpha REFUSED the command: {code!r} ({meaning})."
 
     def abort_and_diagnose(self):
         """Abort any running task, then read the task state ONCE.
@@ -1216,6 +1345,51 @@ class AlphaAN_Backend:
 
     # --- calibration ----------------------------------------------------
 
+    def _check_calibration_result(self, step):
+        """Ask the Alpha how calibration `step` ended.
+
+        The "OK" of ZRUNCAL= only says the command was accepted; the result
+        is in ZTSTAT? (Alpha-A manual, p. 135 and p. 138). Sent once, after
+        the SRQ: while a calibration runs nothing but MBK may be sent, or
+        its accuracy may suffer (Alpha/Beta User's Manual, p. 94 and p. 96).
+
+        Returns "" on success, or a warning text when the Alpha saved the
+        calibration but found its standards outside the expected limits.
+        Raises RuntimeError for every other answer.
+        """
+        reply = self.instrument.query("ZTSTAT?")
+        try:
+            task, state = parse_ztstat(reply)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"{step} calibration: the result could not be confirmed "
+                f"({exc}). Treat it as failed and repeat it.") from exc
+        meaning = CAL_STATE_MEANINGS.get(state, "unknown state")
+        if state in (4, 5):
+            # Not over yet: the shutdown path must send MBK first.
+            self._task_may_be_running = True
+        if (task != CAL_TASK_IDS[step]
+                or state not in (CAL_STATE_DONE, CAL_STATE_OUT_OF_LIMITS)):
+            raise RuntimeError(
+                f"{step} calibration FAILED: the Alpha reports task {task}, "
+                f"state {state} ({meaning}); expected task "
+                f"{CAL_TASK_IDS[step]}, state {CAL_STATE_DONE}."
+                + (" The manual does not explain 'paused'; if it comes back "
+                   "every time, note it down before trying again."
+                   if state == 4 else ""))
+        if state == CAL_STATE_OUT_OF_LIMITS:
+            again = ("Repeat it with the cables off the ZG4"
+                     if step == "REF" else
+                     "Check the short and the 100 Ohm standard and their "
+                     "connections, then repeat the whole load-short "
+                     "calibration with them connected")
+            return (f"{step} calibration was saved, but the Alpha measured "
+                    f"calibration standards outside the expected limits "
+                    f"(ZTSTAT state 6). {again}. If it comes back, contact "
+                    f"Novocontrol: it may be a device fault (Alpha-A "
+                    f"manual, p. 171).")
+        return ""
+
     def run_reference_calibration(self, timeout_s=SRQ_TIMEOUT_CAL_S,
                                   stop_event=None):
         """Run ZRUNCAL REF. The SAMPLE MUST BE DISCONNECTED.
@@ -1226,9 +1400,11 @@ class AlphaAN_Backend:
 
         CONCHECK runs automatically ahead of REF - do NOT invoke it here.
 
+        Returns "" or a warning text (see _check_calibration_result).
+
         Same sequence as Frequency_Scan_AlphaAN_GUI.py's copy, except the
-        SRQ wait: _wait_for_cal_task reads an immediate error ack at once
-        and honours stop_event (the screen's Cancel).
+        SRQ wait: _wait_for_cal_task honours stop_event (the screen's
+        Cancel).
         """
         inst = self.instrument
 
@@ -1247,8 +1423,8 @@ class AlphaAN_Backend:
         # Cancel pressed during the *RST preamble: nothing is armed yet.
         self._raise_if_cancelled(stop_event, "REF calibration")
         # REF_INIT acknowledges IMMEDIATELY (no SRQ) - it only arms the
-        # calibration. REF is the actual task: its 'OK'/error ack is written
-        # to the buffer only when the task finishes, signalled by SRQ.
+        # calibration. REF is the actual task: the SRQ says it has ended.
+        # Its ack is read after the SRQ, then ZTSTAT? gives the result.
         self._exec("ZRUNCAL=REF_INIT")
 
         self._raise_if_cancelled(stop_event, "REF calibration")
@@ -1263,17 +1439,24 @@ class AlphaAN_Backend:
             raise RuntimeError(
                 f"REF calibration finished with {ack!r} ({meaning})."
             )
+        return self._check_calibration_result("REF")
 
-    def begin_load_short_calibration(self, stop_event=None):
-        """*RST, confirm the ZG4, then arm the load-short calibration.
+    def begin_load_short_calibration(self, wire_mode, stop_event=None):
+        """*RST, confirm the ZG4, set the wire mode, arm the load-short.
 
         Same preamble as run_reference_calibration (the manual recommends
         *RST immediately before a calibration; it preserves the stored
-        calibration tables). ZRUNCAL=SL_INIT acknowledges IMMEDIATELY, like
-        REF_INIT. Command arguments from JUMP (see the module docstring);
-        not yet checked against the Alpha manual. A set stop_event (Cancel
-        during the *RST preamble) raises CalibrationCancelled before SL_INIT.
+        calibration tables). *RST returns the ZG4 to 2-wire (Alpha-A manual,
+        p. 106) and each wire mode has its own stored load-short set, chosen
+        by the front state BEFORE the calibration starts (p. 81). So FRS= is
+        sent and read back here; a mismatch stops before SL_INIT, because
+        the calibration would replace the wrong set. ZRUNCAL=SL_INIT
+        acknowledges IMMEDIATELY, like REF_INIT (p. 134). A set stop_event
+        (Cancel during the *RST preamble) raises CalibrationCancelled before
+        SL_INIT.
         """
+        if wire_mode not in WIRE_MODES:
+            raise ValueError(f"Wire mode must be one of {WIRE_MODES}.")
         inst = self.instrument
         self._reset_and_set_impedance_mode()
 
@@ -1282,6 +1465,14 @@ class AlphaAN_Backend:
             raise ConnectionError(f"ZG4 not present (INTTYP code {code}).")
 
         self._raise_if_cancelled(stop_event, "Load-short calibration")
+        self._exec(f"FRS={wire_mode}")
+        answer = inst.query("FRS?").strip(" \t\r\n\x00\x10")
+        if answer.replace(" ", "") != f"FRS={wire_mode}":
+            raise RuntimeError(
+                f"Wire mode not confirmed: asked for {wire_mode}-wire, FRS? "
+                f"answered {answer!r}. Load-short calibration not started; "
+                f"the stored data is unchanged.")
+        self._raise_if_cancelled(stop_event, "Load-short calibration")
         self._exec("ZRUNCAL=SL_INIT")
 
     def run_load_short_step(self, step, timeout_s=SRQ_TIMEOUT_SL_S,
@@ -1289,9 +1480,9 @@ class AlphaAN_Backend:
         """Run one load-short part: 'SL_SHORT' (short standard connected)
         or 'SL_100' (100 Ohm load standard connected), after
         begin_load_short_calibration. Like ZRUNCAL=REF: written directly,
-        completion by SRQ, then the task's 'OK'/error ack is read. The
-        wait cannot hang for SRQ_TIMEOUT_SL_S on an immediate refusal
-        (MAV is polled) and stop_event cancels it (see _wait_for_cal_task).
+        completion by SRQ, then the task's ack is read and ZTSTAT? must
+        report success. stop_event cancels the wait (see _wait_for_cal_task).
+        Returns "" or a warning text (see _check_calibration_result).
         """
         if step not in LOAD_SHORT_STEPS:
             raise ValueError(f"Unknown load-short step {step!r}; "
@@ -1315,6 +1506,7 @@ class AlphaAN_Backend:
                 f"Load-short calibration {step} finished with {ack!r} "
                 f"({meaning})."
             )
+        return self._check_calibration_result(step)
 
     # --- measurement setup ----------------------------------------------
 
@@ -1395,8 +1587,9 @@ class AlphaAN_Backend:
         # point cannot let wait_for_srq latch onto a leftover completion.
         inst.read_stb()
         self._task_may_be_running = True
-        # MST leaves NO buffered ack (unlike set commands): completion is
-        # signalled by SRQ and the result is fetched with ZRE?.
+        # MST: the answer is not read (see CMD_ERROR_MEANINGS). Completion
+        # is signalled by SRQ and the result is fetched with ZRE?
+        # (Alpha-A manual, p. 88).
         inst.write("MST")
         if stop_event is None:
             self._wait_for_srq(timeout_s, f"measurement at {freq:.6g} Hz")
@@ -1523,6 +1716,8 @@ class CalibrationGUI:
         # True from SL_INIT until SL_100 succeeds: the analyzer's load-short
         # data may be half replaced (sl_phase is reset to 0 on a failure).
         self.sl_dirty = False
+        self.sl_wires = DEFAULT_OPEN_WIRES # wire mode of the load-short
+        self.sl_warning = ""
         self.stop_event = threading.Event()
         self._close_warned = False         # first window-close click seen
         self._close_requested = False      # forced close: abort and quit
@@ -1636,7 +1831,7 @@ class CalibrationGUI:
                 return
 
     def _build_plot(self, parent):
-        box = LabelFrame(parent, text='Empty cell (open correction data)',
+        box = LabelFrame(parent, text='Open ZG4, cables off (open correction data)',
                          bg=self.CLR_BG_DARK, fg=self.CLR_FG_LIGHT,
                          font=self.FONT_TITLE)
         box.pack(fill='both', expand=True)
@@ -1649,10 +1844,10 @@ class CalibrationGUI:
         self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=4, pady=4)
 
     def _style_axes(self):
-        self.ax_c.set_title("Empty cell: C_open", fontsize=10)
+        self.ax_c.set_title("Open ZG4: C_open", fontsize=10)
         self.ax_c.set_xscale('log')
         self.ax_c.set_ylabel("C_open (pF)")
-        self.ax_g.set_title("Empty cell: |G_open|", fontsize=10)
+        self.ax_g.set_title("Open ZG4: |G_open|", fontsize=10)
         self.ax_g.set_xscale('log')
         self.ax_g.set_yscale('log')
         self.ax_g.set_ylabel("|G_open| (S)")
@@ -1731,12 +1926,20 @@ class CalibrationGUI:
                         variable=self.do_ref_var).pack(anchor='w', pady=(4, 0))
         self.do_sl_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(fr, text="Load-short calibration (short + 100 Ohm load "
-                        "standards; not yet tried on this analyzer)",
+                        "standards; only for samples below 1 kOhm)",
                         variable=self.do_sl_var).pack(anchor='w', pady=(4, 0))
         self.do_open_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(fr, text="Open correction: measure the empty cell and "
-                        "save it to a file", variable=self.do_open_var,
-                        command=self._toggle_open).pack(anchor='w', pady=(4, 8))
+        ttk.Checkbutton(fr, text="Open correction: measure the ZG4 with its "
+                        "cables off and save it to a file", variable=self.do_open_var,
+                        command=self._toggle_open).pack(anchor='w', pady=(4, 4))
+        self.wire_var = tk.StringVar(value=DEFAULT_OPEN_WIRES)
+        wrow = tk.Frame(fr, bg=self.CLR_BG_DARK)
+        wrow.pack(fill='x', pady=(0, 8))
+        ttk.Label(wrow, text="ZG4 wire mode of your scans:").pack(side='left')
+        ttk.Combobox(wrow, textvariable=self.wire_var, values=WIRE_MODES,
+                     width=4, state='readonly').pack(side='left', padx=(6, 6))
+        ttk.Label(wrow, text="(load-short and open are done for this mode only)",
+                  font=self.FONT_SUB_LABEL).pack(side='left')
 
         Label(fr, text="Frequencies for the open measurement", font=self.FONT_TITLE,
               bg=self.CLR_BG_DARK, fg=self.CLR_ACCENT_GOLD).pack(anchor='w')
@@ -1753,18 +1956,17 @@ class CalibrationGUI:
         self._note(fr, "Use the list the scans will use: the open data is "
                    "matched by requested frequency.", pady=(0, 8))
 
-        Label(fr, text="Where is the cell right now?", font=self.FONT_TITLE,
+        Label(fr, text="Where is the ZG4 right now?", font=self.FONT_TITLE,
               bg=self.CLR_BG_DARK, fg=self.CLR_ACCENT_GOLD).pack(anchor='w')
         row2 = tk.Frame(fr, bg=self.CLR_BG_DARK)
         row2.pack(fill='x')
-        self.where_var = tk.StringVar(value="Sample cell assembled, room temperature")
+        self.where_var = tk.StringVar(value="On the bench, room temperature")
         self.where_cb = ttk.Combobox(row2, textvariable=self.where_var, width=36,
-                                     values=["Sample cell assembled, room temperature",
-                                             "Cell inside the cryostat, cold",
-                                             "Bench cell at the ZG4",
+                                     values=["On the bench, room temperature",
+                                             "At the cryostat, cables off",
                                              "Other (type)"])
         self.where_cb.pack(side='left')
-        ttk.Label(row2, text="   Temperature (K):").pack(side='left')
+        ttk.Label(row2, text="   Room temperature (K):").pack(side='left')
         self.temp_var = tk.StringVar(value="300")
         ttk.Entry(row2, textvariable=self.temp_var, width=8).pack(side='left')
 
@@ -1777,17 +1979,12 @@ class CalibrationGUI:
         r = 0
         self.acv_var = tk.StringVar(value=f"{DEFAULT_OPEN_ACV:g}")
         self.mtm_var = tk.StringVar(value=f"{DEFAULT_OPEN_MTM:g}")
-        self.wire_var = tk.StringVar(value=DEFAULT_OPEN_WIRES)
         ttk.Label(g, text="Open measurement AC level (Vrms), must match the scans:"
                   ).grid(row=r, column=0, sticky='w')
         ttk.Entry(g, textvariable=self.acv_var, width=8).grid(row=r, column=1, sticky='w')
         r += 1
         ttk.Label(g, text="Integration time MTM (s):").grid(row=r, column=0, sticky='w')
         ttk.Entry(g, textvariable=self.mtm_var, width=8).grid(row=r, column=1, sticky='w')
-        r += 1
-        ttk.Label(g, text="ZG4 wire mode:").grid(row=r, column=0, sticky='w')
-        ttk.Combobox(g, textvariable=self.wire_var, values=WIRE_MODES, width=6,
-                     state='readonly').grid(row=r, column=1, sticky='w')
         r += 1
         ttk.Label(g, text="Not offered: the full converter calibration "
                   "(ZRUNCAL=ALL, about 1 h, monthly maintenance). Use WinALPHA "
@@ -1803,8 +2000,9 @@ class CalibrationGUI:
     def _screen_ref(self, fr):
         Label(fr, text="REF CALIBRATION", font=self.FONT_HEADLINE, bg=self.CLR_BG_DARK,
               fg=self.CLR_ACCENT_GOLD).pack(anchor='w')
-        Label(fr, text=("DISCONNECT the sample from the ZG4. Nothing may be "
-                        "connected to the sample interface. Close WinALPHA / "
+        Label(fr, text=("DISCONNECT the sample: take the cables off the ZG4's "
+                        "I high and I low terminals. Nothing may be connected "
+                        "to the sample interface. Close WinALPHA / "
                         "WinDETA so nothing else uses the GPIB bus."),
               font=self.FONT_BASE, wraplength=600, justify='left',
               bg=self.CLR_BG_DARK, fg=self.CLR_FG_LIGHT).pack(anchor='w', pady=(4, 8))
@@ -1843,10 +2041,13 @@ class CalibrationGUI:
         self.sl_instr.pack(anchor='w', pady=(4, 8))
         self._note(fr, "Two parts, each REPLACING stored data inside the analyzer: "
                    "first with the short standard, then with the 100 Ohm load "
-                   "standard. The scan modules apply the result with ZSLCAL=1. "
-                   "Commands ZRUNCAL=SL_INIT, SL_SHORT, SL_100 are taken from "
-                   "JUMP (github.com/JMoVS/JUMP); not yet checked against the "
-                   "Alpha manual or run on this analyzer.")
+                   "standard. The Alpha keeps a separate set for each wire "
+                   "mode; only the mode named above is replaced. In 2- and "
+                   "3-wire mode the contacts must repeat within 0.01 Ohm, "
+                   "and a full (ALL) calibration "
+                   "beforehand is recommended (Alpha-A manual, pp. 79-81). "
+                   "The scan modules apply the result with ZSLCAL=1. Not yet "
+                   "run on this analyzer.")
         self.progress_sl = ttk.Label(fr, text="", font=self.FONT_SUB_LABEL)
         self.progress_sl.pack(anchor='w')
         row = tk.Frame(fr, bg=self.CLR_BG_DARK)
@@ -1861,23 +2062,24 @@ class CalibrationGUI:
                    ).pack(side='left', padx=(10, 0))
 
     def _screen_open(self, fr):
-        Label(fr, text="OPEN (EMPTY CELL)", font=self.FONT_HEADLINE, bg=self.CLR_BG_DARK,
+        Label(fr, text="OPEN (CABLES OFF)", font=self.FONT_HEADLINE, bg=self.CLR_BG_DARK,
               fg=self.CLR_ACCENT_GOLD).pack(anchor='w')
-        Label(fr, text=("Remove the sample. Leave the cell connected to the ZG4 "
-                        "and assembled exactly as it will be during the "
-                        "measurement (same leads, same electrode spacing if you "
-                        "can), with no sample between the electrodes. Hands away."),
-              font=self.FONT_BASE, wraplength=600, justify='left',
-              bg=self.CLR_BG_DARK, fg=self.CLR_FG_LIGHT).pack(anchor='w', pady=(4, 8))
-        self._note(fr, "The Alpha has no command for the open correction: this "
-                   "step only MEASURES the empty cell and writes Z_open to "
-                   "<tag>_open_Zopen.txt. Nothing is stored in the analyzer. A "
-                   "scan applies it as 1/Zs = 1/Zmes - 1/Zopen.")
+        self.open_instr = Label(fr, text="", font=self.FONT_BASE, wraplength=600,
+                                justify='left', bg=self.CLR_BG_DARK,
+                                fg=self.CLR_FG_LIGHT)
+        self.open_instr.pack(anchor='w', pady=(4, 8))
+        self._note(fr, "This measures only the ZG4's own stray capacitance, about "
+                   "0.03 pF, as the Alpha-A manual describes (pp. 82-84). Do NOT "
+                   "leave the empty cell connected: that would also remove the "
+                   "cell's own capacitance and make eps' about 1 too low. It "
+                   "matters only for samples of about 1 pF or less. The result "
+                   "goes to <tag>_open_Zopen.txt; nothing is stored in the "
+                   "analyzer and no PICA scan applies the file yet.")
         self.progress_open = ttk.Label(fr, text="", font=self.FONT_SUB_LABEL)
         self.progress_open.pack(anchor='w')
         row = tk.Frame(fr, bg=self.CLR_BG_DARK)
         row.pack(fill='x', pady=(10, 0))
-        self.btn_open_go = ttk.Button(row, text="Continue: measure the empty cell  ▶",
+        self.btn_open_go = ttk.Button(row, text="Continue: measure the open ZG4  ▶",
                                       style='Go.TButton', command=self._do_open)
         self.btn_open_go.pack(side='left')
         self.btn_open_stop = ttk.Button(row, text="Stop", style='Danger.TButton',
@@ -1911,6 +2113,10 @@ class CalibrationGUI:
                        fg=self.CLR_ACCENT_GOLD if j == i else self.CLR_FG_LIGHT)
         if i == self.STEP_SL:
             self._show_sl_phase()
+        elif i == self.STEP_OPEN:
+            self.open_instr.config(text=(
+                "Take ALL cables off the ZG4 front terminals. "
+                f"{OPEN_CONNECT[self.open_params['wire_mode']]} Hands away."))
         elif i == self.STEP_REF:
             self.ref_age.config(text=format_cal_age(read_last_ref_cal()))
 
@@ -1918,10 +2124,11 @@ class CalibrationGUI:
         step = LOAD_SHORT_STEPS[self.sl_phase]
         label = LOAD_SHORT_LABELS[step]
         if self.sl_phase == 0:
-            text = (f"Connect the {label} to the ZG4 sample interface in place "
-                    "of the sample. Press Continue.")
+            text = (f"Connect the {label} to the ZG4 in place of the sample. "
+                    f"{LOAD_SHORT_CONNECT[self.sl_wires]} Press Continue.")
         else:
-            text = (f"Short part done. Replace the short with the {label}. "
+            text = (f"Short part done. Replace the short with the {label}, "
+                    f"connected the same way. {LOAD_SHORT_CONNECT[self.sl_wires]} "
                     "Press Continue.")
         self.sl_instr.config(text=text)
         self.btn_sl_go.config(text=f"Continue: calibrate with the {label}  ▶")
@@ -2265,6 +2472,11 @@ class CalibrationGUI:
         if self.do_ref_var.get():
             plan.append(self.STEP_REF)
         if self.do_sl_var.get():
+            if self.wire_var.get() not in WIRE_MODES:
+                self.log(f"Check the inputs: ZG4 wire mode must be one of "
+                         f"{', '.join(WIRE_MODES)}.")
+                return
+            self.sl_wires = self.wire_var.get()
             plan.append(self.STEP_SL)
         if self.do_open_var.get():
             try:
@@ -2277,7 +2489,7 @@ class CalibrationGUI:
                 # Checked here, BEFORE any open-measurement byte is sent
                 # (initialize_instrument checks again).
                 validate_alpha_parameters(freqs, acv, mtm, wires)
-                self._parse_number("Temperature (K)", self.temp_var.get(),
+                self._parse_number("Room temperature (K)", self.temp_var.get(),
                                    finite=True)
             except (ValueError, KeyError) as e:
                 self.log(f"Check the inputs: {e}")
@@ -2351,8 +2563,9 @@ class CalibrationGUI:
             "calibration.\n"
             "  - Takes about 30 seconds.\n\n"
             "Before you press OK:\n"
-            "  - DISCONNECT the sample from the ZG4. Nothing may be "
-            "connected to the sample interface.\n"
+            "  - DISCONNECT the sample: take the cables off the ZG4's "
+            "I high and I low terminals (Alpha-A manual, p. 78). Nothing "
+            "may be connected to the sample interface.\n"
             "  - Close WinALPHA / WinDETA so nothing else uses the GPIB "
             "bus.\n\n"
             "OK = start the calibration now.   Cancel = go back, nothing "
@@ -2404,7 +2617,8 @@ class CalibrationGUI:
                       "its stored REF calibration."))
         t0 = time.time()
         try:
-            self.backend.run_reference_calibration(stop_event=self.stop_event)
+            warning = self.backend.run_reference_calibration(
+                stop_event=self.stop_event)
         except CalibrationCancelled as exc:
             if self._close_requested:
                 raise              # window closing: not a user Cancel
@@ -2417,12 +2631,24 @@ class CalibrationGUI:
         if self._close_requested:
             raise RuntimeError("Window closed while the REF calibration ran; "
                                "not recorded as done.")
+        # A calibration may leave its own ACV behind (Alpha-A manual, p. 135):
+        # park before the user is asked to reconnect anything. It may change
+        # DCE too, which this module never sends. TO CHECK on the instrument:
+        # DCE? after REF and SL_100 should answer DCE=0.
+        self.backend.safe_state()
         stamp = write_last_ref_cal()
         age = format_cal_age(stamp)
         q.put(("refage", age))
         q.put(("progress", (self.progress_ref, f"REF done in {time.time() - t0:.0f} s.")))
         q.put(("log", f"Reference calibration complete. {age} (recorded in "
                       f"{cal_state_path()})"))
+        if warning:
+            q.put(("log", f"WARNING: {warning}"))
+            q.put(("headline", ("REF stored, but the Alpha reports standards "
+                                "out of limits. See the log.", False)))
+            q.put(("advance", (self.STEP_REF,
+                               f"stored with a WARNING (out of limits), {age}")))
+            return
         q.put(("headline", ("REF calibration stored. Reconnect the sample "
                             "before any sweep.", True)))
         q.put(("advance", (self.STEP_REF, f"done, {age}")))
@@ -2438,13 +2664,15 @@ class CalibrationGUI:
         if not messagebox.askokcancel(
             "Load-short calibration",
             f"Is the {label} connected to the ZG4 in place of the sample?\n\n"
+            f"{LOAD_SHORT_CONNECT[self.sl_wires]}\n\n"
             + ("Continue resets the analyzer (*RST keeps the stored "
                "calibrations), arms the load-short calibration "
                "(ZRUNCAL=SL_INIT) and runs the SHORT part. "
                if first else "Continue runs the 100 Ohm LOAD part. ")
-            + "The analyzer REPLACES its stored load-short data.\n\n"
-            "These commands come from JUMP, not from the Alpha manual, and "
-            "have not been run on this analyzer yet.\n\n"
+            + f"The analyzer REPLACES its stored {self.sl_wires}-wire "
+            "load-short data.\n\n"
+            "The commands follow the Alpha-A manual (pp. 79-81, 134) but have "
+            "not been run on this analyzer yet.\n\n"
             "OK = start now.   Cancel = go back, nothing is sent.",
             icon="warning",
         ):
@@ -2461,10 +2689,12 @@ class CalibrationGUI:
         armed = phase > 0          # SL_INIT went out in an earlier part
         try:
             if phase == 0:
-                q.put(("log", "Arming the load-short calibration (*RST, "
+                q.put(("log", f"Arming the {self.sl_wires}-wire load-short "
+                              f"calibration (*RST, FRS={self.sl_wires}, "
                               "ZRUNCAL=SL_INIT)…"))
+                self.sl_warning = ""
                 self.backend.begin_load_short_calibration(
-                    stop_event=self.stop_event)
+                    self.sl_wires, stop_event=self.stop_event)
                 # SL_INIT accepted: the stored data counts as half replaced
                 # until SL_100 succeeds (see _skip).
                 q.put(("sldirty", True))
@@ -2473,9 +2703,14 @@ class CalibrationGUI:
                                 "hands away.", None)))
             q.put(("progress", (self.progress_sl, f"ZRUNCAL={step} running…")))
             q.put(("log", f"WRITE MOMENT: ZRUNCAL={step} — the analyzer now "
-                          f"replaces its stored load-short data ({label})."))
+                          f"replaces its stored {self.sl_wires}-wire "
+                          f"load-short data ({label})."))
             t0 = time.time()
-            self.backend.run_load_short_step(step, stop_event=self.stop_event)
+            warning = self.backend.run_load_short_step(
+                step, stop_event=self.stop_event)
+            if warning:
+                self.sl_warning = warning
+                q.put(("log", f"WARNING: {warning}"))
         except CalibrationCancelled as exc:
             # Start the load-short over from the short part next time.
             q.put(("slphase", 0))
@@ -2497,14 +2732,28 @@ class CalibrationGUI:
                                 f"{LOAD_SHORT_LABELS[LOAD_SHORT_STEPS[phase + 1]]}.", True)))
             q.put(("slphase", phase + 1))
         else:
+            # As after REF: park before the standard is taken off. Not after
+            # the short part, where the Alpha still waits for SL_100.
+            self.backend.safe_state()
             stamp = datetime.now().isoformat(timespec='seconds')
-            q.put(("log", f"Load-short calibration complete at {stamp}. Scan "
-                          "modules apply it with ZSLCAL=1. Disconnect the standard."))
-            q.put(("headline", ("Load-short calibration stored. Disconnect the "
-                                "load standard.", True)))
+            q.put(("log", f"{self.sl_wires}-wire load-short calibration "
+                          f"complete at {stamp}. Scan modules apply it with "
+                          "ZSLCAL=1 in this wire mode only. Disconnect the "
+                          "standard. To check it, measure the short and the "
+                          "100 Ohm standard again (Alpha-A manual, p. 79)."))
+            if self.sl_warning:
+                headline = ("Load-short stored, but the Alpha reports "
+                            "standards out of limits. See the log.", False)
+                outcome = (f"stored with a WARNING (out of limits) at {stamp}, "
+                           f"{self.sl_wires}-wire")
+            else:
+                headline = ("Load-short calibration stored. Disconnect the "
+                            "load standard.", True)
+                outcome = f"done at {stamp}, {self.sl_wires}-wire"
+            q.put(("headline", headline))
             q.put(("slphase", 0))
             q.put(("sldirty", False))      # both parts stored
-            q.put(("advance", (self.STEP_SL, f"done at {stamp}")))
+            q.put(("advance", (self.STEP_SL, outcome)))
 
     # ------------------------------------------------------------ step 5: open
     def _do_open(self):
@@ -2526,7 +2775,7 @@ class CalibrationGUI:
     def _worker_open(self, params, where, temp):
         q = self.queue
         freqs = params["frequencies"]
-        q.put(("headline", (f"Measuring the empty cell at {len(freqs)} "
+        q.put(("headline", (f"Measuring the open ZG4 at {len(freqs)} "
                             "frequencies… hands away.", None)))
         q.put(("log", f"Open measurement: {len(freqs)} points, ACV={params['acv']:g} "
                       f"Vrms, MTM={params['mtm']:g} s, {params['wire_mode']}-wire. "
@@ -2575,19 +2824,29 @@ class CalibrationGUI:
                 except OSError as w:
                     q.put(("log", f"Could not write the partial open data: {w}"))
             raise error
-        self._durable_write(self.paths["open"], format_open_file(
-            rows, self._open_meta(params, where, temp, state)))
         bad = sum(1 for r in rows if r["status"] != STATUS_RESULT_VALID)
         valid_c = sorted(r["c"] for r in rows
                          if r["status"] == STATUS_RESULT_VALID and math.isfinite(r["c"]))
         median = valid_c[len(valid_c) // 2] if valid_c else float("nan")
         summary = (f"{len(rows)} points, median C_open = {median * 1e12:.4g} pF"
                    + (f", {bad} not valid (Status column)" if bad else ""))
+        cables_on = math.isfinite(median) and abs(median) > OPEN_STRAY_WARN_F
+        if cables_on:
+            state = ("no, C_open is too high: a cable or the cell was "
+                     "probably still connected")
+            summary += (", WARNING: too high, a cable or the cell is probably "
+                        "still connected")
+            q.put(("log", "WARNING: the open ZG4 should show about 0.03 pF "
+                          "(Alpha-A manual, p. 82). Take all cables off and "
+                          "repeat the open step; do not use this file."))
+        self._durable_write(self.paths["open"], format_open_file(
+            rows, self._open_meta(params, where, temp, state)))
         q.put(("log", f"Open data written: {os.path.basename(self.paths['open'])} "
                       f"({summary})."))
         q.put(("progress", (self.progress_open, "Open measurement complete."
                             if complete else "Open measurement stopped.")))
-        q.put(("headline", (f"Empty cell measured: {summary}.", bad == 0 and complete)))
+        q.put(("headline", (f"Open ZG4 measured: {summary}.",
+                            bad == 0 and complete and not cables_on)))
         q.put(("advance", (self.STEP_OPEN, summary + ("" if complete else " (stopped)"))))
 
     def _open_meta(self, params, where, temp, complete):
@@ -2598,7 +2857,9 @@ class CalibrationGUI:
                 "mtm_s": f"{params['mtm']:g}",
                 "wire_mode": params["wire_mode"],
                 "instrument_settings": "ZREFMODE=-3 ZLLCOR=1 ZSLCAL=1 DRS=0 0",
-                "cell": ascii_text(where),
+                "open_setup": "cables off; "
+                              + OPEN_CONNECT[params["wire_mode"]],
+                "place": ascii_text(where),
                 "temperature_K": ascii_text(temp),
                 "last_ref_cal": read_last_ref_cal() or "unknown",
                 "complete": complete}
@@ -2658,7 +2919,8 @@ class CalibrationGUI:
         for outcome in self.results.values():
             text = str(outcome).lower()
             if any(w in text for w in ("incomplete", "stopped", "cancel",
-                                       "not valid", "fail", "error")):
+                                       "not valid", "fail", "error",
+                                       "warning")):
                 return True
         return False
 
