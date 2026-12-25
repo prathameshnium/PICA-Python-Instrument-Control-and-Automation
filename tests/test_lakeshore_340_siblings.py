@@ -312,6 +312,8 @@ APPROVED_EDITS = {
 #     RT_K2400_K2182_{L350_T_Sensing,T_Control}_GUI.py (K2400-TERM-SENSE-1:
 #     issue #53 Section C propagation of Rear/Front terminals, 2/4-wire sensing
 #     for K2400-only R-T, and K2400 configuration/compliance fixes).
+#   25 Dec 2026: RT_K2400_L350_T_{Sensing,Control}_GUI.py again: a late 2400
+#     reply no longer shifts every later voltage (_drop_late_reply).
 #   19 Dec 2026: PPMS_Sync_Freq_Scan_E4980A_GUI.py v1.8 -> v1.9 (issue #53 A/B
 #     defaults: agnostic mode ON, 3 K/min first ramp).
 #   20 Dec 2026: Delta_RT_K6221_K2182_L350_Sensing_GUI.py v8.1 -> v8.2

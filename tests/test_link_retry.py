@@ -1203,3 +1203,148 @@ def test_retry_handover_ramps_back_to_a_held_setpoint():
     ls.retry_handover(2, 1, "A", (1, 1, 0), 0.0, 4, 100.0, 1.0, 50.0, carry_sp=100.0, ramping=False)
     one = [c for c in sent if c.split(" ")[1].startswith("1,")]
     assert one == ["RAMP 1,0,0", "SETP 1,50.000", "RAMP 1,1,1", "SETP 1,100.000", "RANGE 1,4"], sent
+
+
+# ----------------------------------------- K2400 + LS340/LS350: late 2400 replies
+
+K24_RT = [r for r in TK if "/k2400/" in r]
+
+
+class _LateK2400:
+    """A 2400 (PyMeasure handle) that keeps a reply that came too late until it
+    is read or the device is cleared: every later answer is one question late."""
+
+    def __init__(self, times_out=lambda cmd, n: False, clears_fail=0):
+        """times_out(cmd, n): True if the n-th question cmd gets no answer in time."""
+        self.times_out, self.clears_fail = times_out, clears_fail
+        self.asked, self.sent, self.late, self.clears, self.on = {}, [], [], 0, True
+        self.adapter = types.SimpleNamespace(connection=types.SimpleNamespace(clear=self._clear))
+
+    def ask(self, cmd):
+        self.sent.append(cmd)
+        n = self.asked[cmd] = self.asked.get(cmd, 0) + 1
+        late = self.times_out(cmd, n)
+        self.late.append({":READ?": "+2.500000E-03", "OUTP?": "1" if self.on else "0",
+                          ":SENS:VOLT:PROT:TRIP?": "0", ":SOUR:FUNC?": "CURR"}[cmd])
+        if late:
+            raise VisaIOError(f"VI_ERROR_TMO {cmd}")
+        return self.late.pop(0)
+
+    def _clear(self):
+        self.clears += 1
+        if self.clears <= self.clears_fail:
+            raise VisaIOError("VI_ERROR_TMO <clear>")
+        self.late.clear()
+
+    @property
+    def voltage(self):
+        reply = self.ask(":READ?")
+        try:
+            return float(reply)
+        except ValueError:
+            return reply                  # as PyMeasure does
+
+    def write(self, cmd):
+        self.sent.append(cmd)
+        if cmd == "OUTPUT OFF":
+            self.on = False
+
+    def shutdown(self):                   # PyMeasure asks for the mode, then ramps to 0
+        if self.ask(":SOUR:FUNC?") != "CURR":
+            raise KeyError("source mode")
+        self.sent.append("ramp to 0, output off")
+        self.on = False
+
+
+def _k2400_run(rel, monkeypatch, k, until=1060):
+    """Run the real loop on a fake clock; the rows are [T, V, R, t, tripped, status]."""
+    mod, clock = load(rel), Clock()
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "messagebox", MagicMock())
+    heating = "T_Control" in rel
+    b = object.__new__(mod.RT_Backend_Active if heating else mod.RT_Backend_Passive)
+    b.lakeshore = Lake(clock, "340" if "L340" in rel else "350")
+    b.control_input, b.last_compliance_tripped = "A", False
+    b.k2400 = k
+    g = object.__new__(mod.RT_GUI_Active if heating else mod.RT_GUI_Passive)
+    logs, rows, root = [], [], Root(clock)
+    g.backend, g.root, g.log, g._write_row = b, root, logs.append, rows.append
+    g._refresh_plot = lambda *a, **kw: None
+    g.start_time, g._loop_after_id, g.last_htr_error = clock.now, None, 0
+    g.data_storage = {'temperature': [], 'voltage': [], 'resistance': []}
+    g.params = {'current_ma': 1.0, 'delay_s': 2.0, 'rate': 1.0, 'cutoff': 300.0, 'end_temp': 290.0,
+                'start_temp': 100.0, 'ls_visa': "", 'sensor': "A"}
+    if heating:
+        g.experiment_state = 'ramping'
+    else:
+        g.is_running = True
+    g._arm_link()
+    root.after(0, g._experiment_loop)
+    root.run(until)
+    assert not mod.messagebox.showerror.called, logs
+    return types.SimpleNamespace(rows=rows, logs=logs, b=b, volts=[r[1] for r in rows],
+                                 tripped={r[4] for r in rows})
+
+
+def _only_good(r, misses):
+    """Every row is the true voltage or NaN, never the answer to another question."""
+    assert len(r.rows) > 15, r.logs
+    assert set(r.volts) - {"nan"} == {"2.500000e-03"}, (r.volts, r.logs)
+    assert r.volts.count("nan") == misses and r.volts[-1] != "nan", (r.volts, r.logs)
+    assert r.tripped == {"0"}, r.rows
+
+
+def test_the_four_k2400_rt_programs_are_checked():
+    assert sorted(ids(r) for r in K24_RT) == [
+        "RT_K2400_L340_T_Control", "RT_K2400_L340_T_Sensing",
+        "RT_K2400_L350_T_Control", "RT_K2400_L350_T_Sensing"]
+
+
+@pytest.mark.parametrize("rel", K24_RT, ids=ids)
+@pytest.mark.parametrize("late,misses", [
+    ([(":READ?", 4)], 1),
+    ([(":SENS:VOLT:PROT:TRIP?", 4)], 0),
+    ([(":READ?", 4), ("OUTP?", 1)], 2),
+], ids=["reading", "compliance", "reading, then the output check"])
+def test_k2400_late_reply_costs_that_reading_only(late, misses, rel, monkeypatch):
+    k = _LateK2400(lambda cmd, n: (cmd, n) in late)
+    _only_good(_k2400_run(rel, monkeypatch, k), misses)
+
+
+@pytest.mark.parametrize("rel", K24_RT, ids=ids)
+def test_k2400_late_reply_waits_for_a_clear_that_works(rel, monkeypatch):
+    """No question is asked while an old reply may still be waiting."""
+    k = _LateK2400(lambda cmd, n: (cmd, n) == (":READ?", 4), clears_fail=2)
+    _only_good(_k2400_run(rel, monkeypatch, k), 2)
+
+
+@pytest.mark.parametrize("rel", K24_RT, ids=ids)
+def test_k2400_normal_run_sends_no_extra_command(rel, monkeypatch):
+    k = _LateK2400()
+    r = _k2400_run(rel, monkeypatch, k)
+    _only_good(r, 0)
+    assert k.sent == [":READ?", ":SENS:VOLT:PROT:TRIP?"] * len(r.rows) and k.clears == 0
+
+
+@pytest.mark.parametrize("rel", K24_RT, ids=ids)
+def test_k2400_off_after_a_missed_compliance_check_gives_no_reading(rel, monkeypatch):
+    """A power cut during the compliance question leaves the output off."""
+    def times_out(cmd, n):
+        if (cmd, n) == (":SENS:VOLT:PROT:TRIP?", 4):
+            k.on = False
+            return True
+        return False
+    k = _LateK2400(times_out)
+    r = _k2400_run(rel, monkeypatch, k)
+    assert len(r.rows) > 15 and set(r.volts[4:]) == {"nan"}, (r.volts, r.logs)
+    assert any("output is OFF" in t for t in r.logs)
+
+
+@pytest.mark.parametrize("rel", K24_RT, ids=ids)
+@pytest.mark.parametrize("cmd", [":READ?", ":SENS:VOLT:PROT:TRIP?"])
+def test_k2400_stop_right_after_a_miss_still_ramps_down(cmd, rel, monkeypatch):
+    k = _LateK2400(lambda c, n: (c, n) == (cmd, 4))
+    r = _k2400_run(rel, monkeypatch, k, until=1006.5)
+    assert len(r.rows) == 4, r.rows
+    r.b.shutdown()
+    assert k.sent[-1] == "ramp to 0, output off" and not k.on

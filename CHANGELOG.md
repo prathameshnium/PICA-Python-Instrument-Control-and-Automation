@@ -54,6 +54,7 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Docs**: README, User Manual and docs home page note that PICA has been submitted to conda-forge ([staged-recipes #35555](https://github.com/conda-forge/staged-recipes/pull/35555)); pip stays the install route until it is accepted.
 
 ### Fixed
+- **K2400 R-T with Lakeshore 340 or 350 (T-Control and T-Sensing)**: a Keithley 2400 reply that comes after its timeout no longer shifts every later voltage by one question until Stop. The 2400 is cleared after a missed answer and its output is checked before the next reading. Tested with simulated instruments only.
 - **PPMS Dielectric Master**: refuses a final cooldown too short to catch a first Fscan step near base.
 - **E4980A passive T-scan (Lakeshore 350)**: a lost link keeps the points already measured; the 400 K stop is checked with a second reading.
 - **Passive T-scans, E4980A and Alpha-AN with Cryocon 34 or Lakeshore 340, Alpha-AN with Lakeshore 350**: the same second reading before the 400 K stop. The two E4980A ones also keep the points measured before a lost link.

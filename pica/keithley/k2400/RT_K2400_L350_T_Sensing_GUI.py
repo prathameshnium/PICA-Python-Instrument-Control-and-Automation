@@ -639,10 +639,25 @@ class RT_Backend_Passive:
         try:
             return str(self.k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
         except Exception:
+            self._drop_late_reply()
+            if self.meter:
+                self.meter.recheck()      # ask OUTP? before the next reading
             return False
 
+    def _drop_late_reply(self):
+        """Device clear after a missed answer. If it came after the timeout, it
+        would be taken for the next one, and so on until Stop. (25 Dec 2026)"""
+        try:
+            self.k2400.adapter.connection.clear()
+        except Exception:
+            pass      # the source check clears again before the next reading
+
     def _read_voltage(self):
-        voltage_reading = self.k2400.voltage
+        try:
+            voltage_reading = self.k2400.voltage
+        except Exception:
+            self._drop_late_reply()
+            raise
         if isinstance(voltage_reading, (list, tuple)):
             voltage_reading = voltage_reading[0]
         voltage = float(voltage_reading)
@@ -1351,8 +1366,13 @@ class RT_GUI_Passive:
     def _arm_link(self):
         """LINK-RETRY-1: from here on a lost link is waited for until Stop."""
         b = self.backend
-        b.meter = MeterRetry("K2400", self.log,
-                             check=lambda: source_is_on(b.k2400.ask, "K2400"))
+
+        def check():
+            # Drop a late reply first: every answer would be one question late.
+            b.k2400.adapter.connection.clear()
+            time.sleep(0.2)
+            source_is_on(b.k2400.ask, "K2400")
+        b.meter = MeterRetry("K2400", self.log, check=check)
         if getattr(b, 'lakeshore', None) is not None:
             b.lakeshore = RetryLink(b.lakeshore, "Lake Shore 350", self.log)
             b.lakeshore.start(lambda: not self.is_running, wait=False,
