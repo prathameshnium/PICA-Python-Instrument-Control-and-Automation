@@ -1837,6 +1837,30 @@ class AlphaFatalStatusError(RuntimeError):
     """
 
 
+# Wait before the second reading that must confirm one at/above 400 K
+KILL_CONFIRM_WAIT_S = 0.3
+
+
+def recheck_high_reading(temp, read_again):
+    """Second look at a reading at/above the 400 K limit, so that one false
+    reading does not end the run. Returns the temperature to use.
+
+    Only a clear second reading below the limit replaces the first. A
+    dropout (0 K), a sensor fault or a read that fails says nothing about
+    the sample, so the first reading stays and the safety kill follows.
+    """
+    limit = Combined_Backend.SAFETY_KILL_TEMP_K
+    if not temp >= limit:
+        return temp
+    time.sleep(KILL_CONFIRM_WAIT_S)
+    try:
+        again = read_again()
+    except Exception as e:
+        print(f"Second reading failed: {e}")
+        return temp
+    return again if 0 < again < limit else temp
+
+
 class Combined_Backend:
     """Manages the Cryocon Model 34 (read-only) and the Novocontrol
     Alpha-AN."""
@@ -1980,6 +2004,7 @@ class Combined_Backend:
         """
         htr = self.cryocon.get_heater_output()
         points = []
+        false_high = []       # (rejected K, second K), for the console
         try:
             for f in frequencies:
                 if stop_event is not None and stop_event.is_set():
@@ -1994,7 +2019,11 @@ class Combined_Backend:
                         time.sleep(delay)
                 # NaN on a sensor fault: the point keeps its LCR data.
                 # T for THIS point
-                temp = self.cryocon.read_temperature_tolerant()
+                first = self.cryocon.read_temperature_tolerant()
+                temp = recheck_high_reading(
+                    first, self.cryocon.read_temperature_tolerant)
+                if temp < first:
+                    false_high.append((first, temp))
                 if temp >= self.SAFETY_KILL_TEMP_K:
                     self.check_safety_kill(temp)
                     points.append(
@@ -2014,11 +2043,13 @@ class Combined_Backend:
             # them to the worker with the error so they are still saved
             # (status 6, a refused command or a comm drop mid-sweep would
             # otherwise discard the whole sweep).
-            if points:
+            if points or false_high:
                 exc.partial_cycle = {'heater': htr, 'points': points,
+                                     'false_high': false_high,
                                      'wall_time': datetime.now()}
             raise
         return {'heater': htr, 'points': points,
+                'false_high': false_high,
                 'wall_time': datetime.now()}
 
     def reconnect(self):
@@ -3450,6 +3481,7 @@ class Integrated_CT_GUI:
                     continue
 
                 elapsed = time.time() - self.start_time
+                self._report_false_high(cycle)
 
                 if cycle['points']:
                     self.data_queue.put(('CYCLE', cycle, elapsed))
@@ -3473,11 +3505,23 @@ class Integrated_CT_GUI:
             # 'NoneType: None' and lost the fault.
             self.data_queue.put(('ERROR', e, traceback.format_exc()))
 
+    def _report_false_high(self, cycle):
+        """Worker thread: log readings at/above the kill limit that the
+        second reading did not confirm."""
+        for bad, again in cycle.get('false_high', ()):
+            self.data_queue.put(
+                f"LOG:WARNING: a single reading of {bad:.3f} K was not "
+                f"confirmed (next reading {again:.3f} K). Ignored; the run "
+                "continues.")
+
     def _queue_partial_cycle(self, exc):
         """Worker-thread helper: queue the points a sweep measured before
         it raised, so they are written and plotted like a full sweep."""
         cycle = getattr(exc, 'partial_cycle', None)
-        if not cycle or not cycle['points']:
+        if not cycle:
+            return
+        self._report_false_high(cycle)
+        if not cycle['points']:
             return
         self.data_queue.put(
             f"LOG:Sweep interrupted after {len(cycle['points'])} point(s); "
@@ -3494,9 +3538,12 @@ class Integrated_CT_GUI:
         if link is None or not link.is_connected:
             return False
         try:
-            temp = cryo.read_temperature_tolerant()
+            first = cryo.read_temperature_tolerant()
         except Exception:
             return False          # the reconnect below deals with the bus
+        temp = recheck_high_reading(first, cryo.read_temperature_tolerant)
+        if temp < first:
+            self._report_false_high({'false_high': [(first, temp)]})
         if temp == temp and self.backend.check_safety_kill(temp):
             self.data_queue.put("KILL")
             return True

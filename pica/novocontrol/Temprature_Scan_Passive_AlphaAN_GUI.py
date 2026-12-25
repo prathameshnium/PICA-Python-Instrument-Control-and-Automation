@@ -1315,6 +1315,39 @@ class AlphaFatalStatusError(RuntimeError):
     the worker lets it end the run instead of reconnecting forever."""
 
 
+# Wait before the second reading that must confirm one at/above 400 K
+KILL_CONFIRM_WAIT_S = 0.3
+
+
+def read_checked_temperature(lakeshore, sensor):
+    """KRDG? that counts only if RDGST? calls the reading good (0)."""
+    temp = lakeshore.get_temperature(sensor)
+    if (hasattr(lakeshore, 'get_reading_status')
+            and lakeshore.get_reading_status(sensor)[0]):
+        return float('nan')
+    return temp
+
+
+def recheck_high_reading(temp, read_again):
+    """Second look at a reading at/above the 400 K limit, so that one false
+    reading does not end the run. Returns the temperature to use.
+
+    Only a clear second reading below the limit replaces the first. A
+    dropout (0 K), a sensor fault or a read that fails says nothing about
+    the sample, so the first reading stays and the safety kill follows.
+    """
+    limit = Combined_Backend.SAFETY_KILL_TEMP_K
+    if not temp >= limit:
+        return temp
+    time.sleep(KILL_CONFIRM_WAIT_S)
+    try:
+        again = read_again()
+    except Exception as e:
+        print(f"Second reading failed: {e}")
+        return temp
+    return again if 0 < again < limit else temp
+
+
 class Combined_Backend:
     """Manages the Lakeshore 350 (read-only / passive) and the Novocontrol
     Alpha-AN."""
@@ -1457,6 +1490,7 @@ class Combined_Backend:
         htr = self.lakeshore.get_heater_output(1)
         points = []
         reading_status = []
+        false_high = []       # (rejected K, second K), for the console
         try:
             for f in frequencies:
                 if stop_event is not None and stop_event.is_set():
@@ -1468,14 +1502,19 @@ class Combined_Backend:
                     break
                 # T for THIS point, read after the settle so it is the
                 # temperature at which Z is measured
-                temp = self.lakeshore.get_temperature('A')
+                first = self.lakeshore.get_temperature('A')
                 if hasattr(self.lakeshore, 'get_reading_status'):
                     try:
                         rd_code, rd_text = self.lakeshore.get_reading_status('A')
                         if rd_code:
-                            reading_status.append((temp, f, rd_code, rd_text))
+                            reading_status.append((first, f, rd_code, rd_text))
                     except Exception:
                         pass
+                temp = recheck_high_reading(
+                    first,
+                    lambda: read_checked_temperature(self.lakeshore, 'A'))
+                if temp < first:
+                    false_high.append((first, temp))
                 if math.isfinite(temp) and temp >= self.SAFETY_KILL_TEMP_K:
                     self.check_safety_kill(temp)
                     points.append(
@@ -1495,12 +1534,14 @@ class Combined_Backend:
             # them to the worker with the error so they are still saved
             # (status 6, a refused command or a comm drop mid-sweep would
             # otherwise discard the whole sweep).
-            if points:
+            if points or false_high:
                 exc.partial_cycle = {'heater': htr, 'points': points,
+                                     'false_high': false_high,
                                      'reading_status': reading_status,
                                      'wall_time': datetime.now()}
             raise
         return {'heater': htr, 'points': points,
+                'false_high': false_high,
                 'reading_status': reading_status,
                 'wall_time': datetime.now()}
 
@@ -2876,6 +2917,7 @@ class Integrated_CT_GUI:
                     continue
 
                 elapsed = time.time() - self.start_time
+                self._report_false_high(cycle)
 
                 if cycle['points']:
                     self.data_queue.put(('CYCLE', cycle, elapsed))
@@ -2894,11 +2936,23 @@ class Integrated_CT_GUI:
             e.pica_traceback = traceback.format_exc()
             self.data_queue.put(e)
 
+    def _report_false_high(self, cycle):
+        """Worker thread: log readings at/above the kill limit that the
+        second reading did not confirm."""
+        for bad, again in cycle.get('false_high', ()):
+            self.data_queue.put(
+                f"LOG:WARNING: a single reading of {bad:.3f} K was not "
+                f"confirmed (next reading {again:.3f} K). Ignored; the run "
+                "continues.")
+
     def _queue_partial_cycle(self, exc):
         """Worker-thread helper: queue the points a sweep measured before
         it raised, so they are written and plotted like a full sweep."""
         cycle = getattr(exc, 'partial_cycle', None)
-        if not cycle or not cycle['points']:
+        if not cycle:
+            return
+        self._report_false_high(cycle)
+        if not cycle['points']:
             return
         self.data_queue.put(
             f"LOG:Sweep interrupted after {len(cycle['points'])} point(s); "
@@ -2918,13 +2972,19 @@ class Integrated_CT_GUI:
             lakeshore = getattr(self.backend, 'lakeshore', None)
             if lakeshore is not None:
                 try:
-                    temp = lakeshore.get_temperature('A')
+                    first = lakeshore.get_temperature('A')
                 except Exception:
-                    temp = None
-                if (temp is not None
-                        and self.backend.check_safety_kill(temp)):
-                    self.data_queue.put("KILL")
-                    return False
+                    first = None
+                if first is not None:
+                    temp = recheck_high_reading(
+                        first,
+                        lambda: read_checked_temperature(lakeshore, 'A'))
+                    if temp < first:
+                        self._report_false_high(
+                            {'false_high': [(first, temp)]})
+                    if self.backend.check_safety_kill(temp):
+                        self.data_queue.put("KILL")
+                        return False
             delay_s = backoffs[min(attempt - 1, len(backoffs) - 1)]
             self.data_queue.put(
                 f"LOG:Reconnect attempt in {delay_s} s "

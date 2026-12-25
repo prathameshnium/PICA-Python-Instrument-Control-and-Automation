@@ -135,6 +135,7 @@ def test_a_disconnected_signal_source_aborts_the_sweep():
 class _WorkerHarness:
     _measurement_worker = mod.Integrated_CT_GUI._measurement_worker
     _queue_partial_cycle = mod.Integrated_CT_GUI._queue_partial_cycle
+    _report_false_high = mod.Integrated_CT_GUI._report_false_high
 
     def __init__(self, error):
         self.start_time = 0.0
@@ -675,7 +676,7 @@ class _ReconnectHarness:
     def run(self):
         clock = iter(range(0, 10 ** 6, 100))     # skips the backoff waits
         with patch.object(mod, "time", types.SimpleNamespace(
-                time=lambda: next(clock))):
+                time=lambda: next(clock), sleep=lambda s: None)):
             return self._reconnect_with_backoff(1)
 
 

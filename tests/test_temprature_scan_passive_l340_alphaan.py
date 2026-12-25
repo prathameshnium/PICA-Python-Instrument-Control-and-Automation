@@ -160,6 +160,7 @@ def test_a_disconnected_signal_source_aborts_the_sweep():
 class _WorkerHarness:
     _measurement_worker = mod.Integrated_CT_GUI._measurement_worker
     _queue_partial_cycle = mod.Integrated_CT_GUI._queue_partial_cycle
+    _report_false_high = mod.Integrated_CT_GUI._report_false_high
 
     def __init__(self, error):
         self.start_time = 0.0
