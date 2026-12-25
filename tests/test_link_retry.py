@@ -903,6 +903,114 @@ def test_k6517b_late_reply_is_never_saved_as_a_resistance(
     assert ohms.count("NaN") == 1 + failed_clears and ohms[-1] != "NaN", (ohms, r.log)
 
 
+class _LateReplies:
+    """A 6517B that keeps a reply that came too late until it is read or the
+    device is cleared: every later answer is one question late."""
+
+    READING = "+1.000000E-03OHMS,+0000012.5SECS,+00003RDNG#"
+
+    def __init__(self, monkeypatch, times_out, clears_fail=0):
+        """times_out(cmd, n): True if the n-th question cmd gets no answer in time."""
+        self.asked, self.late, self.clears, self.sent = {}, [], 0, []
+        real_query, real_clear = D.Session.query, D.Session.clear
+
+        def query(session, cmd):
+            reply = real_query(session, cmd)
+            if session.addr != D.SRC:
+                return reply
+            self.sent.append(cmd)
+            n = self.asked[cmd] = self.asked.get(cmd, 0) + 1
+            self.late.append(self.READING if cmd == ":READ?" else reply)
+            if times_out(cmd, n):
+                raise D.Timeout(cmd)
+            return self.late.pop(0)
+
+        def clear(session):
+            real_clear(session)
+            if session.addr == D.SRC:
+                self.clears += 1
+                if self.clears <= clears_fail:
+                    raise D.Timeout("<clear>")
+                self.late.clear()
+        monkeypatch.setattr(D.Session, "query", query)
+        monkeypatch.setattr(D.Session, "clear", clear)
+
+
+def _good(ohms):
+    return {float(x) for x in ohms if x != "NaN"}
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_late_reply_of_the_setup_is_not_the_first_resistance(rel, monkeypatch, tmp_path):
+    """0,"No error" of a :SYST:ERR? that timed out was saved as 0 ohm."""
+    k = _LateReplies(monkeypatch, lambda cmd, n: cmd == ":SYST:ERR?")
+    r = D.run_worker(rel, monkeypatch, tmp_path, ())
+    ohms = _ohms(tmp_path)
+    assert _good(ohms) == {1e-3} and "NaN" not in ohms, (ohms, r.log)
+    assert k.clears == 1 and r.g._source_suspect is False
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_normal_run_sends_no_extra_command(rel, monkeypatch, tmp_path):
+    k = _LateReplies(monkeypatch, lambda cmd, n: False)
+    r = D.run_worker(rel, monkeypatch, tmp_path, ())
+    # The one :OUTP? is the read-back at the end of the run.
+    assert k.sent == ["*IDN?", ":SYST:ERR?"] + [":READ?"] * k.asked[":READ?"] + [":OUTP?"], k.sent
+    assert k.clears == 0 and _good(_ohms(tmp_path)) == {1e-3}, r.log
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_comes_back_after_more_than_three_failed_clears(rel, monkeypatch, tmp_path):
+    _LateReplies(monkeypatch, lambda cmd, n: cmd == ":READ?" and n == 3, clears_fail=4)
+    r = D.run_worker(rel, monkeypatch, tmp_path, (), after=120, delay=1.0)
+    ohms = _ohms(tmp_path)
+    assert "K6517B not answering" in r.log                # past 3 misses: longer waits
+    assert _good(ohms) == {1e-3} and ohms.count("NaN") >= 5 and ohms[-1] != "NaN", (ohms, r.log)
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_late_reply_of_the_output_check_itself(rel, monkeypatch, tmp_path):
+    _LateReplies(monkeypatch, lambda cmd, n: (cmd, n) in ((":READ?", 3), (":OUTP?", 1)))
+    r = D.run_worker(rel, monkeypatch, tmp_path, ())
+    ohms = _ohms(tmp_path)
+    assert _good(ohms) == {1e-3} and ohms.count("NaN") == 2 and ohms[-1] != "NaN", (ohms, r.log)
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+def test_k6517b_power_cut_during_an_ls350_outage(rel, monkeypatch, tmp_path):
+    def on_wait(bus, n):
+        if n == 4:
+            bus.devices[D.SRC].on.discard("out")          # back too, with its output off
+            bus.dead.clear()
+    r = D.run_worker(rel, monkeypatch, tmp_path, (D.LS350,), on_wait=on_wait)
+    ohms = _ohms(tmp_path)
+    first = ohms.index("NaN")
+    assert set(ohms[first:]) == {"NaN"} and _good(ohms[:first]) == {1e-3}, (ohms, r.log)
+    assert "output is OFF (power cut?)" in r.log
+
+
+@pytest.mark.parametrize("rel", K65_CCR, ids=ids)
+@pytest.mark.parametrize("lost", [":READ?", ":SYST:ERR?"])
+def test_k6517b_stop_right_after_a_miss_gives_no_false_off(lost, rel, monkeypatch, tmp_path):
+    """The late reply answers the :OUTP? of the shutdown. The output stays on
+    here, so the end must not call it off."""
+    stop = []
+
+    def times_out(cmd, n):
+        if cmd == lost and n == (3 if lost == ":READ?" else 1):
+            stop.append(1)
+            return True
+        return False
+    _LateReplies(monkeypatch, times_out)
+    real, is_set = D.Session.write, D.StopOnFakeClock.is_set
+    monkeypatch.setattr(D.Session, "write", lambda self, cmd: None if (
+        self.addr == D.SRC and cmd == "OUTP OFF") else real(self, cmd))
+    monkeypatch.setattr(D.StopOnFakeClock, "is_set", lambda self: bool(stop) or is_set(self))
+    r = D.run_worker(rel, monkeypatch, tmp_path, (), after=0)
+    assert r.src.on and r.g._keithley_problems, r.log
+    assert "Shutdown clean" not in r.log
+
+
 @pytest.mark.parametrize("rel", K65_CCR, ids=ids)
 def test_k6517b_dead_meter_costs_one_timeout_between_two_temperatures(rel, monkeypatch, tmp_path):
     """The LS350 is not read while the program waits for the 6517B (25 s). A

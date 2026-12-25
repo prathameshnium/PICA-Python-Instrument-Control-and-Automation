@@ -114,6 +114,7 @@ except ImportError:
 # stays 100% independent with zero shared-backend imports.
 # tests/test_ccr_modules.py asserts the four copies stay byte-identical.)
 # =============================================================================
+import errno  # noqa: E402  (stdlib; why a write failed, CCR-ROWS-1)
 import json  # noqa: E402  (stdlib; the per-run metadata file, Issue #53 M)
 import threading as _ccr_threading  # noqa: E402
 from collections import deque  # noqa: E402
@@ -2359,6 +2360,238 @@ def pica_version_from_tree(program_file: str) -> str:
     return ""
 
 
+def ccr_rescue_file(path: str, data: bytes, skip: Optional[set] = None) -> str:
+    """Save data as a new file <name>_RESCUED_<time><ext>: beside path or, if
+    that folder cannot be written, in Documents, the home folder or the current
+    folder. -> its full path; the last error is raised if no folder works.
+    Folders that failed are added to skip and not tried again."""
+    skip = set() if skip is None else skip
+    stem, ext = os.path.splitext(os.path.basename(path))
+    name = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}"
+    home = os.path.expanduser("~")
+    error = OSError("no folder can be written")
+    for folder in (os.path.dirname(path), os.path.join(home, "Documents"), home, os.curdir):
+        if folder in skip:
+            continue
+        for more in ("", *(f"_{n}" for n in range(2, 100))):
+            made = False
+            try:
+                target = os.path.abspath(os.path.join(folder, name + more + ext))
+                with open(target, "xb") as fh:
+                    made = True
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                return target
+            except FileExistsError:              # two in the same second
+                continue
+            except OSError as e:
+                error = e
+                skip.add(folder)
+                if made:
+                    try:
+                        os.remove(target)        # no half file
+                    except OSError:
+                        pass
+                break
+    raise error
+
+
+class CCRRowWriter:
+    """Rows on their way to a data file; none is lost (CCR-ROWS-1, 25 Dec 2026).
+
+    write() only fills the memory, so a csv.writer can sit on top; save()
+    writes and fsyncs.  A row leaves the memory only then.  If a file cannot be
+    written (drive or network share gone, disk full, file locked by another
+    program), a background thread opens it again by its path and tries until
+    it works: the run, and switching the heaters and the source off, never
+    wait for a dead drive again after the first error.  The rows arrive in
+    order, whole and once.  save() and close() never raise; they return one
+    console line or None.
+
+    path is held open during the run, so Excel cannot lock it.  Without a path
+    every write() names its file, which is then opened for each save().
+    """
+
+    RETRY_S = 5.0                 # between two tries of the background thread
+    LAST_TRY_S = 5.0              # close(): longest wait for a drive that hangs
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path
+        self.name = os.path.basename(path) if path else "a data file"
+        self.headers: Dict[str, bytes] = {}   # path -> header, for an empty or RESCUED file
+        self._rows: Dict[str, List[bytes]] = {}      # path -> waiting lines, in order
+        self._handles: Dict[str, Any] = {}
+        self._good: Dict[str, int] = {}   # path -> its length without a failed try
+        self._lock = _ccr_threading.Lock()
+        self._failing = False             # True: only the thread touches the files
+        self._over = False                # close() has the rows: the thread stays out
+        self._thread: Any = None
+        self._ending = _ccr_threading.Event()
+        self._warned = False
+        if path:
+            open(path, "wb").close()
+
+    def write(self, text: Any, path: Optional[str] = None) -> None:
+        data = text if isinstance(text, bytes) else text.encode("utf-8", "replace")
+        with self._lock:
+            self._rows.setdefault(path or self.path, []).append(data)
+
+    def flush(self) -> None:
+        """The header, once, at the start. Raises if it cannot be written."""
+        self.headers[self.path] = b"".join(self._rows.pop(self.path, ()))
+        self._rows[self.path] = [b""]
+        self._save_file(self.path)
+
+    def save(self) -> Optional[str]:
+        """Call after every row. A line when the trouble starts and when it is over."""
+        with self._lock:
+            if self._failing:
+                return None
+        error = self._save_all()
+        if error is None:
+            if not self._warned:
+                return None
+            self._warned = False
+            return f"{self.name} can be written again; no rows were lost"
+        note = None if self._warned else (
+            f"{self.name} cannot be written ({error}); the run goes on, its rows "
+            "are kept in memory and written as soon as that works")
+        self._warned = self._failing = True
+        self._thread = _ccr_threading.Thread(target=self._keep_trying, daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError:              # no more threads: the next save() tries
+            self._thread, self._failing = None, False
+        return note
+
+    def close(self) -> Optional[str]:
+        """End of the run, once the heaters and the source are off: a last try;
+        rows that still cannot be written go to a RESCUED file."""
+        notes = [self.save()]
+        if self._failing:
+            self._ending.set()
+            self._thread.join(self.LAST_TRY_S)
+        notes.append(self.save())
+        with self._lock:
+            self._over = True
+            rows, self._rows = self._rows, {}
+        if rows:
+            notes.append(self._rescue(rows, self._thread is not None and self._thread.is_alive()))
+        for fh in list(self._handles.values()):
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self._handles.clear()
+        return "; ".join(n for n in notes if n) or None
+
+    def _keep_trying(self) -> None:
+        while True:
+            last = self._ending.is_set()
+            error = self._save_all()
+            with self._lock:
+                if self._over:
+                    return
+                if error is None and not self._rows:
+                    self._failing = False
+                    return
+            if last:
+                return
+            if error is not None:
+                self._ending.wait(self.RETRY_S)
+
+    def _save_all(self) -> Optional[Exception]:
+        """Every waiting row into its file. -> the first error, or None."""
+        error = None
+        for path in list(self._rows):
+            try:
+                self._save_file(path)
+            except Exception as e:
+                error = error or e
+        return error
+
+    def _save_file(self, path: str) -> None:
+        """The waiting rows of one file: at its end, fsynced, forgotten; or an error."""
+        with self._lock:
+            lines = list(self._rows.get(path, ()))
+        if not lines:
+            return
+        data = b"".join(lines)
+        fh = self._handles.pop(path, None) or open(path, "a+b", buffering=0)
+        start = None
+        try:
+            if self._over:                               # this open() took too long
+                raise OSError("the run has ended")
+            end = fh.seek(0, os.SEEK_END)
+            start = min(self._good.get(path, end), end)
+            if not start:                                # new or empty file
+                data = self.headers.get(path, b"") + data
+            if end > start:                              # left by a try that failed:
+                fh.seek(start)                           # part of these rows, or zeros
+                if data.startswith(fh.read().rstrip(b"\0")):
+                    fh.truncate(start)
+                else:
+                    start = end                          # somebody else's: keep it
+            self._good[path] = start
+            view = memoryview(data)
+            while view:
+                done = fh.write(view)
+                if not done:
+                    raise OSError("nothing was written")
+                view = view[done:]
+            try:
+                os.fsync(fh.fileno())
+            except OSError as e:
+                if e.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO):
+                    raise
+                # Some network and cloud drives have no fsync: the rows are written
+                # all the same.  But Windows says EBADF whatever the reason, also when
+                # the drive is gone, so see if the file is still there.
+                open(path, "rb").close()
+            with self._lock:
+                if self._over:                           # these rows are rescued already
+                    raise OSError("the run has ended")
+                left = self._rows.pop(path)[len(lines):]
+                if left:
+                    self._rows[path] = left
+                if path == self.path:
+                    self._handles[path] = fh
+        except Exception:
+            try:
+                if start is not None:
+                    fh.truncate(start)                   # no half row
+            except Exception:
+                pass                                     # drive gone: the next try does it
+            try:
+                fh.close()
+            except Exception:
+                pass
+            raise
+        self._good.pop(path, None)
+        if path != self.path:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def _rescue(self, rows: Dict[str, List[bytes]], hangs: bool) -> Optional[str]:
+        notes, skip = [], set()
+        for path, lines in rows.items():
+            n = sum(map(bool, lines))
+            if not n:                                    # only a header was waiting
+                continue
+            if hangs:                                    # do not wait for that drive again
+                skip.add(os.path.dirname(path))
+            name = os.path.basename(path)
+            try:
+                target = ccr_rescue_file(path, self.headers.get(path, b"") + b"".join(lines), skip)
+                notes.append(f"{name} still cannot be written: its last {n} rows are in {target}")
+            except Exception as e:
+                notes.append(f"CRITICAL: the last {n} rows of {path} could not be written anywhere ({e})")
+        return "; ".join(notes) or None
+
+
 class CCRDiagnosticsFile:
     """<data file>_diagnostics.csv: every controller reading, time-stamped.
 
@@ -2366,7 +2599,7 @@ class CCRDiagnosticsFile:
     LS350 columns matter even without an LS340); rows share Timestamp and
     Elapsed_s with the main file.  write() takes a dict keyed by the second
     field of FIELDS; anything missing is NaN (numbers) or blank (text).
-    Transient disk hiccups buffer rows in order; write() never raises.
+    A drive that is gone loses no row (CCRRowWriter); write() never raises.
 
     Optional module columns: extra_columns (names, or (name, number format)
     pairs) are appended after FIELDS; write(values, extra=...) takes their
@@ -2427,7 +2660,7 @@ class CCRDiagnosticsFile:
     def open(self, data_path: str, header_lines: Sequence[str], measured: str = "") -> str:
         self.close()
         self.path = self.path_for(data_path)
-        self.fh = open(self.path, 'w', newline='', encoding='utf-8')
+        self.fh = CCRRowWriter(self.path)
         self.writer = csv.writer(self.fh)
         self._warned = False
         self._pending.clear()
@@ -2485,27 +2718,20 @@ class CCRDiagnosticsFile:
             while self._pending:
                 self.writer.writerow(self._pending[0])
                 self._pending.popleft()
-            self.fh.flush()
-            os.fsync(self.fh.fileno())
             self._warned = False
-            return None
+            return self.fh.save()
         except Exception as e:
             if self._warned:
                 return None
             self._warned = True
             return f"diagnostics write failed (buffering rows): {e}"
 
-    def close(self) -> None:
-        if self.fh is not None:
-            try:
-                while self._pending and self.writer is not None:
-                    self.writer.writerow(self._pending.popleft())
-                self.fh.flush()
-                self.fh.close()
-            except Exception:
-                pass
+    def close(self) -> Optional[str]:
+        """-> where rows went that could not be written, or None."""
+        note = self.fh.close() if self.fh is not None else None
         self.fh = None
         self.writer = None
+        return note
 
 
 def _jsonable(obj: Any) -> Any:
@@ -2529,6 +2755,7 @@ class CCRRunMetadata:
     (passive modules) the passive mode.  Each write goes to a temp file that
     replaces the old one (fsync first), so a crash mid-write never leaves a
     half file.  No method raises; failures come back as a warning string.
+    If the drive is gone at the end, the last state goes to a RESCUED file.
     """
 
     FORMAT = "PICA CCR run metadata 1"
@@ -2579,7 +2806,16 @@ class CCRRunMetadata:
             return None
         self.data["end_time"] = datetime.now().isoformat(timespec="seconds")
         self.data["end_status"] = str(status)
-        return self.update(**fields)
+        warn = self.update(**fields)
+        if warn:
+            try:
+                text = json.dumps(self.data, indent=2, ensure_ascii=True, allow_nan=False)
+                # not in the same folder: that drive may hang
+                place = ccr_rescue_file(self.path, text.encode("ascii"), {os.path.dirname(self.path)})
+                warn += f"; it is in {place}"
+            except Exception:
+                pass
+        return warn
 
     def _write(self) -> Optional[str]:
         tmp = self.path + ".tmp"
@@ -4726,7 +4962,6 @@ class K2400K2182CCRTControlGUI:
         diag = CCRDiagnosticsFile(extra_columns=CCR_DIAG_HEATER_W_COLUMNS)
         meta = CCRRunMetadata()
         run_error = ""
-        pending_rows = deque(maxlen=500)
         set_keep_awake(True)
         try:
             if ls350.rm is None:
@@ -4833,7 +5068,7 @@ class K2400K2182CCRTControlGUI:
                 self.data_queue.put(("log", f"LS350 TLIMIT {inp} set to {cfg['cutoff']:g} K (was {old_tl:g} K)."))
 
             # Open CSVs before enabling heaters
-            fh = open(cfg['filepath'], 'w', newline='', encoding='utf-8')
+            fh = CCRRowWriter(cfg['filepath'])
             writer = csv.writer(fh)
             fh.write(ascii_label(
                 f"# Sample: {cfg['sample']} | I={cfg['current']:.4e} A | Vcomp={cfg['compliance']} V | "
@@ -5268,7 +5503,7 @@ class K2400K2182CCRTControlGUI:
                 if warn:
                     self.data_queue.put(("log", f"WARN: {warn}"))
 
-                pending_rows.append([
+                writer.writerow([
                     stamp,
                     f"{elapsed:.2f}", f"{t_mean:.4f}", f"{dt_read:.4f}",
                     ascii_label(rdgst350 or "OK"), f"{sp:.4f}",
@@ -5279,14 +5514,9 @@ class K2400K2182CCRTControlGUI:
                     ascii_label("; ".join(event_parts)),
                     *ccr_main_values(ta, tb, ls340.dropout),
                 ])
-                try:
-                    while pending_rows:
-                        writer.writerow(pending_rows[0])
-                        pending_rows.popleft()
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                except Exception as we:
-                    self.data_queue.put(("log", f"WARN CSV write failed (buffering): {we}"))
+                warn = fh.save()
+                if warn:
+                    self.data_queue.put(("log", f"WARN: {warn}"))
 
                 self.data_queue.put(("point", {
                     'time': elapsed, 'temp': t_mean, 'sp': sp,
@@ -5369,20 +5599,19 @@ class K2400K2182CCRTControlGUI:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
                 self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, K2400 output OFF, sessions closed."))
-            diag.close()
+            # The rows first; the metadata, which may wait for a dead drive, last.
+            if fh is not None:
+                warn = fh.close()
+                if warn:
+                    self.data_queue.put(("log", f"WARN: {warn}"))
+            warn = diag.close()
+            if warn:
+                self.data_queue.put(("log", f"WARN: {warn}"))
             warn = meta.finish(
                 f"error: {run_error}" if run_error
                 else ("stopped by user" if self.stop_event.is_set() else "finished"))
             if warn:
                 self.data_queue.put(("log", f"WARN: {warn}"))
-            if fh is not None:
-                try:
-                    while pending_rows:
-                        writer.writerow(pending_rows.popleft())
-                    fh.flush()
-                    fh.close()
-                except Exception:
-                    pass
             self.worker_done.set()
             self.data_queue.put(("done", None))
 
@@ -5412,10 +5641,15 @@ class K2400K2182CCRTControlGUI:
                     done = True
         except queue.Empty:
             pass
+        except Exception as e:
+            self.log(f"GUI ERROR (non-fatal): {e}")
 
         if done:
             self.is_running = False
-            self._redraw_plots()
+            try:
+                self._redraw_plots()
+            except Exception as e:            # the rest of the run end must follow
+                self.log(f"GUI ERROR (non-fatal): {e}")
             if self._heater_problems:
                 self.log(f"CRITICAL: {self.HEATER_UNKNOWN} ({'; '.join(self._heater_problems)})")
                 self._beep()
@@ -5619,7 +5853,10 @@ class K2400K2182CCRTControlGUI:
     def _refresh_plot(self):
         if self._plot_dirty:
             self._plot_dirty = False
-            self._redraw_plots()
+            try:
+                self._redraw_plots()
+            except Exception as e:
+                self.log(f"WARN: plot refresh failed ({e}); acquisition continues.")
         if self.is_running:
             self.root.after(250, self._refresh_plot)
 
