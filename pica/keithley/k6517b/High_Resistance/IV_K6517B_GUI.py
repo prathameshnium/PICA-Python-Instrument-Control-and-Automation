@@ -1090,7 +1090,7 @@ class HighResistanceIV_GUI:
         row = 0
 
         Label(
-            frame,
+            frame, bg=self.CLR_BG_DARK,
             text="Sample Name:").grid(
             row=row, column=0, columnspan=4, padx=10, pady=pady_val, sticky='w')
         row += 1
@@ -1100,7 +1100,7 @@ class HighResistanceIV_GUI:
         row += 1
 
         # --- Sweep type ---
-        Label(frame, text="Sweep Type:").grid(
+        Label(frame, bg=self.CLR_BG_DARK, text="Sweep Type:").grid(
             row=row, column=0, columnspan=4, padx=10, pady=pady_val, sticky='w')
         row += 1
         # Explicit master: a StringVar without one binds to Tk's default
@@ -1120,17 +1120,17 @@ class HighResistanceIV_GUI:
 
         # --- Linear: Start / Stop / Points  (one row, shown for "linear") ---
         self._linear_widgets = []
-        lbl = Label(frame, text="Start V:")
+        lbl = Label(frame, bg=self.CLR_BG_DARK, text="Start V:")
         lbl.grid(row=row, column=0, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Start V"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Start V"].grid(row=row, column=1, padx=(0, 10), pady=pady_val, sticky='w')
-        lbl2 = Label(frame, text="Stop V:")
+        lbl2 = Label(frame, bg=self.CLR_BG_DARK, text="Stop V:")
         lbl2.grid(row=row, column=2, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Stop V"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Stop V"].grid(row=row, column=3, padx=(0, 10), pady=pady_val, sticky='w')
         self._linear_widgets += [lbl, self.entries["Start V"], lbl2, self.entries["Stop V"]]
         row += 1
-        lbl3 = Label(frame, text="No. of Points:")
+        lbl3 = Label(frame, bg=self.CLR_BG_DARK, text="No. of Points:")
         lbl3.grid(row=row, column=0, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Steps"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Steps"].grid(row=row, column=1, padx=(0, 10), pady=pady_val, sticky='w')
@@ -1140,11 +1140,11 @@ class HighResistanceIV_GUI:
 
         # --- 0 to Max / Loop: Max V / Step V ---
         self._maxstep_widgets = []
-        lbl4 = Label(frame, text="Max V:")
+        lbl4 = Label(frame, bg=self.CLR_BG_DARK, text="Max V:")
         lbl4.grid(row=row, column=0, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Max V"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Max V"].grid(row=row, column=1, padx=(0, 10), pady=pady_val, sticky='w')
-        lbl5 = Label(frame, text="Step V:")
+        lbl5 = Label(frame, bg=self.CLR_BG_DARK, text="Step V:")
         lbl5.grid(row=row, column=2, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Step V"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Step V"].grid(row=row, column=3, padx=(0, 10), pady=pady_val, sticky='w')
@@ -1152,7 +1152,7 @@ class HighResistanceIV_GUI:
         row += 1
 
         # --- Custom list ---
-        self.custom_list_label = Label(frame, text="Custom Voltage List (V):")
+        self.custom_list_label = Label(frame, bg=self.CLR_BG_DARK, text="Custom Voltage List (V):")
         self.custom_list_label.grid(
             row=row, column=0, columnspan=4, padx=10, pady=(5, 0), sticky='w')
         row += 1
@@ -1174,12 +1174,12 @@ class HighResistanceIV_GUI:
         row += 1
 
         # --- Loops / Delay (all sweep types) ---
-        Label(frame, text="Loops:").grid(
+        Label(frame, bg=self.CLR_BG_DARK, text="Loops:").grid(
             row=row, column=0, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Loops"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Loops"].grid(row=row, column=1, padx=(0, 10), pady=pady_val, sticky='w')
         self.entries["Loops"].insert(0, "1")
-        Label(frame, text="Delay (s):").grid(
+        Label(frame, bg=self.CLR_BG_DARK, text="Delay (s):").grid(
             row=row, column=2, padx=(10, 0), pady=pady_val, sticky='w')
         self.entries["Delay (s)"] = Entry(frame, font=self.FONT_BASE, width=8)
         self.entries["Delay (s)"].grid(
@@ -1188,7 +1188,7 @@ class HighResistanceIV_GUI:
         row += 1
 
         Label(
-            frame,
+            frame, bg=self.CLR_BG_DARK,
             text="Keithley 6517B VISA:").grid(
             row=row, column=0, columnspan=4, padx=10, pady=(10, 5), sticky='w')
         row += 1
