@@ -531,7 +531,10 @@ class Combined_Backend:
 
     # HARDCODED SAFETY KILL SWITCH — do not expose in UI
     SAFETY_KILL_TEMP_K = 400.0
+    # Wait before the second KRDG? that must confirm a reading at/above it
+    KILL_CONFIRM_WAIT_S = 0.3
     kill_heater_confirmed = None
+    partial_cycle = None      # sweep in progress, kept if the link is lost
 
     def __init__(self):
         self.lakeshore = None
@@ -629,21 +632,50 @@ class Combined_Backend:
         Reads Lakeshore temperature INSIDE the frequency loop so every
         single data point is bound to the exact temperature at which it
         was measured.  No cycle-average temperature is computed.
+
+        If the link is lost mid-sweep the exception goes to the caller and
+        the points already measured stay in partial_cycle (see
+        take_partial_cycle).
         """
+        self.partial_cycle = None
         htr = self.lakeshore.get_heater_output(1)
         points = []
+        false_high = []       # (rejected K, confirming K), for the console
+        cycle = {'heater': htr, 'points': points, 'false_high': false_high}
+        self.partial_cycle = cycle
         for f in frequencies:
             if stop_event is not None and stop_event.is_set():
                 break                     # abort mid-sweep, cleanly
             temp = self.lakeshore.get_temperature('A')   # T for THIS point
+            if math.isfinite(temp) and temp >= self.SAFETY_KILL_TEMP_K:
+                # One false reading must not end the run: read again. Only
+                # a clear reading below the limit cancels the kill: not a
+                # dropout (0 K), and not a read that fails.
+                time.sleep(self.KILL_CONFIRM_WAIT_S)
+                try:
+                    again = self.lakeshore.get_temperature('A')
+                except Exception as e:
+                    print(f"Second reading failed: {e}")
+                    again = float('nan')
+                if 0 < again < self.SAFETY_KILL_TEMP_K:
+                    false_high.append((temp, again))
+                    temp = again
             if math.isfinite(temp) and temp >= self.SAFETY_KILL_TEMP_K:
                 self.check_safety_kill(temp)
                 points.append((temp, f, float('nan'), float('nan'), -1))
                 break
             R, X, status = self.lcr.perform_measurement(f, delay)
             points.append((temp, f, R, X, status))
-        return {'heater': htr, 'points': points,
-                'wall_time': datetime.now()}
+        self.partial_cycle = None
+        cycle['wall_time'] = datetime.now()
+        return cycle
+
+    def take_partial_cycle(self):
+        """The sweep a lost link cut short, once; None if there is none."""
+        cycle, self.partial_cycle = self.partial_cycle, None
+        if cycle is not None:
+            cycle['wall_time'] = datetime.now()
+        return cycle
 
     def reconnect(self):
         """Close both sessions and re-initialize from the stored params.
@@ -1812,11 +1844,20 @@ class Integrated_CT_GUI:
                     self.data_queue.put(
                         f"LOG:COMM ERROR (failure #{comm_failures}): "
                         f"{traceback.format_exc(limit=3)}")
+                    # Save the points measured before the link was lost.
+                    partial = self.backend.take_partial_cycle()
+                    if partial is not None:
+                        self._report_false_high(partial)
+                        if partial['points']:
+                            self.data_queue.put((
+                                'CYCLE', partial,
+                                time.time() - self.start_time))
                     if not self._reconnect_with_backoff(comm_failures):
                         break   # stop requested during backoff
                     continue
 
                 elapsed = time.time() - self.start_time
+                self._report_false_high(cycle)
 
                 if cycle['points']:
                     self.data_queue.put(('CYCLE', cycle, elapsed))
@@ -1837,6 +1878,15 @@ class Integrated_CT_GUI:
             # exception is live. Formatting it on the GUI thread printed
             # 'NoneType: None' and lost the fault.
             self.data_queue.put(('ERROR', e, traceback.format_exc()))
+
+    def _report_false_high(self, cycle):
+        """Worker thread: log readings at/above the kill limit that the
+        second reading did not confirm."""
+        for bad, again in cycle.get('false_high', ()):
+            self.data_queue.put(
+                f"LOG:WARNING: a single reading of {bad:.3f} K was not "
+                f"confirmed (next reading {again:.3f} K). Ignored; the run "
+                "continues.")
 
     def _reconnect_with_backoff(self, attempt):
         """Worker-thread helper: close and re-open both instruments,
