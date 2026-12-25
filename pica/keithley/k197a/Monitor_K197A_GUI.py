@@ -420,6 +420,7 @@ class K197AMonitorGUI:
     PROGRAM_VERSION = "1.0"
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500
+    _CLOSE_WAIT_SECONDS = 8.0
 
     LOGO_FILE_PATH = _pica_logo_path()
 
@@ -454,6 +455,14 @@ class K197AMonitorGUI:
         self.root.minsize(1200, 850)
 
         self.is_running = False
+        self._stopping = False
+        self._closing = False
+        self._stop_event = threading.Event()
+        self.measurement_thread = None
+        self._queue_after_id = None
+        self._plot_flush_id = None
+        self._close_after_id = None
+        self._close_deadline = 0.0
         self.start_time = None
         self.backend = None
         self.file_location_path = ""
@@ -896,11 +905,37 @@ class K197AMonitorGUI:
         self.entries["Interval"].insert(0, str(value))
         return value
 
+    def _get_stop_event(self):
+        ev = self.__dict__.get('_stop_event')
+        if ev is None:
+            ev = self._stop_event = threading.Event()
+        return ev
+
+    def _worker_alive(self):
+        t = getattr(self, 'measurement_thread', None)
+        return t is not None and t.is_alive()
+
+    def _cancel_after(self, attr_name):
+        after_id = getattr(self, attr_name, None)
+        if after_id is not None:
+            setattr(self, attr_name, None)
+            root = getattr(self, 'root', None)
+            if root is not None:
+                try:
+                    root.after_cancel(after_id)
+                except Exception:
+                    pass
+
     def connect_instrument(self):
         """Opens the resource and probes it. Reports a diagnosis, never a
         traceback, when nothing answers."""
         if not PYVISA_AVAILABLE:
             self.log("ERROR: PyVISA not installed, cannot connect.")
+            return False
+
+        if self.is_running or self._worker_alive():
+            self.log("Cannot reconnect while the logging worker is still active. "
+                     "Stop logging and wait for the current read to finish.")
             return False
 
         address = self.entries["Address"].get().strip()
@@ -942,6 +977,10 @@ class K197AMonitorGUI:
         return True
 
     def start_measurement(self):
+        if self.is_running or self._worker_alive():
+            self.log("Previous logging worker is still finishing its current read; "
+                     "please wait a moment before starting again.")
+            return
         try:
             sample_name = self.entries["Sample Name"].get().strip()
             address = self.entries["Address"].get().strip()
@@ -990,6 +1029,13 @@ class K197AMonitorGUI:
             self.log(f"Output file created: {os.path.basename(self.data_filepath)}")
 
             self.is_running = True
+            self._stopping = False
+            self._get_stop_event().clear()
+            while True:
+                try:
+                    self.data_queue.get_nowait()
+                except queue.Empty:
+                    break
             self.start_button.config(state='disabled')
             self.stop_button.config(state='normal')
             for key in self.data_storage:
@@ -1005,36 +1051,92 @@ class K197AMonitorGUI:
             self.log(f"Logging {function_name} every {interval} s...")
             self.start_time = time.time()
 
+            backend_ref = self.backend
             self.measurement_thread = threading.Thread(
-                target=self._measurement_worker, daemon=True)
+                target=self._measurement_worker,
+                args=(backend_ref,),
+                daemon=True)
             self.measurement_thread.start()
-            self.root.after(100, self._process_data_queue)
+            self._cancel_after('_queue_after_id')
+            self._queue_after_id = self.root.after(100, self._process_data_queue)
 
         except Exception as e:
+            self.is_running = False
+            self._get_stop_event().set()
+            worker_alive = self._worker_alive()
+            self._stopping = worker_alive
+            if worker_alive:
+                try:
+                    self.start_button.config(state='disabled')
+                    self.stop_button.config(state='disabled')
+                except Exception:
+                    pass
+                if (not getattr(self, '_closing', False)
+                        and getattr(self, '_queue_after_id', None) is None):
+                    try:
+                        self._queue_after_id = self.root.after(
+                            50, self._process_data_queue)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self.start_button.config(state='normal')
+                    self.stop_button.config(state='disabled')
+                except Exception:
+                    pass
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             messagebox.showerror(
                 "Initialization Error", f"Could not start logging.\n{e}")
 
-    def stop_measurement(self):
-        if self.is_running:
-            self.is_running = False
-            self._keeper().finish()
-            if getattr(self, '_plot_dirty', False):
-                self._refresh_plot(force=True)
-            self.log("Logging stopped by user.")
-            self.start_button.config(state='normal')
-            self.stop_button.config(state='disabled')
-
-    def _measurement_worker(self):
-        """Worker thread for handling blocking instrument calls."""
-        while self.is_running:
+    def stop_measurement(self, log_message="Logging stopped by user."):
+        was_running = self.is_running
+        self.is_running = False
+        self._get_stop_event().set()
+        worker_still_alive = self._worker_alive()
+        if was_running or worker_still_alive:
+            self._stopping = worker_still_alive
+            if log_message:
+                self.log(log_message)
             try:
-                raw = self.backend.read_raw()
+                self.stop_button.config(state='disabled')
+            except Exception:
+                pass
+            if worker_still_alive:
+                try:
+                    self.start_button.config(state='disabled')
+                except Exception:
+                    pass
+                if not getattr(self, '_closing', False) and getattr(self, '_queue_after_id', None) is None:
+                    try:
+                        self._queue_after_id = self.root.after(50, self._process_data_queue)
+                    except Exception:
+                        pass
+            else:
+                self._drain_data_queue()
+                self._keeper().finish()
+                if getattr(self, '_plot_dirty', False):
+                    self._refresh_plot(force=True)
+                if not getattr(self, '_closing', False):
+                    try:
+                        self.start_button.config(state='normal')
+                    except Exception:
+                        pass
+
+    def _measurement_worker(self, backend=None):
+        """Worker thread for handling blocking instrument calls."""
+        if backend is None:
+            backend = self.backend
+        stop_event = self._get_stop_event()
+        while self.is_running and not stop_event.is_set():
+            try:
+                raw = backend.read_raw()
                 elapsed = time.time() - self.start_time
                 self.data_queue.put((elapsed, raw))
-                time.sleep(self.poll_interval)
             except Exception as e:
-                self.data_queue.put(e)
+                if not stop_event.is_set():
+                    self.data_queue.put(e)
+                break
+            if stop_event.wait(self.poll_interval):
                 break
 
     def _keeper(self):
@@ -1043,48 +1145,82 @@ class K197AMonitorGUI:
             keeper = self._row_keeper = RowKeeper(self.log)
         return keeper
 
-    def _process_data_queue(self):
-        """Processes data from the worker thread to update the GUI."""
-        try:
-            while not self.data_queue.empty():
+    def _drain_data_queue(self):
+        """Drain all currently queued readings/errors and persist rows."""
+        saw_error = False
+        while True:
+            try:
                 item = self.data_queue.get_nowait()
-                if isinstance(item, Exception):
-                    self.log(f"RUNTIME ERROR in worker thread: {item}")
-                    self.stop_measurement()
-                    return
+            except queue.Empty:
+                break
 
-                elapsed, raw = item
-                value, raw_text = parse_reading(raw)
+            if isinstance(item, Exception):
+                saw_error = True
+                self.log(f"RUNTIME ERROR in worker thread: {item}")
+                continue
 
-                if value is None:
-                    # A reply we cannot read as a number is logged and written
-                    # with a blank value, so a bad parse never kills a run.
-                    self.log(f"Unparsed reply: {raw_text!r}")
-                    value_text = ""
-                else:
+            elapsed, raw = item
+            value, raw_text = parse_reading(raw)
+
+            if value is None:
+                # A reply we cannot read as a number is logged and written
+                # with a blank value, so a bad parse never kills a run.
+                self.log(f"Unparsed reply: {raw_text!r}")
+                value_text = ""
+            else:
+                try:
                     self.reading_label_var.set(
                         f"{value:.6g} {self.active_unit}")
-                    self.log(f"{value:.6g} {self.active_unit}")
-                    value_text = f"{value:.6e}"
+                except Exception:
+                    pass
+                self.log(f"{value:.6g} {self.active_unit}")
+                value_text = f"{value:.6e}"
 
+            if self.data_filepath:
                 line = io.StringIO()
                 csv.writer(line).writerow([
                     datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     f"{elapsed:.2f}", value_text, self.active_unit, raw_text])
                 self._keeper().append(self.data_filepath, line.getvalue(), eol="\n")
 
-                if value is not None:
-                    self.data_storage['time'].append(elapsed)
-                    self.data_storage['reading'].append(value)
+            if value is not None:
+                self.data_storage['time'].append(elapsed)
+                self.data_storage['reading'].append(value)
+                if not getattr(self, '_closing', False):
                     self._refresh_plot()
 
-        except queue.Empty:
-            pass
+        return saw_error
 
-        if self.is_running:
-            self.root.after(200, self._process_data_queue)
+    def _process_data_queue(self):
+        """Processes data from the worker thread to update the GUI."""
+        self._queue_after_id = None
+        saw_error = self._drain_data_queue()
+        if saw_error and self.is_running:
+            self.stop_measurement(log_message=None)
+
+        if getattr(self, '_closing', False):
+            return
+
+        if self.is_running or self._worker_alive():
+            if self._queue_after_id is None:
+                delay = 200 if self.is_running else 50
+                try:
+                    self._queue_after_id = self.root.after(delay, self._process_data_queue)
+                except Exception:
+                    pass
         else:
-            self._keeper().finish()       # a reading that came in after Stop
+            # Worker has exited; drain one more time in case a final reading
+            # was queued right before thread exit, then flush and re-enable.
+            self._drain_data_queue()
+            self._stopping = False
+            self._keeper().finish()
+            if getattr(self, '_plot_dirty', False):
+                self._refresh_plot(force=True)
+            try:
+                self.start_button.config(state='normal')
+                self.stop_button.config(state='disabled')
+            except Exception:
+                pass
 
     def _refresh_plot(self, force=False):
         now = time.monotonic()
@@ -1122,16 +1258,83 @@ class K197AMonitorGUI:
             self.log(f"Save location set to: {path}")
 
     def _on_closing(self):
+        if getattr(self, '_closing', False):
+            return
         if self.is_running:
-            if messagebox.askyesno("Exit", "Logging running. Stop and exit?"):
-                self.stop_measurement()
+            if not messagebox.askyesno("Exit", "Logging running. Stop and exit?"):
+                return
+            if getattr(self, '_closing', False):
+                return
+        self._closing = True
+        self._get_stop_event().set()
+        if self.is_running or self._worker_alive():
+            self.stop_measurement(
+                log_message="Logging stopped by user." if self.is_running else None)
+        if self._worker_alive():
+            self._close_deadline = time.monotonic() + float(
+                getattr(self, '_CLOSE_WAIT_SECONDS', 8.0))
+            self.log("Waiting for Keithley 197A read to finish before closing...")
+            self._cancel_after('_close_after_id')
+            try:
+                self._close_after_id = self.root.after(50, self._poll_close_ready)
+                return
+            except Exception:
+                # Headless / non-mainloop fallback: wait briefly before finalizing
+                t = getattr(self, 'measurement_thread', None)
+                if t is not None:
+                    t.join(timeout=float(getattr(self, '_CLOSE_WAIT_SECONDS', 8.0)))
+        self._finalize_close(worker_stuck=self._worker_alive())
+
+    def _poll_close_ready(self):
+        self._close_after_id = None
+        if self._worker_alive():
+            if time.monotonic() < getattr(self, '_close_deadline', 0.0):
+                try:
+                    self._close_after_id = self.root.after(50, self._poll_close_ready)
+                    return
+                except Exception:
+                    pass
+            # Note: PyVISA registers an atexit ResourceManager cleanup on
+            # interpreter exit, though our 5 s VISA timeout is shorter than
+            # the 8 s close wait so a stuck worker here should be rare.
+            self.log(
+                "WARNING: Keithley 197A worker did not finish in time; closing "
+                "window without closing the active VISA handle.")
+            self._finalize_close(worker_stuck=True)
+            return
+        self._finalize_close(worker_stuck=False)
+
+    def _finalize_close(self, worker_stuck=False):
+        self._cancel_after('_queue_after_id')
+        self._cancel_after('_close_after_id')
+        try:
+            self._drain_data_queue()
+        except Exception as e:
+            try:
+                self.log(f"ERROR draining queue during close: {e}")
+            except Exception:
+                pass
+        self._cancel_after('_plot_flush_id')
+        try:
+            self._keeper().finish()
+        except Exception as e:
+            try:
+                self.log(f"ERROR flushing data file during close: {e}")
+            except Exception:
+                pass
+        self._stopping = False
+        try:
+            if not worker_stuck and not self._worker_alive():
                 if self.backend:
-                    self.backend.close()
+                    try:
+                        self.backend.close()
+                    finally:
+                        self.backend = None
+        finally:
+            try:
                 self.root.destroy()
-        else:
-            if self.backend:
-                self.backend.close()
-            self.root.destroy()
+            except Exception:
+                pass
 
 
 def main():

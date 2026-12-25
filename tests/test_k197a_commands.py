@@ -332,6 +332,566 @@ def test_close_releases_the_session_without_writing():
         assert backend.instrument is None, label
 
 
+# ----------------------------------------- GUI close-time VISA race guards
+
+def _make_headless_gui(tmp_path=None):
+    """Build a lightweight K197AMonitorGUI instance without creating a Tk root."""
+    import queue as _queue
+    import tempfile
+    import threading
+
+    app = gui.K197AMonitorGUI.__new__(gui.K197AMonitorGUI)
+    app.is_running = False
+    app._stopping = False
+    app._closing = False
+    app._stop_event = threading.Event()
+    app.measurement_thread = None
+    app._queue_after_id = None
+    app._plot_flush_id = None
+    app._close_after_id = None
+    app._close_deadline = 0.0
+    app._CLOSE_WAIT_SECONDS = 2.0
+    app.start_time = 0.0
+    app.backend = None
+    app.poll_interval = 60.0
+    app.active_unit = "V"
+    app.data_storage = {'time': [], 'reading': []}
+    app.data_queue = _queue.Queue()
+    app._redraw_interval = 0.25
+    app._last_plot_draw = 0.0
+    app._plot_dirty = False
+    app.logs = []
+    app.log = app.logs.append
+
+    if tmp_path is None:
+        fd, path = tempfile.mkstemp(suffix="_k197a_test.dat")
+        os.close(fd)
+        app.data_filepath = path
+    else:
+        app.data_filepath = str(tmp_path)
+
+    class _FakeButton:
+        def __init__(self):
+            self.state = 'normal'
+
+        def config(self, **kwargs):
+            if 'state' in kwargs:
+                self.state = kwargs['state']
+
+    class _FakeVar:
+        def __init__(self):
+            self.value = None
+
+        def set(self, v):
+            self.value = v
+
+    class _FakeRoot:
+        def __init__(self):
+            self.destroyed = False
+            self.scheduled = []
+            self.cancelled = []
+            self._next_id = 1
+
+        def after(self, delay, callback):
+            aid = f"after-{self._next_id}"
+            self._next_id += 1
+            self.scheduled.append((aid, delay, callback))
+            return aid
+
+        def after_cancel(self, aid):
+            self.cancelled.append(aid)
+
+        def destroy(self):
+            self.destroyed = True
+
+    app.start_button = _FakeButton()
+    app.stop_button = _FakeButton()
+    app.reading_label_var = _FakeVar()
+    app.root = _FakeRoot()
+    app._refresh_plot = lambda force=False: None
+    return app
+
+
+def test_gui_on_closing_waits_for_live_worker_before_closing_visa_and_drains_final_row():
+    """Closing while read_raw() is in flight must never close VISA concurrently
+    and must persist the final queued reading before destroying the window."""
+    import threading
+    import time
+
+    app = _make_headless_gui()
+    in_read = threading.Event()
+    release_read = threading.Event()
+    events = []
+
+    class _BlockingBackend:
+        def read_raw(self):
+            events.append("read_start")
+            in_read.set()
+            release_read.wait(timeout=5.0)
+            events.append("read_end")
+            return "NDCV+2.50000E+0"
+
+        def close(self):
+            events.append("close")
+
+    app.backend = _BlockingBackend()
+    app.is_running = True
+    app.start_time = time.time()
+    app.measurement_thread = threading.Thread(
+        target=app._measurement_worker, args=(app.backend,), daemon=True)
+    app.measurement_thread.start()
+
+    orig_ask = gui.messagebox.askyesno
+    gui.messagebox.askyesno = lambda *a, **kw: True
+    try:
+        assert in_read.wait(timeout=2.0), "worker never entered read_raw()"
+        app._on_closing()
+        # While worker is still inside read_raw(), neither close() nor destroy() runs.
+        assert "close" not in events, f"backend.close() raced live read_raw(): {events}"
+        assert app.root.destroyed is False
+        assert app._close_after_id is not None
+
+        # A second close click while already closing must be a no-op.
+        scheduled_before = len(app.root.scheduled)
+        app._on_closing()
+        assert len(app.root.scheduled) == scheduled_before
+
+        # Release the in-flight read and let the worker exit cleanly.
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        assert not app.measurement_thread.is_alive()
+
+        # Run the scheduled close poll callback.
+        app._poll_close_ready()
+        assert events == ["read_start", "read_end", "close"], events
+        assert app.backend is None
+        assert app.root.destroyed is True
+
+        # Final reading must have been drained and written to disk.
+        with open(app.data_filepath, encoding="utf-8") as fh:
+            content = fh.read()
+        assert "2.500000e+00" in content, f"final row lost on close: {content!r}"
+    finally:
+        gui.messagebox.askyesno = orig_ask
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_on_closing_after_stop_waits_for_winding_down_worker():
+    """Even when is_running is already False after Stop, clicking X must wait
+    for a still-alive worker rather than closing VISA underneath it."""
+    import threading
+    import time
+
+    app = _make_headless_gui()
+    in_read = threading.Event()
+    release_read = threading.Event()
+    events = []
+
+    class _BlockingBackend:
+        def read_raw(self):
+            in_read.set()
+            release_read.wait(timeout=5.0)
+            events.append("read_end")
+            return "NDCV+3.00000E+0"
+
+        def close(self):
+            events.append("close")
+
+    app.backend = _BlockingBackend()
+    app.is_running = True
+    app.start_time = time.time()
+    app.measurement_thread = threading.Thread(
+        target=app._measurement_worker, args=(app.backend,), daemon=True)
+    app.measurement_thread.start()
+
+    try:
+        assert in_read.wait(timeout=2.0)
+        app.stop_measurement()
+        assert app.is_running is False
+        assert app._stopping is True
+        assert app.start_button.state == 'disabled'
+
+        # Close now without a Yes/No prompt since is_running is False.
+        app._on_closing()
+        assert "close" not in events
+        assert app.root.destroyed is False
+        # Must not duplicate "Logging stopped by user."
+        assert app.logs.count("Logging stopped by user.") == 1
+
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        app._poll_close_ready()
+        assert events == ["read_end", "close"], events
+        assert app.root.destroyed is True
+    finally:
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_on_closing_with_stuck_worker_skips_concurrent_visa_close():
+    """If the worker stays hung past the close deadline, the window closes
+    without calling backend.close() concurrently on the live VISA handle."""
+    import threading
+    import time
+
+    app = _make_headless_gui()
+    app._CLOSE_WAIT_SECONDS = 0.05
+    in_read = threading.Event()
+    release_read = threading.Event()
+    closed = []
+
+    class _HungBackend:
+        def read_raw(self):
+            in_read.set()
+            release_read.wait(timeout=5.0)
+            return "NDCV+1.0E+0"
+
+        def close(self):
+            closed.append(True)
+
+    app.backend = _HungBackend()
+    app.is_running = True
+    app.start_time = time.time()
+    app.measurement_thread = threading.Thread(
+        target=app._measurement_worker, args=(app.backend,), daemon=True)
+    app.measurement_thread.start()
+
+    orig_ask = gui.messagebox.askyesno
+    gui.messagebox.askyesno = lambda *a, **kw: True
+    try:
+        assert in_read.wait(timeout=2.0)
+        app._on_closing()
+        time.sleep(0.08)
+        app._poll_close_ready()
+        assert closed == [], "backend.close() must not run while worker is stuck"
+        assert app.root.destroyed is True
+        assert any("did not finish in time" in m for m in app.logs)
+    finally:
+        gui.messagebox.askyesno = orig_ask
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_stop_interrupts_long_poll_sleep():
+    """stop_measurement() must wake a long poll sleep immediately via Event.wait."""
+    import threading
+    import time
+
+    app = _make_headless_gui()
+    app.poll_interval = 60.0
+    read_done = threading.Event()
+
+    class _FastBackend:
+        def read_raw(self):
+            read_done.set()
+            return "NDCV+1.0E+0"
+
+        def close(self):
+            pass
+
+    app.backend = _FastBackend()
+    app.is_running = True
+    app.start_time = time.time()
+    app.measurement_thread = threading.Thread(
+        target=app._measurement_worker, args=(app.backend,), daemon=True)
+    app.measurement_thread.start()
+
+    try:
+        assert read_done.wait(timeout=2.0)
+        t0 = time.monotonic()
+        app.stop_measurement()
+        app.measurement_thread.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not app.measurement_thread.is_alive()
+        assert elapsed < 1.0, f"stop took {elapsed:.2f}s (sleep not interruptible)"
+    finally:
+        app._stop_event.set()
+        app.measurement_thread.join(timeout=2.0)
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_blocks_start_and_connect_while_stopping_then_recovers_on_queue_tick():
+    """After stop_measurement() sets is_running=False while read_raw() is still
+    in flight, _worker_alive() must block connect/start without closing the
+    backend, and _process_data_queue() must re-enable Start once the worker exits."""
+    import threading
+    import time
+
+    app = _make_headless_gui()
+    in_read = threading.Event()
+    release_read = threading.Event()
+    closed = []
+
+    class _BlockingBackend:
+        def read_raw(self):
+            in_read.set()
+            release_read.wait(timeout=5.0)
+            return "NDCV+4.25000E+0"
+
+        def close(self):
+            closed.append(True)
+
+    orig_backend = _BlockingBackend()
+    app.backend = orig_backend
+    app.is_running = True
+    app.start_time = time.time()
+    app.entries = {"Address": type("E", (), {"get": lambda self: "GPIB0::7::INSTR"})()}
+    app.measurement_thread = threading.Thread(
+        target=app._measurement_worker, args=(app.backend,), daemon=True)
+    app.measurement_thread.start()
+
+    try:
+        assert in_read.wait(timeout=2.0)
+        app.stop_measurement()
+        assert app.is_running is False
+        assert app._worker_alive() is True
+        assert app._stopping is True
+        assert app.start_button.state == 'disabled'
+
+        # With is_running=False and worker still alive, _worker_alive() must
+        # block both reconnect and restart while leaving backend untouched.
+        assert app.connect_instrument() is False
+        assert app.backend is orig_backend
+        assert closed == []
+        assert any("Cannot reconnect" in m for m in app.logs)
+
+        app.start_measurement()
+        assert app.is_running is False
+        assert any("still finishing" in m for m in app.logs)
+
+        # Release the in-flight read and drive the scheduled queue tick.
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        assert not app._worker_alive()
+
+        app._process_data_queue()
+        assert app._stopping is False
+        assert app.start_button.state == 'normal'
+        assert app.stop_button.state == 'disabled'
+
+        with open(app.data_filepath, encoding="utf-8") as fh:
+            content = fh.read()
+        assert "4.250000e+00" in content, f"final row lost after Stop: {content!r}"
+    finally:
+        release_read.set()
+        app.measurement_thread.join(timeout=2.0)
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_worker_error_saves_prior_row_stops_run_and_recovers():
+    """When read_raw() raises mid-run after a good reading, the earlier row is
+    saved, the run stops cleanly without duplicate timers, and Start recovers."""
+    import threading
+    import time
+
+    app = _make_headless_gui()
+    app.poll_interval = 0.0
+    second_call_started = threading.Event()
+    allow_error_exit = threading.Event()
+    calls = {"n": 0}
+
+    class _FailingBackend:
+        def read_raw(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "NDCV+1.25000E+0"
+            second_call_started.set()
+            raise RuntimeError("GPIB read timeout")
+
+        def close(self):
+            pass
+
+    app.backend = _FailingBackend()
+    app.is_running = True
+    app.start_button.config(state='disabled')
+    app.stop_button.config(state='normal')
+    app.start_time = time.time()
+
+    # Keep the worker alive momentarily after enqueuing the exception so we
+    # also exercise the single-timer guard when stop_measurement() runs while
+    # _worker_alive() is still True.
+    def _worker_wrapper():
+        app._measurement_worker(app.backend)
+        allow_error_exit.wait(timeout=2.0)
+
+    app.measurement_thread = threading.Thread(target=_worker_wrapper, daemon=True)
+    app.measurement_thread.start()
+
+    try:
+        assert second_call_started.wait(timeout=2.0)
+        # Wait until both the good reading and the exception are queued.
+        deadline = time.monotonic() + 2.0
+        while app.data_queue.qsize() < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert app.data_queue.qsize() >= 2
+
+        scheduled_before = len(app.root.scheduled)
+        app._process_data_queue()
+        # Only one timer chain must be scheduled on this tick.
+        assert len(app.root.scheduled) - scheduled_before == 1
+        assert app.is_running is False
+        assert any("RUNTIME ERROR in worker thread" in m for m in app.logs)
+
+        allow_error_exit.set()
+        app.measurement_thread.join(timeout=2.0)
+        assert not app._worker_alive()
+
+        app._process_data_queue()
+        assert app._stopping is False
+        assert app.start_button.state == 'normal'
+        assert app.stop_button.state == 'disabled'
+
+        with open(app.data_filepath, encoding="utf-8") as fh:
+            content = fh.read()
+        assert "1.250000e+00" in content, f"good row lost on worker error: {content!r}"
+    finally:
+        allow_error_exit.set()
+        app._stop_event.set()
+        app.measurement_thread.join(timeout=2.0)
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_startup_failure_restores_start_button():
+    """If startup raises after Start/Stop buttons flip (e.g., Thread.start fails),
+    Start must be re-enabled so the GUI is not locked."""
+    import tempfile
+
+    app = _make_headless_gui()
+    tmp_dir = tempfile.mkdtemp(prefix="pica_k197a_start_fail_")
+    app.file_location_path = tmp_dir
+    app.entries = {
+        "Sample Name": type("E", (), {"get": lambda self: "TestSample"})(),
+        "Address": type("E", (), {"get": lambda self: "GPIB0::7::INSTR"})(),
+        "Poll Interval (s)": type("E", (), {"get": lambda self: "1.0"})(),
+    }
+    app.function_cb = type("CB", (), {"get": lambda self: "DC Volts"})()
+    app.range_cb = type("CB", (), {"get": lambda self: "Auto"})()
+    app.backend = type("B", (), {"configure": lambda self, f, r: "F0R0X"})()
+    app.line_main = type("L", (), {"set_data": lambda self, x, y: None})()
+    app.ax_main = type("A", (), {
+        "set_title": lambda self, *a, **kw: None,
+        "set_ylabel": lambda self, *a, **kw: None,
+    })()
+    app.canvas = type("C", (), {"draw_idle": lambda self: None})()
+
+    errors_shown = []
+    orig_showerror = gui.messagebox.showerror
+    orig_thread = gui.threading.Thread
+
+    class _BoomThread:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start thread")
+
+        def is_alive(self):
+            return False
+
+    gui.messagebox.showerror = lambda *a, **kw: errors_shown.append(a)
+    gui.threading.Thread = _BoomThread
+    try:
+        app.start_measurement()
+        assert app.is_running is False
+        assert app._stopping is False
+        assert app.start_button.state == 'normal'
+        assert app.stop_button.state == 'disabled'
+        assert len(errors_shown) == 1
+    finally:
+        gui.messagebox.showerror = orig_showerror
+        gui.threading.Thread = orig_thread
+        if app.data_filepath and os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+        if os.path.isdir(tmp_dir):
+            os.rmdir(tmp_dir)
+
+
+def test_gui_finalize_close_still_closes_visa_and_destroys_on_drain_error():
+    """An unexpected exception while draining or finishing during close must
+    not leave the window unclosable or leak the VISA handle."""
+    app = _make_headless_gui()
+    closed = []
+
+    class _IdleBackend:
+        def close(self):
+            closed.append(True)
+
+    app.backend = _IdleBackend()
+    app._drain_data_queue = lambda: (_ for _ in ()).throw(RuntimeError("unexpected drain boom"))
+    try:
+        app._on_closing()
+        assert closed == [True]
+        assert app.backend is None
+        assert app.root.destroyed is True
+        assert any("ERROR draining queue during close" in m for m in app.logs)
+    finally:
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
+def test_gui_on_closing_when_idle_closes_immediately_and_aborts_on_no():
+    """Idle close releases VISA right away; answering No when running aborts close;
+    a re-entrant close during askyesno does not finalize twice."""
+    app = _make_headless_gui()
+    closed = []
+
+    class _IdleBackend:
+        def close(self):
+            closed.append(True)
+
+    app.backend = _IdleBackend()
+    app.is_running = True
+    orig_ask = gui.messagebox.askyesno
+    gui.messagebox.askyesno = lambda *a, **kw: False
+    try:
+        app._on_closing()
+        assert closed == []
+        assert app.root.destroyed is False
+        assert app._closing is False
+
+        # Re-entrant close while modal askyesno is open must only finalize once.
+        destroy_count = {"n": 0}
+        orig_destroy = app.root.destroy
+
+        def _counting_destroy():
+            destroy_count["n"] += 1
+            orig_destroy()
+
+        app.root.destroy = _counting_destroy
+
+        def _nested_yes(*a, **kw):
+            app._closing = True
+            return True
+
+        gui.messagebox.askyesno = _nested_yes
+        app._on_closing()
+        assert destroy_count["n"] == 0
+        assert closed == []
+
+        # Normal idle close destroys once and closes VISA once.
+        app._closing = False
+        app.is_running = False
+        app._on_closing()
+        assert closed == [True]
+        assert destroy_count["n"] == 1
+        assert app.backend is None
+        assert app.root.destroyed is True
+    finally:
+        gui.messagebox.askyesno = orig_ask
+        if os.path.exists(app.data_filepath):
+            os.remove(app.data_filepath)
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):
