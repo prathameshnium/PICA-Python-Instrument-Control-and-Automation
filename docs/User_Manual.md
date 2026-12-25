@@ -1004,13 +1004,13 @@ Capacitance-Voltage (C-V) characterization of a device or a sample using a Keysi
 ### 6.8 Broadband Dielectric Spectroscopy
 
 **Target Hardware:** Novocontrol Alpha-AN Impedance Analyzer with a ZG4 sample interface, over GPIB through VISA. *Status: experimental.*
-**Frequency Range:** choose one of three fixed series, 115 points from 20 Hz to 1 MHz (default), 40 points from 20 Hz to 10 MHz, or the E4980A list (377 points, 40 Hz to 2 MHz), or **Custom list** to type your own.
-**Other Alpha-AN modules (experimental):** C-V, calibration (REF, load-short, open), temperature-step frequency scan (Lakeshore 350 / 340; same frequency list box, E4980A list by default), and dielectric temperature scans with T control (Lakeshore 350 / 340) or T sensing (Lakeshore 350 / 340, Cryo-con 34). All are under **Novocontrol Alpha-AN** in the launcher.
+**Frequency Range:** **Start / End / Factor (WinDETA-style)** by default, 20 Hz to 3 MHz with factor 1.4 (37 points). The same box offers three fixed series, 115 points from 20 Hz to 1 MHz, 40 points from 20 Hz to 10 MHz, or the E4980A list (377 points, 40 Hz to 2 MHz), and **Custom list** to type your own.
+**Other Alpha-AN modules (experimental):** C-V, calibration (REF, load-short, open), temperature-step frequency scan (Lakeshore 350 / 340; same frequency list box and default), and dielectric temperature scans with T control (Lakeshore 350 / 340) or T sensing (Lakeshore 350 / 340, Cryo-con 34). All are under **Novocontrol Alpha-AN** in the launcher.
 **Editions:** the regular module goes through VISA and is labelled **64-bit (VISA)**; its twin for PCs with only a 32-bit `gpib-32.dll` is labelled **32-bit (NI-488.2 GPIB)**. The label is in the window title and header.
 
   *   **Scientific Objective:** Measures the complex permittivity (ε', ε''), electric modulus (M', M'') and AC conductivity (σ', σ'') of a dielectric sample at fixed temperature. Output is written in a **WinDETA-compatible** format so it opens directly in Novocontrol's WinFIT analysis tool, alongside a PICA `.dat` for the built-in Plotter.
 
-  *   **Custom Frequency List:** pick **Custom list** and type frequencies in Hz separated by commas (spaces, semicolons and new lines also work), e.g. `20, 100, 1e3, 1e4, 1e5`. Points run in the order typed. A line under the box shows the point count and span, or why the list would be refused: every value must be within the Alpha-AN range of 3e-5 Hz to 20 MHz, at most 1000 points. The **List Maker** button next to the box opens the List Maker utility to build a list; paste its output into the box. The box and button are greyed out while a preset is selected.
+  *   **Custom Frequency List:** pick **Custom list** and type frequencies in Hz separated by commas (spaces, semicolons and new lines also work), e.g. `20, 100, 1e3, 1e4, 1e5`. Points run in the order typed. A line under the box shows the point count and span, or why the list would be refused: every value must be within the Alpha-AN range of 3e-5 Hz to 20 MHz, at most 1000 points. The **List Maker** button next to the box opens the List Maker utility to build a list; paste its output into the box. The box and button are greyed out unless **Custom list** is selected.
 
   *   **Reference Calibration:** Use the dedicated **Run REF Calibration** button before a measurement session. It must run with the **sample disconnected** from the ZG4. Before anything is sent, the GUI explains what the calibration does and what to disconnect; OK starts it, Cancel sends nothing. Calibration data is stored inside the mainframe and survives resets, so a sweep runs on the most recent calibration; the GUI logs the calibration's age but never blocks on it.
 
@@ -1069,8 +1069,8 @@ The standalone Temperature Control utility, providing a dedicated interface for 
 
 A single-instrument logger for the Keithley 197A. It sets the measurement
 function and range, then polls the meter and records the reading against time
-with a live plot, until stopped. All seven functions are exposed (DC volts,
-AC volts, 2-wire ohms, 4-wire ohms, DC amps, AC amps and dB), with autorange
+with a live plot, until stopped. Six functions are exposed (DC volts,
+AC volts, 2-wire ohms, DC amps, AC amps and dB; no 4-wire ohms), with autorange
 as the default. The module ships in the usual two forms, a Tkinter GUI
 (`Monitor_K197A_GUI.py`) and a headless twin
 (`Monitor_K197A_Instrument_Control.py`).
@@ -1107,9 +1107,9 @@ The poll interval is a GUI field defaulting to 1.0 s, with a hard floor of
 0.34 s because the meter's own maximum is 3 readings per second. Anything
 faster is clamped, and the clamp is announced in the console.
 
-The default VISA address is the placeholder `GPIB0::7::INSTR`. It is editable
-in the GUI, and it is very likely wrong on your rack; run the GPIB Scanner
-utility to find the real one.
+The meter is at GPIB address 20, `GPIBx::20::INSTR`, where the board number `x`
+(0 or 1) depends on the PC. The default is `GPIB1::20::INSTR`. It is editable in
+the GUI; if nothing answers, run the GPIB Scanner utility to find the address.
 
 ### 6.11 AC Transport (Keithley 6221 AC Current Source)
 

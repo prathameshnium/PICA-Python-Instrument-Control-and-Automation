@@ -1,9 +1,8 @@
 """Tests for the Keithley 197A monitor (GUI and headless editions).
 
 The 197A is pre-SCPI: it has no identify query, so a mis-set address cannot
-be caught the usual way. The reference address table even has the 197A and a
-Keithley 2182 both on GPIB0::7, so "wrong instrument at this address" is a
-realistic failure, not a theoretical one. These tests pin down the guard that
+be caught the usual way. Any address can be changed on the rack, so "wrong
+instrument at this address" is a realistic failure, not a theoretical one. These tests pin down the guard that
 catches it before any 197-dialect command is written, and pin the command
 table itself so a function the meter does not have cannot creep back in.
 

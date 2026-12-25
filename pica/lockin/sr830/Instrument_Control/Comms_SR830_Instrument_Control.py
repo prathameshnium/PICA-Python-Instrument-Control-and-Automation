@@ -413,7 +413,11 @@ class SR830Backend:
         self.instrument.write(command)
 
     def reset(self):
-        """Send *RST, then re-select GPIB because the reset clears OUTX."""
+        """Send *RST, then OUTX 1 again as a precaution.
+
+        The manual (p. 5-19) says *RST does not change the communications
+        setup, so the reset itself does not clear OUTX.
+        """
         self.instrument.write('*RST')
         time.sleep(1.0)
         self.instrument.write('OUTX 1')

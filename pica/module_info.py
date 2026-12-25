@@ -365,9 +365,8 @@ for _key, _t in (("Pyroelectric Current", _L350),
          "matters at these currents.")
 
 _add("K6517B Polling (Bias)",
-     "Poling step before a pyroelectric scan: hold a DC voltage on the sample "
-     "and watch the leakage current settle against time. No temperature "
-     "control.",
+     "Poling step before a pyroelectric scan: hold a DC voltage on the "
+     "sample until Stop. No current reading, no temperature control.",
      _K6517B,
      "applied voltage (V); 6517B VISA address; Start (voltage on) and Stop "
      "(voltage off)")
@@ -831,8 +830,8 @@ for _key, _bits in (("Alpha-AN Freq. Scan", ""),
          "Novocontrol Alpha-AN analyser with ZG4 sample interface",
          "sample name; electrode geometry (area in mm² or diameter in mm) "
          "and thickness (mm); ZG4 wire mode; AC voltage (Vrms); frequency "
-         "list (one of two presets, or your own comma-separated list "
-         "in Hz); initial delay (s); Alpha-AN GPIB address",
+         "list (Start / End / Factor, a preset, or your own comma-separated "
+         "list in Hz); initial delay (s); Alpha-AN GPIB address",
          "Experimental. The launcher probes the Alpha-AN once on startup or "
          "Reload using EOI-only framing (never mid-run); see the Novocontrol "
          "GPIB runbook before the first run.")

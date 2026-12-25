@@ -3,6 +3,12 @@ Module: Delta_K6221_K2182_L350_T_Sensing_Backend_v1.py
 Purpose: GUI module for Delta K6221 K2182 L350 T Sensing Backend v1.
 """
 
+# WARNING: despite "T_Sensing" in the file name, this script is NOT passive.
+# It sends *RST to the Lakeshore 350, which resets the settings of all its
+# outputs, and then ramps the Output 1 heater towards RAMP_TARGET_K (310 K).
+# Do not run it while another program or the front panel is controlling the
+# temperature. For passive sensing use Delta_RT_K6221_K2182_L350_Sensing_GUI.py.
+
 import math
 import os
 import pyvisa

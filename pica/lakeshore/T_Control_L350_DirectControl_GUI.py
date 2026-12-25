@@ -722,10 +722,13 @@ class Lakeshore350Backend:
         return self._query(f"INNAME? {channel}")
 
     # -- Heater setup (Manual: HTRSET command) --
-    # HTRSET <output>,<heater type>,<resistance>,<max current>,
-    #        <max user current>,<display>
-    # heater type: 0=current, 1=voltage
-    # resistance: 1-10000 ohms
+    # LS350 manual sec. 6.6.1, p. 146. This module only queries it (HTRSET?).
+    # HTRSET <output>,<resistance>,<max current>,<max user current>,<display>
+    # output: 1 or 2 (the next three arguments apply to Output 1 only)
+    # resistance: 1=25 ohm, 2=50 ohm
+    # max current: 0=user, 1=0.707 A, 2=1 A, 3=1.414 A, 4=1.732 A
+    #   (p. 146 prints 1.141 A and 2 A for codes 3 and 4; Table 4-14 on
+    #   p. 76 gives 1.414 A and 1.732 A)
     # display: 1=current, 2=power
 
     def get_heater_setup(self, output):

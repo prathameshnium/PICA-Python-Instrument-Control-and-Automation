@@ -344,7 +344,7 @@ def test_float_settings_stay_floats_and_codes_stay_ints():
                 assert isinstance(value, int), (label, key)
 
 
-def test_reset_reselects_gpib_because_rst_clears_outx():
+def test_reset_sends_outx_1_again_after_rst():
     for label, m in EDITIONS:
         lockin = FakeLockin()
         backend = _backend(m, lockin)

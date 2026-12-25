@@ -2687,9 +2687,8 @@ QUICK_CATALOG = [
                              "CCR or LN2 probe, driven on a Lakeshore 340."},
                     {'label': "Voltage Polling (Bias / Poling)",
                      'key': "K6517B Polling (Bias)", 'family': None,
-                     'desc': "Hold a poling voltage on the sample and watch "
-                             "the leakage current settle. Run this before the "
-                             "pyroelectric scan."},
+                     'desc': "Hold a poling voltage on the sample. Run this "
+                             "before the pyroelectric scan."},
                 ],
             },
         ],

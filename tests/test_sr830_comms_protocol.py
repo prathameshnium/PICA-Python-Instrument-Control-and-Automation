@@ -4,7 +4,7 @@ module (pica/lockin/sr830/Instrument_Control/Comms_SR830_Instrument_Control.py).
 
 Guards documented SRS SR830 Manual ch. 5 rules:
   - OUTX 1 must be sent before *IDN? (otherwise GPIB queries time out), AND
-    re-sent after *RST (since *RST resets OUTX).
+    re-sent after *RST (a precaution: p. 5-19 says *RST keeps it).
   - Non-SR830 *IDN? is rejected and closed before SLVL or AUXV (+/-10.5 V) can
     ever be written to another instrument.
   - build_set_command() validates all 19 settable SR830 mnemonics against the

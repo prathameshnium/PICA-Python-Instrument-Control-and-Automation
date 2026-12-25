@@ -350,9 +350,10 @@ K197A_NO_RESPONSE_MESSAGE = (
 
 K197A_WRONG_INSTRUMENT_MESSAGE = (
     "The instrument at {addr} answered {reply!r}, which is not a 197A "
-    "reading. That address is holding something else -- the reference table "
-    "has a Keithley 2182 on GPIB0::7 as well. Run the GPIB Scanner utility "
-    "and use the 197A's actual address. Nothing was sent to the instrument.")
+    "reading. That address is holding something else. The 197A is normally "
+    "at address 20 (GPIB0::20 or GPIB1::20, depending on the PC). Run the "
+    "GPIB Scanner utility and use the 197A's actual address. Nothing was "
+    "sent to the instrument.")
 
 
 def parse_k197a_reading(raw):
@@ -423,8 +424,8 @@ class NoResponseError(Exception):
 class WrongInstrumentError(Exception):
     """The address answered, but not like a 197A.
 
-    The reference address table has the 197A sharing GPIB0::7 with a Keithley
-    2182, and any address can be changed on the rack. Without this check a
+    The 197A is normally at address 20 (GPIB0 or GPIB1, depending on the PC),
+    but any address can be changed on the rack. Without this check a
     mis-set address would have the meter's 197-dialect commands ("F1R0X")
     written into whatever else is sitting there, and its replies logged as
     voltages.

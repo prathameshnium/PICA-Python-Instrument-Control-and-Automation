@@ -130,8 +130,8 @@ RANGE_NAMES = ["auto", "1", "2", "3", "4", "5", "6", "7"]
 MIN_POLL_INTERVAL = 0.34
 DEFAULT_POLL_INTERVAL = 1.0
 
-# The owner has only confirmed one address on this rack (SR830 at
-# GPIB0::8::INSTR). The 197A address is a placeholder.
+# The 197A is at address 20 (bus scan, 21 Oct 2026). The board number (GPIB0
+# or GPIB1) depends on the PC; run the GPIB Scanner if it is wrong.
 DEFAULT_VISA_ADDRESS = "GPIB1::20::INSTR"
 
 # UNVERIFIED: the reply format of the 197A is not documented to us. This
@@ -316,8 +316,8 @@ class NoResponseError(Exception):
 class WrongInstrumentError(Exception):
     """Raised when the address answers, but not like a 197A.
 
-    The reference address table has the 197A sharing GPIB0::7 with a Keithley
-    2182, and any address can be changed on the rack. Without this check a
+    The 197A is normally at address 20 (GPIB0 or GPIB1, depending on the PC),
+    but any address can be changed on the rack. Without this check a
     mis-set address would have the meter's 197-dialect commands ("F0R0X")
     written into whatever else is sitting there, and its replies logged as
     readings.
@@ -341,9 +341,10 @@ def looks_like_reading(raw):
 
 WRONG_INSTRUMENT_MESSAGE = (
     "The instrument at {addr} answered {reply!r}, which is not a 197A "
-    "reading. That address is holding something else -- the reference table "
-    "has a Keithley 2182 on GPIB0::7 as well. Run the GPIB Scanner utility "
-    "and use the 197A's actual address. Nothing was sent to the instrument.")
+    "reading. That address is holding something else. The 197A is normally "
+    "at address 20 (GPIB0::20 or GPIB1::20, depending on the PC). Run the "
+    "GPIB Scanner utility and use the 197A's actual address. Nothing was "
+    "sent to the instrument.")
 
 
 class Keithley197A_Backend:
