@@ -13,6 +13,18 @@
  LAST EDITED:  19/09/2025
 ===============================================================================
 '''
+
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# Never move wires with the output on or in standby. Power off, discharge the
+# sample outside the meter and short it first (INPUT limit: 250 V peak).
+# ---------------------------------------------------------------------------
+
 import math
 import os
 import pyvisa
@@ -106,6 +118,15 @@ HEATER_RESISTANCE_CODE = 1  # 1=25Ω, 2=50Ω
 MAX_HEATER_CURRENT_CODE = 2  # 1=0.707A, 2=1A, 3=1.414A, 4=1.732A
 
 # --- Instrument Control Classes & Functions ---
+
+
+def _read_resistance(keithley):
+    """None for an overflow: +9.9E37 comes without a unit (6517B reference
+    manual p. 11-59) and makes PyMeasure raise TypeError."""
+    try:
+        return keithley.resistance
+    except TypeError:
+        return None
 
 
 def _readback_output_off(keithley):
@@ -451,7 +472,7 @@ def run_measurement_loop(lakeshore, keithley, filename, end_temp, safety_cutoff,
 
         time.sleep(delay)
         resistance, current = compute_current_from_resistance(
-            source_voltage, keithley.resistance)
+            source_voltage, _read_resistance(keithley))
 
         status_str = (
             f"Time: {elapsed_time:7.2f}s | "

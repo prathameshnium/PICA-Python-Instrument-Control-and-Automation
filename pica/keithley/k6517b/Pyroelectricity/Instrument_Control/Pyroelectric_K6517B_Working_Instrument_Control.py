@@ -4,6 +4,19 @@ Purpose: Command-line script for Pyroelectric K6517B Working Instrument Control.
 Legacy name: Pyroelectric_K6517B_Working_Backend_v10.py (old file-series tag v10)
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, sample directly across the ammeter):
+#   Sample +   ->  INPUT LO (I-), NOT V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+# The voltage source is not used here. In standby a relay disconnects V+
+# (reference manual p. 3-12), so a sample left on V+ has an open circuit.
+# After poling with Sample + on V+, the current released on heating has the
+# opposite sign to the poling current.
+# Before moving Sample + after poling: power off, discharge the sample outside
+# the meter (rated resistor), then short it and keep it shorted until it is
+# connected. INPUT limit: 250 V peak.
+# ---------------------------------------------------------------------------
+
 import math
 import os
 import pyvisa
@@ -15,6 +28,15 @@ import tkinter as tk
 from tkinter import filedialog
 
 K6517B_OVERFLOW = 9.9e37
+
+
+def _read_current(keithley):
+    """None for an overflow: +9.9E37 comes without a unit (6517B reference
+    manual p. 11-59) and makes PyMeasure raise TypeError."""
+    try:
+        return keithley.current
+    except TypeError:
+        return None
 
 
 def _readback_output_off(keithley):
@@ -250,7 +272,7 @@ def main():
                 rd_status = int(float(temp_controller.query('RDGST? A').strip()))
             except Exception:
                 rd_status = 1
-            current = _parse_current(keithley.current)
+            current = _parse_current(_read_current(keithley))
 
             print(f"Time: {elapsed_time:7.2f}s | Temp: {temperature:7.3f}K | Current: {current:.4e}A")
 

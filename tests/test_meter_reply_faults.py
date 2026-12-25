@@ -4,6 +4,7 @@ the 6221 has been read back. Real run loops on simulated instruments."""
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import types
@@ -511,3 +512,309 @@ def test_iv_silent_2182_does_not_hold_up_the_6221(writes_work, limit, monkeypatc
     b.k2182, b.last_current_a, start = k2182, 0.0, clock.now
     b.shutdown(log=lambda t: None)
     assert "OUTP OFF" in sent and b.off_problem == "" and clock.now - start < 5
+
+
+# ------------------------------------------------------------------ 6517B, all programs (26 Dec 2026)
+
+CC34 = HR + "CC34_T_Sensing_GUI.py"
+IV65 = "pica/keithley/k6517b/High_Resistance/IV_K6517B_GUI.py"
+POLING = "pica/keithley/k6517b/Pyroelectricity/Polling_K6517B_GUI.py"
+SCRIPTS = "pica/keithley/k6517b/%s/Instrument_Control/%s.py"
+GOOD = "+2.000000E+09NOHM,+0000012.5SECS,+00003RDNG#"
+IDN = "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A13"
+
+
+class Source(Meter):
+    """A 6517B that remembers its source voltage, output and function."""
+
+    def __init__(self, clock, bad=None, reading=GOOD, idn=IDN):
+        super().__init__(clock, {":READ?": reading, ":MEAS?": reading, "*IDN?": idn, "SYST:ERR?": '0,"No error"',
+                                 ":SOUR:VOLT?": "0", "OUTP?": "0", ":OUTP?": "0"}, bad)
+        self.volts_when_on, self.function = [], "VOLT"
+
+    def write(self, cmd, **kw):
+        super().write(cmd, **kw)
+        up = cmd.upper()
+        if up.startswith(":SOUR:VOLT:LEV "):
+            self.replies[":SOUR:VOLT?"] = up.split()[1]
+        elif up in ("OUTPUT ON", "OUTPUT OFF", ":OUTP OFF"):
+            self.replies["OUTP?"] = self.replies[":OUTP?"] = "1" if up.endswith("ON") else "0"
+            if up.endswith("ON"):
+                self.volts_when_on.append((self.function, self.replies[":SOUR:VOLT?"]))
+        elif up.startswith("*RST"):
+            self.function = "VOLT"
+        elif ":SENS:FUNC" in up:
+            self.function = up.split("'")[1]
+
+
+def _load65(rel, monkeypatch):
+    from pymeasure.instruments.keithley import Keithley6517B
+    mod, clock = L.load(rel), L.Clock()
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(sys.modules[Keithley6517B.__module__], "time", clock)
+    return mod, clock
+
+
+def _iv65(monkeypatch, bad):
+    mod, clock = _load65(IV65, monkeypatch)
+    meter, b, log = Source(clock, bad), object.__new__(mod.Keithley6517B_Backend), []
+    b.keithley, b.is_connected, b._current_voltage, b._log = k6517b(meter), True, 0.0, log.append
+    b.keithley.enable_source()
+    return mod, meter, b, log
+
+
+def test_iv_6517b_overflow_is_nan_and_the_sweep_goes_on(monkeypatch):
+    """0 V gives no current, which the 6517B reports as an overflow."""
+    _, meter, b, log = _iv65(monkeypatch, {(":READ?", 1): OVERFLOW})
+    got = [b.measure_at_voltage(v, 0) for v in (0.0, 10.0)]
+    assert math.isnan(got[0][0]) and got[0][2] == 0.0 and got[1] == (2e9, 10 / 2e9, 10.0)
+    assert not log and not meter.clears
+
+
+@pytest.mark.parametrize("cmd", [":READ?", ":SOUR:VOLT?"])
+@pytest.mark.parametrize("reply", DAMAGED[-1:] + ["late", GOOD.replace("NOHM", "NOHM,1")])
+def test_iv_6517b_one_bad_reply_does_not_end_the_sweep(cmd, reply, monkeypatch):
+    if cmd == ":READ?" and reply not in ("late", "garbage"):
+        pytest.skip("a good reading")
+    _, meter, b, log = _iv65(monkeypatch, {(cmd, 2): reply})
+    got = [b.measure_at_voltage(v, 0) for v in (10.0, 20.0, 30.0)]
+    assert got == [(2e9, v / 2e9, v) for v in (10.0, 20.0, 30.0)]
+    assert meter.clears == 1 and len(log) == 1
+
+
+def test_iv_6517b_a_silent_meter_or_a_power_cut_ends_the_sweep(monkeypatch):
+    _, meter, b, _ = _iv65(monkeypatch, {(":READ?", 1): "late", (":READ?", 2): "late"})
+    with pytest.raises(L.VisaIOError):
+        b.measure_at_voltage(10.0, 0)
+    _, meter, b, _ = _iv65(monkeypatch, {(":READ?", 1): "late"})
+    b.set_voltage(10.0)
+    meter.replies[":OUTP?"] = "0"
+    with pytest.raises(ConnectionError, match="power cut"):
+        b.get_measurement()
+
+
+def test_cc34_6517b_overflow_is_nan_and_not_a_reconnect(monkeypatch):
+    mod, clock = _load65(CC34, monkeypatch)
+    meter, b = Source(clock, {(":READ?", 1): OVERFLOW, (":READ?", 2): "garbage"}), object.__new__(mod.Combined_Backend)
+    b._lock, b.keithley, b.cryocon = threading.RLock(), k6517b(meter), MagicMock()
+    b.cryocon.get_temperature.return_value, b.params = 77.0, {"delay": 0, "source_voltage": 10.0}
+    first = b.get_measurement()
+    assert first[0] == 77.0 and math.isnan(first[3])
+    with pytest.raises(ValueError, match="not a 6517B reading"):       # the worker reconnects
+        b.get_measurement()
+    assert b.get_measurement()[3] == 2e9
+
+
+@pytest.mark.parametrize("rel", PYRO, ids=L.ids)
+def test_pyro_volts_after_a_power_cut_are_never_saved_as_amps(rel, monkeypatch):
+    r = _pyro_run(rel, monkeypatch, {(":MEAS?", n): "+1.234560E-03NVDC,+0000001.0SECS" for n in range(4, 9999)})
+    assert _nans(r.amps) == len(r.amps) - 3 and "not measuring current any more" in r.log
+
+
+@pytest.mark.parametrize("rel", K65 + PYRO + [CC34, IV65, POLING], ids=L.ids)
+def test_6517b_late_reading_at_stop_gives_no_false_warning(rel, monkeypatch):
+    mod, clock = _load65(rel, monkeypatch)
+    meter = Source(clock, {(":READ?", 1): "late"})
+    b = object.__new__(getattr(mod, "Combined_Backend", None) or getattr(mod, "PyroelectricBackend", None)
+                       or mod.Keithley6517B_Backend)
+    b._lock, b.keithley, b.lakeshore, b.cryocon = threading.RLock(), k6517b(meter), None, None
+    b.is_connected, b._source_enabled, b._last_shutdown_errors = True, True, []
+    b._current_voltage = b._current_source_voltage = 50.0
+    b.keithley.source_voltage = 50.0
+    b.keithley.enable_source()
+    with pytest.raises(L.VisaIOError):
+        meter.query(":READ?")
+    assert meter.waiting                                     # it arrives now
+    b.close_instruments()
+    assert not b._last_shutdown_errors and getattr(b, "last_shutdown_confirmed", True)
+    assert meter.replies[":OUTP?"] == "0" and float(meter.replies[":SOUR:VOLT?"]) == 0
+    assert meter.clears >= 1 and not meter.waiting
+    assert "fallback" not in getattr(b, "last_shutdown_message", "").lower()
+    assert meter.sent.index(":SYST:ZCH ON" if ":SYST:ZCH ON" in meter.sent else "SYST:ZCH ON") > 0
+
+
+@pytest.mark.parametrize("idn", ["KEITHLEY INSTRUMENTS INC.,MODEL 2400,1,C30", None])
+@pytest.mark.parametrize("rel", K65 + PYRO + [CC34, IV65, POLING], ids=L.ids)
+def test_6517b_programs_send_nothing_to_another_instrument(rel, idn, monkeypatch):
+    """idn None: it does not answer *IDN? at all."""
+    mod, clock = _load65(rel, monkeypatch)
+    meter = Source(clock, idn=idn)
+    if idn is None:
+        del meter.replies["*IDN?"]
+    monkeypatch.setattr(mod, "Keithley6517B", lambda *a, **k: k6517b(meter))
+    for name in ("Lakeshore340_Backend", "Lakeshore350_Backend", "Cryocon34_Backend"):
+        if hasattr(mod, name):
+            ls = MagicMock(MAX_CURRENT_CODES={})
+            ls.return_value.prepare_loop.return_value = {"sp_limit": 400.0, "max_current": 3, "max_range": 5}
+            monkeypatch.setattr(mod, name, ls)
+    cls = getattr(mod, "Combined_Backend", None) or getattr(mod, "PyroelectricBackend", None) or mod.Keithley6517B_Backend
+    b = cls()
+    if rel in PYRO:
+        lake = MagicMock()
+        lake.query.side_effect = lambda c: "LSCI,MODEL340,1,1" if "IDN" in c and "L340" in rel else (
+            "LSCI,MODEL350,1,1" if "IDN" in c else "0")
+        b.rm = MagicMock()
+        b.rm.open_resource.return_value = lake
+        if "L340" in rel:
+            monkeypatch.setattr(mod.PyroelectricBackend, "prepare_loop", lambda self, i: {
+                "sp_limit": 400.0, "max_current": 3, "max_range": 5})
+    p = dict(keithley_visa="K", lakeshore_visa="L", cryocon_visa="C", source_voltage=10.0, voltage=10.0,
+             max_abs_voltage=10.0, delay=0, input="A", sensor="A", start_temp=100.0, end_temp=200.0, rate=1.0,
+             cutoff=250.0, safety_cutoff=250.0)
+    with pytest.raises(Exception, match="(?i)not a.*6517B"):
+        b.initialize_instruments(p)
+    assert set(meter.sent) <= {"*IDN?"}, meter.sent
+    assert b.keithley is None
+
+
+def test_poling_puts_the_meter_in_amps_before_the_output_goes_on(monkeypatch):
+    """In volts its input is an open circuit and the sample would not be poled."""
+    mod, clock = _load65(POLING, monkeypatch)
+    meter = Source(clock)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda *a, **k: k6517b(meter))
+    b = mod.Keithley6517B_Backend()
+    b.initialize_instruments({"keithley_visa": "K", "voltage": 500.0})
+    assert b.set_voltage(500.0) and float(meter.replies[":SOUR:VOLT?"]) == 500.0
+    assert meter.volts_when_on == [("CURR", "0")]
+    zch = [c for c in meter.sent if "ZCH" in c]
+    assert ":SENS:CURR:RANG:AUTO 0;:SENS:CURR:RANG 0.02" in meter.sent
+    order = [next(i for i, c in enumerate(meter.sent) if c.upper().startswith(want)) for want in (
+        "*RST", ":SYST:ZCH ON", ":SENS:FUNC 'CURR'", ":SENS:CURR:RANG:AUTO 0", ":SYST:ZCH OFF", "OUTPUT ON")]
+    assert order == sorted(order), meter.sent
+    assert zch == [":SYST:ZCH ON", ":SYST:ZCH OFF"] and b.close_instruments()[0]
+
+
+@pytest.mark.parametrize("rel", PYRO, ids=L.ids)
+def test_pyro_heater_goes_off_before_the_meter_is_touched(rel, monkeypatch):
+    mod, clock = _load65(rel, monkeypatch)
+    order = []
+    b = object.__new__(mod.PyroelectricBackend)
+    b._lock, b.lakeshore, b.keithley, b._last_shutdown_errors = threading.RLock(), MagicMock(), MagicMock(), []
+    b.lakeshore.write.side_effect = lambda c, *a: order.append(c)
+    b.lakeshore.query.return_value = "0"
+    b.keithley.write.side_effect = lambda c: order.append("meter")
+    b.keithley.adapter.connection.clear.side_effect = lambda: order.append("meter")
+    b.close_instruments()
+    assert order[0].startswith("RANGE ") and "meter" in order, order
+
+
+@pytest.mark.parametrize("folder,name,prop", [
+    ("High_Resistance", "IV_K6517B_Simple_Instrument_Control", "resistance"),
+    ("High_Resistance", "IV_K6517B_L350_T_Control_Instrument_Control", "resistance"),
+    ("Pyroelectricity", "Current_K6517B_Simple_Instrument_Control", "current"),
+    ("Pyroelectricity", "Pyroelectric_K6517B_Working_Instrument_Control", "current"),
+    ("Pyroelectricity", "Poling_K6517B_Instrument_Control", "current")])
+def test_6517b_plain_scripts_take_an_overflow_as_no_reading(folder, name, prop, monkeypatch):
+    mod, clock = _load65(SCRIPTS % (folder, name), monkeypatch)
+    read = getattr(mod, "_read_" + prop)
+    assert read(k6517b(Source(clock, reading=OVERFLOW))) is None
+    assert read(k6517b(Source(clock))) == 2e9
+
+
+@pytest.mark.parametrize("rel", K65 + [CC34, IV65], ids=L.ids)
+def test_6517b_volts_or_amps_are_never_saved_as_ohms(rel, monkeypatch):
+    mod, clock = _load65(rel, monkeypatch)
+    b = object.__new__(getattr(mod, "Combined_Backend", None) or mod.Keithley6517B_Backend)
+    for unit in ("NVDC", "NADC"):
+        b.keithley = k6517b(Source(clock, reading=GOOD.replace("NOHM", unit)))
+        with pytest.raises(ValueError, match="not measuring resistance any more"):
+            b._read_resistance()
+    b.keithley = k6517b(Source(clock))
+    assert b._read_resistance() == 2e9
+
+
+@pytest.mark.parametrize("rel", [IV65, POLING], ids=L.ids)
+def test_6517b_failed_shutdown_does_not_take_an_old_zero_for_output_off(rel, monkeypatch):
+    mod, clock = _load65(rel, monkeypatch)
+    meter = Source(clock)
+    b = object.__new__(mod.Keithley6517B_Backend)
+    b._lock, b.keithley, b.is_connected, b._source_enabled = threading.RLock(), k6517b(meter), True, True
+    b._current_voltage = 0.0
+
+    def fails():
+        meter.waiting.append("0")                # the reply to :SOUR:VOLT?, not read
+        raise RuntimeError("shutdown failed")
+    b.keithley.shutdown = fails
+    write = meter.write
+
+    def stuck_on(cmd, **kw):
+        write(cmd, **kw)
+        meter.replies[":OUTP?"] = "1"
+    meter.write = stuck_on
+    meter.replies[":OUTP?"] = "1"
+    b.close_instruments()
+    assert not b.last_shutdown_confirmed
+
+
+def test_cc34_a_silent_6517b_in_a_reconnect_can_still_be_switched_off(monkeypatch):
+    mod, clock = _load65(CC34, monkeypatch)
+    meter = Source(clock)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda *a, **k: k6517b(meter))
+    b = object.__new__(mod.Combined_Backend)
+    b.params, b._verified_visa = {"keithley_visa": "K", "source_voltage": 10.0}, "K"
+    del meter.replies["*IDN?"]
+    with pytest.raises(L.VisaIOError):
+        b._open_keithley()
+    assert b.keithley is not None
+
+
+@pytest.mark.parametrize("rel", PYRO, ids=L.ids)
+def test_pyro_sends_no_heater_command_to_another_instrument(rel, monkeypatch):
+    mod, _ = _load65(rel, monkeypatch)
+    b, lake = mod.PyroelectricBackend(), MagicMock()
+    lake.query.return_value = IDN
+    b.rm = MagicMock()
+    b.rm.open_resource.return_value = lake
+    with pytest.raises(Exception, match="(?i)not a Lake Shore"):
+        b.initialize_instruments(dict(keithley_visa="K", lakeshore_visa="L", input="A"))
+    assert b.lakeshore is None and lake.close.called and not lake.write.called
+
+
+@pytest.mark.parametrize("idn", ["KEITHLEY INSTRUMENTS INC.,MODEL 2400,1,C30", None])
+@pytest.mark.parametrize("folder,name", [
+    ("Pyroelectricity", "Current_K6517B_Simple_Instrument_Control"),
+    ("Pyroelectricity", "Poling_K6517B_Instrument_Control")])
+def test_6517b_plain_scripts_send_nothing_to_another_instrument(folder, name, idn, monkeypatch):
+    mod, clock = _load65(SCRIPTS % (folder, name), monkeypatch)
+    meter = Source(clock, idn=idn)
+    if idn is None:
+        del meter.replies["*IDN?"]
+    monkeypatch.setattr(mod, "Keithley6517B", lambda *a, **k: k6517b(meter))
+    mod.main()
+    assert set(meter.sent) <= {"*IDN?"}, meter.sent
+
+
+def test_poling_script_is_in_amps_on_20_ma_with_the_output_off_first(monkeypatch):
+    mod, clock = _load65(SCRIPTS % ("Pyroelectricity", "Poling_K6517B_Instrument_Control"), monkeypatch)
+    meter = Source(clock, reading=GOOD.replace("NOHM", "NADC"))
+    monkeypatch.setattr(mod, "Keithley6517B", lambda *a, **k: k6517b(meter))
+    mod.main(poling_voltage=50.0, duration_s=2)
+    sent = [c.upper() for c in meter.sent]
+    order = [next(i for i, c in enumerate(sent) if c.startswith(want)) for want in (
+        ":OUTP OFF", ":SYST:ZCH ON", ":SENS:FUNC 'CURR'", ":SENS:CURR:RANG:AUTO 0", ":SYST:ZCH OFF", "OUTPUT ON",
+        ":SENS:CURR:RANG:AUTO 1", ":MEAS?")]
+    assert order == sorted(order), sent
+    assert meter.volts_when_on == [("CURR", "0")] and meter.replies[":OUTP?"] == "0"
+
+
+def test_rt_l340_control_reading_status_has_its_own_column():
+    src = open(HR + "L340_T_Control_GUI.py", encoding="utf-8").read()
+    head = re.search(r'writer\.writerow\(\["Timestamp",(.*?)\]\)', src, re.S).group(1)
+    g = types.SimpleNamespace(_write_row=lambda r: g.rows.append(r), rows=[],
+                              backend=types.SimpleNamespace(params={"source_voltage": 10.0}))
+    L.load(HR + "L340_T_Control_GUI.py").Integrated_RT_GUI._save_measurement_to_csv(g, 77.0, 0.0, 1e-9, 1e10, 5.0, 32)
+    names = ["Timestamp"] + re.findall(r'"([^"]+)"', head)
+    assert len(names) == len(g.rows[0]) and names[-1] == "LS340 Reading Status" and g.rows[0][-1] == 32
+
+
+@pytest.mark.parametrize("name", ["Control", "Sensing"])
+def test_ccr_6517b_volts_are_never_saved_as_ohms(name):
+    mod, meter = L.load(HR + f"CCR_T_{name}_GUI.py"), MagicMock()
+    for unit in ("NVDC", "NADC"):
+        meter.query.return_value = GOOD.replace("NOHM", unit)
+        with pytest.raises(ValueError, match="not measuring resistance any more"):
+            mod.read_6517b_resistance(meter)
+    meter.query.return_value = GOOD
+    assert mod.read_6517b_resistance(meter) == 2e9
+    meter.query.return_value = OVERFLOW
+    assert math.isnan(mod.read_6517b_resistance(meter))

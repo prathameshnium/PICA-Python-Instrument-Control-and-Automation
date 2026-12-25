@@ -39,6 +39,17 @@ common to the Model 32/32B/34 family:
   - GPIB: factory address 12, EOI framing, no EOS terminator
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# Never move wires with the output on or in standby. Power off, discharge the
+# sample outside the meter and short it first (INPUT limit: 250 V peak).
+# ---------------------------------------------------------------------------
+
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
@@ -118,13 +129,26 @@ except ImportError:
     PYMEASURE_AVAILABLE = False
 
 
-# ===============================================================================
-# CRYOCON LINK HARDENING  (read-only; inlined so each module stays standalone)
-# ===============================================================================
-
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
 # "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
 K6517B_OVERFLOW = 9.9e37
+# PyVISA's own 2 s could run out while the meter autoranges down to pA, and here
+# a missed reading means closing and setting up the 6517B again.
+K6517B_TIMEOUT_MS = 10000
+
+
+def is_6517b_overflow(reply):
+    """True for +9.9E37, which comes as a bare number without a unit (6517B
+    reference manual, p. 11-59). +9.91E37 is zero check: not an overflow."""
+    try:
+        return 9.895e37 < abs(float(str(reply).split(",")[0])) < 9.905e37
+    except ValueError:
+        return False
+
+
+# ===============================================================================
+# CRYOCON LINK HARDENING  (read-only; inlined so each module stays standalone)
+# ===============================================================================
 #
 # Three failures seen on a Cryo-con Model 34 Rev 3.03A, 28 Aug 2026:
 #
@@ -729,6 +753,17 @@ def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
     return steps
 
 
+def _drop_late_reply(keithley):
+    """Before a shutdown: a reading that came after its timeout is still in the
+    6517B and would answer the next question. A device clear changes no setting
+    (reference manual p. 2-8)."""
+    try:
+        keithley.adapter.connection.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass                      # a dead link is reported by the shutdown itself
+
+
 def _readback_output_off(keithley):
     """Query :OUTP? if supported to confirm HV output is OFF."""
     query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
@@ -833,12 +868,27 @@ class Combined_Backend:
         via stepped HV ramping (<= 10 V/step from 0 V).
         """
         source_v = validate_source_voltage(self.params['source_voltage'])
-        self.keithley = Keithley6517B(self.params['keithley_visa'])
-        k_idn = str(self.keithley.id or "").strip()
+        self.keithley = Keithley6517B(
+            self.params['keithley_visa'], timeout=K6517B_TIMEOUT_MS)
+        try:
+            k_idn = str(self.keithley.id or "").strip()
+        except Exception:
+            # In a reconnect this address is known to be the 6517B: keep the
+            # session, so that Stop can still switch its output off.
+            if getattr(self, '_verified_visa', None) == self.params['keithley_visa']:
+                raise
+            k_idn = "no reply"
         if "6517" not in k_idn.upper():
+            # Not ours: close it without sending it a ramp or OUTPUT OFF.
+            wrong, self.keithley = self.keithley, None
+            try:
+                wrong.adapter.close()
+            except Exception:
+                pass
             raise ConnectionError(
                 f"Instrument at {self.params['keithley_visa']} answered "
                 f"{k_idn!r}, not a Keithley 6517B.")
+        self._verified_visa = self.params['keithley_visa']
         print(f"Keithley Connected: {k_idn}")
         self._perform_keithley_zero_check()
 
@@ -880,6 +930,32 @@ class Combined_Backend:
             # A successful reconnect clears any errors recorded by the pre-reconnect close.
             self._last_shutdown_errors = []
 
+    def _read_resistance(self):
+        """NaN for an overflow; ValueError (a missed reading) for a reply that
+        is no reading. PyMeasure raises or gives None for both, so its raw
+        reply is kept to tell them apart."""
+        raw = []
+
+        def keep(reply):
+            raw.append(reply)
+            return reply
+        self.keithley.preprocess_reply = keep
+        try:
+            value = self.keithley.resistance
+        except (TypeError, IndexError):
+            value = None
+            raw = raw or ["?"]
+        finally:
+            self.keithley.preprocess_reply = None
+        if value is None and raw and not is_6517b_overflow(raw[-1]):
+            raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        # After a power cut the 6517B wakes up in its volts function; the unit
+        # is in the reply, so volts are never saved as ohms.
+        unit = str(raw[-1]).split(",")[0].upper() if raw else ""
+        if any(u in unit for u in ("VDC", "ADC", "COUL")):
+            raise ValueError(f"the 6517B is not measuring resistance any more: {raw[-1]!r}")
+        return float(value) if value is not None else float('nan')
+
     def get_measurement(self, stop_event=None):
         delay = self.params['delay']
         if delay > 0:
@@ -892,8 +968,7 @@ class Combined_Backend:
             # Loop 1 output power, read only -- reports whatever the Cryocon is
             # doing on its own, which may be non-zero during a passive scan.
             heater_output = self.cryocon.get_heater_output(1)
-            resistance = self.keithley.resistance
-            resistance = float(resistance) if resistance is not None else float('nan')
+            resistance = self._read_resistance()
             if not math.isfinite(resistance) or abs(resistance) >= K6517B_OVERFLOW:
                 resistance = float('nan')
             if math.isfinite(resistance) and resistance != 0:
@@ -912,6 +987,7 @@ class Combined_Backend:
             if self.keithley:
                 k = self.keithley
                 try:
+                    _drop_late_reply(k)
                     if abs(self._current_source_voltage) > HV_RAMP_STEP_V:
                         self._ramp_keithley_voltage(0.0)
                     k.shutdown()

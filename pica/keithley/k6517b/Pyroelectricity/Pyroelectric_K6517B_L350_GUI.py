@@ -3,6 +3,20 @@ Module: Pyroelectric_K6517B_L350_GUI.py
 Purpose: GUI module for Pyroelectric K6517B L350 GUI.
 Legacy tag: v4 (old file-series number; current version is PROGRAM_VERSION)
 """
+
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, sample directly across the ammeter):
+#   Sample +   ->  INPUT LO (I-), NOT V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+# The voltage source is not used here. In standby a relay disconnects V+
+# (reference manual p. 3-12), so a sample left on V+ has an open circuit.
+# After poling with Sample + on V+, the current released on heating has the
+# opposite sign to the poling current.
+# Before moving Sample + after poling: power off, discharge the sample outside
+# the meter (rated resistor), then short it and keep it shorted until it is
+# connected. INPUT limit: 250 V peak.
+# ---------------------------------------------------------------------------
+
 # AUDIT-FIX-2026-12-22: VISA thread lock + worker join, fresh data_queue per run,
 # None/overflow current guards, HV source OFF before ZCH OFF, verified LS350
 # OUTMODE/RAMP pinning/RDGST?/HTRST?/shutdown, and startup-error cleanup.
@@ -200,6 +214,17 @@ def describe_reading_status(status):
     if not names:
         names = [f"unknown bit(s) {status}"]
     return ", ".join(names)
+
+
+def _drop_late_reply(keithley):
+    """Before a shutdown: a reading that came after its timeout is still in the
+    6517B and would answer the next question. A device clear changes no setting
+    (reference manual p. 2-8)."""
+    try:
+        keithley.adapter.connection.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass                      # a dead link is reported by the shutdown itself
 
 
 def _readback_output_off(keithley):
@@ -621,6 +646,12 @@ class PyroelectricBackend:
                 ls_idn = self.lakeshore.query('*IDN?').strip()
                 print(f"    Connected to: {ls_idn}")
                 if "MODEL350" not in ls_idn.upper().replace(" ", ""):
+                    # Not ours: close it without sending it RANGE or RAMP.
+                    other, self.lakeshore = self.lakeshore, None
+                    try:
+                        other.close()
+                    except Exception:
+                        pass
                     raise ConnectionError(
                         f"Instrument at {self.params['lakeshore_visa']} answered "
                         f"{ls_idn!r}, not a Lake Shore Model 350. "
@@ -648,12 +679,21 @@ class PyroelectricBackend:
                     f"{self.params['keithley_visa']}...")
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
                 time.sleep(1)
-                k_idn = str(self.keithley.id or "").strip()
-                print(f"    Connected to: {k_idn}")
+                try:
+                    k_idn = str(self.keithley.id or "").strip()
+                except Exception:
+                    k_idn = "no reply"      # so not known to be a 6517B
                 if "6517" not in k_idn.upper():
+                    # Not ours: close it without sending it a ramp or OUTPUT OFF.
+                    wrong, self.keithley = self.keithley, None
+                    try:
+                        wrong.adapter.close()
+                    except Exception:
+                        pass
                     raise ConnectionError(
                         f"Instrument at {self.params['keithley_visa']} answered "
                         f"{k_idn!r}, not a Keithley 6517B.")
+                print(f"    Connected to: {k_idn}")
 
                 # High-voltage safety guard: zero and disable the 6517B HV
                 # source BEFORE releasing Zero Check (e.g. after HV poling).
@@ -817,6 +857,11 @@ class PyroelectricBackend:
             self.keithley.preprocess_reply = None
         if value is None and raw and not is_6517b_overflow(raw[-1]):
             raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        # After a power cut the 6517B wakes up in its volts function; the unit
+        # is in the reply, so volts are never saved as amps.
+        unit = str(raw[-1]).split(",")[0].upper() if raw else ""
+        if any(u in unit for u in ("VDC", "OHM", "COUL")):
+            raise ValueError(f"the 6517B is not measuring current any more: {raw[-1]!r}")
         return float(value) if value is not None else float('nan')
 
     def close_instruments(self):
@@ -828,8 +873,16 @@ class PyroelectricBackend:
         errors = []
         end_link(self.lakeshore)       # ends a wait at once
         with self._lock:
+            if self.lakeshore:
+                # Heater first: a silent 6517B can hold up its own shutdown for
+                # many seconds. Sent again and reported below.
+                try:
+                    self.lakeshore.write("RANGE 1,0")
+                except Exception:
+                    pass
             if self.keithley:
                 try:
+                    _drop_late_reply(self.keithley)
                     # Re-enable Zero Check and ensure HV source is off before shutdown.
                     self.keithley.write(":SOUR:VOLT:LEV 0")
                     self.keithley.write(":OUTP OFF")

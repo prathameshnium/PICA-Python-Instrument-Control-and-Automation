@@ -1072,7 +1072,8 @@ def test_final_b_018_pyro_l350_verified_commands(monkeypatch):
 
     ls.writes.clear()
     be.close_instruments()
-    assert ls.writes == ["RANGE 1,0", "RAMP 1,0,0"]
+    # Heater off before the 6517B is touched, then again with the checks.
+    assert ls.writes == ["RANGE 1,0", "RANGE 1,0", "RAMP 1,0,0"]
     assert ls.closed is True
 
 

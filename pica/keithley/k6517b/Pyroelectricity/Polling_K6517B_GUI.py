@@ -4,6 +4,18 @@ Purpose: GUI module for applying a constant DC voltage bias (Polling)
          using the Keithley 6517B. No measurement or plotting.
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# For the pyroelectric run Sample + must move from V+ to I-. First power off,
+# discharge the sample outside the meter (rated resistor), then short it and
+# keep it shorted until it is connected. INPUT limit: 250 V peak.
+# ---------------------------------------------------------------------------
+
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, messagebox, scrolledtext, Canvas
@@ -184,6 +196,17 @@ def compute_voltage_ramp(start_v, target_v, step_v=DEFAULT_RAMP_STEP_V):
     return steps
 
 
+def _drop_late_reply(keithley):
+    """Before a shutdown: a reading that came after its timeout is still in the
+    6517B and would answer the next question. A device clear changes no setting
+    (reference manual p. 2-8)."""
+    try:
+        keithley.adapter.connection.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass                      # a dead link is reported by the shutdown itself
+
+
 class Keithley6517B_Backend:
     """
     A dedicated class to handle backend communication with a real Keithley 6517B.
@@ -238,16 +261,39 @@ class Keithley6517B_Backend:
             try:
                 self.keithley = Keithley6517B(
                     parameters['keithley_visa'], timeout=20000)
-                idn = str(self.keithley.id or "").strip()
-                print(f"  Successfully connected to: {idn}")
+                try:
+                    idn = str(self.keithley.id or "").strip()
+                except Exception:
+                    idn = "no reply"      # so not known to be a 6517B
                 if "6517" not in idn.upper():
+                    # Not ours: close it without sending it a ramp or OUTPUT OFF.
+                    wrong, self.keithley = self.keithley, None
+                    try:
+                        wrong.adapter.close()
+                    except Exception:
+                        pass
                     raise ConnectionError(
                         f"Instrument at {parameters['keithley_visa']} is not a "
                         f"Keithley 6517B (*IDN?: {idn!r}). Aborting before *RST / HV.")
+                print(f"  Successfully connected to: {idn}")
 
                 print("  Resetting instrument and configuring voltage source...")
                 self.keithley.reset()
                 time.sleep(1)
+
+                # *RST leaves the meter in its volts function. With zero check off
+                # its input is then nearly an open circuit: a sample wired from
+                # V SOURCE HI to INPUT would see almost none of the voltage, and
+                # the input almost all of it (250 V maximum). With zero check on
+                # it is 10 Mohm and an insulator gets nearly all. The two manuals
+                # disagree on which one *RST gives, so set amps: the input sits
+                # near 0 V; 20 mA is above the source's own limit (10 mA, or 1 mA
+                # on 1000 V). A sample that breaks down above 250 V can still
+                # damage the input (user's manual p. 3-3).
+                self.keithley.write(":SYST:ZCH ON")      # before a function change
+                self.keithley.write(":SENS:FUNC 'CURR'")
+                self.keithley.current_range = 0.02       # autorange off, 20 mA
+                self.keithley.write(":SYST:ZCH OFF")
 
                 # *RST leaves the 6517B on the 100 V range; explicitly select
                 # 1000 V whenever |V| > 100 V (before enabling output at 0 V).
@@ -390,6 +436,7 @@ class Keithley6517B_Backend:
                 k = self.keithley
                 confirmed = False
                 try:
+                    _drop_late_reply(k)
                     ramp_ok = True
                     ramp_msg = ""
                     if self._source_enabled or self._current_voltage != 0.0:
@@ -435,6 +482,7 @@ class Keithley6517B_Backend:
                         k.write(":SYST:ZCH ON")
                     except Exception:
                         pass
+                    _drop_late_reply(k)  # shutdown() may have left a reply unread
                     if lev_ok and off_ok and self._readback_output_off(k):
                         confirmed = True
                         message = (

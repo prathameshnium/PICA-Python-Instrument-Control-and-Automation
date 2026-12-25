@@ -4,6 +4,17 @@ Purpose: GUI module for RT K6517B L350 T Control GUI.
 Legacy tag: v13 (old file-series number; current version is PROGRAM_VERSION)
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# Never move wires with the output on or in standby. Power off, discharge the
+# sample outside the meter and short it first (INPUT limit: 250 V peak).
+# ---------------------------------------------------------------------------
+
 # -------------------------------------------------------------------------------
 # Name:             Integrated R-T Measurement GUI (Aggressive Ramp)
 # Purpose:          Provide a GUI for the Lakeshore 350 and Keithley 6517B
@@ -227,6 +238,17 @@ def _is_gpib_address(resource, hint):
     parts = resource.split("::")
     return (len(parts) == 3 and parts[0].upper().startswith("GPIB")
             and parts[1:2] == want)
+
+
+def _drop_late_reply(keithley):
+    """Before a shutdown: a reading that came after its timeout is still in the
+    6517B and would answer the next question. A device clear changes no setting
+    (reference manual p. 2-8)."""
+    try:
+        keithley.adapter.connection.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass                      # a dead link is reported by the shutdown itself
 
 
 def _readback_output_off(keithley):
@@ -727,8 +749,17 @@ class Combined_Backend:
                 self.lakeshore.setup_heater(1, 1, 2)
 
                 self.keithley = Keithley6517B(self.params['keithley_visa'])
-                k_idn = str(self.keithley.id or "").strip()
+                try:
+                    k_idn = str(self.keithley.id or "").strip()
+                except Exception:
+                    k_idn = "no reply"      # so not known to be a 6517B
                 if "6517" not in k_idn.upper():
+                    # Not ours: close it without sending it a ramp or OUTPUT OFF.
+                    wrong, self.keithley = self.keithley, None
+                    try:
+                        wrong.adapter.close()
+                    except Exception:
+                        pass
                     raise ConnectionError(
                         f"Instrument at {self.params['keithley_visa']} answered "
                         f"{k_idn!r}, not a Keithley 6517B.")
@@ -785,6 +816,11 @@ class Combined_Backend:
             self.keithley.preprocess_reply = None
         if value is None and raw and not is_6517b_overflow(raw[-1]):
             raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        # After a power cut the 6517B wakes up in its volts function; the unit
+        # is in the reply, so volts are never saved as ohms.
+        unit = str(raw[-1]).split(",")[0].upper() if raw else ""
+        if any(u in unit for u in ("VDC", "ADC", "COUL")):
+            raise ValueError(f"the 6517B is not measuring resistance any more: {raw[-1]!r}")
         return float(value) if value is not None else float('nan')
 
     def get_measurement(self, stop_event=None):
@@ -831,6 +867,7 @@ class Combined_Backend:
             if self.keithley:
                 k = self.keithley
                 try:
+                    _drop_late_reply(k)
                     if self._current_source_voltage != 0.0:
                         self._ramp_keithley_voltage(0.0)
                     k.shutdown()

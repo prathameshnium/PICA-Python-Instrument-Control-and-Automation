@@ -14,6 +14,17 @@
 ===============================================================================
 '''
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# Never move wires with the output on or in standby. Power off, discharge the
+# sample outside the meter and short it first (INPUT limit: 250 V peak).
+# ---------------------------------------------------------------------------
+
 import math
 import os
 import time
@@ -141,6 +152,15 @@ def plot_results(data):
     plt.show()
 
 
+def _read_resistance(keithley):
+    """None for an overflow: +9.9E37 comes without a unit (6517B reference
+    manual p. 11-59) and makes PyMeasure raise TypeError."""
+    try:
+        return keithley.resistance
+    except TypeError:
+        return None
+
+
 def _readback_output_off(keithley):
     """Query :OUTP? if supported to confirm HV output is OFF."""
     query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
@@ -239,7 +259,7 @@ def main():
                     tracker=applied_voltage)
                 time.sleep(delay)
                 resistance, current = compute_current_from_resistance(
-                    target_v, keithley.resistance)
+                    target_v, _read_resistance(keithley))
                 timestamp = time.time() - start_time
 
                 print(

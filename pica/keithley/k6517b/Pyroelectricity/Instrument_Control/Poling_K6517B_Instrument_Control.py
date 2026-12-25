@@ -4,6 +4,18 @@ Purpose: Command-line script for Poling K6517B Instrument Control.
 Legacy name: Poling_K6517B_Backend_v10.py (old file-series tag v10)
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     the 6517B's internal link (METER-CONNECT, reference manual p. 11-111)
+#     is open after power-on and *RST, and this program does not close it.
+# For the pyroelectric run Sample + must move from V+ to I-. First power off,
+# discharge the sample outside the meter (rated resistor), then short it and
+# keep it shorted until it is connected. INPUT limit: 250 V peak.
+# ---------------------------------------------------------------------------
+
 import math
 import time
 from pymeasure.instruments.keithley import Keithley6517B
@@ -64,6 +76,15 @@ def ramp_keithley_voltage(keithley, start_v, target_v,
     return last_v
 
 
+def _read_current(keithley):
+    """None for an overflow: +9.9E37 comes without a unit (6517B reference
+    manual p. 11-59) and makes PyMeasure raise TypeError."""
+    try:
+        return keithley.current
+    except TypeError:
+        return None
+
+
 def _readback_output_off(keithley):
     """Query :OUTP? if supported to confirm HV output is OFF."""
     query_fn = getattr(keithley, "ask", None) or getattr(keithley, "query", None)
@@ -103,6 +124,15 @@ def main(poling_voltage=100.0, duration_s=20, visa_address="GPIB1::27::INSTR"):
         k_verified = True
         print(f"Connected to: {k_idn}")
 
+        # Output off first: an aborted run can have left it on.
+        # Amps function, so that the meter input sits near 0 V: in volts it is nearly
+        # an open circuit and a sample wired to INPUT would not be poled.
+        keithley.write(":SOUR:VOLT:LEV 0")
+        keithley.write(":OUTP OFF")
+        keithley.write(":SYST:ZCH ON")
+        keithley.measure_current(current=0.02, auto_range=False)    # 20 mA
+        keithley.write(":SYST:ZCH OFF")
+
         # Configure range, enable output at 0 V, then step safely in <= 10 V increments
         rng = source_range_for(target_v)
         keithley.write(f":SOURce:VOLTage:RANGe {rng:g}")
@@ -119,7 +149,9 @@ def main(poling_voltage=100.0, duration_s=20, visa_address="GPIB1::27::INSTR"):
         for _ in range(int(duration_s)):
             time.sleep(1)
 
-        raw_curr = keithley.current
+        keithley.write(":SENS:CURR:RANG:AUTO 1")     # the leakage is far below 20 mA
+        time.sleep(2)
+        raw_curr = _read_current(keithley)
         curr = float(raw_curr) if raw_curr is not None else float("nan")
         if not math.isfinite(curr) or abs(curr) >= K6517B_OVERFLOW:
             curr = float("nan")

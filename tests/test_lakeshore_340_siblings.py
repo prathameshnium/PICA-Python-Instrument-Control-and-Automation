@@ -317,6 +317,9 @@ APPROVED_EDITS = {
 #   26 Dec 2026: RT_K6517B_L350_T_{Sensing,Control}, RT_AC_K6221_SR830_L350_T_{Sensing,
 #     Control}, Pyroelectric_K6517B_L350 and Temprature_Scan_E4980A: a late or damaged
 #     meter reply is one missed reading and no longer ends the run.
+#   26 Dec 2026: the three K6517B L350 programs again ("make sure 6517B modules all
+#     are robust"): late reply dropped at Stop, nothing sent to a wrong instrument;
+#     pyroelectric: volts never saved as amps, heater off first.
 #   25 Dec 2026: the four K2400 L350 programs named above: OUTP? is read back
 #     after the shutdown, with a warning if it is not off (SOURCE-OFF-1).
 #   19 Dec 2026: PPMS_Sync_Freq_Scan_E4980A_GUI.py v1.8 -> v1.9 (issue #53 A/B

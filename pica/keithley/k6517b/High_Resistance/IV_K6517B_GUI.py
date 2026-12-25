@@ -27,6 +27,17 @@ v5.0 (05 Oct 2026) - sweep types, verified logic, hardened run path
     console, the title banner and a beep.
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# Never move wires with the output on or in standby. Power off, discharge the
+# sample outside the meter and short it first (INPUT limit: 250 V peak).
+# ---------------------------------------------------------------------------
+
 # --- Packages for Front end ---
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
@@ -210,6 +221,15 @@ HV_RAMP_DWELL_S = 0.05
 K6517B_OVERFLOW = 9.9e37
 
 
+def is_6517b_overflow(reply):
+    """True for +9.9E37, which comes as a bare number without a unit (6517B
+    reference manual, p. 11-59). +9.91E37 is zero check: not an overflow."""
+    try:
+        return 9.895e37 < abs(float(str(reply).split(",")[0])) < 9.905e37
+    except ValueError:
+        return False
+
+
 def _is_gpib_address(resource, hint):
     """True if resource is on the GPIB primary address named in hint, such
     as "::19::" or "::23::INSTR", on any board. Secondary-address copies
@@ -246,6 +266,17 @@ def compute_voltage_ramp(start_v, target_v, step_v=HV_RAMP_STEP_V):
     steps = [start_v + delta * (k / n_steps) for k in range(1, n_steps)]
     steps.append(target_v)
     return steps
+
+
+def _drop_late_reply(keithley):
+    """Before a shutdown: a reading that came after its timeout is still in the
+    6517B and would answer the next question. A device clear changes no setting
+    (reference manual p. 2-8)."""
+    try:
+        keithley.adapter.connection.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass                      # a dead link is reported by the shutdown itself
 
 
 def _readback_output_off(inst):
@@ -492,6 +523,7 @@ class Keithley6517B_Backend:
         self.keithley = None
         self.is_connected = False
         self._current_voltage = 0.0
+        self._log = print
         self.last_shutdown_confirmed = True
         self.last_shutdown_message = ""
         if not PYMEASURE_AVAILABLE:
@@ -507,17 +539,27 @@ class Keithley6517B_Backend:
         parameters['max_abs_voltage']   largest |V| of the sweep
         """
         log(f"--- [Backend] Initializing Instrument at {parameters['keithley_visa']} ---")
+        self._log = log
         self.last_shutdown_confirmed = True
         self.last_shutdown_message = ""
         try:
             self.keithley = Keithley6517B(
                 parameters['keithley_visa'], timeout=20000)
-            idn = str(self.keithley.id or "").strip()
-            log(f"  Successfully connected to: {idn}")
+            try:
+                idn = str(self.keithley.id or "").strip()
+            except Exception:
+                idn = "no reply"      # so not known to be a 6517B
             if "6517" not in idn.upper():
+                # Not ours: close it without sending it a ramp or OUTPUT OFF.
+                wrong, self.keithley = self.keithley, None
+                try:
+                    wrong.adapter.close()
+                except Exception:
+                    pass
                 raise ConnectionError(
                     f"Instrument at {parameters['keithley_visa']} answered {idn!r}, "
                     "not a Keithley 6517B. Aborting before *RST / HV.")
+            log(f"  Successfully connected to: {idn}")
 
             # --- Configure Measurement and Perform Zero Correction (V5 Core Logic) ---
             log("  Configuring instrument and performing zero correction...")
@@ -602,19 +644,62 @@ class Keithley6517B_Backend:
                     time.sleep(dwell_s)
         return True
 
-    def get_measurement(self):
+    def _read_resistance(self):
+        """NaN for an overflow; ValueError (a missed reading) for a reply that
+        is no reading. PyMeasure raises or gives None for both, so its raw
+        reply is kept to tell them apart."""
+        raw = []
+
+        def keep(reply):
+            raw.append(reply)
+            return reply
+        self.keithley.preprocess_reply = keep
+        try:
+            value = self.keithley.resistance
+        except (TypeError, IndexError):
+            value = None
+            raw = raw or ["?"]
+        finally:
+            self.keithley.preprocess_reply = None
+        if value is None and raw and not is_6517b_overflow(raw[-1]):
+            raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        # After a power cut the 6517B wakes up in its volts function; the unit
+        # is in the reply, so volts are never saved as ohms.
+        unit = str(raw[-1]).split(",")[0].upper() if raw else ""
+        if any(u in unit for u in ("VDC", "ADC", "COUL")):
+            raise ValueError(f"the 6517B is not measuring resistance any more: {raw[-1]!r}")
+        return float(value) if value is not None else float('nan')
+
+    def _read_point(self):
+        """-> (source voltage read back, resistance)."""
+        voltage = self.keithley.source_voltage
+        if isinstance(voltage, (list, str)):          # a late reading, not a voltage
+            raise ValueError(f"not a 6517B source voltage: {voltage!r}")
+        voltage = float(voltage) if voltage is not None else float('nan')
+        return voltage, self._read_resistance()
+
+    def get_measurement(self, stop_event=None):
         """
         Reads resistance and derives current, mirroring the V5 Core script.
-        Returns (resistance, current, voltage). A reading the driver cannot
-        parse, or an overflow (>= 9.9e37), comes back as NaN.
+        Returns (resistance, current, voltage). An overflow (>= 9.9e37) comes
+        back as NaN. A late or damaged reply is asked for once more; a second
+        miss is raised, and the run ends with the output off.
         """
         if not self.is_connected:
             raise ConnectionError("Instrument not connected.")
 
-        voltage = self.keithley.source_voltage  # Read back the actual source voltage
-        voltage = float(voltage) if voltage is not None else float('nan')
-        resistance = self.keithley.resistance
-        resistance = float(resistance) if resistance is not None else float('nan')
+        try:
+            voltage, resistance = self._read_point()
+        except Exception as e:
+            if stop_event is not None and stop_event.is_set():
+                raise
+            self._log(f"  WARNING: 6517B read miss ({e}). Asking once more...")
+            _drop_late_reply(self.keithley)
+            # After a power cut the output is off and a reading would look real.
+            if _readback_output_off(self.keithley):
+                raise ConnectionError(
+                    "The 6517B output is OFF or was reset (power cut?).") from e
+            voltage, resistance = self._read_point()
         if abs(resistance) >= K6517B_OVERFLOW:
             resistance = float('nan')
 
@@ -636,7 +721,7 @@ class Keithley6517B_Backend:
             return None
         if delay_s > 0 and wait(delay_s):
             return None
-        return self.get_measurement()
+        return self.get_measurement(stop_event=stop_event)
 
     def close_instruments(self, log=print):
         """Safely ramps HV down to 0 V (<= 10 V/step), shuts down, enables Zero Check,
@@ -654,6 +739,7 @@ class Keithley6517B_Backend:
         confirmed = False
         msg = ""
         try:
+            _drop_late_reply(inst)
             if was_connected and start_v != 0.0:
                 log(f"  Ramping voltage source from {start_v:g} V down to 0 V...")
                 for v in compute_voltage_ramp(start_v, 0.0, step_v=HV_RAMP_STEP_V):
@@ -698,6 +784,7 @@ class Keithley6517B_Backend:
                 inst.write(":SYST:ZCH ON")
             except Exception:
                 pass
+            _drop_late_reply(inst)       # shutdown() may have left a reply unread
             if lev_ok and off_ok and _readback_output_off(inst):
                 confirmed = True
                 msg = "Output forced OFF via raw SCPI fallback."

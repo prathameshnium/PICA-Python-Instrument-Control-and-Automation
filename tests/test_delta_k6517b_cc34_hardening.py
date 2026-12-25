@@ -335,14 +335,15 @@ class FakeK6517B:
     """pymeasure's Keithley6517B, recording the configuration it is given."""
     instances = []
 
-    def __init__(self, address):
+    def __init__(self, address, timeout=None):
         self.__dict__["calls"] = []
         self.__dict__["adapter"] = FakeAdapter()
         self.__dict__["address"] = address
         FakeK6517B.instances.append(self)
 
     def __setattr__(self, name, value):
-        self.calls.append((name, value))
+        if name != "preprocess_reply":         # nothing is sent for it
+            self.calls.append((name, value))
         self.__dict__[name] = value
 
     @property

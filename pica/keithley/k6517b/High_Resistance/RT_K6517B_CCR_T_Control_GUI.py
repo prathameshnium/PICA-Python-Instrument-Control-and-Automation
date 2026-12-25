@@ -32,6 +32,17 @@ Architecture & Safety:
     recovered without *RST, and never disturb the run.
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, source V / measure I):
+#   Sample +   ->  V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+#   V SOURCE LO (V-)  ->  INPUT LO (I-), by an external wire. It is needed:
+#     *RST opens the 6517B's internal link (METER-CONNECT, reference manual
+#     p. 11-111) and this program does not close it again.
+# Never move wires with the output on or in standby. Power off, discharge the
+# sample outside the meter and short it first (INPUT limit: 250 V peak).
+# ---------------------------------------------------------------------------
+
 import csv
 import ctypes
 import math
@@ -2977,7 +2988,13 @@ def parse_6517b_reading(raw):
 
 
 def read_6517b_resistance(keithley):
-    return parse_6517b_reading(keithley.query(":READ?"))
+    raw = keithley.query(":READ?")
+    # After a power cut the 6517B wakes up in its volts function; the unit is
+    # in the reply, so volts are never saved as ohms.
+    unit = str(raw).split(",")[0].upper()
+    if any(u in unit for u in ("VDC", "ADC", "COUL")):
+        raise ValueError(f"the 6517B is not measuring resistance any more: {raw!r}")
+    return parse_6517b_reading(raw)
 
 
 def shutdown_6517b(keithley, source_v=0.0, steps=30, pause_s=0.02, sleep_fn=time.sleep, dead=None):

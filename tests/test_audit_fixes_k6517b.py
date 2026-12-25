@@ -96,7 +96,7 @@ class _FakeK6517B:
     def reset(self):
         self.calls.append(("reset",))
 
-    def measure_current(self):
+    def measure_current(self, **_kw):
         self.calls.append(("measure_current",))
 
     def measure_resistance(self):
@@ -1396,7 +1396,7 @@ def test_opus_med7_stale_shutdown_errors_cleared_on_reconnect_and_reinit(monkeyp
             pass
 
     monkeypatch.setattr(mod_cc, "Cryocon34_Backend", _FakeCC)
-    monkeypatch.setattr(mod_cc, "Keithley6517B", lambda addr: _FakeK6517B())
+    monkeypatch.setattr(mod_cc, "Keithley6517B", lambda addr, timeout=None: _FakeK6517B())
 
     be = mod_cc.Combined_Backend()
     be.params = {"cryocon_visa": "GPIB0::23::INSTR", "keithley_visa": "GPIB0::27::INSTR",

@@ -4,6 +4,19 @@ Purpose: Command-line script for Current K6517B Simple Instrument Control.
 Legacy name: Current_K6517B_Simple_Backend_v10.py (old file-series tag v10)
 """
 
+# ---------------------------------------------------------------------------
+# WIRING (Keithley 6517B, sample directly across the ammeter):
+#   Sample +   ->  INPUT LO (I-), NOT V SOURCE HI (V+)
+#   Sample -   ->  INPUT HI (I+, centre of the triax)
+# The voltage source is not used here. In standby a relay disconnects V+
+# (reference manual p. 3-12), so a sample left on V+ has an open circuit.
+# After poling with Sample + on V+, the current released on heating has the
+# opposite sign to the poling current.
+# Before moving Sample + after poling: power off, discharge the sample outside
+# the meter (rated resistor), then short it and keep it shorted until it is
+# connected. INPUT limit: 250 V peak.
+# ---------------------------------------------------------------------------
+
 import math
 import os
 import time
@@ -21,6 +34,15 @@ def _parse_current(raw_current):
     if not math.isfinite(val) or abs(val) >= K6517B_OVERFLOW:
         return float("nan")
     return val
+
+
+def _read_current(keithley):
+    """None for an overflow: +9.9E37 comes without a unit (6517B reference
+    manual p. 11-59) and makes PyMeasure raise TypeError."""
+    try:
+        return keithley.current
+    except TypeError:
+        return None
 
 
 def _readback_output_off(keithley):
@@ -46,6 +68,7 @@ def main(visa_address="GPIB1::27::INSTR", output_path="demo_data.dat"):
     time_data = []
     current_data = []
     keithley = None
+    k_verified = False
 
     try:
         keithley = Keithley6517B(visa_address)
@@ -54,6 +77,7 @@ def main(visa_address="GPIB1::27::INSTR", output_path="demo_data.dat"):
         if "6517" not in k_idn.upper():
             raise ConnectionError(
                 f"Instrument at {visa_address} answered {k_idn!r}, not a Keithley 6517B.")
+        k_verified = True
         print(f"Connected to: {k_idn}")
 
         # Ensure HV source is at 0 V and OFF before releasing Zero Check
@@ -70,7 +94,7 @@ def main(visa_address="GPIB1::27::INSTR", output_path="demo_data.dat"):
 
         while True:
             elapsed_time = time.time() - start_time
-            current = _parse_current(keithley.current)
+            current = _parse_current(_read_current(keithley))
             time_data.append(elapsed_time)
             current_data.append(current)
             print(f"Time: {elapsed_time:.2f} | Current: {current} A")
@@ -92,7 +116,13 @@ def main(visa_address="GPIB1::27::INSTR", output_path="demo_data.dat"):
             except Exception as save_err:
                 print(f"Warning: Failed to save data: {save_err}")
 
-        if keithley is not None:
+        if keithley is not None and not k_verified:
+            # Not known to be a 6517B: close it without sending it anything.
+            try:
+                keithley.adapter.close()
+            except Exception:
+                pass
+        elif keithley is not None:
             try:
                 time.sleep(0.2)
                 keithley.write(":SOUR:VOLT:LEV 0")
