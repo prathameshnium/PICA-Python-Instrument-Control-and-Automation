@@ -40,11 +40,23 @@ env:
   # window on the same worker (tests/conftest.py).
   PYTEST_SPLIT: "-n auto --dist loadgroup"
 
+# Every full run of the suite is dealt out over 2 or 3 machines ("parts"):
+# PICA_TEST_SHARD tells tests/conftest.py which files to collect. The job
+# "Every test ran exactly once" compares the parts with an unsplit collection,
+# and the coverage job joins their data into one upload per platform.
+# 17 jobs start at once here and up to 3 in the other workflows; a free GitHub
+# account runs 20 at a time, so further parts would only wait in the queue.
 jobs:
   test:
-    name: Test & Get Coverage
+    name: Test & Get Coverage (part ${{ matrix.part }} of 2)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    env:
+      PICA_TEST_SHARD: "${{ matrix.part }}/2"
 
     steps:
     - name: Checkout repository
@@ -71,16 +83,26 @@ jobs:
     - name: Run All Tests and Generate Reports
       run: |
         echo "Running tests with coverage within a virtual display..."
-        xvfb-run --auto-servernum pytest $PYTEST_SPLIT --cov=pica --cov-report=xml --cov-report=term --junitxml=junit.xml -o junit_family=legacy tests/
+        xvfb-run --auto-servernum pytest $PYTEST_SPLIT --cov=pica --cov-report= --junitxml=junit.xml -o junit_family=legacy tests/
 
-    - name: Upload Coverage Report to Codecov
-      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+    - name: Keep the coverage data for the coverage job
+      uses: actions/upload-artifact@v7
       with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        files: ./coverage.xml
-        flags: linux
-        name: linux-py310
-        fail_ci_if_error: false
+        name: coverage-linux-part${{ matrix.part }}
+        path: .coverage
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
+
+    - name: Keep the list of tests that ran
+      uses: actions/upload-artifact@v7
+      with:
+        name: results-linux-3.10-part${{ matrix.part }}of2
+        path: junit.xml
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
 
     - name: Upload Test Results to Codecov
       if: ${{ !cancelled() }}
@@ -89,25 +111,41 @@ jobs:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: ./junit.xml
         report_type: test_results
+        name: linux-py310-part${{ matrix.part }}
         fail_ci_if_error: false
 
   # Windows is the platform the lab PCs run, so the suite must pass there too.
   # Tk ships with the python.org builds setup-python installs, so no virtual
   # display is needed. Python 3.10 also uploads Windows coverage to Codecov
-  # (flag: windows) so Windows-only branches (winreg, ctypes.windll, os.name ==
-  # 'nt') are measured alongside Linux. Every Python the package claims
+  # (flag: windows, joined in the coverage job) so Windows-only branches
+  # (winreg, ctypes.windll, os.name == 'nt') are measured alongside Linux. Every Python the package claims
   # (pyproject classifiers) is run, so a version-specific break on the lab
   # platform is caught before it reaches a lab PC.
   test-windows:
-    name: Test (Windows, Python ${{ matrix.python-version }})
+    name: Test (Windows, Python ${{ matrix.python-version }}, part ${{ matrix.part }} of ${{ matrix.parts }})
     runs-on: windows-latest
     timeout-minutes: 60
     env:
       UV_LINK_MODE: copy
+      PICA_TEST_SHARD: "${{ matrix.part }}/${{ matrix.parts }}"
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        # 3.10 measures coverage, which is slow, so it gets a third machine.
+        include:
+          - { python-version: "3.10", part: 1, parts: 3 }
+          - { python-version: "3.10", part: 2, parts: 3 }
+          - { python-version: "3.10", part: 3, parts: 3 }
+          - { python-version: "3.11", part: 1, parts: 2 }
+          - { python-version: "3.11", part: 2, parts: 2 }
+          - { python-version: "3.12", part: 1, parts: 2 }
+          - { python-version: "3.12", part: 2, parts: 2 }
+          - { python-version: "3.13", part: 1, parts: 2 }
+          - { python-version: "3.13", part: 2, parts: 2 }
+          - { python-version: "3.14", part: 1, parts: 2 }
+          - { python-version: "3.14", part: 2, parts: 2 }
+          - { python-version: "3.15", part: 1, parts: 2 }
+          - { python-version: "3.15", part: 2, parts: 2 }
 
     steps:
     - name: Checkout repository
@@ -133,30 +171,125 @@ jobs:
 
     - name: Run All Tests (with coverage)
       if: ${{ matrix.python-version == '3.10' }}
-      run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} --cov=pica --cov-report=xml --cov-report=term --junitxml=junit-windows.xml -o junit_family=legacy tests/
+      run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} --cov=pica --cov-report= --junitxml=junit.xml -o junit_family=legacy tests/
 
     - name: Run All Tests
       if: ${{ matrix.python-version != '3.10' }}
-      run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} tests/
+      run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} --junitxml=junit.xml -o junit_family=legacy tests/
 
-    - name: Upload Windows Coverage Report to Codecov
+    - name: Keep the coverage data for the coverage job
       if: ${{ matrix.python-version == '3.10' }}
-      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      uses: actions/upload-artifact@v7
       with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        files: ./coverage.xml
-        flags: windows
-        name: windows-py310
-        fail_ci_if_error: false
+        name: coverage-windows-part${{ matrix.part }}
+        path: .coverage
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
+
+    - name: Keep the list of tests that ran
+      uses: actions/upload-artifact@v7
+      with:
+        name: results-windows-${{ matrix.python-version }}-part${{ matrix.part }}of${{ matrix.parts }}
+        path: junit.xml
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
 
     - name: Upload Windows Test Results to Codecov
       if: ${{ !cancelled() && matrix.python-version == '3.10' }}
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
-        files: ./junit-windows.xml
+        files: ./junit.xml
         report_type: test_results
+        name: windows-py310-part${{ matrix.part }}
         fail_ci_if_error: false
+
+  # Joins the coverage data of the parts and uploads one report per platform,
+  # exactly as an unsplit run would. Windows data is joined on Windows so the
+  # recorded paths match the checkout. Python 3.10 because the parts used it.
+  coverage:
+    name: Coverage (${{ matrix.flag }})
+    needs: [test, test-windows]
+    # Also after a failure elsewhere (say on Python 3.15): the coverage parts
+    # are complete then, and "Join the parts" stops if one is missing.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, flag: linux, parts: 2 }
+          - { os: windows-latest, flag: windows, parts: 3 }
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Set up Python 3.10
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.10"
+
+    - name: Download the coverage data of every part
+      uses: actions/download-artifact@v7
+      with:
+        pattern: coverage-${{ matrix.flag }}-part*
+        path: coverage-parts
+
+    - name: Join the parts
+      shell: bash
+      run: |
+        python -m pip install "coverage>=7.10"
+        files=(coverage-parts/*/.coverage)
+        echo "${#files[@]} coverage files, expected ${{ matrix.parts }}"
+        test "${#files[@]}" -eq "${{ matrix.parts }}"
+        python -m coverage combine "${files[@]}"
+        python -m coverage xml
+        python -m coverage report
+
+    - name: Upload Coverage Report to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        files: ./coverage.xml
+        flags: ${{ matrix.flag }}
+        name: ${{ matrix.flag }}-py310
+        fail_ci_if_error: false
+
+  # Proof that the split loses nothing: compares the unsplit list of tests
+  # (made by the GUI smoke job) with what the parts of every job really ran.
+  every-test-ran:
+    name: Every test ran exactly once
+    needs: [test, test-windows, gui-smoke-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Set up Python 3.10
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.10"
+
+    - name: Download the test lists of every part
+      uses: actions/download-artifact@v7
+      with:
+        pattern: results-*
+        path: results
+
+    - name: Download the full collection
+      uses: actions/download-artifact@v7
+      with:
+        name: full-collection
+
+    - name: Compare (Linux + six Windows versions = 7 jobs)
+      run: python tests/shard_test_support.py collected.txt results 7
 
   # The Linux claim made to reviewers is "every GUI window opens". This job
   # states exactly that as its own check: tests/test_gui_windows_open_for_real.py
@@ -197,6 +330,20 @@ jobs:
         xvfb-run --auto-servernum python -B -m pytest -p no:cacheprovider -v -rs \
           --junitxml=gui-smoke.xml -o junit_family=legacy \
           tests/test_gui_windows_open_for_real.py
+
+    - name: List every test of the suite, unsplit
+      run: |
+        xvfb-run --auto-servernum python -B -m pytest -p no:cacheprovider --collect-only -qq tests/ > collected.txt
+        tail -n 3 collected.txt
+
+    - name: Keep the list for the job that checks the split
+      uses: actions/upload-artifact@v7
+      with:
+        name: full-collection
+        path: collected.txt
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
 
     - name: Fail if the windows were skipped instead of opened
       run: |

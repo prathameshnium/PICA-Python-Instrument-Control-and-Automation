@@ -7,6 +7,7 @@ import sys
 import time
 import matplotlib
 from tests.gui_mock_test_support import make_pil_stub, preserve_pica_pkg_submodules
+from tests.shard_test_support import TESTS_DIR, files_of_other_parts
 
 # Force Agg backend immediately when tests start
 matplotlib.use('Agg')
@@ -65,6 +66,21 @@ def _keep_window_tests_on_one_worker(items):
                 opens[path] = bool(_OPENS_WINDOWS.search(handle.read()))
         if opens[path]:
             item.add_marker(pytest.mark.xdist_group("windows"))
+
+
+# CI only: PICA_TEST_SHARD="1/3" runs the first of three parts of the suite
+# (tests/shard_test_support.py). Unset, as on any PC, every file is collected.
+_SHARD = os.environ.get("PICA_TEST_SHARD")
+_OTHER_PARTS = files_of_other_parts(_SHARD) if _SHARD else set()
+
+
+def pytest_ignore_collect(collection_path):
+    if _OTHER_PARTS:
+        path = collection_path.resolve()        # TESTS_DIR is resolved too
+        if (path.is_relative_to(TESTS_DIR)
+                and path.relative_to(TESTS_DIR).as_posix() in _OTHER_PARTS):
+            return True
+    return None
 
 
 def pytest_collection_modifyitems(config, items):
