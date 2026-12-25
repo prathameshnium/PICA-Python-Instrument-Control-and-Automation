@@ -54,7 +54,8 @@ All notable changes to PICA are documented here. The format follows [Keep a Chan
 - **Docs**: README, User Manual and docs home page note that PICA has been submitted to conda-forge ([staged-recipes #35555](https://github.com/conda-forge/staged-recipes/pull/35555)); pip stays the install route until it is accepted.
 
 ### Fixed
-- **E4980A passive T-scan (Lakeshore 350)**: points measured before a lost link are saved instead of dropped with the unfinished sweep. A reading of 400 K or more is read again before the safety stop, so one false reading no longer ends the run. Unless the second reading is valid and below 400 K, heater output 1 is turned off and the run stops.
+- **PPMS Dielectric Master**: refuses a final cooldown too short to catch a first Fscan step near base.
+- **E4980A passive T-scan (Lakeshore 350)**: a lost link keeps the points already measured; the 400 K stop is checked with a second reading.
 - **A locked data file no longer loses rows or stops a run** (25 more programs: frequency scans, C-V, I-V, AC resistivity, SR830 and 197A monitors, Alpha-AN step scans and heated T-scans, pyroelectric). Rows are kept in order and written once the file is free, or to a `_RESCUED_` file at the end. In the E4980A and Alpha-AN frequency scans a locked file used to leave the DC bias or AC signal on until Stop.
 - **"Output is OFF" / "bias 0 V, off" only after a read-back**: K2400, K2400 + 2182, K6221 + 2182 and K6221 DC sweep I-V, E4980A C-V and dielectric time scan. Otherwise they say NOT CONFIRMED.
 - **R vs. Time and Delta Mode R vs. Time**: a silent meter no longer ends the run after 3 misses. The console and the status line say so, the values are NaN, and it is asked again at growing intervals until Stop.

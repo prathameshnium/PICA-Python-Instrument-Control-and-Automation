@@ -800,6 +800,35 @@ TOP_MISSED_HOLD_S = 30.0 * 60.0
 TOP_MISSED_GAP_S = 10.0 * 60.0
 
 
+def min_final_cooldown_s(top_temp, cool_rate, base_arm, first_setpoint):
+    """COOL-MIN-1: shortest final cooldown that should not lose the first
+    Fscan step (s, rounded up to 5 min); 0 if any length will do.
+
+    Why: the program cannot ask the PPMS what it is doing. It starts the
+    Fscan when it SEES the probe warm up from base, and by DIP-1 it does not
+    look until BASE_SETTLED_S after the probe got cold. If the PPMS has gone
+    to a first setpoint of, say, 25 K before that, the probe is already flat
+    there: it is taken for the base, the step is never measured, and at the
+    end the run waits for a step that does not come.
+
+    So the PPMS must still be at base when the program starts to look:
+        time to cool from top to the base arm + BASE_SETTLED_S
+    e.g. (310 - 30) K / 3 K/min + 60 min = 2:33 -> 2:35.
+
+    A first setpoint above the base arm needs no minimum: leaving the base
+    region counts as warming at any time.
+
+    Limits: this assumes the probe cools along with the PPMS, so allow more
+    time for a probe that lags by 10 min or more. No cooldown length helps if
+    the first setpoint is too close to where the probe bottoms out (it must
+    warm by "Rise" K to be seen).
+    """
+    if first_setpoint > base_arm:
+        return 0.0
+    need_s = max(0.0, top_temp - base_arm) / cool_rate * 60.0 + BASE_SETTLED_S
+    return math.ceil(need_s / 300.0 - 1e-9) * 300.0
+
+
 class SustainedCondition:
     """A condition must hold CONTINUOUSLY for hold_s seconds before it
     counts. The master only changes phase when it is definitely sure:
@@ -3395,6 +3424,17 @@ class PPMSMasterGUI:
                 f"Final cooldown ({fmt_hms(final_cd_min * 60.0)}) is "
                 f"SHORTER than the PPMS ramp {top_temp:g}->{base_temp:g} K "
                 f"at {cool_rate:g} K/min ({fmt_hms(ramp_s)}).")
+        # COOL-MIN-1: refuse here, before the .seq is written or the run
+        # starts, instead of losing the first step hours later.
+        if schedule:
+            min_cd_min = min_final_cooldown_s(
+                top_temp, cool_rate, base_arm, schedule[0]) / 60.0
+            if final_cd_min < min_cd_min:
+                raise ValueError(
+                    f"Final cooldown {int(final_cd_min) // 60}:"
+                    f"{int(final_cd_min) % 60:02d} is too short. Use at least "
+                    f"{int(min_cd_min) // 60}:{int(min_cd_min) % 60:02d}, or "
+                    f"the first Fscan step ({schedule[0]:g} K) may be missed.")
 
         # Fscan step wait for the generated sequence / planning:
         # stability window + scan estimate + margin.
