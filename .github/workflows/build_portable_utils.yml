@@ -30,7 +30,8 @@ jobs:
         # instrument stack is deliberately left out of this build.
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller numpy pandas matplotlib Pillow
+          # same versions as pyproject.toml
+          pip install pyinstaller numpy==2.2.6 pandas==2.3.3 matplotlib==3.10.9 Pillow==12.3.0
 
       - name: Freeze to a single EXE
         run: pyinstaller --noconfirm --clean PICA_Utils_Portable.spec

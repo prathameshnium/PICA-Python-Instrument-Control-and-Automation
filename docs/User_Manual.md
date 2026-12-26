@@ -111,7 +111,7 @@ The 32-bit Novocontrol Alpha-AN frequency scan and the 32-bit GPIB scanner call 
 :::
 
 #### Software Dependencies
-1.  **Python 3.10+** (tested on 3.10 to 3.15; 3.15 is a pre-release).
+1.  **Python 3.10 to 3.14** (all tested).
 2.  **Dependencies:** installed automatically by `pip install pica-suite` (NumPy, pandas, Matplotlib, PyVISA, PyVISA-py, PyMeasure, Pillow, psutil, zeroconf).
 
 :::{warning}

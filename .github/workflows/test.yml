@@ -44,7 +44,7 @@ env:
 # PICA_TEST_SHARD tells tests/conftest.py which files to collect. The job
 # "Every test ran exactly once" compares the parts with an unsplit collection,
 # and the coverage job joins their data into one upload per platform.
-# 17 jobs start at once here and up to 3 in the other workflows; a free GitHub
+# 15 jobs start at once here and up to 3 in the other workflows; a free GitHub
 # account runs 20 at a time, so further parts would only wait in the queue.
 jobs:
   test:
@@ -62,10 +62,10 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
-    - name: Set up Python 3.10
+    - name: Set up Python 3.10.11
       uses: actions/setup-python@v7
       with:
-        python-version: "3.10"
+        python-version: "3.10.11"
 
     - name: Set up uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -98,7 +98,7 @@ jobs:
     - name: Keep the list of tests that ran
       uses: actions/upload-artifact@v7
       with:
-        name: results-linux-3.10-part${{ matrix.part }}of2
+        name: results-linux-3.10.11-part${{ matrix.part }}of2
         path: junit.xml
         if-no-files-found: error
         retention-days: 7
@@ -131,11 +131,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.10 measures coverage, which is slow, so it gets a third machine.
+        # 3.10.11 is the version on the lab PC. It measures coverage, which is slow, so it gets a third machine.
         include:
-          - { python-version: "3.10", part: 1, parts: 3 }
-          - { python-version: "3.10", part: 2, parts: 3 }
-          - { python-version: "3.10", part: 3, parts: 3 }
+          - { python-version: "3.10.11", part: 1, parts: 3 }
+          - { python-version: "3.10.11", part: 2, parts: 3 }
+          - { python-version: "3.10.11", part: 3, parts: 3 }
           - { python-version: "3.11", part: 1, parts: 2 }
           - { python-version: "3.11", part: 2, parts: 2 }
           - { python-version: "3.12", part: 1, parts: 2 }
@@ -144,8 +144,6 @@ jobs:
           - { python-version: "3.13", part: 2, parts: 2 }
           - { python-version: "3.14", part: 1, parts: 2 }
           - { python-version: "3.14", part: 2, parts: 2 }
-          - { python-version: "3.15", part: 1, parts: 2 }
-          - { python-version: "3.15", part: 2, parts: 2 }
 
     steps:
     - name: Checkout repository
@@ -162,23 +160,23 @@ jobs:
         enable-cache: true
 
     - name: Install Python and Project Dependencies (with coverage)
-      if: ${{ matrix.python-version == '3.10' }}
+      if: ${{ matrix.python-version == '3.10.11' }}
       run: uv pip install --system pytest pytest-xdist "pytest-cov>=7.0" -e .
 
     - name: Install Python and Project Dependencies
-      if: ${{ matrix.python-version != '3.10' }}
+      if: ${{ matrix.python-version != '3.10.11' }}
       run: uv pip install --system pytest pytest-xdist -e .
 
     - name: Run All Tests (with coverage)
-      if: ${{ matrix.python-version == '3.10' }}
+      if: ${{ matrix.python-version == '3.10.11' }}
       run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} --cov=pica --cov-report= --junitxml=junit.xml -o junit_family=legacy tests/
 
     - name: Run All Tests
-      if: ${{ matrix.python-version != '3.10' }}
+      if: ${{ matrix.python-version != '3.10.11' }}
       run: python -B -m pytest -p no:cacheprovider ${{ env.PYTEST_SPLIT }} --junitxml=junit.xml -o junit_family=legacy tests/
 
     - name: Keep the coverage data for the coverage job
-      if: ${{ matrix.python-version == '3.10' }}
+      if: ${{ matrix.python-version == '3.10.11' }}
       uses: actions/upload-artifact@v7
       with:
         name: coverage-windows-part${{ matrix.part }}
@@ -198,7 +196,7 @@ jobs:
         overwrite: true
 
     - name: Upload Windows Test Results to Codecov
-      if: ${{ !cancelled() && matrix.python-version == '3.10' }}
+      if: ${{ !cancelled() && matrix.python-version == '3.10.11' }}
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
@@ -213,7 +211,7 @@ jobs:
   coverage:
     name: Coverage (${{ matrix.flag }})
     needs: [test, test-windows]
-    # Also after a failure elsewhere (say on Python 3.15): the coverage parts
+    # Also after a failure elsewhere (say on Python 3.14): the coverage parts
     # are complete then, and "Join the parts" stops if one is missing.
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
@@ -229,10 +227,10 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
-    - name: Set up Python 3.10
+    - name: Set up Python 3.10.11
       uses: actions/setup-python@v7
       with:
-        python-version: "3.10"
+        python-version: "3.10.11"
 
     - name: Download the coverage data of every part
       uses: actions/download-artifact@v7
@@ -277,10 +275,10 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
-    - name: Set up Python 3.10
+    - name: Set up Python 3.10.11
       uses: actions/setup-python@v7
       with:
-        python-version: "3.10"
+        python-version: "3.10.11"
 
     - name: Download the test lists of every part
       uses: actions/download-artifact@v7
@@ -293,8 +291,8 @@ jobs:
       with:
         name: full-collection
 
-    - name: Compare (Linux + six Windows versions = 7 jobs)
-      run: python tests/shard_test_support.py collected.txt results 7
+    - name: Compare (Linux + five Windows versions = 6 jobs)
+      run: python tests/shard_test_support.py collected.txt results 6
 
   # The Linux claim made to reviewers is "every GUI window opens". This job
   # states exactly that as its own check: tests/test_gui_windows_open_for_real.py

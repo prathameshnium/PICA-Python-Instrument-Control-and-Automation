@@ -7,10 +7,10 @@ together. Without the variable (any normal local run) every file is collected.
 
 After all parts have finished CI runs
 
-    python tests/shard_test_support.py collected.txt results/ 7
+    python tests/shard_test_support.py collected.txt results/ 6
 
 which compares what the parts really ran with a full, unsplit collection and
-fails if a single test is missing or ran twice (7 = number of split jobs).
+fails if a single test is missing or ran twice (6 = number of split jobs).
 """
 
 import collections

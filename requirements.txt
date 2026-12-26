@@ -1,10 +1,15 @@
-numpy>=1.22.4
-pandas>=1.4.2
-matplotlib>=3.5.2
-pymeasure>=0.10.0
-pyvisa>=1.12.0
-pyvisa-py>=0.5.3
-Pillow>=10.3.0
+# For now I am pinning the dependencies strictly (==, not >=).
+# Keep the versions the same as in pyproject.toml; they change only when edited here.
+numpy==2.2.6; python_version < '3.14'
+numpy==2.5.5; python_version >= '3.14'  # 2.2.6 has no Python 3.14 wheels
+pandas==2.3.3  # PyMeasure 0.15.0 needs pandas below 3
+matplotlib==3.10.9
+PyVISA==1.16.2
+# PyMeasure 0.16.0 changed how 6517B replies are read and rewrote the Keithley 2400 driver: test both before updating.
+PyMeasure==0.15.0
+pyvisa-py==0.8.1
 # scipy: not imported by PICA, so not required; add it back if a future module needs fits or interpolation
-psutil>=5.9.8
-zeroconf>=0.113.0  # not imported by PICA; pyvisa-py uses it to discover TCPIP/HiSLIP instruments
+Pillow==12.3.0
+psutil==7.2.2
+# zeroconf: not imported by PICA; pyvisa-py uses it to discover TCPIP/HiSLIP instruments
+zeroconf==0.150.0

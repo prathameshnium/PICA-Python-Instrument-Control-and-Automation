@@ -11,7 +11,7 @@ authors = [
 ]
 description = "PICA: Advanced High-Precision Transport Measurement Automation with Python"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.15"  # PyMeasure 0.15.0 needs pandas 2, which has no Python 3.15 wheels
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = [
@@ -46,29 +46,35 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Physics",
 ]
-dependencies = [ # Pinned to match requirements.txt for stability
-    "numpy>=1.22.4",
-    "pandas>=1.4.2",
-    "matplotlib>=3.5.2",
-    "PyVISA>=1.12.0",
-    "PyMeasure>=0.10.0",
-    "pyvisa-py>=0.5.3",
+dependencies = [
+    # For now I am pinning the dependencies strictly (==, not >=).
+    # Keep the versions the same as in requirements.txt; they change only when
+    # edited here.
+    "numpy==2.2.6; python_version < '3.14'",
+    "numpy==2.5.5; python_version >= '3.14'",  # 2.2.6 has no Python 3.14 wheels
+    "pandas==2.3.3",  # PyMeasure 0.15.0 needs pandas below 3
+    "matplotlib==3.10.9",
+    "PyVISA==1.16.2",
+    # PyMeasure 0.16.0 changed how 6517B replies are read (volts could be saved
+    # as ohms) and rewrote the Keithley 2400 driver: test both before updating.
+    "PyMeasure==0.15.0",
+    "pyvisa-py==0.8.1",
     # scipy (~140 MB) is not imported by PICA, so it is not required. Add it
     # back here (and in requirements.txt) if a future module needs fits or
     # interpolation.
-    "Pillow>=10.3.0",
-    "psutil>=5.9.8",
-    "zeroconf>=0.113.0"  # not imported by PICA; pyvisa-py uses it to discover TCPIP/HiSLIP instruments
+    "Pillow==12.3.0",
+    "psutil==7.2.2",
+    # not imported by PICA; pyvisa-py uses it to discover TCPIP/HiSLIP instruments
+    "zeroconf==0.150.0",
 ]
 
 [project.optional-dependencies]
-gpib = ["gpib-ctypes>=0.3.0"]
+gpib = ["gpib-ctypes==0.3.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/prathameshnium/PICA-Python-Instrument-Control-and-Automation"
