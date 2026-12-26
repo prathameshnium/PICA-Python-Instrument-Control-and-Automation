@@ -456,6 +456,31 @@ def test_setup_drains_old_errors_before_arming(rel, mod):
 
 
 @each_gui
+def test_negative_current_is_refused_with_the_reason(rel, mod):
+    # A 6221 that refuses the value keeps its 1 mA default (6221 manual, Table 5-3).
+    for bad in (-1e-6, -0.105):
+        sim, _logs, k, _run = _setup(mod)
+        with pytest.raises(ValueError, match="negative.*Why:.*1 mA"):
+            mod.setup_keithley_delta(k, bad, 10.0, log_fn=lambda m: None)
+        assert sim.writes == []                         # nothing reached the 6221
+    for bad in (0.0, 0.106, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="above 0"):
+            mod.check_delta_current(bad)
+    for good in (1e-12, 1e-6, 0.105):
+        mod.check_delta_current(good)
+    text = S.read_text(rel)
+    assert text.count("check_delta_current(") == 3      # def, setup, and at Start
+
+
+@each_gui
+def test_setup_does_not_arm_after_a_refused_setting(rel, mod):
+    sim, _logs, _k, run = _setup(mod, errors=['-222,"Parameter data out of range"'])
+    with pytest.raises(RuntimeError, match="not started"):
+        run()
+    assert "SOUR:DELT:ARM" not in sim.writes and "INIT:IMM" not in sim.writes
+
+
+@each_gui
 def test_setup_stops_on_a_fatal_arm_error(rel, mod):
     for error in ('-221,"Settings conflict"', '-241,"Hardware missing"', '+419,"Not permitted"'):
         sim, _logs, _k, run = _setup(mod, arm_errors=[error])
@@ -745,7 +770,8 @@ def test_legacy_start_recovers_and_stop_verifies(rel, mod, monkeypatch, capsys):
     be, t, start = _legacy(rel, mod, monkeypatch, sim)
     start()
     assert sim.writes[:3] == OFF + [RESET] and sim.writes[-1] == "INIT:IMM"
-    assert be.k6221_status == "connected" and sim.sessions[0].timeout == 25000
+    assert be.k6221_status == "connected" and sim.sessions[0].timeout == (
+        10000 if "T_Control" in rel else 25000)      # the cutoff must not wait 25 s
     be.close_instruments()
     assert be.k6221_status == "verified_off" and not sim.armed and not sim.output
     assert sim.writes[-2:] == OFF and sim.sessions[0].closed and t.closed

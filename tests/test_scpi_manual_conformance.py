@@ -526,6 +526,7 @@ K2182A_PATTERNS = IEEE488_K2182A + [
     r"^:?FETC(?:h)?\?$",                                          # Sec. 13 Table 13-1 pp. 13-2 to 13-3
     r"^:?READ\?$",                                                # Sec. 13 Table 13-1 pp. 13-2 to 13-4
     r"^:?SYST(?:em)?:ERR(?:or)?\?$",                              # Sec. 14 p. 14-12; Sec. 15 p. 15-19
+    r"^:?INIT(?:iate)?(?::IMM(?:ediate)?)?$",                     # Sec. 14 Table 14-11 p. 14-13; p. 12-9
     rf"^:?INIT(?:iate)?:CONT(?:inuous)?\s+{BOOL_SCPI}$",          # Sec. 14 Table 14-11 p. 14-13
     r"^:?FORM(?:at)?:ELEM(?:ents)?\s+(?:READ(?:ing)?|CHAN(?:nel)?|UNIT(?:s)?)(?:,(?:READ(?:ing)?|CHAN(?:nel)?|UNIT(?:s)?))*$",  # Sec. 14 p. 14-5; Sec. 15 p. 15-6
     r"^:?TRAC(?:e)?:CLE(?:ar)?$",                                 # Sec. 14 Table 14-10 p. 14-12

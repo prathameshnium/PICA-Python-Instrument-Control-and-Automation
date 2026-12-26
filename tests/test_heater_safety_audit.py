@@ -529,11 +529,13 @@ def test_delta_setup_logs_the_error_queue():
     mod.time = types.SimpleNamespace(sleep=lambda s: None)
     logs = []
     try:
-        mod.setup_keithley_delta(k, 1e-6, 1.0, log_fn=logs.append)
+        with pytest.raises(RuntimeError, match="-222"):      # refused setting: never armed
+            mod.setup_keithley_delta(k, 1e-6, 1.0, log_fn=logs.append)
     finally:
         import time
         mod.time = time
     assert any("-222" in m for m in logs) and replies == []
+    assert not armed()
 
 
 if __name__ == "__main__":

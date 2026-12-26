@@ -694,6 +694,33 @@ def connect_verified_k6221(rm, visa_addr, work_timeout_ms=25000, probe_timeout_m
         raise
 
 
+def check_delta_current(current_a):
+    """Refuse a Delta current the 6221 does not take, and say why."""
+    # Keithley 6220/6221 Reference Manual, 622x-901-01 Rev. C (Oct 2008); two
+    # independent readings of the manual agreed (26 Dec 2026):
+    #   p. 5-24: "I-High can be set from 0 to +105mA and I-Low can be set from 0 to
+    #       -105mA." Setting I-High sets I-Low to the same size, negative.
+    #   p. 5-31, Table 5-3: SOUR:DELT:HIGH "<NRf> = 0 to 105e-3", default 1e-3 (1 mA).
+    #       (Table 14-6, p. 14-9, prints the default as 1e3: a misprint.)
+    #   p. 10-17: "An invalid command generates an error and is not executed." So a
+    #       refused HIGH should leave the 1 mA of *RST in place (inferred, not
+    #       stated outright, not checked on the bench).
+    # Only Pulse Delta takes a negative HIGH (p. 5-49, Table 5-4).
+    # The 6221 does take 0; it is refused here because R = V/I needs a current.
+    if math.isfinite(current_a) and 0 < current_a <= 0.105:
+        return
+    if math.isfinite(current_a) and current_a < 0:
+        raise ValueError(
+            f"Apply Current {current_a:g} A is negative, and Delta Mode does not accept "
+            "a negative value. Why: the 6221 already switches between +I and -I by "
+            f"itself, so enter only the size, {abs(current_a):g} A. It takes 0 to 0.105 A "
+            "here; a refused value could leave it at its default of 1 mA, which may "
+            "damage the sample.")
+    raise ValueError(
+        f"Apply Current must be above 0 and at most 0.105 A (105 mA) for K6221 "
+        f"Delta Mode, got {current_a:g} A.")
+
+
 def setup_keithley_delta(
     keithley,
     current_a,
@@ -710,6 +737,7 @@ def setup_keithley_delta(
     stop_event (optional): once it is set this returns early, perhaps with the
     6221 armed. The caller checks it next and runs shutdown_k6221_delta().
     """
+    check_delta_current(current_a)      # before anything is sent
     say = log_fn if callable(log_fn) else print
 
     def stopped():
@@ -769,6 +797,12 @@ def setup_keithley_delta(
     errors, failure = _read_k6221_errors(keithley)
     for _code, raw in errors:
         say(f"WARN: K6221 SYST:ERR? before arming: {raw}")
+    if any(code == -222 for code, _raw in errors):
+        # The current or the compliance was refused: arming now would run the
+        # sample at another value than the one asked for.
+        raise RuntimeError(
+            "Keithley 6221 refused the current or the compliance (-222, out of "
+            "range). Delta Mode was not started.")
     if failure is not None:
         say(f"WARN: K6221 SYST:ERR? failed before arming: {failure}")
         _clear_k6221(keithley)
@@ -1375,6 +1409,9 @@ class Active_Delta_Backend(K6221BackendMixin):
             enable_2182_digital_filter=enable_2182_digital_filter,
             enable_6221_avg_filter=enable_6221_avg_filter,
         )
+        # Delta readings come several times a second. 10 s (25 s before) leaves room
+        # for the slowest rate of the 2182, and the cutoff and Stop wait no longer.
+        self.keithley.timeout = 10000
         self.last_filter_results = filter_results
         print("  Keithley Armed for Delta Measurement.")
         return filter_results
@@ -1473,7 +1510,11 @@ class Active_Delta_Backend(K6221BackendMixin):
     def get_delta_measurement(self):
         if not self.keithley:
             return 0.0
-        raw_data = self.keithley.query('SENSe:DATA:FRESh?')
+        try:
+            raw_data = self.keithley.query('SENSe:DATA:FRESh?')
+        except Exception:
+            _clear_k6221(self.keithley)   # a late reply is not the next reading
+            raise
         voltage = float(raw_data.strip().split(',')[0])
         if not (math.isfinite(voltage) and abs(voltage) < 9.9e37):
             return float('nan')
@@ -2208,9 +2249,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             for key in ('start_temp', 'end_temp', 'rate', 'cutoff', 'current', 'compliance'):
                 if not math.isfinite(self.params[key]):
                     raise ValueError(f"{key} must be a finite number.")
-            if not (0 < abs(self.params['current']) <= 0.105):
-                raise ValueError(
-                    "Apply Current must be non-zero and within +/-0.105 A for K6221 Delta Mode.")
+            check_delta_current(self.params['current'])
             if not (0.1 <= self.params['compliance'] <= 105.0):
                 raise ValueError(
                     "Compliance must be between 0.1 and 105 V for K6221 Delta Mode.")
@@ -2321,7 +2360,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
 
             self.log("Starting stabilization process...")
             self._arm_link()
-            self.root.after(1000, self._stabilization_loop)
+            self._loop_later(1000, self._stabilization_loop)
         except Exception as e:
             self.log(f"ERROR during startup: {traceback.format_exc()}")
             # A refused Start (limit check, IDN mismatch, ...) may have
@@ -2339,6 +2378,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
     def stop_measurement(self):
         if self.is_running or self.is_stabilizing:
             self.is_running, self.is_stabilizing = False, False
+            self._cancel_loop()
             if getattr(self, '_ramp_after_id', None) is not None:
                 try:
                     self.root.after_cancel(self._ramp_after_id)
@@ -2437,6 +2477,19 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             b.lakeshore.start(lambda: not (self.is_running or self.is_stabilizing), wait=False,
                               on_back=b.meter.recheck, address=self.params.get('lakeshore_visa', ''))
 
+    def _loop_later(self, ms, again):
+        """The next step of the run. One slot, so never two loops at a time."""
+        self._cancel_loop()
+        self._loop_after_id = self.root.after(ms, again)
+
+    def _cancel_loop(self):
+        after_id, self._loop_after_id = getattr(self, '_loop_after_id', None), None
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+
     def _link_lost(self, error, resume):
         """The controller is silent: try later, then go on with resume()."""
         def keep(after_id):
@@ -2460,7 +2513,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
                 # readings for a while and then recover, and a stop throws away a good run.
                 # Bad readings are only logged and flagged. While they last the software
                 # cutoff cannot see the temperature, so check the heater if this is logged.
-                self.root.after(2000, self._stabilization_loop)
+                self._loop_later(2000, self._stabilization_loop)
                 return
             self._invalid_temp_count = 0
             if current_temp > self.params['start_temp'] + 0.2:
@@ -2491,7 +2544,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
                 self._ramp_after_id = self.root.after(
                     5000, self._start_hardware_ramp)  # Move to next stage
             else:
-                self.root.after(2000, self._stabilization_loop)
+                self._loop_later(2000, self._stabilization_loop)
         except LinkDown as e:
             self._link_lost(e, self._stabilization_loop)
         except Exception as e:
@@ -2535,7 +2588,7 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             f"heater {self.current_heater_range}")
         self.is_running = True
         self.start_time = time.time()
-        self.root.after(1000, self._update_measurement_loop)
+        self._loop_later(1000, self._update_measurement_loop)
         # Start the plot refresh timer here (not in start_measurement):
         # _refresh_plot only reschedules while is_running is True.
         self.root.after(250, self._refresh_plot)
@@ -2545,6 +2598,12 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             return
         try:
             temp, status = self._read_temperature_status()
+            # The safety cutoff acts on every sample (stopping is the safe direction),
+            # and before the 6221 is asked: a silent one takes 10 s to give up.
+            if math.isfinite(temp) and temp >= self.params['cutoff']:
+                self.log(f"!!! SAFETY CUTOFF REACHED at {temp:.4f} K !!!")
+                self.stop_measurement()
+                return
             htr = self.backend.get_heater_output()   # HTR?, no argument
             self._check_heater_status()              # HTRST?, logged on change
             meter = getattr(self.backend, 'meter', None)
@@ -2575,19 +2634,14 @@ class Advanced_Delta_GUI(K6221GuiMixin):
             else:
                 self._invalid_temp_count = 0
 
-            # The safety cutoff acts on every sample (stopping is the safe
-            # direction); the end-of-ramp test only on a valid one
-            # (RDGST? = 0).
-            if math.isfinite(temp) and temp >= self.params['cutoff']:
-                self.log(f"!!! SAFETY CUTOFF REACHED at {temp:.4f} K !!!")
-                self.stop_measurement()
+            # The end-of-ramp test needs a valid reading (RDGST? = 0).
             # No stop on repeated bad readings here either: see the note above.
-            elif status == 0 and math.isfinite(temp) and temp >= self.params['end_temp']:
+            if status == 0 and math.isfinite(temp) and temp >= self.params['end_temp']:
                 self.log("Target temperature reached. Measurement complete.")
                 self.stop_measurement()
             else:
                 # Slightly less than 1s to prevent drift
-                self.root.after(900, self._update_measurement_loop)
+                self._loop_later(900, self._update_measurement_loop)
         except LinkDown as e:
             self._link_lost(e, self._update_measurement_loop)
         except Exception:

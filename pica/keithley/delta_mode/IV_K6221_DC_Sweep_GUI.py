@@ -3,7 +3,19 @@ Purpose: GUI for performing current-voltage (I-V) sweeps using a Keithley 6221 C
 
 Author: Prathamesh Deshmukh
 Date: October 2025
-Version: 1.7
+Version: 1.8
+
+v1.8 (26 Dec 2026) - safer connect, one new reading per point
+  * *IDN? must name a Keithley 6221 before anything is written to it; a Delta
+    run left armed on it is ended first.
+  * The 2182 makes a new reading for each point (READ?) with its repeating
+    filter. Before, FETC? on a free-running 2182 with the moving filter mixed
+    earlier points in, so an up/down loop could show a false hysteresis.
+    A point now takes about 3 to 6 s.
+  * Overflow and missed readings are saved as NaN; three missed in a row end
+    the sweep. A late reply is never taken for the next point.
+  * New last column Compliance (1 / 0 / ?). Compliance must be 0.1 to 105 V.
+  * Closing the window waits until the worker has switched the output off.
 
 v1.7 (09 Oct 2026) - custom list + zero fixes
   * Sweep types: "Start → Stop (linear)", "Start → Stop (log)" and
@@ -26,7 +38,9 @@ v1.7 (09 Oct 2026) - custom list + zero fixes
 import tkinter as tk
 from tkinter import ttk, Label, Entry, LabelFrame, filedialog, messagebox, scrolledtext, Canvas
 import numpy as np
+import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -203,6 +217,7 @@ SWEEP_TYPES = (SWEEP_LINEAR, SWEEP_LOG, SWEEP_CUSTOM)
 # Keithley 6221: 105 mA is the full scale of the 100 mA source range
 # (SOUR:CURR -105e-3 to 105e-3 A); compliance 0.1 V to 105 V.
 K6221_MAX_CURRENT_A = 0.105
+K6221_MIN_COMPLIANCE_V = 0.1
 K6221_MAX_COMPLIANCE_V = 105.0
 
 # Shown inside the custom-list box the first time "Custom List" is chosen,
@@ -379,84 +394,290 @@ def output_off_problem(ask, command=":OUTP?"):
         return str(exc) or type(exc).__name__
 
 
+def is_k6221_idn(idn):
+    """True for a Keithley 6221 *IDN? reply (maker and model field)."""
+    text = str(idn or "").upper().replace(" ", "")
+    fields = text.split(",")
+    return "KEITHLEY" in text and "6221" in (fields[1] if len(fields) > 1 else text)
+
+
+class ReadingMissed(RuntimeError):
+    """The 2182 sent no complete reading in time."""
+
+
+class SweepStopped(Exception):
+    """Stop was pressed during a wait."""
+
+
+# A complete 2182 reading, e.g. +1.23456789E-03 (2182 manual p. 15-4). Both digits of
+# the exponent must be there: "+1.2345" or "+1.2345E-0" would be read as volts.
+K2182_READING = re.compile(r"[+-]?\d+\.\d+E[+-]?\d{2}", re.IGNORECASE)
+K2182_OVERFLOW = 9.9e37
+
+
 class Backend_Passthrough:
-    """ Manages K6221 and K2182 via GPIB passthrough communication. """
+    """ Manages the K6221 (GPIB) and the K2182 behind its RS-232 port. """
+
+    # 2182/2182A User's Manual, 2182A-900-01 Rev. B: 5 PLC (100 ms at 50 Hz) x 2 for
+    # Front Autozero (p. 2-7) x 10 filter readings = 2 s at least; a range change
+    # starts the filter again (p. 3-11).
+    READ_LIMIT_S = 12.0
+    log = staticmethod(print)     # the window puts its console here
+    tripped_at_start = False
+    off_problem = ""              # not empty: OFF was not confirmed
+
     def __init__(self):
         self.visa_queue = queue.Queue()
         self.k6221 = None
         self.rm = None
+        self.stop_event = threading.Event()
         if pyvisa:
             try:
                 self.rm = pyvisa.ResourceManager()
             except Exception as e:
                 print(f"Could not initialize VISA: {e}")
 
+    def wait(self, seconds):
+        """Sleep that ends at once, with SweepStopped, when Stop is pressed."""
+        if self.stop_event.wait(seconds):
+            raise SweepStopped()
+
     def connect(self, k6221_visa):
+        """Open the 6221. Nothing is written until *IDN? names a 6221."""
         if not self.rm: raise ConnectionError("VISA is not available.")
-        self.k6221 = self.rm.open_resource(k6221_visa); self.k6221.timeout=25000
-        print(f"  K6221 Connected: {self.k6221.query('*IDN?').strip()}")
+        inst = self.rm.open_resource(k6221_visa)
+        try:
+            inst.timeout = 3000
+            idn, error = "", None
+            for attempt in (1, 2):
+                if attempt == 2:          # a 6221 left in Delta Mode ignores *IDN?
+                    self._clear(inst)
+                    self.wait(0.2)
+                try:
+                    idn, error = str(inst.query('*IDN?')).strip(), None
+                except Exception as e:
+                    idn, error = "", e
+                if idn.count(",") >= 2:   # it named itself; if not a 6221, leave it alone
+                    break
+            if not is_k6221_idn(idn):
+                raise ConnectionError(
+                    f"No Keithley 6221 at {k6221_visa} (*IDN? gave {error or repr(idn)}). "
+                    "No command was sent to it. Check the address.")
+            # End a Delta run that another module left armed.
+            self._clear(inst)
+            self.wait(0.2)
+            inst.write("SOUR:SWE:ABOR")
+            inst.write("SOUR:CLE:IMM")
+            self.wait(0.2)
+            armed = str(inst.query("SOUR:DELT:ARM?")).strip()
+            if armed not in ("0", "OFF"):
+                raise ConnectionError(
+                    f"The 6221 is still in Delta Mode (SOUR:DELT:ARM? = {armed}). Press LOCAL, "
+                    "then EXIT on its front panel and start again.")
+        except BaseException:
+            try:
+                inst.close()
+            except Exception:
+                pass
+            raise
+        self.k6221 = inst
+        self.log(f"  K6221 Connected: {idn}")
+
+    @staticmethod
+    def _clear(inst):
+        """Device clear: drops a late reply. Never raises."""
+        try:
+            inst.clear()
+        except Exception:
+            pass
+
+    # --- the 2182, through SYST:COMM:SER of the 6221 ---
+    def _ser_part(self):
+        """What the 6221 has received from the 2182 so far, '' for nothing.
+        The manual does not say what ENT? does with nothing to hand over; if it
+        keeps silent, that is "nothing" too, not a fault."""
+        try:
+            return str(self.k6221.query("SYST:COMM:SER:ENT?")).strip()
+        except Exception as exc:
+            if not (isinstance(exc, TimeoutError) or "TMO" in str(exc)):
+                raise
+            self._clear(self.k6221)       # its late answer is not the next one
+            return ""
+
+    def _ser_write(self, payload):
+        # No flow control on this link, so leave the 2182 time for each command.
+        self.k6221.write(f'SYST:COMM:SER:SEND "{payload}"')
+        self.wait(0.15)
+
+    def _ser_drain(self):
+        """Throw away what is still waiting, such as a late reply."""
+        for _ in range(40):
+            if not self._ser_part():
+                return
+            self.wait(0.05)
+        self.log("WARNING: the 2182 keeps sending; its next reply may be wrong.")
+
+    def _ser_query(self, payload, limit_s=6.0):
+        """One reply of the 2182, or '' if none came within limit_s.
+
+        ENT? hands over what has arrived so far, perhaps half a reply. So the
+        parts are joined until one ENT? comes back empty."""
+        self._ser_drain()
+        self.k6221.write(f'SYST:COMM:SER:SEND "{payload}"')
+        text, end = "", time.monotonic() + limit_s
+        while True:
+            late = time.monotonic() >= end        # taken before the question: one last look
+            part = self._ser_part()
+            if part:
+                text += part
+            elif text:
+                return text
+            elif late:
+                return ""
+            if time.monotonic() >= end + 5:       # it never stops sending
+                return text
+            self.wait(0.05 if text else 0.1)
+
+    def _log_errors(self, name, ask):
+        """Empty the error queue of one instrument into the console."""
+        for _ in range(10):
+            reply = ask()
+            if not reply or re.match(r"[+-]?0+\s*(,|$)", reply):
+                return
+            self.log(f"WARNING: {name} error: {reply}")
 
     def configure_instruments(self, compliance):
-        print("\n--- [Backend] Configuring Instruments via Passthrough ---")
+        self.log("Setting up the 6221 and the 2182 (through the 6221 RS-232 port)...")
         # SOUR:FUNC CURR was sent here until 25 Dec 2026. The 6221 only sources current and
         # has no such command (Reference Manual 622x-901-01 Rev. C, Table 14-6, p. 14-8), so
         # every Start put "-113 Undefined header" on its display. Nothing else depended on it.
-        self.k6221.write("*RST"); self.k6221.write("SOUR:CURR:RANG:AUTO ON")
-        self.k6221.write(f"SOUR:CURR:COMP {compliance}"); print("  K6221 configured for DC source.")
-        print("  Sending commands to K2182 via K6221 RS-232 Port...")
-        self.k6221.write('SYST:COMM:SER:SEND "*RST"'); time.sleep(0.5)
-        self.k6221.write("SYST:COMM:SER:SEND \":SENS:FUNC 'VOLT'\""); time.sleep(0.5)
-        self.k6221.write('SYST:COMM:SER:SEND ":SENS:VOLT:DC:RANG:AUTO ON"'); time.sleep(0.5)
-        # --- NEW: Put K2182 into continuous, free-running measurement mode ---
-        self.k6221.write('SYST:COMM:SER:SEND "INIT:CONT ON"'); time.sleep(0.5)
-        print("  K2182 configured and set to free-running measurement mode.")
+        self.k6221.write("*RST"); self.k6221.write("*CLS")
+        self.k6221.write("SOUR:CURR:RANG:AUTO ON")
+        self.k6221.write(f"SOUR:CURR:COMP {compliance}")
+
+        # *RST is slow on the 2182 (p. 12-9, 12-11), so ask *OPC? before going on. The 6221
+        # reports no error when no 2182 is connected (6221 manual p. 5-28): this is
+        # the only check of the cable, and it comes before the output goes on.
+        self._ser_write("*RST"); self.wait(1.0)
+        if not any(self._ser_query("*OPC?").lstrip("+") == "1" for _ in range(2)):
+            raise ConnectionError(
+                "The 2182 does not answer through the 6221. Check the RS-232 cable and that "
+                "RS-232 is on at 19.2k baud on the 2182.")
+        self._ser_write("*CLS")
+        self._ser_write(":INIT:CONT OFF")
+        self._ser_write(":ABOR")
+        self._ser_write(":SENS:FUNC 'VOLT:DC'")
+        self._ser_write(":SENS:CHAN 1")
+        self._ser_write(":SENS:VOLT:CHAN1:RANG:AUTO ON")
+        self._ser_write(":FORM:ELEM READ")
+        self._ser_write(":TRIG:SOUR IMM")
+        self._ser_write(":TRIG:COUN 1")
+        self._ser_write(":SAMP:COUN 1")
+        # Repeating filter, 10 new readings per point (the *RST count), window off. After *RST it is the
+        # moving filter with a 0.01 % window (p. 3-12, Table 3-4): it keeps readings of
+        # the previous point for steps inside the window (p. 3-9), 1 uV on 10 mV.
+        self._ser_write(":SENS:VOLT:CHAN1:DFIL:TCON REP")
+        self._ser_write(":SENS:VOLT:CHAN1:DFIL:WIND 0")
+        self._ser_write(":SENS:VOLT:CHAN1:DFIL ON")
+        self._log_errors("K2182", lambda: self._ser_query(":SYST:ERR?"))
+
+        self.k6221.write("SOUR:CURR 0")
+        self.k6221.write("OUTP:STAT ON")
+        self.wait(0.5)
+        state = str(self.k6221.query("OUTP?")).strip()
+        self._log_errors("K6221", lambda: str(self.k6221.query("SYST:ERR?")).strip())
+        if state not in ("1", "ON"):
+            raise ConnectionError(
+                f"The 6221 output did not switch on (OUTP? = {state}). Check the interlock "
+                "on its rear panel.")
+        self.log("  Both instruments are ready; output ON at 0 A.")
 
     def set_current(self, current):
-        """ Sets the current level on the K6221 and turns the output on. """
-        self.k6221.write(f"SOUR:CURR {current}"); time.sleep(0.5)
-        self.k6221.write("OUTP:STAT ON"); time.sleep(0.5)
+        """ Sets the current level on the K6221 and lets it settle for 1 s. """
+        self.k6221.write(f"SOUR:CURR {current}"); self.wait(1.0)
 
     def read_voltage(self):
-        """ Fetches the latest reading from the free-running K2182. """
-        # --- NEW: Use FETC? to get the latest reading instead of READ? ---
-        self.k6221.write('SYST:COMM:SER:SEND "FETC?"')
+        """ A new reading of the 2182, started now. NaN for an overflow;
+        ReadingMissed if no complete reply came. """
+        reply = self._ser_query(":READ?", self.READ_LIMIT_S)
+        if not K2182_READING.fullmatch(reply):
+            # Stop a reading still under way, so that it cannot answer the next point.
+            self._ser_write(":ABOR")
+            self._ser_drain()
+            raise ReadingMissed(f"no complete reading from the 2182 (reply {reply!r})")
+        voltage = float(reply)
+        return voltage if abs(voltage) < K2182_OVERFLOW else float("nan")
 
-        timeout = 2.0; start_poll_time = time.time(); voltage_str = ""
-        while time.time() - start_poll_time < timeout:
-            response = self.k6221.query("SYST:COMM:SER:ENT?").strip()
-            if response: voltage_str = response; break
-            time.sleep(0.1)
+    def start_compliance_watch(self):
+        """Call it right before a reading. A short trip while the current
+        changed is forgotten here; one that still lasts is not."""
+        self.tripped_at_start = False
+        try:
+            self.k6221.query("STAT:MEAS:EVEN?")       # reading it clears the latch
+            self.tripped_at_start = bool(int(float(self.k6221.query("STAT:MEAS:COND?"))) & 8)
+        except Exception:
+            pass                                      # asked again after the reading
 
-        if not voltage_str: raise TimeoutError("No response from K2182 via passthrough.")
-        last_line = voltage_str.strip().split('\n')[-1]
-        return float(last_line)
+    def compliance_tripped(self):
+        """True if compliance was reached during the reading, else False; None if
+        the 6221 did not say. Bit B3 (8) of the measurement status (6221 manual
+        p. 11-15): the condition now, and the latch for the time in between."""
+        try:
+            now = int(float(self.k6221.query("STAT:MEAS:COND?")))
+            since = int(float(self.k6221.query("STAT:MEAS:EVEN?")))
+        except Exception:
+            return None
+        return self.tripped_at_start or bool((now | since) & 8)
 
     def turn_off_output(self):
-        """OUTP OFF, read back. off_problem is '' only when it is confirmed."""
-        self.off_problem = ""
-        if self.k6221:
+        """0 A, output off, read back. off_problem is '' only when it is confirmed."""
+        if not self.k6221:
+            return
+        for _ in range(2):
             try:
-                self.k6221.write("OUTP:STAT OFF")
+                self.k6221.clear()        # no late reply may pass for "off"
+                time.sleep(0.2)
             except Exception:
                 pass
+            for command in ("SOUR:CURR 0", "OUTP:STAT OFF", "SOUR:CLE:IMM"):
+                try:
+                    self.k6221.write(command)
+                except Exception:
+                    pass
             self.off_problem = output_off_problem(self.k6221.query, "OUTP?")
-            print("  K6221 source is OFF." if not self.off_problem
-                  else f"  CRITICAL: K6221 output OFF not confirmed: {self.off_problem}")
+            if not self.off_problem:
+                break
+        self.log("  K6221 source is OFF." if not self.off_problem
+                 else f"  CRITICAL: K6221 output OFF not confirmed: {self.off_problem}")
 
     def close(self):
-        if self.k6221:
-            # Also tell the 2182 to stop continuous measurement
-            try: self.k6221.write('SYST:COMM:SER:SEND "INIT:CONT OFF"')
-            except: pass
-            self.turn_off_output()
+        """Output off first, then the 2182, then the session. Never raises."""
+        if not self.k6221:
+            return
+        try:
+            self.k6221.timeout = 3000     # a dead bus must not hold up the end
+        except Exception:
+            pass
+        self.turn_off_output()
+        try:                              # the 2182 display runs again
+            self.k6221.write('SYST:COMM:SER:SEND ":ABOR"'); time.sleep(0.15)
+            self.k6221.write('SYST:COMM:SER:SEND ":INIT:CONT ON"'); time.sleep(0.15)
+        except Exception:
+            pass
+        try:
             self.k6221.close()
-            print("  K6221 connection closed.")
+        except Exception as e:
+            self.log(f"  WARNING: K6221 close failed: {e}")
+        self.k6221 = None
+        self.log("  K6221 connection closed.")
 
 # -------------------------------------------------------------------------------
 # --- FRONT END (GUI) ---
 # -------------------------------------------------------------------------------
 class Passthrough_IV_GUI:
-    PROGRAM_VERSION = "1.7"
+    PROGRAM_VERSION = "1.8"
+    MAX_MISSES = 3          # missed 2182 readings in a row that end the sweep
+    CLOSE_WAIT_S = 45.0
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500  # default sash position so the left panel starts fully visible
     LOGO_FILE_PATH = _pica_logo_path()
@@ -469,8 +690,9 @@ class Passthrough_IV_GUI:
         self.root = root; self.root.title("K6221/2182 I-V Sweep")
         self.root.geometry("1600x950"); self.root.minsize(1300, 850); self.root.configure(bg=self.CLR_BG_DARK)
         self.is_running = False; self.sweep_thread = None; self.logo_image = None
+        self._closing = False
         self.save_path = None
-        self.backend = Backend_Passthrough(); self.data_storage = {'current': [], 'voltage': [], 'resistance': []}
+        self.backend = Backend_Passthrough(); self.backend.log = self.log; self.data_storage = {'current': [], 'voltage': [], 'resistance': []}
         self._redraw_interval = 0.25; self._last_plot_draw = 0.0; self._plot_dirty = False
         self.setup_styles(); self.create_widgets(); self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
 
@@ -731,9 +953,12 @@ class Passthrough_IV_GUI:
 
         def _num(key, label):
             try:
-                return float(self.entries[key].get().strip())
+                value = float(self.entries[key].get().strip())
             except ValueError:
                 raise ValueError(f"{label} must be a number.")
+            if not math.isfinite(value):
+                raise ValueError(f"{label} must be a finite number.")
+            return value
 
         params['delay'] = _num("Delay", "Step Delay (s)")
         if params['delay'] < 0:
@@ -742,9 +967,9 @@ class Passthrough_IV_GUI:
         if params['initial_delay'] < 0:
             raise ValueError("Initial Settle Delay (s) cannot be negative.")
         params['compliance'] = _num("Compliance", "Compliance (V)")
-        if not (0 < params['compliance'] <= K6221_MAX_COMPLIANCE_V):
+        if not (K6221_MIN_COMPLIANCE_V <= params['compliance'] <= K6221_MAX_COMPLIANCE_V):
             raise ValueError(
-                f"Compliance must be between 0 and {K6221_MAX_COMPLIANCE_V:g} V.")
+                f"Compliance must be between {K6221_MIN_COMPLIANCE_V:g} and {K6221_MAX_COMPLIANCE_V:g} V.")
 
         custom_values = None
         if sweep_type == SWEEP_CUSTOM:
@@ -789,10 +1014,13 @@ class Passthrough_IV_GUI:
             f.write(f"# Compliance (V): {params['compliance']:g}\n")
             f.write(f"# Step delay (s): {params['delay']:g}\n")
             f.write(f"# Initial settle delay (s): {params['initial_delay']:g}\n")
+            f.write("# 2182 filter: repeating, 10 readings per point, window off\n")
+            f.write("# Compliance column: 1 = voltage compliance reached (V and R not valid), 0 = no, ? = not known\n")
+            f.write("# Voltage is NaN for an overflow or a missed reading\n")
             f.write("# Columns: set current in A, measured voltage in V, resistance V/I in Ohm\n")
             f.write("# Resistance is NaN where the set current is 0 A\n")
             writer = csv.writer(f)
-            writer.writerow(["Set Current (A)", "Measured Voltage (V)", "Resistance (Ohm)"])
+            writer.writerow(["Set Current (A)", "Measured Voltage (V)", "Resistance (Ohm)", "Compliance"])
 
     def _keeper(self):
         keeper = self.__dict__.get('_row_keeper')
@@ -800,12 +1028,15 @@ class Passthrough_IV_GUI:
             keeper = self._row_keeper = RowKeeper(self.log)
         return keeper
 
-    def _append_row(self, current, voltage, resistance):
-        cells = [f"{current:.6e}", f"{voltage:.6e}", f"{resistance:.6e}"]
+    def _append_row(self, current, voltage, resistance, tripped=None):
+        cells = [f"{current:.6e}", f"{voltage:.6e}", f"{resistance:.6e}",
+                 "?" if tripped is None else ("1" if tripped else "0")]
         self._keeper().append(self.data_filepath, ",".join(cells) + "\n", eol="\r\n")
 
     def start_sweep(self):
-        if self.is_running:
+        if getattr(self, '_closing', False):
+            return
+        if self.is_running or (self.sweep_thread is not None and self.sweep_thread.is_alive()):
             return
         try:
             self.params, points = self._collect_params()
@@ -817,7 +1048,9 @@ class Passthrough_IV_GUI:
             self._write_file_header(self.params, len(points))
             self.log(f"Data file: {self.data_filepath}")
             self.log(f"Sweep: {ascii_label(self.params['sweep_type'])}, {len(points)} points, "
-                     f"|I|max = {self.params['max_abs_current_A']:.4e} A")
+                     f"|I|max = {self.params['max_abs_current_A']:.4e} A, about "
+                     f"{len(points) * (4 + self.params['delay']) / 60:.0f} min")
+            self.backend.stop_event.clear()
             self.start_button.config(state='disabled'); self.stop_button.config(state='normal'); self.is_running = True; [self.data_storage[key].clear() for key in self.data_storage]; [line.set_data([], []) for line in [self.line_main, self.line_sub]]; self.ax_main.set_title(f"I-V Curve: {self.params['name']}"); self._last_plot_draw = 0.0; self._plot_dirty = False; self.canvas.draw_idle()
             self.sweep_thread = threading.Thread(target=self._sweep_worker, args=(self.params, points), daemon=True); self.sweep_thread.start()
         except Exception as e:
@@ -825,6 +1058,7 @@ class Passthrough_IV_GUI:
     def stop_sweep(self):
         if self.is_running:
             self.is_running = False
+            self.backend.stop_event.set()
             if getattr(self, '_plot_dirty', False):
                 self._refresh_plot(force=True)
             self.log("Stop command received...")
@@ -834,27 +1068,45 @@ class Passthrough_IV_GUI:
             self.backend.connect(params['k6221_visa']); self.backend.configure_instruments(params['compliance'])
 
             self.log("Sweep process starting...")
-            self.log(f"Applying dummy current (1e-13 A) for stabilization..."); self.backend.set_current(1e-13)
-            self.log(f"Waiting for initial settle delay ({params['initial_delay']}s)..."); time.sleep(params['initial_delay'])
+            self.log("Applying dummy current (1e-13 A) for stabilization..."); self.backend.set_current(1e-13)
+            self.log(f"Waiting for initial settle delay ({params['initial_delay']}s)..."); self.backend.wait(params['initial_delay'])
 
             self.log("Initial stabilization complete. Starting main sweep.")
+            misses = 0
             for i, current in enumerate(current_points):
-                if not self.is_running: self.log("Sweep aborted by user."); break
+                if not self.is_running: raise SweepStopped()
                 self.log(f"Step {i+1}/{len(current_points)}: Setting current to {current:.4e} A...")
-                self.backend.set_current(current); time.sleep(params['delay'])
-                voltage = self.backend.read_voltage()
-                self.root.after(0, self._update_ui_with_point, current, voltage)
-            else: self.log("Sweep completed successfully.")
+                self.backend.set_current(current); self.backend.wait(params['delay'])
+                self.backend.start_compliance_watch()
+                try:
+                    voltage = self.backend.read_voltage()
+                    misses = 0
+                except ReadingMissed as e:
+                    misses += 1; voltage = float('nan')
+                    self.log(f"WARNING: {e}; saved as NaN ({misses}/{self.MAX_MISSES} in a row).")
+                tripped = self.backend.compliance_tripped()
+                self.root.after(0, self._update_ui_with_point, current, voltage, tripped)
+                if misses >= self.MAX_MISSES:
+                    raise ConnectionError(f"The 2182 missed {misses} readings in a row; sweep ended.")
+            self.log("Sweep completed successfully.")
+        except SweepStopped:
+            self.log("Sweep aborted by user.")
         except Exception:
             self.log(f"RUNTIME ERROR: {traceback.format_exc()}")
         finally:
-            self.is_running = False; self.backend.close(); self.root.after(0, self._sweep_cleanup_ui)
-    def _update_ui_with_point(self, current, voltage):
+            self.is_running = False; self.backend.close()
+            try:
+                self.root.after(0, self._sweep_cleanup_ui)
+            except (tk.TclError, RuntimeError):
+                pass                      # the window was closed without waiting
+    def _update_ui_with_point(self, current, voltage, tripped=None):
         # R is undefined at I = 0: store NaN (never inf) and skip it in the plot.
         resistance = voltage / current if current != 0 else float('nan'); self.log(f"  Read: {voltage:.6e} V, R: {resistance:.6e} Ω")
+        if tripped:
+            self.log(f"WARNING: voltage compliance reached at {current:.4e} A; V and R of this point are not valid.")
         self.data_storage['current'].append(current); self.data_storage['voltage'].append(voltage); self.data_storage['resistance'].append(resistance)
         try:
-            self._append_row(current, voltage, resistance)
+            self._append_row(current, voltage, resistance, tripped)
         except Exception as e:
             self.log(f"ERROR writing data file: {e}")
         self._refresh_plot()
@@ -877,7 +1129,9 @@ class Passthrough_IV_GUI:
     def _sweep_cleanup_ui(self):
         if getattr(self, '_plot_dirty', False):
             self._refresh_plot(force=True)
-        self.start_button.config(state='normal'); self.stop_button.config(state='disabled'); self._keeper().finish()
+        if not getattr(self, '_closing', False):
+            self.start_button.config(state='normal')
+        self.stop_button.config(state='disabled'); self._keeper().finish()
         problem = getattr(self.backend, 'off_problem', "")
         if isinstance(problem, str) and problem:
             self.log(f"CRITICAL: K6221 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL ({problem})")
@@ -918,8 +1172,47 @@ class Passthrough_IV_GUI:
         path = filedialog.askdirectory();
         if path: self.save_path = path; self.log(f"Save location set to: {path}")
     def _on_closing(self):
-        if self.is_running: self.is_running = False; time.sleep(0.2)
-        self.backend.close(); self._keeper().finish(); self.root.destroy()
+        """The worker owns the instruments: ask it to stop and wait for it,
+        without freezing the window, until the output has been read back."""
+        if getattr(self, '_closing', False):
+            return
+        worker = getattr(self, 'sweep_thread', None)
+        if worker is not None and worker.is_alive():
+            self._closing = True
+            self.log("Closing: waiting until the 6221 output is off...")
+            self.stop_sweep()
+            self.backend.stop_event.set()
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+            self._poll_close_ready()
+            return
+        self._finish_close()
+
+    def _poll_close_ready(self):
+        if not self.sweep_thread.is_alive():
+            self.root.after(200, self._finish_close)     # its last rows first
+            return
+        if time.monotonic() >= self._close_deadline:
+            self.log("CRITICAL: K6221 OUTPUT OFF NOT CONFIRMED - CHECK FRONT PANEL")
+            if messagebox.askyesno(
+                    "K6221 output may still be ON",
+                    "The 6221 has not been confirmed off. Check its front panel and press "
+                    "OUTPUT if the light is on.\n\nYes: close the window anyway.\nNo: keep waiting.",
+                    icon='warning', default='no'):
+                self._finish_close(); return
+            self._close_deadline = time.monotonic() + self.CLOSE_WAIT_S
+        self.root.after(100, self._poll_close_ready)
+
+    def _finish_close(self):
+        worker = getattr(self, 'sweep_thread', None)
+        if worker is None or not worker.is_alive():
+            self.backend.close()
+            problem = getattr(self.backend, 'off_problem', "")
+            if isinstance(problem, str) and problem:
+                messagebox.showwarning(
+                    "K6221 output may still be ON",
+                    f"The 6221 was not confirmed off ({problem}).\nCheck its front panel and "
+                    "press OUTPUT if the light is on.")
+        self._keeper().finish(); self.root.destroy()
 
 def main():
     root = tk.Tk()

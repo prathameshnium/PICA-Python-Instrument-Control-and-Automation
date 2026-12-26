@@ -659,8 +659,192 @@ def output_off_problem(ask, command="OUTP?"):
         return str(exc) or type(exc).__name__
 
 
+# === SPLIT 2182 READ BLOCK (SPLIT-READ-1, 27 Dec 2026) =======================
+# Same text in the ten programs that have it (tests/test_split_2182_read.py
+# compares the copies): edit all of them together.
+# A filtered reading of the 2182 takes about 4 s. All instruments share one GPIB
+# bus, and a program that waits in read() for the 2182 keeps that bus: the window
+# stood still, and neither Stop nor the temperature cutoff could act, for up to
+# 30 s with a silent 2182. A second thread would not free the bus. So the reading
+# is only started here; the reply is fetched when the 2182 reports it is ready.
+# Keithley 2182/2182A User's Manual, 2182A-900-01 Rev. B (May 2017):
+#   p. 11-12: a serial poll "may be performed at any time".
+#   p. 11-18: MAV (bit 4 = 16) is set when data is in the output queue.
+#   p. 12-8/12-9: :INIT, *OPC, then *ESR? until bit 0 is set (second way, for an
+#       adapter that cannot do a serial poll).
+class SplitReadError(OSError):
+    """The 2182 gave no usable reading (counts as a lost link)."""
+
+
+class SplitRead:
+    """One 2182 reading in steps: start(), poll() until result is set, take()."""
+
+    POLL_MS = 250
+    LIMIT_S = 30.0            # as long as the read timeout was before
+    IO_TIMEOUT_MS = 2000      # each step is short, so a dead 2182 is noticed soon
+    use_opc = False           # the second way; set for the class, so that a new
+                              # session on the same adapter does not try again
+
+    def __init__(self, k2182, log=print):
+        self.k2182, self.log = k2182, log
+        self.pending, self.result, self.end = False, None, 0.0
+        self.dirty = False            # an old reply may still be waiting
+        self.mav_seen = False
+        try:
+            k2182.timeout = self.IO_TIMEOUT_MS
+        except Exception:
+            pass                      # a dead session: start() finds out
+
+    def start(self):
+        self.pending, self.result = False, None
+        try:
+            if self.dirty or (not self.use_opc and int(self.k2182.read_stb()) & 16):
+                self.k2182.clear()
+                self.k2182.write(":ABOR")
+                self.dirty = False
+            # With a sample count above 1 a reading fails (-225) while old ones
+            # are still in the buffer (p. 13-4).
+            self.k2182.write(":TRAC:CLE")
+            if self.use_opc:
+                self.k2182.query("*ESR?")      # reading it clears an old "done"
+                self.k2182.write(":INIT")
+                self.k2182.write("*OPC")
+            else:
+                self.k2182.write(":READ?")
+            self.pending, self.end = True, time.monotonic() + self.LIMIT_S
+        except Exception as exc:
+            self._fail(exc)
+
+    def poll(self):
+        try:
+            if self.use_opc:
+                ready = int(float(self.k2182.query("*ESR?"))) & 1
+            else:
+                ready = int(self.k2182.read_stb()) & 16
+            if ready:
+                reply = self.k2182.query(":FETC?") if self.use_opc else self.k2182.read()
+                values = [float(v) for v in reply.strip().split(",")]
+                bad = any(not math.isfinite(v) or abs(v) >= 9.9e37 for v in values)
+                self.result = (float("nan") if bad else sum(values) / len(values), None)
+                self.pending, self.mav_seen = False, True
+            elif time.monotonic() >= self.end:
+                raise SplitReadError(f"no reading within {self.LIMIT_S:g} s")
+        except Exception as exc:
+            self._fail(exc)
+
+    def _fail(self, exc):
+        self.drop()
+        if not self.use_opc and not self.mav_seen and self._no_serial_poll(exc):
+            SplitRead.use_opc = True
+            self.log("The serial poll does not work with this 2182 or GPIB adapter; "
+                     "asking it with *ESR? instead.")
+            self.start()
+            return
+        self.result = (None, exc)
+
+    def _no_serial_poll(self, exc):
+        if isinstance(exc, (NotImplementedError, AttributeError)) or "NSUP" in str(exc):
+            return True
+        if not isinstance(exc, SplitReadError):
+            return False
+        try:                                  # never ready, but does it answer?
+            self.k2182.clear()
+            return "2182" in str(self.k2182.query("*IDN?"))
+        except Exception:
+            return False
+
+    def drop(self):
+        """Forget the reading under way. Nothing is sent, the link may be down."""
+        self.pending, self.result, self.dirty = False, None, True
+
+    def take(self):
+        """The finished reading in volts (NaN for an overflow), once."""
+        (value, error), self.result = self.result or (None, "none was started"), None
+        if error is not None:
+            raise SplitReadError(str(error) or type(error).__name__)
+        return value
+
+
+def finished_voltage(split, meter, ask):
+    """What the window has waited for, through MeterRetry (misses, back-off).
+    split None: ask() reads the 2182 in one go."""
+    if split is not None and split.result is None:
+        return float("nan")                   # MeterRetry rests, none was started
+    try:
+        return meter.read(ask) if meter else ask()
+    finally:
+        if split is not None:
+            split.result = None               # if not used now, it is too old later
+
+
+def quiet_2182(k2182):
+    """Before the reset at the end: end a reading under way. Never raises."""
+    try:
+        k2182.timeout = 2000                   # a dead bus must not hold up the rest
+        k2182.clear()
+    except Exception:
+        pass
+
+
+class SplitReadLoop:
+    """The window's part. Its loop returns at once while this says True."""
+
+    def _loop_later(self, ms, again):
+        """The next step of the run. One slot, so never two loops at a time."""
+        self._cancel_loop()
+        self._loop_after_id = self.root.after(ms, again)
+
+    def _cancel_loop(self):
+        after_id, self._loop_after_id = getattr(self, "_loop_after_id", None), None
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+
+    def _split(self):
+        """The reader for the present 2182 session; None if it cannot be polled."""
+        b = self.backend
+        inst = getattr(b, "k2182", None)
+        if not hasattr(type(inst), "read_stb"):
+            b.split = None
+            return None
+        split = getattr(b, "split", None)
+        if split is None or split.k2182 is not inst:
+            split = b.split = SplitRead(inst, self.log)
+        return split
+
+    def _reading_2182(self, again):
+        """True while a 2182 reading is under way; again() is then called later.
+        False: go on, the reading is done, or it is not time to ask."""
+        split = self._split()
+        if split is None or split.result is not None:
+            return False
+        if split.pending:
+            split.poll()
+        else:
+            meter = getattr(self.backend, "meter", None)
+            if meter is not None and time.monotonic() < meter.next_try:
+                return False                  # silent before: NaN, T is still logged
+            split.start()
+            self._cutoff_checked = time.monotonic()
+        if not split.pending:
+            return False
+        self._loop_later(split.POLL_MS, again)
+        return True
+
+    def _drop_reading(self):
+        """The controller was lost: this voltage would get the wrong T."""
+        split = getattr(self.backend, "split", None)
+        if isinstance(split, SplitRead):
+            split.drop()
+# === end of SPLIT 2182 READ BLOCK ============================================
+
+
 class VT_Backend_Passive:
     """ Manages communication for passive monitoring. """
+
+    split = None      # SplitRead while the window measures (SPLIT-READ-1)
 
     # Cryocon input channel used for thermometry (fixed, as on the
     # Lakeshore version which always reads input A).
@@ -839,6 +1023,11 @@ class VT_Backend_Passive:
 
     def read_k2182(self):
         """Polled :READ? (mean of 2 samples, no SRQ); K2182ReadError if it fails."""
+        if self.split is not None:    # the reading the window has waited for
+            try:
+                return self.split.take()
+            except SplitReadError as exc:
+                raise K2182ReadError(f"K2182/2182A reading failed: {exc}") from exc
         try:
             # Clear the buffer, then one :READ?. Keithley 2182/2182A User's Manual,
             # 2182A-900-01 Rev. B (May 2017), p. 13-3/13-4: :READ? = :ABORt, :INITiate,
@@ -932,6 +1121,7 @@ class VT_Backend_Passive:
                 except Exception:
                     pass
         self.k2400, self.k2182, self.cryocon = None, None, None
+        self.split = None
 
     def _source_off(self):
         """Ramp to 0, output off, read back (SOURCE-OFF-1, 25 Dec 2026).
@@ -958,6 +1148,7 @@ class VT_Backend_Passive:
 
     def shutdown(self):
         self.last_compliance_tripped = False
+        self.split = None
         if self.k2400:                # stays if a Ctrl+C ends this early
             self.source_problem = "switching off was not finished"
         if self.k2400:
@@ -968,6 +1159,7 @@ class VT_Backend_Passive:
             except Exception:
                 pass
             try:
+                quiet_2182(self.k2182)
                 self.k2182.write("*rst")
             except Exception:
                 pass
@@ -976,6 +1168,7 @@ class VT_Backend_Passive:
                     self.k2182.close()
                 except Exception:
                     pass
+                self.k2182 = None
         if self.cryocon:
             try:
                 # Passive: close the session only. No STOP and no heater or
@@ -990,7 +1183,7 @@ class VT_Backend_Passive:
 # -------------------------------------------------------------------------------
 
 
-class VT_GUI_Passive:
+class VT_GUI_Passive(SplitReadLoop):
     # 1.0: Cryocon 34 port of the L350 module.
     # 1.1: 25 Sep 2026, unattended-run hardening (see module docstring).
     # 1.2: K2400 Rear/Front terminals and safety fixes.
@@ -1616,11 +1809,16 @@ class VT_GUI_Passive:
                 raise
         return self.backend.get_measurement(*args, voltage=float('nan'))
 
+    def _loop_later(self, ms, again):
+        self._schedule(ms, again)       # this window has its own single slot
+
     def _experiment_loop(self):
         self._after_id = None           # this tick has fired
         if not self.is_running:
             return
         try:
+            if self._reading_2182(self._experiment_loop):
+                return
             temp, voltage = self._measure()
         except Exception:
             # Comm glitch (GPIB/VISA/instrument power blip): never give

@@ -243,6 +243,8 @@ def test_h1_02_l350_sensing_is_passive_by_default_and_verifies_opt_in(rel, be_cl
     ls2 = _FakeLS(range_val="5")
     be.lakeshore = ls2
     be.k2400 = _FakeK2400()
+    if _two:
+        be.k2182 = _FakeK2182()      # shutdown() let go of the old one
     be.configure_instruments(1.0, 10.0, heater_off=True)
     assert "RANGE 1,0" in ls2.writes and "RANGE? 1" in ls2.queries
 

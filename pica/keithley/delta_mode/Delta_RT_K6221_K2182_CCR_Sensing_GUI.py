@@ -3352,6 +3352,33 @@ def connect_verified_k6221(rm, visa_addr, work_timeout_ms=25000, probe_timeout_m
         raise
 
 
+def check_delta_current(current_a):
+    """Refuse a Delta current the 6221 does not take, and say why."""
+    # Keithley 6220/6221 Reference Manual, 622x-901-01 Rev. C (Oct 2008); two
+    # independent readings of the manual agreed (26 Dec 2026):
+    #   p. 5-24: "I-High can be set from 0 to +105mA and I-Low can be set from 0 to
+    #       -105mA." Setting I-High sets I-Low to the same size, negative.
+    #   p. 5-31, Table 5-3: SOUR:DELT:HIGH "<NRf> = 0 to 105e-3", default 1e-3 (1 mA).
+    #       (Table 14-6, p. 14-9, prints the default as 1e3: a misprint.)
+    #   p. 10-17: "An invalid command generates an error and is not executed." So a
+    #       refused HIGH should leave the 1 mA of *RST in place (inferred, not
+    #       stated outright, not checked on the bench).
+    # Only Pulse Delta takes a negative HIGH (p. 5-49, Table 5-4).
+    # The 6221 does take 0; it is refused here because R = V/I needs a current.
+    if math.isfinite(current_a) and 0 < current_a <= 0.105:
+        return
+    if math.isfinite(current_a) and current_a < 0:
+        raise ValueError(
+            f"Apply Current {current_a:g} A is negative, and Delta Mode does not accept "
+            "a negative value. Why: the 6221 already switches between +I and -I by "
+            f"itself, so enter only the size, {abs(current_a):g} A. It takes 0 to 0.105 A "
+            "here; a refused value could leave it at its default of 1 mA, which may "
+            "damage the sample.")
+    raise ValueError(
+        f"Apply Current must be above 0 and at most 0.105 A (105 mA) for K6221 "
+        f"Delta Mode, got {current_a:g} A.")
+
+
 def setup_keithley_delta(
     keithley,
     current_a,
@@ -3368,6 +3395,7 @@ def setup_keithley_delta(
     stop_event (optional): once it is set this returns early, perhaps with the
     6221 armed. The caller checks it next and runs shutdown_k6221_delta().
     """
+    check_delta_current(current_a)      # before anything is sent
     say = log_fn if callable(log_fn) else print
 
     def stopped():
@@ -3427,6 +3455,12 @@ def setup_keithley_delta(
     errors, failure = _read_k6221_errors(keithley)
     for _code, raw in errors:
         say(f"WARN: K6221 SYST:ERR? before arming: {raw}")
+    if any(code == -222 for code, _raw in errors):
+        # The current or the compliance was refused: arming now would run the
+        # sample at another value than the one asked for.
+        raise RuntimeError(
+            "Keithley 6221 refused the current or the compliance (-222, out of "
+            "range). Delta Mode was not started.")
     if failure is not None:
         say(f"WARN: K6221 SYST:ERR? failed before arming: {failure}")
         _clear_k6221(keithley)
@@ -4618,6 +4652,7 @@ class DeltaCCRSensingGUI:
             if stop_temp is not None and (not math.isfinite(stop_temp) or stop_temp <= 0):
                 raise ValueError("Stop temperature must be a finite number > 0 K.")
 
+            check_delta_current(current)
             validate_delta_params(current, compliance)
 
             k_visa = self._selected_addr(self.keithley_cb)
