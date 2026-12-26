@@ -851,11 +851,15 @@ class LCR_Backend:
             raise ConnectionError("Instrument is not connected.")
         self.instrument.write(f":FREQ {freq}")
         time.sleep(delay)
+        if delay >= 10.0 and str(self.instrument.query(":FUNC:IMP?")).strip().upper() != "RX":
+            raise ConnectionError("the E4980A is not in RX mode (switched off and on "
+                                  "during the delay?)")
         self.instrument.write(":TRIG:IMM")
         self.instrument.query("*OPC?")  # Wait for operation complete
         vals = self.instrument.query_ascii_values(":FETC?")
-        R, X = vals[0], vals[1]
-        status = int(vals[2]) if len(vals) > 2 else 0
+        if len(vals) < 3:        # always R, X, status (User's Guide p. 264)
+            raise ValueError(f"incomplete :FETC? reply {vals!r}")
+        R, X, status = vals[0], vals[1], int(vals[2])
         return R, X, status
 
     def close_instrument(self):
@@ -963,11 +967,15 @@ class TimeScan_Backend:
                     return None
             else:
                 time.sleep(delay)
+            if delay >= 10.0 and str(lcr.instrument.query(":FUNC:IMP?")).strip().upper() != "RX":
+                raise ConnectionError("the E4980A is not in RX mode (switched off and on "
+                                      "during the delay?)")
             lcr.instrument.write(":TRIG:IMM")
             lcr.instrument.query("*OPC?")  # Wait for operation complete
             vals = lcr.instrument.query_ascii_values(":FETC?")
-            R, X = vals[0], vals[1]
-            status = int(vals[2]) if len(vals) > 2 else 0
+            if len(vals) < 3:        # always R, X, status (User's Guide p. 264)
+                raise ValueError(f"incomplete :FETC? reply {vals!r}")
+            R, X, status = vals[0], vals[1], int(vals[2])
             return R, X, status
 
     def reconnect(self):

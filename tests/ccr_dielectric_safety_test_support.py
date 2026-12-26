@@ -547,7 +547,7 @@ class FakeE4980A:
         self.fail = list(fail)
         self.fetch = [100.0, -1000.0, 0.0]
         self.replies = {"*IDN?": E4980A_IDN, "*OPT?": options, ":SYST:ERR?": '+0,"No error"',
-                        ":BIAS:VOLT?": "+0", "*OPC?": "1", ":CORR:LENG?": "+1", ":CORR:METH?": "SING",
+                        ":BIAS:VOLT?": "+0", "*OPC?": "1", ":FUNC:IMP?": "RX", ":CORR:LENG?": "+1", ":CORR:METH?": "SING",
                         ":CORR:OPEN:STAT?": "1", ":CORR:SHOR:STAT?": "1", ":CORR:LOAD:STAT?": "0"}
         self.replies.update(replies or {})
 

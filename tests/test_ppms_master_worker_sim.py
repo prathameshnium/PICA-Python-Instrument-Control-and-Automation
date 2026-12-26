@@ -768,10 +768,15 @@ class VirtualRun:
         gui.lcr_params = {"sample_name": "SimSample", "delay": 0.0}
         gui.save_dir = str(tmp_path)
 
-        def measure(freq):
+        def measure(freq, read_t):
             self.sleep(10.0)
+            lost = False
             while any(a <= self.ppms_min < b for a, b in (lcr or [])):
                 self.sleep(60.0)
+                lost = True
+            for _ in range(5 if lost else 0):     # as _lcr_measure_forever does
+                if np.isfinite(read_t()) or not gui.is_running:
+                    break
             return 100.0, -50.0, 0
         gui._lcr_measure_forever = measure
         phase = {"kind": "TSCAN", "label": "Tscan Run1_0Oe", "detail": "",

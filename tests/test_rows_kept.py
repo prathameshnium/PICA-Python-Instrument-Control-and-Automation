@@ -56,7 +56,7 @@ def lock(monkeypatch):
 
 
 def test_copies_are_the_same():
-    assert len(COPIES) == 28, sorted(COPIES)
+    assert len(COPIES) == 31, sorted(COPIES)
     assert len(set(COPIES.values())) == 1
 
 

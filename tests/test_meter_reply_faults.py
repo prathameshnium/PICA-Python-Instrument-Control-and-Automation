@@ -349,6 +349,7 @@ def test_e4980a_short_reply_is_one_missed_point(reply, rel, monkeypatch):
     backend = next(v for v in vars(mod).values() if isinstance(v, type) and hasattr(v, "perform_measurement"))
     lcr = object.__new__(backend)
     lcr.instrument = MagicMock()
+    lcr.instrument.query.return_value = "RX"        # asked after a failed point
     lcr.instrument.query_ascii_values.side_effect = [[5.0, -7.0, 0.0], reply, [5.0, -7.0, 0.0]]
     log = []
     meter = mod.MeterRetry("E4980A", log.append, check=lambda: None)

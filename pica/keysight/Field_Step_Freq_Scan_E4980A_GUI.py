@@ -404,15 +404,16 @@ def build_header_lines(info):
 def parse_fetch_reply(text):
     """':FETC?' reply '<A>,<B>,<status>' -> (A, B, status).
 
-    A and B are the two function values (R and X in RX mode). A missing
-    status field counts as 0 (normal). Raises ValueError on garbage.
+    A and B are the two function values (R and X in RX mode). The meter
+    always sends the status too (User's Guide p. 264). Raises ValueError on
+    garbage and on an incomplete reply.
     """
     parts = [p.strip() for p in str(text).strip().split(",") if p.strip()]
-    if len(parts) < 2:
+    if len(parts) < 3:
         raise ValueError(f"Unexpected FETCh reply: {text!r}")
     a = float(parts[0])
     b = float(parts[1])
-    status = int(float(parts[2])) if len(parts) > 2 else 0
+    status = int(float(parts[2]))
     return a, b, status
 
 
@@ -786,6 +787,65 @@ def open_thermometer(kind, address, channel="A", log=None):
 # E4980A BACKEND  (copied from Frequency_Scan_E4980A_GUI.py; same SCPI)
 # ===============================================================================
 
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._save_bytes(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _save_bytes(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._save_bytes(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._save_bytes(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
@@ -829,6 +889,10 @@ class LCR_Backend:
             self.instrument.write(f":BIAS:VOLT {v:.3f}")
             time.sleep(dwell)
 
+    # False after a set-up that failed half way (link lost again): the meter would
+    # answer, but with another mode or AC level than the run asked for.
+    _set_up = True
+
     def initialize_instrument(self, p):
         """Configures the instrument for a Frequency sweep using R-X function."""
         self.params = p
@@ -840,6 +904,7 @@ class LCR_Backend:
         inst.read_termination = "\n"
         inst.write_termination = "\n"
         self.instrument = inst
+        self._set_up = False                     # True at the end of this function
 
         idn = inst.query("*IDN?").strip()
         if "E4980" not in idn:
@@ -917,6 +982,8 @@ class LCR_Backend:
                 time.sleep(1.0)
 
         self._check_errors("configuration")
+        self._set_up = True
+        self._last_point_at = time.monotonic()
         return idn
 
     def reconnect(self):
@@ -925,16 +992,41 @@ class LCR_Backend:
         time.sleep(1.0)
         return self.initialize_instrument(self.params)
 
+    # LCR-IDLE-1. Seconds without a point after which the mode is asked again;
+    # after a failed point it is always asked.
+    RECHECK_IDLE_S = 10.0
+    _last_point_at = None
+
+    def _check_after_wait(self):
+        """The meter sits unused while a setpoint is reached or the run is
+        paused, or was silent for a moment. If it was switched off and on, or
+        changed by hand, :FETC? still answers, but with Cp-D numbers that would
+        be saved as R and X. The error makes the run set the meter up again."""
+        last = self._last_point_at
+        if last is None or time.monotonic() - last < self.RECHECK_IDLE_S:
+            return
+        mode = str(self.instrument.query(":FUNC:IMP?")).strip().upper()
+        if mode != "RX":
+            raise ConnectionError(f"the E4980A is in {mode or 'an unknown'} mode, not RX "
+                                  "(switched off and on, or changed by hand?)")
+
     def perform_measurement(self, freq, delay):
         """Set frequency, settle, trigger one measurement, fetch R, X, status."""
         if not self.instrument:
             raise ConnectionError("Instrument is not connected.")
+        if not self._set_up:
+            raise ConnectionError("The E4980A set-up was not finished.")
+        self._check_after_wait()
+        self._last_point_at = -math.inf          # stays so if this point fails
         self.instrument.write(f":FREQ {freq}")
         time.sleep(delay)
+        if delay >= self.RECHECK_IDLE_S:
+            self._check_after_wait()
         self.instrument.write(":TRIG:IMM")
         self.instrument.query("*OPC?")
-        reply = self.instrument.query(":FETC?")
-        return parse_fetch_reply(reply)
+        point = parse_fetch_reply(self.instrument.query(":FETC?"))
+        self._last_point_at = time.monotonic()
+        return point
 
     def ensure_rx_mode(self):
         """Query :FUNC:IMP? and reconnect() if the E4980A explicitly
@@ -2020,6 +2112,8 @@ class FieldStepFreqScanGUI:
         """Queue one request for the Tk thread. Safe from any thread."""
         self._events.put(event)
 
+    _window_gone = False
+
     def _drain_events(self):
         pending = []
         try:
@@ -2035,7 +2129,7 @@ class FieldStepFreqScanGUI:
         if self._plot_dirty:
             self._plot_dirty = False
             self._refresh_plot()
-        if not self._close_requested:
+        if not self._window_gone:        # also while closing: rows not saved are logged
             try:
                 self.root.after(self.EVENT_POLL_MS, self._drain_events)
             except tk.TclError:
@@ -2094,7 +2188,11 @@ class FieldStepFreqScanGUI:
                              f"({rec['status']})")
         self._plot_dirty = True
         stopped = rec["status"] != "complete"
-        if stopped:
+        if rec.get("unsaved"):           # and the field marker does not move on
+            self._set_status("ROWS NOT SAVED - free the disk, then press Measure "
+                             "or close the window", self.CLR_ACCENT_RED)
+            self._beep(3)
+        elif stopped:
             self._set_status(f"STOPPED - {rec['points']} points saved to "
                              f"{os.path.basename(rec['file'])}", self.CLR_ACCENT_GOLD)
             self._beep(2)
@@ -2201,7 +2299,8 @@ class FieldStepFreqScanGUI:
                         self.lcr.close_instrument()
                     except Exception:
                         pass
-                    self._post("scan_failed", str(e))
+                    self._post("scan_failed", str(e) + (
+                        "" if self._finish_rows() else " - ROWS NOT SAVED, see the log"))
                     self._w_warn_bias_not_off()
                 elif kind == "poll_T":
                     self._post("temp", None, f"comm error: {e}")
@@ -2380,7 +2479,66 @@ class FieldStepFreqScanGUI:
         fh.flush()
         os.fsync(fh.fileno())
 
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = RowKeeper(self.log)
+            # A window that is closed while the worker hangs in a meter reading
+            # saves the rows itself: one at a time.
+            keeper.lock, append = threading.RLock(), keeper.append
+
+            def locked_append(*args, **kwargs):
+                with keeper.lock:
+                    return append(*args, **kwargs)
+            keeper.append = locked_append
+            self._row_keeper = keeper
+        return keeper
+
+    def _finish_rows(self):
+        """A file that is still locked gets its last rows in a second file
+        (_RESCUED_) next to it. Rows that cannot be written there either (disk
+        full, folder gone) stay in memory and are tried again at the next Start
+        and when the window closes. -> True when nothing is left in memory."""
+        with self._keeper().lock:
+            return self._finish_rows_locked()
+
+    def _finish_rows_locked(self):
+        keeper = self._keeper()
+        if not keeper.waiting:
+            return True
+        waiting, saved = dict(keeper.waiting), []
+        save = keeper._save_bytes
+
+        def save_and_note(path, data):
+            save(path, data)
+            saved.append(data)
+        keeper._save_bytes = save_and_note
+        try:
+            keeper.finish()
+        finally:
+            keeper._save_bytes = save
+        keeper.waiting = {path: data for path, data in waiting.items()
+                          if not any(data is done for done in saved)}
+        for path, data in keeper.waiting.items():
+            keeper.log(f"WARNING: {data.count(bytes([10]))} line(s) of {os.path.basename(path)} are "
+                       "still in memory (disk full or folder gone?). Free or reconnect it: they "
+                       "are tried again at the next Start and when this window closes.")
+        return not keeper.waiting
+
+    def _may_close(self):
+        """False: rows are still in memory and the user wants to keep them."""
+        if self._finish_rows() or getattr(self, "_rows_given_up", False):
+            return True
+        self._rows_given_up = messagebox.askyesno(
+            "Rows not saved",
+            "Some measured rows could not be written yet (disk full or folder "
+            "gone?).\n\nClose anyway and lose them? With No they are kept: free "
+            "the disk, they are saved when the window closes.",
+            icon="warning", default="no")
+        return self._rows_given_up
+
     def _w_measure(self, job):
+        self._finish_rows()              # rows of the last scan, if any still wait
         p = job["params"]
         freqs = job["frequencies"]
         field = job["field_oe"]
@@ -2441,51 +2599,51 @@ class FieldStepFreqScanGUI:
                     f"WARNING: H = {format_field(field)} Oe: E4980A "
                     f"RX-mode check/reconnect failed ({e}) — continuing "
                     "to retry loop.")
-        with open(path, "a", encoding="ascii", errors="replace") as fh:
-            while idx < len(freqs):
-                if self.stop_event.is_set():
-                    status_word = f"stopped after {idx} of {len(freqs)} points"
-                    break
-                f = freqs[idx]
+        keeper = self._keeper()          # a full or lost disk does not end the scan
+        while idx < len(freqs):
+            if self.stop_event.is_set():
+                status_word = f"stopped after {idx} of {len(freqs)} points"
+                break
+            f = freqs[idx]
+            try:
+                R, X, st = self.lcr.perform_measurement(f, p["delay"])
+            except Exception as e:
+                if self._w_comm_recover(f"E4980A measurement @ {f:g} Hz", e):
+                    continue                       # retry this point
+                status_word = f"stopped during reconnect after {idx} points"
+                break
+            if (st in (-1, 1, 2)
+                    or not math.isfinite(R) or not math.isfinite(X)
+                    or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
+                self.log(f"WARNING: f={f:g} Hz overload/invalid reading "
+                         f"(R={R}, X={X}, status={st}: {e4980a_status_note(st, True)}); "
+                         "NaN for derived values.")
+                vals = [float("nan")] * 18
+            else:
+                if st != 0:
+                    self.log(f"WARNING: f={f:g} Hz returned status {st} "
+                             f"({e4980a_status_note(st)}).")
                 try:
-                    R, X, st = self.lcr.perform_measurement(f, p["delay"])
-                except Exception as e:
-                    if self._w_comm_recover(f"E4980A measurement @ {f:g} Hz", e):
-                        continue                       # retry this point
-                    status_word = f"stopped during reconnect after {idx} points"
-                    break
-                if (st in (-1, 1, 2)
-                        or not math.isfinite(R) or not math.isfinite(X)
-                        or abs(R) >= 9.0e37 or abs(X) >= 9.0e37):
-                    self.log(f"WARNING: f={f:g} Hz overload/invalid reading "
-                             f"(R={R}, X={X}, status={st}: {e4980a_status_note(st, True)}); "
-                             "NaN for derived values.")
+                    vals = calculate_impedance_parameters(f, R, X)
+                except Exception as calc_err:
+                    self.log(f"Calc error at {f:g} Hz: {calc_err}; NaN for derived values.")
                     vals = [float("nan")] * 18
-                else:
-                    if st != 0:
-                        self.log(f"WARNING: f={f:g} Hz returned status {st} "
-                                 f"({e4980a_status_note(st)}).")
-                    try:
-                        vals = calculate_impedance_parameters(f, R, X)
-                    except Exception as calc_err:
-                        self.log(f"Calc error at {f:g} Hz: {calc_err}; NaN for derived values.")
-                        vals = [float("nan")] * 18
-                # live temperature between points (cheap query)
-                if self.thermo is not None and time.time() - last_T_poll >= self.T_POLL_IN_SCAN_S:
-                    last_T_poll = time.time()
-                    tv, traw = self._w_read_T_tolerant()
-                    self._post("temp", tv, traw)
-                    latest_T = tv
-                    if tv is not None:
-                        t_min = tv if t_min is None else min(t_min, tv)
-                        t_max = tv if t_max is None else max(t_max, tv)
-                t_meas = float("nan") if latest_T is None else float(latest_T)
-                row = [f] + vals + [t_nom, field, t_meas]
-                row_str = COL_SEP.join(f"{v:.6E}" for v in row)
-                rows.append(row_str)
-                self._durable_write(fh, row_str + "\n")     # fsync per point
-                self._post("point", idx, f, vals[4], vals[2])
-                idx += 1
+            # live temperature between points (cheap query)
+            if self.thermo is not None and time.time() - last_T_poll >= self.T_POLL_IN_SCAN_S:
+                last_T_poll = time.time()
+                tv, traw = self._w_read_T_tolerant()
+                self._post("temp", tv, traw)
+                latest_T = tv
+                if tv is not None:
+                    t_min = tv if t_min is None else min(t_min, tv)
+                    t_max = tv if t_max is None else max(t_max, tv)
+            t_meas = float("nan") if latest_T is None else float(latest_T)
+            row = [f] + vals + [t_nom, field, t_meas]
+            row_str = COL_SEP.join(f"{v:.6E}" for v in row)
+            rows.append(row_str)
+            keeper.append(path, row_str + "\n", encoding="ascii")   # fsync per point
+            self._post("point", idx, f, vals[4], vals[2])
+            idx += 1
 
         t_end, raw = self._w_read_T_tolerant()
         if self.thermo is not None:
@@ -2502,16 +2660,32 @@ class FieldStepFreqScanGUI:
                      "status": status_word})
         # Rewrite the file with the completed header (T_end etc.), atomically:
         # write a temp file, fsync, then replace. Rows are already on disk in
-        # the original, so a crash here loses nothing.
+        # the original (or wait in the keeper), so a crash here loses nothing.
+        tmp_done = False
         try:
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="ascii", errors="replace") as fh:
                 self._durable_write(fh, "\n".join(build_header_lines(info)) + "\n"
                                     + "\n".join(rows) + ("\n" if rows else ""))
-            os.replace(tmp, path)
+            tmp_done = True
+            with keeper.lock:                    # a closing window may save rows too
+                os.replace(tmp, path)
+                keeper.waiting.pop(path, None)   # the new file has every row
         except Exception as e:
-            self.log(f"WARNING: could not update the file header with T_end: {e} "
-                     "(data rows are intact).")
+            self.log(f"WARNING: could not update the file header with T_end: {e}")
+            try:
+                if tmp_done:                     # locked (Excel?): keep the full copy
+                    stem, ext = os.path.splitext(path)
+                    rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+                    with keeper.lock:
+                        os.replace(tmp, rescue)
+                        keeper.waiting.pop(path, None)
+                    self.log(f"The complete scan is in {os.path.basename(rescue)}.")
+                else:
+                    os.remove(tmp)
+            except OSError:
+                pass
+        unsaved = not self._finish_rows()
 
         try:
             self.lcr.close_instrument()
@@ -2526,7 +2700,7 @@ class FieldStepFreqScanGUI:
         self._post("scan_done", {
             "field": field, "field_idx": job["field_idx"], "t_nominal": t_nom,
             "t_start": t_start, "t_end": t_end, "file": path,
-            "status": status_word, "points": idx,
+            "status": status_word, "points": idx, "unsaved": unsaved,
         })
         self._w_warn_bias_not_off()      # after scan_done: its banner stays
 
@@ -2550,20 +2724,32 @@ class FieldStepFreqScanGUI:
             pass
 
     def _on_closing(self):
+        if self._close_requested:        # already closing
+            return
         if self.is_running:
             if not messagebox.askyesno("Exit", "A scan is running. Stop it and exit?"):
                 return
             self.stop_event.set()
+        elif not self._may_close():      # asked before the worker is ended
+            return
         self._close_requested = True
         self._worker_quit.set()
         self.cmd_queue.put(("quit",))
         self._close_deadline = time.time() + 15.0
         self._poll_worker_exit_then_destroy()
 
+    CLOSE_AGAIN_S = 20
+
     def _poll_worker_exit_then_destroy(self):
         if self.worker.is_alive() and time.time() < self._close_deadline:
             self.root.after(200, self._poll_worker_exit_then_destroy)
             return
+        if not self._may_close():        # the worker is gone: only trying again helps
+            self._set_status(f"ROWS NOT SAVED - free the disk. Closing is tried again "
+                             f"in {self.CLOSE_AGAIN_S} s.", self.CLR_ACCENT_RED)
+            self.root.after(self.CLOSE_AGAIN_S * 1000, self._poll_worker_exit_then_destroy)
+            return
+        self._window_gone = True
         self.root.destroy()
 
 

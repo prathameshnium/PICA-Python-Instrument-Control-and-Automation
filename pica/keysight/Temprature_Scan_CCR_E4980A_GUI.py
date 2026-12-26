@@ -2968,6 +2968,10 @@ class LCR_Backend:
                          "Turn it off on the CORRECTION page if that is not wanted.")
         self.corr_found, self.corr_warnings = found, warns
 
+    # False after a set-up that failed half way (link lost again): the meter would
+    # answer, but with another mode or AC level than the run asked for.
+    _set_up = True
+
     def initialize_instrument(self, p):
         """Configures the instrument for a multi-frequency R-X measurement."""
         print("\n--- [Backend] Initializing Keysight E4980A ---")
@@ -2991,6 +2995,7 @@ class LCR_Backend:
                 pass
             raise
         self.instrument = inst
+        self._set_up = False                     # True at the end of this function
 
         self.has_opt001 = "001" in inst.query("*OPT?")
 
@@ -3070,7 +3075,9 @@ class LCR_Backend:
                 time.sleep(1.0)
 
         self._check_errors("configuration")
+        self._set_up = True
         inst.timeout = self.MEAS_TIMEOUT_MS
+        self._last_point_at = time.monotonic()
         print(f"  Connected & configured (RX mode): {idn}")
 
     def _wait_or_stop(self, seconds):
@@ -3080,20 +3087,46 @@ class LCR_Backend:
             return False
         return self.stop_event.wait(max(0.0, seconds))
 
+    # LCR-IDLE-1. Seconds without a point after which the mode is asked again;
+    # after a failed point it is always asked.
+    RECHECK_IDLE_S = 10.0
+    _last_point_at = None
+
+    def _check_after_wait(self):
+        """The meter sits unused while a setpoint is reached, or was silent for a
+        moment. If it was switched off and on, or changed by hand, :FETC? still
+        answers, but with Cp-D numbers that would be saved as R and X. The error
+        makes the run set the meter up again."""
+        last = self._last_point_at
+        if last is None or time.monotonic() - last < self.RECHECK_IDLE_S:
+            return
+        mode = str(self.instrument.query(":FUNC:IMP?")).strip().upper()
+        if mode != "RX":
+            raise ConnectionError(f"the E4980A is in {mode or 'an unknown'} mode, not RX "
+                                  "(switched off and on, or changed by hand?)")
+
     def perform_measurement(self, freq, delay, wait=None):
         """Set frequency, settle, trigger one measurement, fetch R, X, status.
         `wait(seconds)` -> True on Stop replaces the plain delay (the heating
         workers pass one that also watches the safety cutoff)."""
         if not self.instrument:
             raise ConnectionError("Instrument is not connected.")
+        if not self._set_up:
+            raise ConnectionError("The E4980A set-up was not finished.")
+        self._check_after_wait()
+        self._last_point_at = -math.inf          # stays so if this point fails
         self.instrument.write(f":FREQ {freq}")
         if (wait or self._wait_or_stop)(delay):
             raise StopRequested("Stop pressed during the per-frequency delay.")
+        if delay >= self.RECHECK_IDLE_S:
+            self._check_after_wait()
         self.instrument.write(":TRIG:IMM")
         self.instrument.query("*OPC?")  # Wait for operation complete
         vals = self.instrument.query_ascii_values(":FETC?")
-        R, X = vals[0], vals[1]
-        status = int(vals[2]) if len(vals) > 2 else 0
+        if len(vals) < 3:        # always R, X, status (User's Guide p. 264)
+            raise ValueError(f"incomplete :FETC? reply {vals!r}")
+        R, X, status = vals[0], vals[1], int(vals[2])
+        self._last_point_at = time.monotonic()
         return R, X, status
 
     def close_instrument(self):

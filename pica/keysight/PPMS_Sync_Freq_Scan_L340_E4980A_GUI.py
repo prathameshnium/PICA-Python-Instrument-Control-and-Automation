@@ -1294,6 +1294,10 @@ class LCR_Backend:
             self.instrument.write(f":BIAS:VOLT {v:.3f}")
             time.sleep(dwell)
 
+    # False after a set-up that failed half way (link lost again): the meter would
+    # answer, but with another mode or AC level than the run asked for.
+    _set_up = True
+
     def initialize_instrument(self, p):
         print("\n--- [LCR] Initializing E4980A ---")
         self.params = p
@@ -1306,6 +1310,7 @@ class LCR_Backend:
         inst.read_termination = "\n"
         inst.write_termination = "\n"
         self.instrument = inst
+        self._set_up = False                     # True at the end of this function
 
         idn = inst.query("*IDN?").strip()
         if "E4980" not in idn:
@@ -1367,20 +1372,48 @@ class LCR_Backend:
                 time.sleep(1.0)
 
         self._check_errors("configuration")
+        self._set_up = True
+        self._last_point_at = time.monotonic()
         print(f"  E4980A configured: {idn}")
+
+    # LCR-IDLE-1. Seconds without a point after which the mode is asked again;
+    # after a failed point it is always asked.
+    RECHECK_IDLE_S = 10.0
+    _last_point_at = None
+
+    def _check_after_wait(self):
+        """The meter sits unused while a setpoint is reached or the run is
+        paused, or was silent for a moment. If it was switched off and on, or
+        changed by hand, :FETC? still answers, but with Cp-D numbers that would
+        be saved as R and X. The error makes the run set the meter up again."""
+        last = self._last_point_at
+        if last is None or time.monotonic() - last < self.RECHECK_IDLE_S:
+            return
+        mode = str(self.instrument.query(":FUNC:IMP?")).strip().upper()
+        if mode != "RX":
+            raise ConnectionError(f"the E4980A is in {mode or 'an unknown'} mode, not RX "
+                                  "(switched off and on, or changed by hand?)")
 
     def perform_measurement(self, freq, delay):
         if not self.instrument:
             raise ConnectionError("Instrument not connected.")
+        if not self._set_up:
+            raise ConnectionError("The E4980A set-up was not finished.")
+        self._check_after_wait()
+        self._last_point_at = -math.inf          # stays so if this point fails
         self.instrument.write(f":FREQ {freq}")
         time.sleep(delay)
+        if delay >= self.RECHECK_IDLE_S:
+            self._check_after_wait()
         self.instrument.write(":TRIG:IMM")
         # Block until the triggered measurement is actually complete
         # before fetching. *OPC? returns "1" when the prior command finishes.
         self.instrument.query("*OPC?")
         vals = self.instrument.query_ascii_values(":FETC?")
-        R, X = vals[0], vals[1]
-        status = int(vals[2]) if len(vals) > 2 else 0
+        if len(vals) < 3:        # always R, X, status (User's Guide p. 264)
+            raise ValueError(f"incomplete :FETC? reply {vals!r}")
+        R, X, status = vals[0], vals[1], int(vals[2])
+        self._last_point_at = time.monotonic()
         return R, X, status
 
     def ensure_rx_mode(self):
@@ -4631,6 +4664,30 @@ class PPMSSyncGUI:
         self._glitch_candidate = None
         return True
 
+    T_TOO_OLD_S = 60.0
+    _last_temp_at = None
+
+    def _recent_temp(self):
+        """The last valid temperature, NaN when it is from before an outage:
+        the sample can be far from it by now."""
+        at = self._last_temp_at
+        if at is not None and time.monotonic() - at > self.T_TOO_OLD_S:
+            return float("nan")
+        return self._last_temp
+
+    def _row_temp(self, temp, target):
+        """The temperature for a data row. A refused reading falls back to the
+        last valid one. If that is too old: NaN, but after a large step T is
+        read once more, GLITCH-1 takes it from the second reading on. (Not for
+        a dead sensor: the sweep must keep its pace.)"""
+        if not math.isfinite(temp):
+            temp = self._recent_temp()
+            if (not math.isfinite(temp) and self.is_running
+                    and self._glitch_candidate is not None):
+                time.sleep(1.0)
+                temp = self._log_temperature_point(target, 1)
+        return temp
+
     def _log_temperature_point(self, target, measuring_flag):
         """Reads the probe thermometer, writes a durable CSV row, queues
         the plot message. On a comm failure the thermometer is
@@ -4660,7 +4717,7 @@ class PPMSSyncGUI:
         rdgst_txt = describe_reading_status(rdgst)
         valid = (not rdgst_txt) and self._validate_probe_reading(temp)
         if valid:
-            self._last_temp = temp
+            self._last_temp, self._last_temp_at = temp, time.monotonic()
         else:
             self._glitch_candidate = None if rdgst_txt \
                 else self._glitch_candidate
@@ -4812,9 +4869,15 @@ class PPMSSyncGUI:
             # DATA-1: read the probe BEFORE writing the row so each row
             # carries the temperature at which that point was measured;
             # a glitched read (NaN) falls back to the last valid value.
+            measured_at = time.monotonic()
             temp = self._log_temperature_point(target_temp,
                                                measuring_flag=1)
-            row_T = temp if math.isfinite(temp) else self._last_temp
+            valid_at = self._last_temp_at
+            row_T = self._row_temp(temp, target_temp)
+            if self._last_temp_at != valid_at:
+                temp = row_T             # read again: also for median and drift
+            if time.monotonic() - measured_at > self.T_TOO_OLD_S:
+                row_T = float("nan")     # silent thermometer: not of this point
             if math.isfinite(temp):
                 sweep_temps.append(temp)
             row = [freq] + vals + [row_T]

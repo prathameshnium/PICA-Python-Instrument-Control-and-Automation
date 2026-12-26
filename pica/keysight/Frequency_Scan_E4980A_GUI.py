@@ -268,6 +268,11 @@ class RowKeeper:
 class LCR_Backend:
     """Handles all SCPI communication with the Keysight E4980A."""
 
+    SETUP_TIMEOUT_MS = 15000
+    MEAS_TIMEOUT_MS = 60000       # low-freq + LONG + autorange can be slow
+    CLOSE_TIMEOUT_MS = 3000       # only short commands: do not hang on a dead link
+    bias_uncertain = False        # True from bias on until read back off
+
     def __init__(self):
         self.instrument = None
         self.params = {}
@@ -318,7 +323,7 @@ class LCR_Backend:
         inst = self.rm.open_resource(p["lcr_visa"])
         idn_verified = False
         try:
-            inst.timeout = 60000  # 60 s; low-freq + LONG + autorange can be slow
+            inst.timeout = self.SETUP_TIMEOUT_MS      # raised below, for the points
             inst.read_termination = "\n"
             inst.write_termination = "\n"
             self.instrument = inst
@@ -338,6 +343,11 @@ class LCR_Backend:
                 raise ValueError(f"|DC Bias| > {v_bias_max} V safety limit.")
             if not (0 < p["ac_bias"] <= v_ac_max):
                 raise ValueError(f"AC level outside 0-{v_ac_max} Vrms safety limit.")
+            if (not self.has_opt001 and abs(p["dc_bias"]) >= 1e-9
+                    and p["dc_bias"] not in (1.5, 2.0)):
+                raise ValueError(
+                    "Without Option 001, DC bias must be 0, 1.5 or 2 V."
+                )
 
             # Instrument configuration
             inst.write("*RST; *CLS")
@@ -388,6 +398,7 @@ class LCR_Backend:
                 inst.write(":BIAS:STAT OFF")
             else:
                 inst.write(":BIAS:VOLT 0")
+                self.bias_uncertain = True
                 inst.write(":BIAS:STAT ON")
                 time.sleep(0.5)
                 
@@ -395,20 +406,21 @@ class LCR_Backend:
                     print(f"  Ramping DC Bias to {p['dc_bias']} V...")
                     self.safe_ramp_dc_bias(p["dc_bias"])
                 else:
-                    if p["dc_bias"] not in (1.5, 2.0):
-                        raise ValueError(
-                            "Without Option 001, DC bias must be 0, 1.5 or 2 V."
-                        )
                     inst.write(f":BIAS:VOLT {p['dc_bias']}")
                     time.sleep(1.0)  # Graceful settle for discrete bias step
 
             self._check_errors("configuration")
+            if abs(p["dc_bias"]) < 1e-9:
+                self.bias_uncertain = False      # switched off above, no error reported
+            inst.timeout = self.MEAS_TIMEOUT_MS
             print(f"  Connected & configured (RX mode): {idn}")
         except Exception:
             if idn_verified:
                 try:
+                    inst.timeout = self.CLOSE_TIMEOUT_MS
                     inst.write(":BIAS:VOLT 0")
                     inst.write(":BIAS:STAT OFF")
+                    self._confirm_bias_off(inst)
                 except Exception:
                     pass
             try:
@@ -425,20 +437,59 @@ class LCR_Backend:
 
         self.instrument.write(f":FREQ {freq}")
         time.sleep(delay)  # settle at the new frequency
+        if delay >= 10.0 and str(self.instrument.query(":FUNC:IMP?")).strip().upper() != "RX":
+            raise ConnectionError("the E4980A is not in RX mode (switched off and on "
+                                  "during the delay?)")
 
         self.instrument.write(":TRIG:IMM")  # trigger one measurement (BUS armed)
         self.instrument.query("*OPC?")  # Wait for operation complete
         vals = self.instrument.query_ascii_values(":FETC?")
+        if len(vals) < 3:        # always R, X, status (User's Guide p. 264)
+            raise ValueError(f"incomplete :FETC? reply {vals!r}")
 
-        R, X = vals[0], vals[1]
-        status = int(vals[2]) if len(vals) > 2 else 0
-        return R, X, status
+        return vals[0], vals[1], int(vals[2])
+
+    def reconnect(self):
+        """Close and set the meter up again with the Start settings (also
+        right after a power cut)."""
+        if self.instrument:
+            self.close_instrument()
+        self.initialize_instrument(self.params)
+
+    def _confirm_bias_off(self, inst):
+        """After :BIAS:STAT OFF. Asked only when the bias had been on."""
+        if self.bias_uncertain and float(inst.query(":BIAS:STAT?")) == 0:
+            self.bias_uncertain = False
 
     def close_instrument(self):
+        """-> False if the DC bias was on and is not confirmed off."""
         print("--- [Backend] Closing instrument connection. ---")
         inst = self.instrument
+        if not inst and self.bias_uncertain:
+            # The link was lost with the bias on: open the session once more,
+            # only to switch the bias off.
+            try:
+                inst = self.rm.open_resource(self.params["lcr_visa"])
+                inst.timeout = self.CLOSE_TIMEOUT_MS
+                inst.read_termination = inst.write_termination = "\n"
+                if "E4980" not in inst.query("*IDN?"):
+                    raise ConnectionError("not an E4980A")
+            except Exception as e:
+                print(f"  CRITICAL: cannot reach the E4980A to switch the bias off: {e}")
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+                return False
+            self.instrument = inst
         if not inst:
-            return
+            return True
+        try:
+            inst.timeout = self.CLOSE_TIMEOUT_MS
+            if self.bias_uncertain:
+                inst.clear()             # no old reply may answer :BIAS:STAT? below
+        except Exception:
+            pass
         ramped = False
         if self.has_opt001:
             try:
@@ -455,6 +506,7 @@ class LCR_Backend:
                 print(f"  Warning setting :BIAS:VOLT 0: {e}")
         try:
             inst.write(":BIAS:STAT OFF")
+            self._confirm_bias_off(inst)
         except Exception as e:
             print(f"  Warning sending :BIAS:STAT OFF: {e}")
         try:
@@ -469,6 +521,7 @@ class LCR_Backend:
             print(f"  Warning closing VISA session: {e}")
         finally:
             self.instrument = None
+        return not self.bias_uncertain
 
 
 # ===============================================================================
@@ -1796,6 +1849,8 @@ class LCR_Freq_GUI:
                     and self.worker_thread.is_alive())):
             self.log("Sweep is already active or stopping.")
             return
+        self._finish_rows()              # rows of the last sweep, if any still wait
+        self._close_after_stop = False
         try:
             # Extract VISA address from combobox (format: "address  ->  IDN")
             visa_val = self.lcr_combobox.get()
@@ -1954,6 +2009,9 @@ class LCR_Freq_GUI:
 
         except Exception as e:
             self.log(f"ERROR during startup: {traceback.format_exc()}")
+            if (getattr(self.backend, "bias_uncertain", False) is True
+                    and self.backend.close_instrument() is False):
+                self._warn_bias_not_off()
             messagebox.showerror(
                 "Initialization Error",
                 f"Could not start sweep.\n\n{e}",
@@ -2003,11 +2061,13 @@ class LCR_Freq_GUI:
         self._finalize_stop(reason)
 
     def _finalize_stop(self, reason):
+        self._log_what_is_queued()
+        bias_doubt = False
         try:
-            self.backend.close_instrument()
+            bias_doubt = self.backend.close_instrument() is False
         except Exception as e:
             self.log(f"WARNING: error closing instrument: {e}")
-        self._keeper().finish()
+        rows_saved = self._finish_rows()
 
         self.lbl_current_freq.config(text="Measuring: STOPPED")
         self.start_button.config(state="normal")
@@ -2017,15 +2077,71 @@ class LCR_Freq_GUI:
             advanced.config(state="normal")
         self._stopping = False
 
+        if bias_doubt:
+            self._warn_bias_not_off()
         if self._close_after_stop:
-            self.root.destroy()
+            self._close_window()
             return
+        if not rows_saved:
+            messagebox.showwarning(
+                "Rows not saved",
+                "The last rows of this sweep could not be written (disk full or "
+                "folder gone?). They are kept in memory: free the disk, then press "
+                "Start or close the window.")
 
         if not reason:
             messagebox.showinfo(
                 "Info",
                 "Sweep stopped and instrument disconnected.",
             )
+
+    def _warn_bias_not_off(self):
+        self.log("CRITICAL: the DC bias was NOT confirmed off. "
+                 "Check the E4980A before touching the sample.")
+        messagebox.showwarning(        # the log is gone once the window closes
+            "DC bias",
+            "The DC bias was NOT confirmed off (no answer from the E4980A).\n\n"
+            "Check the meter before touching the sample.",
+        )
+
+    def _log_what_is_queued(self):
+        """The queue is not read any more after Stop: its last messages about
+        lost readings still go to the log."""
+        data_queue = getattr(self, "data_queue", None)
+        while data_queue is not None and not data_queue.empty():
+            item = data_queue.get_nowait()
+            if item[0] == "LOG":
+                self.log(item[1])
+
+    # Waits between tries when the meter does not answer; the last one repeats.
+    RETRY_WAITS_S = (1, 2, 5, 10, 30, 60)
+
+    def _measure_until_ok(self, freq):
+        """One point. A lost link or a damaged reply does not end the sweep:
+        the meter is set up again and the same frequency is measured again,
+        until Stop. -> (R, X, status), or None on Stop."""
+        def log(text):
+            self.data_queue.put(("LOG", text, None, None, None))
+
+        try:
+            return self.backend.perform_measurement(freq, self.sweep_delay)
+        except Exception as e:
+            log(f"WARNING: no reading at {freq:g} Hz ({e}). Trying again until Stop.")
+        tries = 0
+        while not self.stop_event.wait(
+                self.RETRY_WAITS_S[min(tries, len(self.RETRY_WAITS_S) - 1)]):
+            tries += 1
+            try:
+                self.backend.reconnect()
+                if self.stop_event.is_set():
+                    break
+                result = self.backend.perform_measurement(freq, self.sweep_delay)
+            except Exception as e:
+                log(f"WARNING: try {tries} at {freq:g} Hz failed: {e}")
+                continue
+            log(f"E4980A is back and set up again; the sweep goes on at {freq:g} Hz.")
+            return result
+        return None
 
     def _sweep_loop(self):
         """Worker thread: performs measurements and puts data in queue."""
@@ -2038,9 +2154,10 @@ class LCR_Freq_GUI:
                     break
                 
                 # Use the delay captured from the main thread
-                R, X, status = self.backend.perform_measurement(
-                    target_f, self.sweep_delay
-                )
+                result = self._measure_until_ok(target_f)
+                if result is None:
+                    break                        # Stop
+                R, X, status = result
                 self.data_queue.put((target_f, R, X, status, i))
                 
             # Signal completion
@@ -2063,6 +2180,8 @@ class LCR_Freq_GUI:
                 if f == "DONE":
                     self._handle_sweep_completion()
                     return
+                elif f == "LOG":
+                    self.log(R)
                 elif f == "ERROR":
                     self._handle_sweep_error(R, X)
                     return
@@ -2414,13 +2533,63 @@ class LCR_Freq_GUI:
             # Stop already in progress — just close once it finishes.
             self._close_after_stop = True
         else:
-            self.root.destroy()
+            self._close_window()
 
     def _keeper(self):
         keeper = self.__dict__.get('_row_keeper')
         if keeper is None:
-            keeper = self._row_keeper = RowKeeper(self.log)
+            keeper = RowKeeper(self.log)
+            # A window that is closed while the worker hangs in a meter reading
+            # saves the rows itself: one at a time.
+            keeper.lock, append = threading.RLock(), keeper.append
+
+            def locked_append(*args, **kwargs):
+                with keeper.lock:
+                    return append(*args, **kwargs)
+            keeper.append = locked_append
+            self._row_keeper = keeper
         return keeper
+
+    def _finish_rows(self):
+        """A file that is still locked gets its last rows in a second file
+        (_RESCUED_) next to it. Rows that cannot be written there either (disk
+        full, folder gone) stay in memory and are tried again at the next Start
+        and when the window closes. -> True when nothing is left in memory."""
+        with self._keeper().lock:
+            return self._finish_rows_locked()
+
+    def _finish_rows_locked(self):
+        keeper = self._keeper()
+        if not keeper.waiting:
+            return True
+        waiting, saved = dict(keeper.waiting), []
+        save = keeper._save_bytes
+
+        def save_and_note(path, data):
+            save(path, data)
+            saved.append(data)
+        keeper._save_bytes = save_and_note
+        try:
+            keeper.finish()
+        finally:
+            keeper._save_bytes = save
+        keeper.waiting = {path: data for path, data in waiting.items()
+                          if not any(data is done for done in saved)}
+        for path, data in keeper.waiting.items():
+            keeper.log(f"WARNING: {data.count(bytes([10]))} line(s) of {os.path.basename(path)} are "
+                       "still in memory (disk full or folder gone?). Free or reconnect it: they "
+                       "are tried again at the next Start and when this window closes.")
+        return not keeper.waiting
+
+    def _close_window(self):
+        """Close now, after one more try to save rows still in memory."""
+        if not self._finish_rows() and not messagebox.askyesno(
+                "Rows not saved",
+                "Some measured rows could not be written yet (disk full or "
+                "folder gone?). They are lost if you close now.\n\nClose anyway?",
+                icon="warning", default="no"):
+            return
+        self.root.destroy()
 
     def _process_sweep_point(self, f, R, X, status=0):
         overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD

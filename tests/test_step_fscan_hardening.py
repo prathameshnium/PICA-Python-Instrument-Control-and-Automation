@@ -52,7 +52,10 @@ def test_worker_paths_fsync():
     for fn in (m.CombinedGUI._log_temperature_point,
                m.CombinedGUI._run_frequency_sweep,
                m.CombinedGUI._write_summary_row):
-        assert "fsync" in inspect.getsource(fn), fn.__name__
+        src = inspect.getsource(fn)
+        assert "_add_csv_row(" in src or "keeper.append(" in src, fn.__name__
+    assert "_keeper().append(" in inspect.getsource(m.CombinedGUI._add_csv_row)
+    assert "fsync" in inspect.getsource(m.RowKeeper._save_bytes)
 
 
 def test_sweep_retries_after_comm_recovery():

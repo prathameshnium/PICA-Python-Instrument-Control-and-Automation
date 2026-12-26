@@ -330,9 +330,9 @@ class E4980A_CorrectionBackend:
         self._q("*OPC?")
         reply = self._q(":FETC?")
         parts = [float(x) for x in reply.split(",")]
-        a, b = parts[0], parts[1]
-        status = int(parts[2]) if len(parts) > 2 else 0
-        return a, b, status
+        if len(parts) < 3:       # always both values and the status (p. 264)
+            raise ValueError(f"incomplete :FETC? reply {reply!r}")
+        return parts[0], parts[1], int(parts[2])
 
 
 # ===============================================================================

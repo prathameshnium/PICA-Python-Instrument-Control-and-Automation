@@ -799,6 +799,7 @@ class E4980ALink:
         self.sleep(BIAS_ON_SETTLE_S)
 
         self.check_errors("configuration")
+        self._last_point_at = time.monotonic()
 
     def snapshot(self):
         """Instrument-side settings for the file header (query only)."""
@@ -891,14 +892,24 @@ class E4980ALink:
         self.freq = freq
         self.write(f":FREQ {freq}")
 
+    _last_point_at = None        # LCR-IDLE-1
+
     def trigger_and_fetch(self):
-        """One bus-triggered measurement: R, X, status."""
+        """One bus-triggered measurement: R, X, status. After 10 s without one
+        (long hold, ladder pause) the mode is asked first: a meter switched off
+        and on meanwhile would answer with Cp-D numbers and no bias."""
+        if self._last_point_at is not None and time.monotonic() - self._last_point_at >= 10.0:
+            mode = self.query(":FUNC:IMP?").strip().upper()
+            if mode != "RX":
+                raise BusError(f"the E4980A is in {mode or 'an unknown'} mode, not RX "
+                               "(switched off and on?)")
         self.write(":TRIG:IMM")
         self.query("*OPC?")
         vals = self.query_floats(":FETC?")
-        if len(vals) < 2:
+        if len(vals) < 3:        # always both values and the status (p. 264)
             raise BusError(f"short :FETC? reply: {vals}")
-        status = int(vals[2]) if len(vals) > 2 else 0
+        status = int(vals[2])
+        self._last_point_at = time.monotonic()
         return vals[0], vals[1], status
 
     def fetch_monitors(self):
@@ -1062,6 +1073,10 @@ class CVWorker:
                         raise StopRequested()
                     try:
                         self.link.reconnect()
+                        # The bias was just put back: settle as at every point.
+                        if what == "measure" and wait_with_stop(
+                                self.p["delay"], self.stop_event, sleep=self.sleep):
+                            raise StopRequested()
                         break
                     except BusError as exc2:
                         attempt += 1
@@ -1202,8 +1217,9 @@ class CVWorker:
                     self.with_retry(lambda v=v: self.link.ramp_bias(v), "set bias")
                     if wait_with_stop(p["delay"], self.stop_event, sleep=self.sleep):
                         raise StopRequested()
-                    R, X, status = self.with_retry(self.link.trigger_and_fetch, "measure")
-                    mons = self.with_retry(self.link.fetch_monitors, "monitors")
+                    (R, X, status), mons = self.with_retry(
+                        lambda: (self.link.trigger_and_fetch(), self.link.fetch_monitors()),
+                        "measure")       # both again after a fault: one measurement per row
                     t_s = self.t_s()
                     stamp = iso_now()
                     if status in NAN_STATUSES:

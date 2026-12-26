@@ -494,11 +494,10 @@ def test_parse_fetch_reply_three_fields():
 def test_parse_fetch_reply_status_and_missing_status():
     a, b, st = m.parse_fetch_reply("1.0,2.0,+1")
     assert (a, b, st) == (1.0, 2.0, 1)
-    assert m.parse_fetch_reply("1.0,2.0") == (1.0, 2.0, 0)
 
 
 def test_parse_fetch_reply_garbage_raises():
-    for bad in ("", "abc", "1.0"):
+    for bad in ("", "abc", "1.0", "1.0,2.0"):    # the meter always sends the status
         try:
             m.parse_fetch_reply(bad)
         except ValueError:

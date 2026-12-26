@@ -41,6 +41,8 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 import matplotlib                                             # noqa: E402
+
+import pytest
 matplotlib.use("Agg")
 
 KEYSIGHT = os.path.join(project_root, "pica", "keysight")
@@ -384,9 +386,10 @@ def test_fetc_reply_is_parsed_as_a_b_status():
         # A non-zero status is carried, not dropped.
         lcr.instrument = FakeE4980A(fetch=(1.0, 2.0, 4))
         assert lcr.perform_measurement(1e4, 0.0)[2] == 4, key
-        # A two-field reply (no status) degrades to status 0, not a crash.
+        # A two-field reply (no status) is damaged: the run asks again.
         lcr.instrument = FakeE4980A(fetch=(1.0, 2.0))
-        assert lcr.perform_measurement(1e4, 0.0)[2] == 0, key
+        with pytest.raises(ValueError):
+            lcr.perform_measurement(1e4, 0.0)
 
 
 def test_e4980a_setup_sequence_is_the_same_on_the_bus_in_every_pair():

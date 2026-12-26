@@ -219,6 +219,7 @@ import os
 import time
 import math
 import csv
+import io
 import queue
 import threading
 import atexit
@@ -689,6 +690,65 @@ class Lakeshore_Backend:
 # ============================================================
 # BACKEND: Keysight E4980A
 # ============================================================
+class RowKeeper:
+    """Appends text to data files. While a file cannot be opened (another
+    program has it) its rows are kept in memory, in order, and written as soon
+    as it is free. Never raises for a locked or missing file."""
+
+    def __init__(self, log):
+        self.log, self.waiting = log, {}         # path -> bytes not written yet
+
+    def append(self, path, text, eol=os.linesep, encoding="utf-8"):
+        data = self.waiting.pop(path, b"")
+        was_locked = bool(data)
+        data += text.replace("\n", eol).encode(encoding, "replace")
+        try:
+            self._save_bytes(path, data)
+        except OSError as exc:
+            self.waiting[path] = data
+            if not was_locked:
+                self.log(f"WARNING: cannot write {os.path.basename(path)} ({exc}). The run goes on; "
+                         "its rows are kept and written as soon as the file is free.")
+            return False
+        if was_locked:
+            self.log(f"{os.path.basename(path)} can be written again; no rows were lost.")
+        return True
+
+    @staticmethod
+    def _save_bytes(path, data):
+        with open(path, "ab", buffering=0) as fh:
+            start = fh.seek(0, os.SEEK_END)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[fh.write(view):]
+            except OSError:
+                fh.truncate(start)               # no half row, nothing twice
+                raise
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass                             # written: do not write it again
+
+    def finish(self):
+        """At the end of a run: a file that is still locked gets a second file."""
+        for path in list(self.waiting):
+            data = self.waiting.pop(path)
+            stem, ext = os.path.splitext(path)
+            rescue = f"{stem}_RESCUED_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            try:
+                self._save_bytes(path, data)
+                continue
+            except OSError:
+                pass
+            try:
+                self._save_bytes(rescue, data)
+                self.log(f"WARNING: {os.path.basename(path)} is still locked. Its last rows are in "
+                         f"{os.path.basename(rescue)}.")
+            except OSError as exc:
+                self.log(f"WARNING: the last rows of {os.path.basename(path)} could not be written: {exc}")
+
+
 class LCR_Backend:
     DATA_HEADER = (
         "Frequency\tQ\tD\tG(1/Rp)\tB\tCp\tLp\tCs\tLs\tlZl\ttheta\tchi\t"
@@ -738,7 +798,7 @@ class LCR_Backend:
         inst = self.rm.open_resource(p["lcr_visa"])
         idn_verified = False
         try:
-            inst.timeout = 60000
+            inst.timeout = self.SETUP_TIMEOUT_MS
             inst.read_termination = "\n"
             inst.write_termination = "\n"
             self.instrument = inst
@@ -799,10 +859,13 @@ class LCR_Backend:
                     time.sleep(1.0)
 
             self._check_errors("configuration")
+            inst.timeout = self.MEAS_TIMEOUT_MS
+            self._last_point_at = time.monotonic()
             print(f"  E4980A configured: {idn}")
         except Exception:
             if idn_verified:
                 try:
+                    inst.timeout = self.CLOSE_TIMEOUT_MS
                     inst.write(":BIAS:VOLT 0")
                     inst.write(":BIAS:STAT OFF")
                 except Exception:
@@ -825,18 +888,46 @@ class LCR_Backend:
         self.instrument = None
         self.initialize_instrument(self.params)
 
+    # LCR-IDLE-1. Seconds without a point after which the mode is asked again;
+    # after a failed point it is always asked.
+    RECHECK_IDLE_S = 10.0
+    _last_point_at = None
+    # T is not watched during these commands, so only the points wait long.
+    SETUP_TIMEOUT_MS = 15000
+    MEAS_TIMEOUT_MS = 60000
+    CLOSE_TIMEOUT_MS = 3000
+
+    def _check_after_wait(self):
+        """The meter sits unused while a setpoint is reached, or was silent for a
+        moment. If it was switched off and on, or changed by hand, :FETC? still
+        answers, but with Cp-D numbers that would be saved as R and X. The error
+        makes the run set the meter up again."""
+        last = self._last_point_at
+        if last is None or time.monotonic() - last < self.RECHECK_IDLE_S:
+            return
+        mode = str(self.instrument.query(":FUNC:IMP?")).strip().upper()
+        if mode != "RX":
+            raise ConnectionError(f"the E4980A is in {mode or 'an unknown'} mode, not RX "
+                                  "(switched off and on, or changed by hand?)")
+
     def perform_measurement(self, freq, delay):
         if not self.instrument:
             raise ConnectionError("Instrument not connected.")
+        self._check_after_wait()
+        self._last_point_at = -math.inf          # stays so if this point fails
         self.instrument.write(f":FREQ {freq}")
         time.sleep(delay)
+        if delay >= self.RECHECK_IDLE_S:
+            self._check_after_wait()
         self.instrument.write(":TRIG:IMM")
         # MIN-6: block until the triggered measurement is actually complete
         # before fetching. *OPC? returns "1" when the prior command finishes.
         self.instrument.query("*OPC?")
         vals = self.instrument.query_ascii_values(":FETC?")
-        R, X = vals[0], vals[1]
-        status = int(vals[2]) if len(vals) > 2 else 0
+        if len(vals) < 3:        # always R, X, status (User's Guide p. 264)
+            raise ValueError(f"incomplete :FETC? reply {vals!r}")
+        R, X, status = vals[0], vals[1], int(vals[2])
+        self._last_point_at = time.monotonic()
         return R, X, status
 
     def close_instrument(self):
@@ -844,6 +935,10 @@ class LCR_Backend:
         inst = self.instrument
         if not inst:
             return
+        try:
+            inst.timeout = self.CLOSE_TIMEOUT_MS
+        except Exception:
+            pass
         ramped = False
         if self.has_opt001:
             try:
@@ -1967,6 +2062,7 @@ class CombinedGUI:
         except Exception as e:
             messagebox.showerror("Config Error", str(e)); return
 
+        self._finish_rows()               # rows of the last run, if any still wait
         self.set_ui_state(running=True)
         self.is_running = True
         self._worker_phase = None
@@ -2296,13 +2392,49 @@ class CombinedGUI:
     # embedded Passive v1.3/1.4 pattern — PICA programs do not
     # import from each other)
     # ============================================================
-    def _comm_recover(self, context, err):
+    WATCH_T_S = 2.0      # T while nothing is measured: logged, safety stops act
+    LS_RETRY_S = 10.0    # a silent Lakeshore, inside a longer wait
+
+    def _watch_temperature(self, target):
+        """One T reading while the meter is silent or the sweep is paused.
+        -> "ok", "lost" (no answer, also after a reconnect) or "end" (kill
+        switch: the heater is off, the run ends). The soft limit goes up.
+        Not _get_status_hardened(): it would start a recovery inside this one."""
+        for again in (True, False):
+            try:
+                status = self.ls_backend.get_status()
+                break
+            except Exception as e:
+                self._put_gui_msg("log", text=f"Lakeshore read failed while waiting: {e}")
+                if not again:
+                    return "lost"
+                try:
+                    self.ls_backend.reconnect()
+                except Exception:
+                    return "lost"
+        try:
+            self._log_temperature_point(target, measuring_flag=0, status=status)
+        except SoftLimitAbort:
+            raise
+        except RuntimeError:
+            return "end"
+        return "ok"
+
+    def _comm_recover(self, context, err, watch_target=None):
         """Close and re-open BOTH sessions with escalating backoff
         (5→10→30→60 s) until they respond or the user stops. The
         Lakeshore keeps executing its last ramp while the link is
         down — its reconnect is session-only and never re-sends
-        setpoints. Returns False only if Stop was requested."""
+        setpoints. Returns False only if Stop was requested.
+        `watch_target` (the setpoint) when only the meter was lost.
+        The heater is on, so T is read, logged and checked all the time the
+        Lakeshore answers, also when only the meter stays silent after both
+        were lost."""
         attempt = 1
+        next_watch = 0.0
+        ls_answers = watch_target is not None
+        target = next((t for t in (watch_target, self._current_target)
+                       if t is not None), float("nan"))
         self._put_gui_msg("log",
             text=f"⚠️ COMM ERROR during {context}: {err} — entering "
                  "retry-forever reconnect (Stop stays responsive).")
@@ -2317,18 +2449,54 @@ class CombinedGUI:
             while time.time() < deadline:
                 if self._process_cmd_queue() or not self.is_running:
                     return False
+                if watch_target is not None and self._skip_requested:
+                    self._skip_requested = False
+                    self._put_gui_msg("log",
+                        text="⏭ Remaining sweep skipped by user.")
+                    return False
+                if time.time() >= next_watch:
+                    if not ls_answers:           # back before the next attempt?
+                        try:
+                            self.ls_backend.reconnect()
+                            ls_answers = True
+                        except Exception:
+                            pass
+                    if ls_answers:
+                        seen = self._watch_temperature(target)
+                        if seen == "end":
+                            return False
+                        ls_answers = seen != "lost"
+                    next_watch = time.time() + (
+                        self.WATCH_T_S if ls_answers else self.LS_RETRY_S)
                 time.sleep(0.5)
+            if self._process_cmd_queue() or not self.is_running:
+                return False                     # Stop came during a slow read
             try:
+                ls_answers = False
                 idn = self.ls_backend.reconnect()
+                ls_answers = True
+                # The meter may take long to fail: look at T first.
+                seen = self._watch_temperature(target)
+                if seen == "end":
+                    return False
+                if seen == "lost":
+                    ls_answers = False
+                    raise ConnectionError("the Lakeshore stopped answering again")
+                if self._process_cmd_queue() or not self.is_running:
+                    return False
                 self.lcr_backend.reconnect()
                 self._put_gui_msg("log",
                     text=f"✅ Reconnected after {attempt} attempt(s) "
                          f"(Lakeshore: {idn}). Resuming sequence.")
                 return True
+            except SoftLimitAbort:
+                raise
             except Exception as e:
                 self._put_gui_msg("log",
                     text=f"Reconnect attempt #{attempt} failed: {e}")
                 attempt += 1
+                if not ls_answers:               # it was just tried
+                    next_watch = time.time() + self.LS_RETRY_S
         return False
 
     def _get_status_hardened(self):
@@ -2350,10 +2518,8 @@ class CombinedGUI:
         self.start_time = time.time()
         # CRIT-2: no worker-side `_heater_series` — heater plot values
         # travel through the gui_queue and are accumulated in plot_heater.
-        self.data_file = None
-        self.csv_writer = None
-        self.summary_file = None
-        self.summary_writer = None
+        self.tlog_path = None
+        self.sum_path = None
         try:
             # --- Connect Lakeshore ---
             self._put_gui_msg("log", text="Connecting to Lakeshore 350…")
@@ -2367,33 +2533,27 @@ class CombinedGUI:
 
             # --- Open combined temperature log (§3c) ---
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            tlog_path = os.path.join(
+            self.tlog_path = os.path.join(
                 self.save_dir,
                 f"{self.lcr_params['sample_name']}_{stamp}_TempLog.csv",
             )
-            self.data_file = open(tlog_path, "w", newline="")
-            self.csv_writer = csv.writer(self.data_file)
-            self.csv_writer.writerow(
+            self._new_csv(
+                self.tlog_path,
                 ["Timestamp", "Elapsed_s", "Target_K", "Temperature_K",
                  "Heater_pct", "Measuring", "Ramp_rate_K_min", "Phase"]
             )
-            self.data_file.flush()
-            os.fsync(self.data_file.fileno())   # HARD-3
-            self._put_gui_msg("log", text=f"Temperature log: {tlog_path}")
+            self._put_gui_msg("log", text=f"Temperature log: {self.tlog_path}")
 
             # ADV-6: per-setpoint stabilization summary
-            sum_path = os.path.join(
+            self.sum_path = os.path.join(
                 self.save_dir,
                 f"{self.lcr_params['sample_name']}_{stamp}_StabSummary.csv",
             )
-            self.summary_file = open(sum_path, "w", newline="")
-            self.summary_writer = csv.writer(self.summary_file)
-            self.summary_writer.writerow(
+            self._new_csv(
+                self.sum_path,
                 ["Setpoint_K", "Ramp_rate_K_min", "Approach_mode",
                  "Start_time", "End_time", "Stabilization_s", "Outcome"])
-            self.summary_file.flush()
-            os.fsync(self.summary_file.fileno())   # HARD-3
-            self._put_gui_msg("log", text=f"Stabilization summary: {sum_path}")
+            self._put_gui_msg("log", text=f"Stabilization summary: {self.sum_path}")
 
             total_pts = len(self.setpoint_floats) * len(self.sweep_frequencies)
             done_pts = 0
@@ -2547,13 +2707,12 @@ class CombinedGUI:
         """ADV-6: one row per setpoint in the stabilization summary CSV."""
         try:
             side = self.params["approach_side"] or "two-stage"
-            self.summary_writer.writerow(
+            self._add_csv_row(
+                self.sum_path,
                 [f"{target:.4f}", f"{rate:.3f}", side,
                  t_start.strftime("%Y-%m-%d %H:%M:%S"),
                  datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                  f"{elapsed:.1f}", outcome])
-            self.summary_file.flush()
-            os.fsync(self.summary_file.fileno())   # HARD-3
         except Exception as e:
             self._put_gui_msg("log", text=f"WARN: summary write failed: {e}")
 
@@ -2789,14 +2948,14 @@ class CombinedGUI:
         except Exception as e:
             self._put_gui_msg("log", text=f"Dynamic PID failed: {e}")
 
-    def _log_temperature_point(self, target, measuring_flag):
+    def _log_temperature_point(self, target, measuring_flag, status=None):
         """Reads Lakeshore, checks overtemp, writes CSV row, queues plot msg.
 
         CRIT-1: the unused `heater=None` kwarg/parameter has been removed;
         this function always reads the heater itself via get_status().
         Raises RuntimeError if the kill switch trips.
         """
-        temp, _, htr = self._get_status_hardened()  # HARD-2
+        temp, _, htr = status or self._get_status_hardened()  # HARD-2
         rd_code, rd_text = getattr(self.ls_backend, "last_reading_status", (0, ""))
         ht_code, ht_text = getattr(self.ls_backend, "last_heater_status", (0, "No error"))
         if not math.isfinite(temp):
@@ -2853,17 +3012,59 @@ class CombinedGUI:
         elapsed = time.time() - self.start_time
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         phase = "PAUSED" if self._paused else (self._worker_phase or "")
-        self.csv_writer.writerow(
+        self._add_csv_row(
+            self.tlog_path,
             [now_str, f"{elapsed:.2f}", f"{target:.4f}", f"{temp:.4f}",
              f"{htr:.2f}", measuring_flag,
              f"{self._current_rate:.3f}", phase]
         )
-        self.data_file.flush()
-        os.fsync(self.data_file.fileno())   # HARD-3
+        keeper = self._keeper()
+        with keeper.lock:
+            if keeper.waiting and self.tlog_path not in keeper.waiting:
+                for path in list(keeper.waiting):    # the disk works: write the others now
+                    keeper.append(path, "")
         # CRIT-2: heater value rides on the queue msg; no worker-side list.
         self._put_gui_msg("temp_point", t=elapsed, temp=temp, target=target,
                           measuring=measuring_flag, heater=htr)
         return temp, _, htr
+
+    # ROWS-KEPT-1: every row is written and fsync'ed at once (HARD-3); while a
+    # file is locked or the disk is full the rows wait and the run goes on.
+    def _keeper(self):
+        keeper = self.__dict__.get('_row_keeper')
+        if keeper is None:
+            keeper = RowKeeper(self._log_rows)
+            # A window that is closed while the worker hangs in a meter reading
+            # saves the rows itself: one at a time.
+            keeper.lock, append = threading.RLock(), keeper.append
+
+            def locked_append(*args, **kwargs):
+                with keeper.lock:
+                    return append(*args, **kwargs)
+            keeper.append = locked_append
+            self._row_keeper = keeper
+        return keeper
+
+    def _log_rows(self, text):
+        """The queue is not read before Start and after the end of a run."""
+        if threading.current_thread() is threading.main_thread():
+            self.log(text)
+        else:
+            self._put_gui_msg("log", text=text)
+
+    @staticmethod
+    def _new_csv(path, header):
+        """At Start: a folder that cannot be written ends the run here,
+        before the heater is on."""
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(header)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def _add_csv_row(self, path, values):
+        text = io.StringIO()
+        csv.writer(text).writerow(values)
+        self._keeper().append(path, text.getvalue(), eol="\n")   # has \r\n already
 
     def _run_frequency_sweep(self, target_temp, done_pts, total_pts):
         """Runs the E4980A frequency sweep at one stable setpoint.
@@ -2873,92 +3074,138 @@ class CombinedGUI:
         fname = (f"{self.lcr_params['sample_name']}_{target_temp:.2f}K_"
                  f"{stamp}_FreqScan.txt")
         fpath = os.path.join(self.save_dir, fname)
-        with open(fpath, "w", encoding="utf-8") as f:
-            f.write(f"# Sample: {self.lcr_params['sample_name']} | T_set = {target_temp} K | "
-                    f"AC: {self.lcr_params['ac_bias']} V | DC: {self.lcr_params['dc_bias']} V | "
-                    f"APER: {self.lcr_params['aper']}\n")
-            f.write(self.lcr_backend.DATA_HEADER + "\n")
-            self._worker_phase = "SWEEP"
-            # HARD-2: while-loop so a frequency point can be RETRIED
-            # after a comm recovery instead of abandoning the sweep.
-            idx = 0
-            while idx < len(self.sweep_frequencies):
-                freq = self.sweep_frequencies[idx]
-                if not self.is_running:
+        keeper = self._keeper()
+        keeper.append(fpath,
+                f"# Sample: {self.lcr_params['sample_name']} | T_set = {target_temp} K | "
+                f"AC: {self.lcr_params['ac_bias']} V | DC: {self.lcr_params['dc_bias']} V | "
+                f"APER: {self.lcr_params['aper']}\n"
+                + self.lcr_backend.DATA_HEADER + "\n")
+        self._worker_phase = "SWEEP"
+        # HARD-2: while-loop so a frequency point can be RETRIED
+        # after a comm recovery instead of abandoning the sweep.
+        idx = 0
+        while idx < len(self.sweep_frequencies):
+            freq = self.sweep_frequencies[idx]
+            if not self.is_running:
+                break
+            # check for stop / pid updates mid-sweep
+            if self._process_cmd_queue():
+                break
+            if not self.is_running:
+                break
+            # ADV-3: skip aborts the remainder of this sweep
+            if self._skip_requested:
+                self._skip_requested = False
+                self._put_gui_msg("log",
+                    text="⏭ Remaining sweep skipped by user.")
+                break
+            # ADV-3: pause holds between frequency points
+            next_watch = 0.0
+            while self._paused and self.is_running:
+                self._put_gui_msg("status",
+                    text=f"PAUSED (sweep at {target_temp} K)",
+                    color=self.CLR_ACCENT_GOLD)
+                if self._process_cmd_queue() or not self._paused:
                     break
-                # check for stop / pid updates mid-sweep
-                if self._process_cmd_queue():
-                    break
-                if not self.is_running:
-                    break
-                # ADV-3: skip aborts the remainder of this sweep
-                if self._skip_requested:
-                    self._skip_requested = False
-                    self._put_gui_msg("log",
-                        text="⏭ Remaining sweep skipped by user.")
-                    break
-                # ADV-3: pause holds between frequency points
-                while self._paused and self.is_running:
-                    self._put_gui_msg("status",
-                        text=f"PAUSED (sweep at {target_temp} K)",
-                        color=self.CLR_ACCENT_GOLD)
-                    if self._process_cmd_queue():
+                if time.time() >= next_watch:    # the heater holds the setpoint
+                    seen = self._watch_temperature(target_temp)
+                    if seen == "end":
                         break
-                    time.sleep(1.0)
-                if not self.is_running:
-                    break
-                try:
-                    R, X, status = self.lcr_backend.perform_measurement(
-                        freq, self.lcr_params["delay"]
-                    )
-                except Exception as e:
-                    # HARD-2: reconnect forever, then retry THIS point
-                    # (was: log + abandon the rest of the sweep).
-                    if self._comm_recover(
-                            f"E4980A measurement @ {freq:g} Hz", e):
-                        continue
-                    break   # stop requested during recovery
-                # MIN-6 / FINAL-C-03: surface non-zero E4980A status words or
-                # overload (±9.9E37); keep all raw instrument data & save status.
-                overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
-                            or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
-                if status != 0 or overload:
-                    ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
-                    self._put_gui_msg("log",
-                        text=f"⚠️ E4980A status {status}{ov_tag} @ {freq:.1f} Hz — "
-                             f"{e4980a_status_note(status, overload)} (row kept, status saved)")
-                vals = self.calculate_impedance_parameters(freq, R, X)
-                row = [freq] + vals + [target_temp]
-                f.write("\t".join(f"{v:.6E}" for v in row) + f"\t{int(status):d}\n")
-                f.flush()
-                os.fsync(f.fileno())   # HARD-3: survive a power cut
-                # Interleaved temperature log (flag=1) — §3c/§3d
-                try:
-                    self._log_temperature_point(target_temp, measuring_flag=1)
-                except SoftLimitAbort:
-                    raise    # ADV-4: graceful abort must reach the worker
-                except RuntimeError:
-                    break
-                done_pts += 1
-                self._put_gui_msg("scan_point", freq=freq, cp=vals[4], g=vals[2],
-                                  progress=done_pts)
-                idx += 1   # HARD-2: advance only after a completed point
+                    next_watch = time.time() + (
+                        self.WATCH_T_S if seen == "ok" else self.LS_RETRY_S)
+                time.sleep(1.0)
+            if not self.is_running:
+                break
+            try:
+                R, X, status = self.lcr_backend.perform_measurement(
+                    freq, self.lcr_params["delay"]
+                )
+            except Exception as e:
+                # HARD-2: reconnect forever, then retry THIS point
+                # (was: log + abandon the rest of the sweep).
+                if self._comm_recover(
+                        f"E4980A measurement @ {freq:g} Hz", e,
+                        watch_target=target_temp):
+                    continue
+                break   # stop requested during recovery
+            # MIN-6 / FINAL-C-03: surface non-zero E4980A status words or
+            # overload (±9.9E37); keep all raw instrument data & save status.
+            overload = (abs(R) >= E4980A_OVERLOAD_THRESHOLD
+                        or abs(X) >= E4980A_OVERLOAD_THRESHOLD)
+            if status != 0 or overload:
+                ov_tag = " [OVERLOAD ±9.9E37]" if overload else ""
+                self._put_gui_msg("log",
+                    text=f"⚠️ E4980A status {status}{ov_tag} @ {freq:.1f} Hz — "
+                         f"{e4980a_status_note(status, overload)} (row kept, status saved)")
+            vals = self.calculate_impedance_parameters(freq, R, X)
+            row = [freq] + vals + [target_temp]
+            keeper.append(fpath, "\t".join(f"{v:.6E}" for v in row)
+                          + f"\t{int(status):d}\n")
+            # Interleaved temperature log (flag=1) — §3c/§3d
+            try:
+                self._log_temperature_point(target_temp, measuring_flag=1)
+            except SoftLimitAbort:
+                raise    # ADV-4: graceful abort must reach the worker
+            except RuntimeError:
+                break
+            done_pts += 1
+            self._put_gui_msg("scan_point", freq=freq, cp=vals[4], g=vals[2],
+                              progress=done_pts)
+            idx += 1   # HARD-2: advance only after a completed point
         self._worker_phase = None
-        self._put_gui_msg("log", text=f"Sweep saved: {fname}")
+        self._put_gui_msg("log", text=(
+            f"Sweep saved: {fname}" if fpath not in keeper.waiting else
+            f"WARNING: sweep measured, but rows of {fname} still wait for the disk."))
         return done_pts
 
     def _close_data_file(self):
-        for attr, label in (("data_file", "Temperature log"),
-                            ("summary_file", "Stabilization summary")):
-            f = getattr(self, attr, None)
-            if f:
-                try:
-                    f.flush(); f.close()
-                    self._put_gui_msg("log", text=f"{label} closed.")
-                except Exception:
-                    pass
-                finally:
-                    setattr(self, attr, None)
+        """End of the run. After COMPLETE or ERROR, so that this banner stays."""
+        if not self._finish_rows():
+            self._put_gui_msg("status",
+                text="ROWS NOT SAVED — free the disk, then press Start or close",
+                color=self.CLR_ACCENT_RED, final=True)
+            self._put_gui_msg("beep", times=5)
+
+    def _finish_rows(self):
+        """A file that is still locked gets its last rows in a second file
+        (_RESCUED_) next to it. Rows that cannot be written there either (disk
+        full, folder gone) stay in memory and are tried again at the next Start
+        and when the window closes. -> True when nothing is left in memory."""
+        with self._keeper().lock:
+            return self._finish_rows_locked()
+
+    def _finish_rows_locked(self):
+        keeper = self._keeper()
+        if not keeper.waiting:
+            return True
+        waiting, saved = dict(keeper.waiting), []
+        save = keeper._save_bytes
+
+        def save_and_note(path, data):
+            save(path, data)
+            saved.append(data)
+        keeper._save_bytes = save_and_note
+        try:
+            keeper.finish()
+        finally:
+            keeper._save_bytes = save
+        keeper.waiting = {path: data for path, data in waiting.items()
+                          if not any(data is done for done in saved)}
+        for path, data in keeper.waiting.items():
+            keeper.log(f"WARNING: {data.count(bytes([10]))} line(s) of {os.path.basename(path)} are "
+                       "still in memory (disk full or folder gone?). Free or reconnect it: they "
+                       "are tried again at the next Start and when this window closes.")
+        return not keeper.waiting
+
+    def _close_window(self):
+        """Close now, after one more try to save rows still in memory."""
+        if not self._finish_rows() and not messagebox.askyesno(
+                "Rows not saved",
+                "Some measured rows could not be written yet (disk full or "
+                "folder gone?). They are lost if you close now.\n\nClose anyway?",
+                icon="warning", default="no"):
+            return
+        self.root.destroy()
 
     # ------------------------------------------------------------
     # Shutdown / close
@@ -2973,9 +3220,14 @@ class CombinedGUI:
         except Exception:
             pass
 
+    _closing = False         # Stop was sent, the window waits for the worker
+
     def _on_closing(self):
+        if self._closing:
+            return
         if self.is_running:
             if messagebox.askyesno("Exit", "Sequence is running. Stop and exit?"):
+                self._closing = True
                 self.stop_sequence("User closed application.")
                 # Non-blocking shutdown: poll for worker exit with
                 # root.after instead of join() so the GUI stays alive
@@ -2985,7 +3237,7 @@ class CombinedGUI:
                 self._close_deadline = time.time() + 15.0
                 self._poll_worker_exit_then_destroy()
         else:
-            self.root.destroy()
+            self._close_window()
 
     def _poll_worker_exit_then_destroy(self):
         t = self.worker_thread
@@ -2999,7 +3251,8 @@ class CombinedGUI:
         if t is not None and t.is_alive():
             self.log("WARNING: worker did not exit within timeout; "
                      "closing anyway (atexit will clean up instruments).")
-        self.root.destroy()
+        self._closing = False            # rows not saved: the window may stay
+        self._close_window()
 
 
 # ============================================================
