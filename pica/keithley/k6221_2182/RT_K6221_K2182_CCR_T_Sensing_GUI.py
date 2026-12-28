@@ -3379,6 +3379,47 @@ def connect_k2182(rm, address: str):
     return dev, idn
 
 
+def k6221_output_off(k6221, last_current_a: float = 0.0, dead=None) -> List[str]:
+    """Ramp to 0, output off, read back with OUTP? (SOURCE-OFF-1, ported
+    26 Dec 2026); tried twice. [] only when the 6221 said that it is off.
+
+    The device clear comes before the off commands: it could drop one that is
+    still waiting, and after it no late "0" can pass for "off". dead (a list)
+    gets an entry if neither the clear nor an off command got through."""
+    if k6221 is None:
+        return []
+    problems: List[str] = []
+    cap_timeout(k6221, 2000)
+    for attempt in range(2):
+        problems = []
+        try:
+            k6221.clear()
+            time.sleep(0.2)
+        except Exception as e:
+            problems.append(f"K6221 device clear failed: {e}")
+            cap_timeout(k6221, DEAD_BUS_TIMEOUT_MS)
+        off = shutdown_k6221(k6221, last_current_a=0.0 if attempt else last_current_a, close=False)
+        lost = all(any(p.startswith(f"K6221 {cmd} failed") for p in off)
+                   for cmd in ("OUTP OFF", "SOUR:CLE:IMM"))
+        if off:
+            cap_timeout(k6221, DEAD_BUS_TIMEOUT_MS)
+        if lost:
+            if problems and dead is not None:
+                dead.append(True)
+            if problems:
+                return problems + off         # dead: no more timeouts
+        problems += off
+        try:
+            reply = str(k6221.query("OUTP?")).strip()
+            if not reads_off(reply):
+                problems.append(f"K6221 OUTP? reads '{reply}'")
+        except Exception as e:
+            problems.append(f"K6221 OUTP? failed: {e}")
+        if not problems:
+            break
+    return problems
+
+
 def safe_shutdown_k6221(ls350=None, ls340=None, k6221=None, k2182=None,
                         last_current_a: float = 0.0,
                         turn_off_ls350: bool = True,
@@ -3395,19 +3436,8 @@ def safe_shutdown_k6221(ls350=None, ls340=None, k6221=None, k2182=None,
         ))
     except Exception as e:
         ls_probs.append(f"LS350 shutdown failed: {e}")
-    k_dead = False
-    cap_timeout(k6221, 2000)
-    k_probs = shutdown_k6221(k6221, last_current_a=last_current_a, close=False)
-    if k_probs:
-        cap_timeout(k6221, DEAD_BUS_TIMEOUT_MS)
-        try:
-            k6221.clear()
-        except Exception:
-            k_dead = all(any(p.startswith(f"K6221 {cmd} failed") for p in k_probs)
-                         for cmd in ("OUTP OFF", "SOUR:CLE:IMM"))
-        else:
-            k_probs = (shutdown_k6221(k6221, last_current_a=0.0, close=False)
-                       or k_probs + ["K6221 OFF was sent again after a device clear"])
+    k_dead: List[bool] = []
+    k_probs = k6221_output_off(k6221, last_current_a, k_dead)
     cap_timeout(k2182, 2000)
     if k2182 is not None:
         try:
@@ -3434,7 +3464,7 @@ def safe_shutdown_k6221(ls350=None, ls340=None, k6221=None, k2182=None,
         except Exception as e:
             problems.append(f"Lake Shore close failed: {e}")
     k_probs, ls_probs, _sent = last_resort_ifc(
-        ls350, PrimaryOff("K6221", k6221_address, k_dead,
+        ls350, PrimaryOff("K6221", k6221_address, bool(k_dead),
                           ("SOUR:CURR 0", "OUTP OFF", "SOUR:CLE:IMM"),
                           (("OUTP?", reads_off),)),
         k_probs, ls_probs, log_fn=log_fn)
@@ -3506,6 +3536,8 @@ class K6221K2182CCRSensingGUI:
     GUARD_CHECK_EVERY = 5
     CONSOLE_MAX_LINES = 2000
     MAX_LS350_MISSES = 3
+    SOURCE_UNKNOWN = "K6221 OUTPUT NOT CONFIRMED OFF - CHECK ITS FRONT PANEL"
+    _k6221_problems = ()         # not empty: 6221 output OFF not confirmed
 
     CLR_BG_DARK = '#B8A392'
     CLR_HEADER = '#E5DCD3'
@@ -5085,10 +5117,12 @@ class K6221K2182CCRSensingGUI:
             )
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
+            if keithley is not None:      # never connected: an older alarm stays
+                self._k6221_problems = [p for p in probs if p.startswith("K6221")]
             if probs:
                 self.data_queue.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
-                self.data_queue.put(("log", "Shutdown clean: K6221 output OFF, sessions closed."))
+                self.data_queue.put(("log", "Shutdown clean: K6221 output OFF (read back), sessions closed."))
             # The rows first; the metadata, which may wait for a dead drive, last.
             if fh is not None:
                 warn = fh.close()
@@ -5138,6 +5172,10 @@ class K6221K2182CCRSensingGUI:
                 self._redraw_plots()
             except Exception as e:            # the rest of the run end must follow
                 self.log(f"GUI ERROR (non-fatal): {e}")
+            if self._k6221_problems:
+                self.log(f"CRITICAL: {self.SOURCE_UNKNOWN} ({'; '.join(self._k6221_problems)})")
+                self._beep()
+                self._terminal_status = (self.SOURCE_UNKNOWN, self.CLR_ACCENT_RED)
             if self._terminal_status is not None:
                 self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
             else:
@@ -5367,7 +5405,7 @@ class K6221K2182CCRSensingGUI:
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
-            self.root.destroy()
+            self._finish_close()          # warns if something may still be on
 
     def _poll_close_ready(self):
         if self.worker_done.is_set():
@@ -5391,16 +5429,22 @@ class K6221K2182CCRSensingGUI:
         self.root.after(100, self._poll_close_ready)
 
     def _finish_close(self, warned=False):
-        """Close the window; say so first if the heaters may still be on."""
+        """Close the window; say so first if the heaters or the 6221 may still be on."""
         if getattr(self, '_close_done', False):
             return
         self._close_done = True
-        problems = getattr(self, '_heater_problems', None)
-        if problems and not warned:
-            messagebox.showwarning(
-                "HEATER STATE UNKNOWN - CHECK LS350",
-                "Heater OFF was not confirmed:\n" + "\n".join(problems)
-                + "\n\nCheck the LS350 front panel.")
+        heater, source = getattr(self, '_heater_problems', None), self._k6221_problems
+        if (heater or source) and not warned:
+            titles, texts = [], []
+            if heater:
+                titles.append("HEATER STATE UNKNOWN - CHECK LS350")
+                texts.append("Heater OFF was not confirmed:\n" + "\n".join(heater)
+                             + "\n\nCheck the LS350 front panel.")
+            if source:
+                titles.append(self.SOURCE_UNKNOWN)
+                texts.append("Keithley 6221 output OFF was not confirmed:\n" + "\n".join(source)
+                             + "\n\nCheck the 6221 front panel: OUTPUT must be off.")
+            messagebox.showwarning(" | ".join(titles), "\n\n".join(texts))
         try:
             self.root.destroy()
         except tk.TclError:

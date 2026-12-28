@@ -1046,6 +1046,13 @@ class PyroelectricBackend:
                 heater_off_ok = False
                 try:
                     self.stop_ramp()  # RANGE 0 + RAMP 1,0,0: heater off
+                    time.sleep(0.1)
+                    if self.get_heater_range() != 0:
+                        self.stop_ramp()
+                        time.sleep(0.1)
+                        back = self.get_heater_range()
+                        if back != 0:
+                            raise RuntimeError(f"RANGE? still {back} after RANGE 0")
                     heater_off_ok = True
                 except Exception as e:
                     msg = f"Lakeshore 340 heater-off warning: {e}"

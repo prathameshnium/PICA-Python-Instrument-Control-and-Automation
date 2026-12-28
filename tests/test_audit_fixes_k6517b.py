@@ -320,7 +320,7 @@ def test_h3_02_poling_cli_stepped_hv_ramp_idn_and_fallback(monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
 
     fake_k = _FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
     mod.main(poling_voltage=100.0, duration_s=1)
 
     assert ("enable_source", 0.0) in fake_k.calls
@@ -334,7 +334,7 @@ def test_h3_02_poling_cli_stepped_hv_ramp_idn_and_fallback(monkeypatch):
 
     # Shutdown failure triggers raw fallback + adapter.close()
     fake_k2 = _FakeK6517B(fail_shutdown=True)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k2)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k2)
     mod.main(poling_voltage=50.0, duration_s=0)
     assert ":SOUR:VOLT:LEV 0" in fake_k2.writes
     assert ":OUTP OFF" in fake_k2.writes
@@ -343,7 +343,7 @@ def test_h3_02_poling_cli_stepped_hv_ramp_idn_and_fallback(monkeypatch):
 
     # Wrong *IDN? never enables HV
     fake_bad = _FakeK6517B(idn="LSCI,MODEL350,1,1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_bad)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_bad)
     mod.main(poling_voltage=100.0, duration_s=0)
     assert not any(c[0] == "enable_source" for c in fake_bad.calls)
     assert fake_bad.adapter.closed is True
@@ -880,7 +880,7 @@ def test_opus_blocker1_second_ctrl_c_during_ramp_down_still_kills_hv(kind, monke
             "Poling_K6517B_Instrument_Control.py"
         )
         monkeypatch.setattr(mod.time, "sleep", lambda s: None)
-        monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fk)
+        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fk)
         mod.main(poling_voltage=950.0, duration_s=0)
     elif kind == "iv_simple":
         mod = _load(
@@ -891,7 +891,7 @@ def test_opus_blocker1_second_ctrl_c_during_ramp_down_still_kills_hv(kind, monke
         monkeypatch.setattr(
             mod, "get_sweep_parameters",
             lambda: (0.0, 950.0, 2, 0.0, str(tmp_path / "iv.csv")))
-        monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fk)
+        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fk)
         monkeypatch.setattr(mod, "plot_results", lambda data: None)
         mod.main()
     else:

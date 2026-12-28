@@ -4194,9 +4194,23 @@ class AlphaDielectric:
     def reconnect(self):
         # Never assert GPIB IFC mid-run: it resets EVERY instrument on the
         # bus, including LS350/LS340.
+        self._link_lost = True        # until the Alpha is set up again
         self.backend.release_for_reconnect()
-        self.backend.connect(self.params['lcr_visa'], allow_ifc=False)
-        self.backend.initialize_instrument(self.params)
+        try:
+            self.backend.connect(self.params['lcr_visa'], allow_ifc=False)
+            self.backend.initialize_instrument(self.params)
+        except Exception as e:
+            if (type(e).__name__ != "StopRequested"
+                    and getattr(self.backend, "_alpha_rebooting", False)):
+                # Silent after *RST: only closes the session, so that close()
+                # asks the Alpha once more on a new one.
+                self.backend.close_instrument()
+            raise
+        self._link_lost = False
+
+    # A reconnect dropped the session and did not get a new one: the generator
+    # may still be on, and close() has no session to switch it off with.
+    _link_lost = False
 
     def close(self):
         """-> list of shutdown problems (empty = none known).
@@ -4207,6 +4221,16 @@ class AlphaDielectric:
         problem list (never silent []) and sets bus_dead iff clear() also failed."""
         self.bus_dead = False
         inst = self.backend.instrument
+        if inst is None and self._link_lost:
+            problems = off_on_fresh_session(self.backend.rm, self.off_again(), time.sleep)
+            if not problems:
+                self._link_lost = False
+                return []
+            # Opened, but took neither a device clear nor a command.
+            self.bus_dead = ("device clear failed" in problems[0]
+                             and "OFF read-back failed" in problems[-1])
+            return ["Alpha-AN generator OFF (ACV=0) not confirmed after a lost link: "
+                    + "; ".join(problems)]
         if inst is not None and not getattr(self.backend, "_alpha_rebooting", False):
             def _is_ok(reply):
                 return str(reply).strip(" \t\r\n\x00\x10") == "OK"
@@ -4262,6 +4286,7 @@ class AlphaDielectric:
         except Exception as e:
             print(f"  Alpha-AN close warning: {e}")
             return [f"Alpha-AN close warning: {e}"]
+        self._link_lost = False
         return []
 
     def off_again(self):
@@ -5978,6 +6003,19 @@ class DielectricCCRBase(AnalyzerPanel):
             'filepath': os.path.join(out_dir, f"{base}.csv"),
         }
 
+    _analyzer_problems = ()       # not empty: generator OFF not confirmed
+
+    def _show_analyzer_alarm(self):
+        """End of a run: say it on the banner if the analyzer may still be on
+        (a heater alarm there comes first; both are in the console)."""
+        if not self._analyzer_problems:
+            return
+        text = f"{self.ANALYZER_NAME} OUTPUT NOT CONFIRMED OFF: CHECK IT"
+        self.log(f"CRITICAL: {text} ({'; '.join(self._analyzer_problems)})")
+        self._beep()
+        if not getattr(self, '_heater_problems', None):
+            self.lbl_status.config(text=text, bg=self.CLR_ACCENT_RED)
+
     def _launch_worker(self, cfg, series_keys, status_text, status_bg):
         self._prepare_run_storage(cfg['freqs'], series_keys)
         self._clear_plot_for_new_run()
@@ -6255,9 +6293,9 @@ class DielectricCCRBase(AnalyzerPanel):
             pass                              # already gone
 
     def _close_after_run(self):
-        """End of a run the user closed: the window goes, unless the heaters
-        are not confirmed off - then it stays, so that the alarm is seen."""
-        if self._heater_problems:
+        """End of a run the user closed: the window goes, unless the heaters or
+        the analyzer are not confirmed off - then it stays, so that the alarm is seen."""
+        if self._heater_problems or self._analyzer_problems:
             self._closing_pending = False     # the next close leaves at once
             return
         self._destroy_window()
@@ -7071,7 +7109,9 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                                     for n in a_outs:
                                         zcfg = z[2] if n == 1 else z[3]
                                         r_old = action["rng"].get(n, hstate.active_range.get(n, zcfg[4]))
-                                        r_new = max(int(zcfg[4]), hstate.forced_range_override.get(n, 0))
+                                        # kept for a retry: a live zone table clears the override
+                                        r_new = action.setdefault("zone_range", {}).setdefault(
+                                            n, max(int(zcfg[4]), hstate.forced_range_override.get(n, 0)))
                                         fw = out1_full_w if n == 1 else out2_full_w
                                         p_new, m_fixed = self._zone_settings(zcfg, r_new, fw, disp1 if n == 1 else disp2)
                                         if zcfg[3] == MOUT_AUTO:
@@ -7218,6 +7258,8 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                 a_probs, probs, _sent = last_resort_ifc(
                     ls350, analyzer.off_again(), a_probs, probs,
                     log_fn=lambda m: self._put("log", m))
+                if a_probs or getattr(analyzer, 'idn', True):   # never set up: an older alarm stays
+                    self._analyzer_problems = list(a_probs)
                 self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
                 probs = probs + a_probs
             if probs:
@@ -7281,6 +7323,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                 pass                          # the alarm stays on the banner
             elif final_status is None and not str(self.lbl_status.cget('text')).startswith(("COMPLETE", "SAFETY", "ERROR")):
                 self.lbl_status.config(text="RUN FINISHED (HEATERS OFF)", bg=self.CLR_FRAME_BG)
+            self._show_analyzer_alarm()
             self._refresh_states()
             if self._closing_pending:
                 self._close_after_run()

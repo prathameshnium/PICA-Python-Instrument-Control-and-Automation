@@ -3107,6 +3107,8 @@ class LCR_Backend:
         self._last_point_at = time.monotonic()
         return R, X, status
 
+    confirm_bias_off = False      # set by E4980ADielectric.close() for a run with a DC bias
+
     def close_instrument(self):
         """Bias to 0 V and OFF, then close. Every step has its own try block:
         a timeout or error 230 on :BIAS:VOLT? must not skip :BIAS:STAT OFF.
@@ -3143,6 +3145,15 @@ class LCR_Backend:
             if volt_0 or not lost:
                 time.sleep(0.5)
         bias_off = attempt(":BIAS:STAT OFF", lambda: inst.write(":BIAS:STAT OFF"))
+        if bias_off and self.confirm_bias_off:
+            def read_back():                  # OFF is sent once more if it reads ON
+                for _ in range(2):
+                    reply = str(inst.query(":BIAS:STAT?")).strip()
+                    if reads_off(reply):
+                        return
+                    inst.write(":BIAS:STAT OFF")
+                raise RuntimeError(f":BIAS:STAT? reads '{reply}'")
+            attempt("DC bias OFF read-back", read_back)
         self.bus_dead = lost and not volt_0 and not bias_off
         if not self.bus_dead:
             attempt(":DISP:PAGE MEAS", lambda: inst.write(":DISP:PAGE MEAS"), False)
@@ -3418,13 +3429,34 @@ class E4980ADielectric:
     def reconnect(self):
         if self.stop_event is not None and self.stop_event.is_set():
             raise StopRequested("Stop pressed: no reconnect.")
+        self._link_lost = False       # this close() is for the old session only
         self.close()
+        self._link_lost = True        # until the meter is set up again
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise StopRequested("Stop pressed: no reconnect.")
         self.open(self.params)
+        self._link_lost = False
+
+    # A reconnect dropped the session and did not get a new one: the DC bias
+    # may still be on, and close() has no session to switch it off with.
+    _link_lost = False
 
     def close(self):
         """-> list of shutdown problems (empty = DC bias known to be off)."""
         if self.backend is None:
             return []
+        if self._link_lost and self.backend.instrument is None:
+            self.backend.bus_dead = False
+            problems = off_on_fresh_session(self.backend.rm, self.off_again(), time.sleep)
+            if not problems:
+                self._link_lost = False
+                return []
+            # Opened, but took neither a device clear nor a command.
+            self.backend.bus_dead = ("device clear failed" in problems[0]
+                                     and ":BIAS:STAT OFF failed" in problems[-1])
+            return ["E4980A DC bias OFF not confirmed after a lost link: " + "; ".join(problems)]
+        self._link_lost = False
+        self.backend.confirm_bias_off = bool(self.params.get('dc_bias'))
         try:
             return self.backend.close_instrument()
         except Exception as e:
@@ -4966,6 +4998,27 @@ class DielectricCCRBase(AnalyzerPanel):
             'filepath': os.path.join(out_dir, f"{base}.csv"),
         }
 
+    _analyzer_problems = ()       # not empty: DC bias OFF not confirmed
+
+    def _note_analyzer_off(self, analyzer, problems):
+        """For the banner. A run without a DC bias has nothing to warn about; a
+        run that never reached the meter leaves an older alarm as it is."""
+        if problems and analyzer.params.get('dc_bias'):
+            self._analyzer_problems = list(problems)
+        elif analyzer.idn:
+            self._analyzer_problems = []
+
+    def _show_analyzer_alarm(self):
+        """End of a run: say it on the banner if the DC bias may still be on
+        (a heater alarm there comes first; both are in the console)."""
+        if not self._analyzer_problems:
+            return
+        text = f"{self.ANALYZER_NAME} DC BIAS NOT CONFIRMED OFF: CHECK IT"
+        self.log(f"CRITICAL: {text} ({'; '.join(self._analyzer_problems)})")
+        self._beep()
+        if not getattr(self, '_heater_problems', None):
+            self.lbl_status.config(text=text, bg=self.CLR_ACCENT_RED)
+
     def _launch_worker(self, cfg, series_keys, status_text, status_bg):
         self._prepare_run_storage(cfg['freqs'], series_keys)
         self._clear_plot_for_new_run()
@@ -5157,7 +5210,10 @@ class DielectricCCRBase(AnalyzerPanel):
 
     def _poll_close_ready(self):
         if self.worker_done.is_set():
-            self._destroy_window()
+            if self._analyzer_problems:
+                self._closing_pending = False     # stays once, so that the alarm is seen
+            else:
+                self._destroy_window()
             return
         if self._close_deadline is not None and time.monotonic() >= self._close_deadline:
             self._close_deadline = None       # say it once
@@ -5691,6 +5747,7 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                 a_probs, probs, _sent = last_resort_ifc(
                     ls350, analyzer.off_again(), a_probs, probs,
                     log_fn=lambda m: self._put("log", m))
+                self._note_analyzer_off(analyzer, a_probs)
                 probs = probs + a_probs
             if probs:
                 self._put("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}")
@@ -5743,9 +5800,13 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                 self.log(f"GUI ERROR (non-fatal): {e}")
             if final_status is None and not str(self.lbl_status.cget('text')).startswith(("COMPLETE", "ERROR")):
                 self.lbl_status.config(text=f"{self._passive_word('upper')} DIELECTRIC SCAN STOPPED", bg=self.CLR_FRAME_BG)
+            self._show_analyzer_alarm()
             self._refresh_states()
             if self._closing_pending:
-                self._destroy_window()
+                if self._analyzer_problems:
+                    self._closing_pending = False     # stays once, so that the alarm is seen
+                else:
+                    self._destroy_window()
             return
         if self.is_running or not self.worker_done.is_set():
             self.root.after(100, self._process_data_queue)

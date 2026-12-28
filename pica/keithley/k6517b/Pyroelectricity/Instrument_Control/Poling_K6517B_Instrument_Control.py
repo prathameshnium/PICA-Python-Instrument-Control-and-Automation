@@ -115,7 +115,8 @@ def main(poling_voltage=100.0, duration_s=20, visa_address="GPIB1::27::INSTR"):
     applied_voltage = [0.0]
     try:
         # Initialize and verify the instrument (*IDN? before any writes / HV)
-        keithley = Keithley6517B(visa_address)
+        # 10 s: the final reading may first range down from 20 mA.
+        keithley = Keithley6517B(visa_address, timeout=10000)
         time.sleep(0.5)
         k_idn = str(keithley.id or "").strip()
         if "6517" not in k_idn.upper():

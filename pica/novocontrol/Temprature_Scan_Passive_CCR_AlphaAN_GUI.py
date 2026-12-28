@@ -4173,9 +4173,23 @@ class AlphaDielectric:
     def reconnect(self):
         # Never assert GPIB IFC mid-run: it resets EVERY instrument on the
         # bus, including LS350/LS340.
+        self._link_lost = True        # until the Alpha is set up again
         self.backend.release_for_reconnect()
-        self.backend.connect(self.params['lcr_visa'], allow_ifc=False)
-        self.backend.initialize_instrument(self.params)
+        try:
+            self.backend.connect(self.params['lcr_visa'], allow_ifc=False)
+            self.backend.initialize_instrument(self.params)
+        except Exception as e:
+            if (type(e).__name__ != "StopRequested"
+                    and getattr(self.backend, "_alpha_rebooting", False)):
+                # Silent after *RST: only closes the session, so that close()
+                # asks the Alpha once more on a new one.
+                self.backend.close_instrument()
+            raise
+        self._link_lost = False
+
+    # A reconnect dropped the session and did not get a new one: the generator
+    # may still be on, and close() has no session to switch it off with.
+    _link_lost = False
 
     def close(self):
         """-> list of shutdown problems (empty = none known).
@@ -4186,6 +4200,16 @@ class AlphaDielectric:
         problem list (never silent []) and sets bus_dead iff clear() also failed."""
         self.bus_dead = False
         inst = self.backend.instrument
+        if inst is None and self._link_lost:
+            problems = off_on_fresh_session(self.backend.rm, self.off_again(), time.sleep)
+            if not problems:
+                self._link_lost = False
+                return []
+            # Opened, but took neither a device clear nor a command.
+            self.bus_dead = ("device clear failed" in problems[0]
+                             and "OFF read-back failed" in problems[-1])
+            return ["Alpha-AN generator OFF (ACV=0) not confirmed after a lost link: "
+                    + "; ".join(problems)]
         if inst is not None and not getattr(self.backend, "_alpha_rebooting", False):
             def _is_ok(reply):
                 return str(reply).strip(" \t\r\n\x00\x10") == "OK"
@@ -4241,6 +4265,7 @@ class AlphaDielectric:
         except Exception as e:
             print(f"  Alpha-AN close warning: {e}")
             return [f"Alpha-AN close warning: {e}"]
+        self._link_lost = False
         return []
 
     def off_again(self):
@@ -5954,6 +5979,19 @@ class DielectricCCRBase(AnalyzerPanel):
             'filepath': os.path.join(out_dir, f"{base}.csv"),
         }
 
+    _analyzer_problems = ()       # not empty: generator OFF not confirmed
+
+    def _show_analyzer_alarm(self):
+        """End of a run: say it on the banner if the analyzer may still be on
+        (a heater alarm there comes first; both are in the console)."""
+        if not self._analyzer_problems:
+            return
+        text = f"{self.ANALYZER_NAME} OUTPUT NOT CONFIRMED OFF: CHECK IT"
+        self.log(f"CRITICAL: {text} ({'; '.join(self._analyzer_problems)})")
+        self._beep()
+        if not getattr(self, '_heater_problems', None):
+            self.lbl_status.config(text=text, bg=self.CLR_ACCENT_RED)
+
     def _launch_worker(self, cfg, series_keys, status_text, status_bg):
         self._prepare_run_storage(cfg['freqs'], series_keys)
         self._clear_plot_for_new_run()
@@ -6138,7 +6176,10 @@ class DielectricCCRBase(AnalyzerPanel):
 
     def _poll_close_ready(self):
         if self.worker_done.is_set():
-            self._destroy_window()
+            if self._analyzer_problems:
+                self._closing_pending = False     # stays once, so that the alarm is seen
+            else:
+                self._destroy_window()
             return
         if self._close_deadline is not None and time.monotonic() >= self._close_deadline:
             self._close_deadline = None       # say it once
@@ -6674,6 +6715,8 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                 a_probs, probs, _sent = last_resort_ifc(
                     ls350, analyzer.off_again(), a_probs, probs,
                     log_fn=lambda m: self._put("log", m))
+                if a_probs or getattr(analyzer, 'idn', True):   # never set up: an older alarm stays
+                    self._analyzer_problems = list(a_probs)
                 probs = probs + a_probs
             if probs:
                 self._put("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}")
@@ -6726,9 +6769,13 @@ class DielectricCCRSensingGUI(DielectricCCRBase):
                 self.log(f"GUI ERROR (non-fatal): {e}")
             if final_status is None and not str(self.lbl_status.cget('text')).startswith(("COMPLETE", "ERROR")):
                 self.lbl_status.config(text=f"{self._passive_word('upper')} DIELECTRIC SCAN STOPPED", bg=self.CLR_FRAME_BG)
+            self._show_analyzer_alarm()
             self._refresh_states()
             if self._closing_pending:
-                self._destroy_window()
+                if self._analyzer_problems:
+                    self._closing_pending = False     # stays once, so that the alarm is seen
+                else:
+                    self._destroy_window()
             return
         if self.is_running or not self.worker_done.is_set():
             self.root.after(100, self._process_data_queue)

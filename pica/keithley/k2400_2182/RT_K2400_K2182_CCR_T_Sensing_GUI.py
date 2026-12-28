@@ -3360,30 +3360,47 @@ def k2400_compliance_tripped(k2400):
 
 
 def k2400_output_off(k2400, dead=None) -> List[str]:
-    """Sibling shutdown(): PyMeasure shutdown(), falling back to a device clear
-    and OUTPUT OFF. dead (a list) gets an entry if neither of these got through."""
+    """Output off, read back with OUTP? (SOURCE-OFF-1, ported 26 Dec 2026).
+
+    PyMeasure shutdown() first; if that fails or the output does not read as
+    off, a device clear, OUTPUT OFF and one more OUTP?. [] only when the 2400
+    said that it is off. dead (a list) gets an entry if neither the clear nor
+    OUTPUT OFF got through."""
     if k2400 is None:
         return []
     conn = getattr(getattr(k2400, "adapter", None), "connection", None)
     cap_timeout(conn, 2000)
     try:
         k2400.shutdown()
-        return []
-    except Exception as e:
-        cap_timeout(conn, DEAD_BUS_TIMEOUT_MS)
-        clear_failed = False
-        if conn is not None:
-            try:
-                conn.clear()
-            except Exception:
-                clear_failed = True
-        try:
-            k2400.write("OUTPUT OFF")
+        reply = str(k2400.ask("OUTP?")).strip()
+        if reads_off(reply):
             return []
-        except Exception as e2:
-            if clear_failed and dead is not None:
-                dead.append(True)
-            return [f"K2400 output off failed ({e}); OUTPUT OFF failed ({e2})"]
+        first = f"OUTP? reads '{reply}'"
+    except Exception as e:
+        first = str(e) or type(e).__name__
+        cap_timeout(conn, DEAD_BUS_TIMEOUT_MS)
+    clear_failed = False
+    if conn is not None:
+        try:
+            conn.clear()
+            time.sleep(0.2)
+        except Exception:
+            clear_failed = True
+    try:
+        k2400.write("OUTPUT OFF")
+    except Exception as e2:
+        if clear_failed and dead is not None:
+            dead.append(True)
+        return [f"K2400 output off failed ({first}); OUTPUT OFF failed ({e2})"]
+    try:
+        reply = str(k2400.ask("OUTP?")).strip()
+        if reads_off(reply) and not clear_failed:
+            return []
+        second = f"OUTP? reads '{reply}'" + (
+            " (perhaps an old reply: the device clear failed)" if clear_failed else "")
+    except Exception as e3:
+        second = f"OUTP? failed: {e3}"
+    return [f"K2400 output OFF not confirmed: {first}; tried again: {second}"]
 
 
 def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None, k2182=None,
@@ -4667,7 +4684,7 @@ class K2400K2182CCRSensingGUI:
             self._clear_plot_for_new_run()
             self.stop_event.clear()
             self._heater_problems = []
-            self._k2400_problems = []
+            # _k2400_problems stays: only a run that reached the 2400 clears it.
             self.worker_done.clear()
             while not self.data_queue.empty():
                 self.data_queue.get_nowait()
@@ -5109,11 +5126,12 @@ class K2400K2182CCRSensingGUI:
             )
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
-            self._k2400_problems = [p for p in probs if p.startswith("K2400")]
+            if keithley is not None:      # never connected: an older alarm stays
+                self._k2400_problems = [p for p in probs if p.startswith("K2400")]
             if probs:
                 self.data_queue.put(("log", f"SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
-                self.data_queue.put(("log", "Shutdown clean: K2400 output OFF, sessions closed."))
+                self.data_queue.put(("log", "Shutdown clean: K2400 output OFF (read back), sessions closed."))
             # The rows first; the metadata, which may wait for a dead drive, last.
             if fh is not None:
                 warn = fh.close()
@@ -5163,6 +5181,11 @@ class K2400K2182CCRSensingGUI:
                 self._redraw_plots()
             except Exception as e:            # the rest of the run end must follow
                 self.log(f"GUI ERROR (non-fatal): {e}")
+            k2400_probs = getattr(self, '_k2400_problems', None) or []
+            if k2400_probs:
+                self.log(f"CRITICAL: K2400 OUTPUT STATE UNKNOWN - CHECK KEITHLEY 2400 ({'; '.join(k2400_probs)})")
+                self._beep()
+                self._terminal_status = ("K2400 OUTPUT STATE UNKNOWN - CHECK KEITHLEY 2400", self.CLR_ACCENT_RED)
             if self._terminal_status is not None:
                 self.lbl_status.config(text=self._terminal_status[0], bg=self._terminal_status[1])
             else:
@@ -5392,7 +5415,7 @@ class K2400K2182CCRSensingGUI:
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
-            self.root.destroy()
+            self._finish_close()          # warns if something may still be on
 
     def _poll_close_ready(self):
         if self.worker_done.is_set():

@@ -540,8 +540,9 @@ class Keithley6517B_Backend:
         """
         log(f"--- [Backend] Initializing Instrument at {parameters['keithley_visa']} ---")
         self._log = log
-        self.last_shutdown_confirmed = True
-        self.last_shutdown_message = ""
+        # "Not confirmed off" from the run before stays until a shutdown is confirmed.
+        if self.last_shutdown_confirmed:
+            self.last_shutdown_message = ""
         try:
             self.keithley = Keithley6517B(
                 parameters['keithley_visa'], timeout=20000)
@@ -732,9 +733,7 @@ class Keithley6517B_Backend:
         self.is_connected = False
         self._current_voltage = 0.0
         if inst is None:
-            self.last_shutdown_confirmed = True
-            self.last_shutdown_message = ""
-            return
+            return      # nothing to switch off: keep the result of the last shutdown
         log("--- [Backend] Closing instrument connection. ---")
         confirmed = False
         msg = ""
@@ -1765,7 +1764,10 @@ class HighResistanceIV_GUI:
         elif outcome == "stopped":
             msg = f"STOPPED by user after {n_pts} points. Output is OFF."
         else:
-            msg = f"ABORTED on error after {n_pts} points. Output is OFF. See console."
+            # No shutdown message: the 6517B was never reached, so nothing was read back.
+            state = ("Output is OFF" if getattr(self.backend, "last_shutdown_message", "")
+                     else "6517B not reached, output state not known")
+            msg = f"ABORTED on error after {n_pts} points. {state}. See console."
         self.log(msg)
         if self.data_filepath:
             self.log(f"Data file: {self.data_filepath}")

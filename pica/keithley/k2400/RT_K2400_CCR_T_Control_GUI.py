@@ -3122,30 +3122,47 @@ def k2400_compliance_tripped(k2400):
 
 
 def k2400_output_off(k2400, dead=None) -> List[str]:
-    """Sibling shutdown(): PyMeasure shutdown(), falling back to a device clear
-    and OUTPUT OFF. dead (a list) gets an entry if neither of these got through."""
+    """Output off, read back with OUTP? (SOURCE-OFF-1, ported 26 Dec 2026).
+
+    PyMeasure shutdown() first; if that fails or the output does not read as
+    off, a device clear, OUTPUT OFF and one more OUTP?. [] only when the 2400
+    said that it is off. dead (a list) gets an entry if neither the clear nor
+    OUTPUT OFF got through."""
     if k2400 is None:
         return []
     conn = getattr(getattr(k2400, "adapter", None), "connection", None)
     cap_timeout(conn, 2000)
     try:
         k2400.shutdown()
-        return []
-    except Exception as e:
-        cap_timeout(conn, DEAD_BUS_TIMEOUT_MS)
-        clear_failed = False
-        if conn is not None:
-            try:
-                conn.clear()
-            except Exception:
-                clear_failed = True
-        try:
-            k2400.write("OUTPUT OFF")
+        reply = str(k2400.ask("OUTP?")).strip()
+        if reads_off(reply):
             return []
-        except Exception as e2:
-            if clear_failed and dead is not None:
-                dead.append(True)
-            return [f"K2400 output off failed ({e}); OUTPUT OFF failed ({e2})"]
+        first = f"OUTP? reads '{reply}'"
+    except Exception as e:
+        first = str(e) or type(e).__name__
+        cap_timeout(conn, DEAD_BUS_TIMEOUT_MS)
+    clear_failed = False
+    if conn is not None:
+        try:
+            conn.clear()
+            time.sleep(0.2)
+        except Exception:
+            clear_failed = True
+    try:
+        k2400.write("OUTPUT OFF")
+    except Exception as e2:
+        if clear_failed and dead is not None:
+            dead.append(True)
+        return [f"K2400 output off failed ({first}); OUTPUT OFF failed ({e2})"]
+    try:
+        reply = str(k2400.ask("OUTP?")).strip()
+        if reads_off(reply) and not clear_failed:
+            return []
+        second = f"OUTP? reads '{reply}'" + (
+            " (perhaps an old reply: the device clear failed)" if clear_failed else "")
+    except Exception as e3:
+        second = f"OUTP? failed: {e3}"
+    return [f"K2400 output OFF not confirmed: {first}; tried again: {second}"]
 
 
 def safe_shutdown_k2400(ls350=None, ls340=None, k2400=None,
@@ -4579,7 +4596,7 @@ class K2400CCRTControlGUI:
             self._clear_plot_for_new_run()
             self.stop_event.clear()
             self._heater_problems = []
-            self._k2400_problems = []
+            # _k2400_problems stays: only a run that reached the 2400 clears it.
             self.worker_done.clear()
             while not self.cmd_queue.empty():
                 self.cmd_queue.get_nowait()
@@ -4664,6 +4681,20 @@ class K2400CCRTControlGUI:
             except Exception as e:
                 if tries <= 6 or tries % 10 == 0:
                     self.data_queue.put(("log", f"WARN LS350 try {tries} failed: {e}"))
+
+    @staticmethod
+    def _zone_settings(zcfg, r_new, full_w, display_is_power):
+        """(P, fixed MOUT) of a zone at the range really used. An auto-upshift
+        can keep a higher range than the zone asks for; P and a fixed MOUT are
+        then rescaled so the heater power for the same error is unchanged."""
+        p = zcfg[0]
+        mout = 0.0 if zcfg[3] == MOUT_AUTO else float(zcfg[3])
+        r_cfg = int(zcfg[4])
+        if r_new != r_cfg:
+            p = round(bumpless_p(p, r_cfg, r_new, display_is_power=display_is_power), 2)
+            mout = rescale_mout(mout, range_power(r_cfg, full_w), range_power(r_new, full_w),
+                                display_is_power=display_is_power)
+        return p, mout
 
     def _switch_failed(self, action, error):
         """A handover / zone / range change was not finished. It is kept and
@@ -5154,9 +5185,12 @@ class K2400CCRTControlGUI:
                                 for n in a_outs:
                                     zcfg = z[2] if n == 1 else z[3]
                                     r_old = action["rng"].get(n, hstate.active_range.get(n, zcfg[4]))
-                                    r_new = max(int(zcfg[4]), hstate.forced_range_override.get(n, 0))
+                                    # kept for a retry: a live zone table clears the override
+                                    r_new = action.setdefault("zone_range", {}).setdefault(
+                                        n, max(int(zcfg[4]), hstate.forced_range_override.get(n, 0)))
+                                    fw = out1_full_w if n == 1 else out2_full_w
+                                    p_new, m_fixed = self._zone_settings(zcfg, r_new, fw, disp1 if n == 1 else disp2)
                                     if zcfg[3] == MOUT_AUTO:
-                                        fw = out1_full_w if n == 1 else out2_full_w
                                         m_new = rescale_mout(
                                             hstate.active_mout.get(n, 0.0),
                                             range_power(r_old, fw),
@@ -5164,11 +5198,11 @@ class K2400CCRTControlGUI:
                                             display_is_power=(disp1 if n == 1 else disp2),
                                         )
                                     else:
-                                        m_new = float(zcfg[3])
+                                        m_new = m_fixed
                                     # scaled once per change, not again when it is finished later
                                     m_new = action.setdefault("zone_mout", {}).setdefault(n, m_new)
                                     ls350.prepare_output(n, inp)
-                                    ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], m_new, r_new)
+                                    ls350.send_output_settings(n, p_new, zcfg[1], zcfg[2], m_new, r_new)
                                     if r_old == 0 and lag_wd.paused and not reached:
                                         ls350.pin_idle(n, sp, stop_ramp_first=True)
                                     elif r_old == 0 and not reached:
@@ -5299,11 +5333,12 @@ class K2400CCRTControlGUI:
             )
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
-            self._k2400_problems = [p for p in probs if p.startswith("K2400")]
+            if keithley is not None:      # never connected: an older alarm stays
+                self._k2400_problems = [p for p in probs if p.startswith("K2400")]
             if probs:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
-                self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, K2400 output OFF, sessions closed."))
+                self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, K2400 output OFF (read back), sessions closed."))
             # The rows first; the metadata, which may wait for a dead drive, last.
             if fh is not None:
                 warn = fh.close()
@@ -5621,7 +5656,7 @@ class K2400CCRTControlGUI:
             self.stop_measurement()
             self.root.after(100, self._poll_close_ready)
         else:
-            self.root.destroy()
+            self._finish_close()          # warns if something may still be on
 
     def _poll_close_ready(self):
         if self.worker_done.is_set():

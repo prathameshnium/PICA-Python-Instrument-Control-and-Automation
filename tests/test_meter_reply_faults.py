@@ -759,6 +759,50 @@ def test_cc34_a_silent_6517b_in_a_reconnect_can_still_be_switched_off(monkeypatc
     assert b.keithley is not None
 
 
+@pytest.mark.parametrize("rel", [IV65, POLING], ids=L.ids)
+def test_6517b_not_confirmed_off_stays_until_a_shutdown_is_confirmed(rel, monkeypatch):
+    """Closing again, or a Start while the meter is silent, is no proof of output off."""
+    mod, clock = _load65(rel, monkeypatch)
+    meter = Source(clock)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda *a, **k: k6517b(meter))
+    b, p = mod.Keithley6517B_Backend(), {"keithley_visa": "K", "voltage": 50.0, "max_abs_voltage": 50.0}
+    b.initialize_instruments(p)
+    del meter.replies[":OUTP?"], meter.replies["*IDN?"]
+    write = meter.write
+    meter.write = MagicMock(side_effect=OSError("link lost"))
+    b.close_instruments()
+    b.close_instruments()
+    assert not b.last_shutdown_confirmed and "MANUALLY" in b.last_shutdown_message
+    with pytest.raises(Exception):
+        b.initialize_instruments(p)
+    b.close_instruments()
+    assert not b.last_shutdown_confirmed and "MANUALLY" in b.last_shutdown_message
+    meter.write, meter.replies["*IDN?"], meter.replies[":OUTP?"] = write, IDN, "1"
+    b.initialize_instruments(p)
+    b.close_instruments()
+    assert b.last_shutdown_confirmed
+
+
+@pytest.mark.parametrize("message,text", [("", "output state not known"), ("OFF.", "Output is OFF")])
+def test_iv_6517b_never_reached_is_not_called_off(message, text, monkeypatch):
+    mod, _ = _load65(IV65, monkeypatch)
+    g = MagicMock(data_storage={"voltage_applied": []}, data_filepath="")
+    g.backend.last_shutdown_confirmed, g.backend.last_shutdown_message = True, message
+    mod.HighResistanceIV_GUI._finish_run(g, "error")
+    assert text in g.log.call_args_list[0].args[0]
+
+
+@pytest.mark.parametrize("rel", PYRO, ids=L.ids)
+@pytest.mark.parametrize("back", ["0", "5"])
+def test_pyro_heater_off_is_read_back(rel, back, monkeypatch):
+    mod, _ = _load65(rel, monkeypatch)
+    b, lake = object.__new__(mod.PyroelectricBackend), MagicMock()
+    b._lock, b.lakeshore, b.keithley, b._last_shutdown_errors = threading.RLock(), lake, None, []
+    lake.query.return_value = back
+    errors = b.close_instruments()
+    assert bool(errors) == (back == "5") and lake.close.called
+
+
 @pytest.mark.parametrize("rel", PYRO, ids=L.ids)
 def test_pyro_sends_no_heater_command_to_another_instrument(rel, monkeypatch):
     mod, _ = _load65(rel, monkeypatch)

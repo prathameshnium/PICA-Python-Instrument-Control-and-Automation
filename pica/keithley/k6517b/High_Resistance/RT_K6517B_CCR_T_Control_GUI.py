@@ -4491,6 +4491,20 @@ class K6517BCCRTControlGUI:
                 if tries <= 6 or tries % 10 == 0:
                     self.data_queue.put(("log", f"WARN LS350 try {tries} failed: {e}"))
 
+    @staticmethod
+    def _zone_settings(zcfg, r_new, full_w, display_is_power):
+        """(P, fixed MOUT) of a zone at the range really used. An auto-upshift
+        can keep a higher range than the zone asks for; P and a fixed MOUT are
+        then rescaled so the heater power for the same error is unchanged."""
+        p = zcfg[0]
+        mout = 0.0 if zcfg[3] == MOUT_AUTO else float(zcfg[3])
+        r_cfg = int(zcfg[4])
+        if r_new != r_cfg:
+            p = round(bumpless_p(p, r_cfg, r_new, display_is_power=display_is_power), 2)
+            mout = rescale_mout(mout, range_power(r_cfg, full_w), range_power(r_new, full_w),
+                                display_is_power=display_is_power)
+        return p, mout
+
     def _switch_failed(self, action, error):
         """A handover / zone / range change was not finished. It is kept and
         finished at the next reading (HANDOVER-RETRY-1). A lost link is retried
@@ -4991,9 +5005,12 @@ class K6517BCCRTControlGUI:
                                 for n in a_outs:
                                     zcfg = z[2] if n == 1 else z[3]
                                     r_old = action["rng"].get(n, hstate.active_range.get(n, zcfg[4]))
-                                    r_new = max(int(zcfg[4]), hstate.forced_range_override.get(n, 0))
+                                    # kept for a retry: a live zone table clears the override
+                                    r_new = action.setdefault("zone_range", {}).setdefault(
+                                        n, max(int(zcfg[4]), hstate.forced_range_override.get(n, 0)))
+                                    fw = out1_full_w if n == 1 else out2_full_w
+                                    p_new, m_fixed = self._zone_settings(zcfg, r_new, fw, disp1 if n == 1 else disp2)
                                     if zcfg[3] == MOUT_AUTO:
-                                        fw = out1_full_w if n == 1 else out2_full_w
                                         m_new = rescale_mout(
                                             hstate.active_mout.get(n, 0.0),
                                             range_power(r_old, fw),
@@ -5001,11 +5018,11 @@ class K6517BCCRTControlGUI:
                                             display_is_power=(disp1 if n == 1 else disp2),
                                         )
                                     else:
-                                        m_new = float(zcfg[3])
+                                        m_new = m_fixed
                                     # scaled once per change, not again when it is finished later
                                     m_new = action.setdefault("zone_mout", {}).setdefault(n, m_new)
                                     ls350.prepare_output(n, inp)
-                                    ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], m_new, r_new)
+                                    ls350.send_output_settings(n, p_new, zcfg[1], zcfg[2], m_new, r_new)
                                     if r_old == 0 and lag_wd.paused and not reached:
                                         ls350.pin_idle(n, sp, stop_ramp_first=True)
                                     elif r_old == 0 and not reached:

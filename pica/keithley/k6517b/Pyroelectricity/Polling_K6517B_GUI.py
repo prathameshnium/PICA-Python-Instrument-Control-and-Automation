@@ -429,8 +429,10 @@ class Keithley6517B_Backend:
         error (and confirmed by :OUTP? readback when supported).
         """
         print("--- [Backend] Closing instrument connection. ---")
-        confirmed = True
-        message = "No instrument connected."
+        # Without an instrument, keep the result of the last shutdown.
+        confirmed = getattr(self, "last_shutdown_confirmed", True)
+        message = ("No instrument connected." if confirmed
+                   else self.last_shutdown_message)
         with self._lock:
             if self.keithley:
                 k = self.keithley

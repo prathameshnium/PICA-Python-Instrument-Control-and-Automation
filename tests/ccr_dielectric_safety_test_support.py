@@ -563,6 +563,9 @@ class FakeE4980A:
 
     def query(self, cmd):
         self._io(cmd)
+        if cmd == ":BIAS:STAT?" and cmd not in self.replies:      # the last state that was sent
+            sent = [c for c in self.log if c.startswith(":BIAS:STAT O")]
+            return "0" if sent and sent[-1].endswith("OFF") else "1"
         return self.replies[cmd]
 
     def query_ascii_values(self, cmd):
@@ -644,6 +647,7 @@ def check_backend_close_isolated(mod):
     assert probs == [] and inst.closed
     assert inst.log[:2] == ["<clear>", ":ABOR"]
     assert inst.log.index(":BIAS:VOLT 0.000") < inst.log.index(":BIAS:STAT OFF") < inst.log.index(":DISP:PAGE MEAS")
+    assert inst.log.index(":BIAS:STAT OFF") < inst.log.index(":BIAS:STAT?")      # read back (28 Dec 2026)
     inst, probs = opened(fail=[":BIAS:VOLT?", "<clear>", ":ABOR"])       # error 230 / timeout
     assert probs == [] and inst.closed
     assert inst.log.index(":BIAS:VOLT 0") < inst.log.index(":BIAS:STAT OFF")
