@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_ccr_dead_bus_shutdown as D  # noqa: E402
+import alpha_sim_test_support as sim  # noqa: E402
 
 SOURCES = [r for r in D.KEITHLEY if "k2400" in r or "k6221_2182" in r]
 OFF_COMMANDS = ("OUTP OFF", "OUTPUT OFF", "SOUR:CLE:IMM")
@@ -400,3 +401,186 @@ def test_alpha_gives_no_point_until_it_is_set_up_again(rel):
     a._link_lost = False
     a.backend.measure_point.return_value = (1.0, -1.0, 1000.0, 2, 1)
     assert a.measure(1000.0)[2] == 2
+
+
+def sim_alpha(rel, monkeypatch):
+    """The adapter of a program, set up on the simulated Alpha of the reconnect tests."""
+    mod, clock = D.S.load(rel), sim.SimClock()
+    dev = sim.SimAlphaDevice(clock)
+    monkeypatch.setattr(mod, "time", clock)
+    a = mod.AlphaDielectric(stop_event=sim.ClockStopEvent(clock))
+    a.backend.rm = sim.SimAlphaRM(dev)
+    a.params = {'lcr_visa': D.SRC, 'wire_mode': "2", 'acv': 1.0, 'mtm': 0.5}
+    a.backend.connect(D.SRC)
+    a.backend.initialize_instrument(a.params)
+    return a, dev, clock
+
+
+@D.each(D.ALPHA)
+@pytest.mark.parametrize("word", ["MODE=IMP", "ACV=1", "MTM"])
+def test_a_late_ok_of_a_failed_reconnect_does_not_hide_a_refused_generator_off(rel, word, monkeypatch):
+    a, dev, clock = sim_alpha(rel, monkeypatch)
+
+    def late(sess):
+        clock.now += sess.timeout / 1000.0
+        dev.unread.append("OK")
+        raise sim.SimVisaErr(sim.VI_ERROR_TMO, word)
+    slow = sim.nth(word, 1, late)
+
+    def on_cmd(sess, cmd):
+        slow(sess, cmd)
+        return "MR" if cmd == "ACV=0" else None
+    dev.on_command = on_cmd
+    t0 = clock.now
+    with pytest.raises(Exception, match=word):
+        a.reconnect()
+    assert clock.now - t0 <= 25.0 and a.backend.instrument is None
+    assert a.close(), "a refused ACV=0 was called off"
+
+
+@D.each(D.ALPHA)
+def test_a_dead_alpha_is_given_up_quickly_and_a_live_one_gets_its_long_timeout_back(rel, monkeypatch):
+    a, dev, clock = sim_alpha(rel, monkeypatch)
+    dev.dead, t0 = True, clock.now
+    with pytest.raises(Exception):
+        a.reconnect()
+    assert clock.now - t0 <= 30.0
+    dev.dead = False
+    a.reconnect()
+    assert a.backend.instrument.timeout == 60000 and dev.settings == sim.START_SETTINGS
+    assert a.measure(1000.0)[2] == 2
+
+
+@D.each(D.ALPHA)
+@pytest.mark.parametrize("word", ["*IDN?", "INTTYP?"])
+def test_one_very_late_answer_in_a_reconnect_does_not_lose_the_alpha(rel, word, monkeypatch):
+    """Before, every later session was one answer behind, until Stop."""
+    a, dev, clock = sim_alpha(rel, monkeypatch)
+
+    def late(sess):
+        clock.now += sess.timeout / 1000.0
+        dev.unread.append("INTTYP=5 12345")
+        raise sim.SimVisaErr(sim.VI_ERROR_TMO, word)
+    dev.on_command = sim.nth(word, 1, late)
+    for _ in range(2):
+        try:
+            a.reconnect()
+            break
+        except Exception:
+            clock.now += 1.0
+    assert not a._link_lost and dev.settings == sim.START_SETTINGS and not dev.unread
+    assert a.measure(1000.0)[2] == 2 and a.close() == []
+
+
+@D.each(D.ALPHA)
+def test_a_late_ok_of_a_failed_point_does_not_hide_a_refused_generator_off(rel, monkeypatch):
+    """GFR= is answered too late and Stop comes before a reconnect; also a
+    late answer in the set-up at Start."""
+    def late(sess):
+        sess.dev.clock.now += sess.timeout / 1000.0
+        sess.dev.unread.append("OK")
+        raise sim.SimVisaErr(sim.VI_ERROR_TMO, "late")
+    for word, call in (("GFR=", lambda a: a.measure(1000.0)), ("MTM", None)):
+        a, dev, _clock = sim_alpha(rel, monkeypatch)
+        slow = sim.nth(word, 1, late)
+
+        def on_cmd(sess, cmd):
+            slow(sess, cmd)
+            return "MR" if cmd == "ACV=0" else None
+        dev.on_command = on_cmd
+        if call is None:
+            a.params.update(frequencies=[1000.0], diameter=None, thickness=None)
+            monkeypatch.setitem(a.open.__func__.__globals__, "validate_alpha_parameters", lambda *_a: None)
+            monkeypatch.setitem(a.open.__func__.__globals__, "c0_from_params", lambda _p: None)
+        with pytest.raises(sim.SimVisaErr):
+            call(a) if call else a.open(a.params)
+        assert a.close(), (word, "a refused ACV=0 was called off")
+
+
+@D.each(D.ALPHA)
+@pytest.mark.parametrize("second_mbk_s", [0.0, 1.5, 2.5])
+@pytest.mark.parametrize("refused", [True, False], ids=["refused", "off"])
+def test_a_lost_point_and_a_slow_abort_do_not_hide_a_refused_generator_off(rel, second_mbk_s, refused, monkeypatch):
+    """Two late answers: the SRQ of the point never comes, MBK is slow in the
+    abort and again in close()."""
+    a, dev, _clock = sim_alpha(rel, monkeypatch)
+    dev.mbk_delay_s = 2.5
+    lost = sim.nth("MST", 1, lambda sess: dev.power_cycle())
+    dev.on_command = lambda sess, cmd: lost(sess, cmd) or ("MR" if refused and cmd == "ACV=0" else None)
+    sim.restart_loses_the_point(dev)
+    with pytest.raises(Exception):
+        a.measure(1000.0)
+    dev.mbk_delay_s = second_mbk_s
+    problems = a.close()
+    assert bool(problems) is refused, problems
+    assert a.off_again().dead is False
+
+
+@D.each(D.ALPHA)
+@pytest.mark.parametrize("acv", ["MR", "silent"])
+def test_stop_during_a_point_with_a_slow_abort_and_no_device_clear(rel, acv, monkeypatch):
+    """The OK of the first MBK is still waiting when close() asks again."""
+    a, dev, clock = sim_alpha(rel, monkeypatch)
+    dev.mbk_delay_s = 2.5
+    monkeypatch.setattr(sim.SimAlphaSession, "clear", MagicMock(side_effect=sim.SimVisaErr(sim.VI_ERROR_TMO, "clear")))
+
+    def on_cmd(sess, cmd):
+        if cmd == "MST":
+            a.backend.stop_event.set()
+        if cmd == "ACV=0" and acv == "silent":
+            clock.now += sess.timeout / 1000.0
+            raise sim.SimVisaErr(sim.VI_ERROR_TMO, cmd)
+        return "MR" if cmd == "ACV=0" else None
+    dev.on_command = on_cmd
+    with pytest.raises(Exception, match="Stop"):
+        a.measure(1000.0)
+    assert dev.unread == ["OK"]
+    dev.mbk_delay_s = 0.0
+    assert a.close(), "a refused ACV=0 was called off"
+    assert a.off_again().dead is False             # MBK was answered
+
+
+@D.each(D.ALPHA)
+@pytest.mark.parametrize("answers", [True, False])
+def test_an_ok_without_a_device_clear_is_not_trusted_after_a_failed_command(rel, answers, monkeypatch):
+    a, dev, _clock = sim_alpha(rel, monkeypatch)
+    a._late_answer = True
+    monkeypatch.setattr(sim.SimAlphaSession, "clear", MagicMock(side_effect=sim.SimVisaErr(sim.VI_ERROR_TMO, "clear")))
+    dev.dead = not answers
+    assert a.close() and a.off_again().dead is (not answers)
+
+
+@D.each(D.ALPHA)
+def test_a_good_point_and_a_normal_close_need_no_device_clear(rel, monkeypatch):
+    a, dev, _clock = sim_alpha(rel, monkeypatch)
+    a.measure(1000.0)
+    assert a.close() == [] and "<clear>" not in [cmd for _sid, cmd in dev.log]
+
+
+@D.each(D.ALPHA)
+def test_a_cutoff_in_a_wait_of_a_reconnect_comes_out_at_once(rel, monkeypatch):
+    """The heaters go off first: nothing more is sent to the Alpha."""
+    a, dev, _clock = sim_alpha(rel, monkeypatch)
+    guard = type("RunGuardError", (RuntimeError,), {})
+    asked = []
+
+    def check():
+        asked.append(len(dev.log))
+        if len(asked) == 2:                    # 1: old session released, 2: in a wait
+            raise type("SafetyCutoffReached", (guard,), {})("too hot")
+    a.cutoff_check = check
+    with pytest.raises(guard):
+        a.reconnect()
+    assert len(asked) == 2 and len(dev.log) == asked[1], dev.log[asked[1]:]
+
+
+def test_the_reconnect_code_is_the_same_in_all_three_alpha_programs():
+    def part(rel, start, end):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        s = open(os.path.join(root, rel), encoding="utf-8").read()
+        i = s.index(start)
+        return s[i:s.index(end, i)]
+    for start, end in (("class _CCRAlphaBackend(", "class AlphaDielectric:"),
+                       ("    def measure(self, freq):", "    @staticmethod"),
+                       ("    def reconnect(self):", "    def off_again(self):")):
+        assert len({part(r, start, end) for r in D.ALPHA}) == 1, start

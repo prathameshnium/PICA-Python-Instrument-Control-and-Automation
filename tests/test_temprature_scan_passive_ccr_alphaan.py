@@ -13,6 +13,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as S  # noqa: E402
+import alpha_sim_test_support as sim  # noqa: E402
 
 REL = "pica/novocontrol/Temprature_Scan_Passive_CCR_AlphaAN_GUI.py"
 M = S.load(REL)
@@ -241,6 +242,57 @@ def test_point_kept_when_ls350_read_after_it_fails():
 
 def test_identify_tints_only_the_matching_selection():
     safety.check_identify_tint(M, safety.PASSIVE, "NOVOCONTROL,ALPHA-AN,1,1")
+
+
+
+def _run_real_alpha(on_command, stop_when=None):
+    """The real worker and adapter on the simulated Alpha and a virtual clock."""
+    clock = sim.SimClock()
+    dev = sim.SimAlphaDevice(clock)
+    dev.on_command = on_command
+    orig_time, orig_init = M.time, M.AlphaAN_Backend.__init__
+
+    def init(self):
+        orig_init(self)
+        self.rm = sim.SimAlphaRM(dev)
+    M.time, M.AlphaAN_Backend.__init__ = clock, init
+    g = S.make_gui(M, "DielectricCCRSensingGUI", S.FakeLS350(t0=300.0, goal=290.0, step=0.5), S.FakeLS340(),
+                   M.AlphaDielectric)
+    stopped = []
+
+    def on_wait(_dt):
+        if stop_when is not None and not stopped and stop_when(dev):
+            stopped.append(clock.now)
+            g.stop_event.set()
+    g.stop_event = sim.ClockStopEvent(clock, on_wait=on_wait)
+    try:
+        cfg = S.cooling_cfg(M, FREQS, stop_temp=295.0)
+        msgs = S.run_worker(g, cfg)
+    finally:
+        g._restore()
+        M.time, M.AlphaAN_Backend.__init__ = orig_time, orig_init
+    assert dev.ifc_calls == [] and dev.points
+    assert all(s == sim.START_SETTINGS for _f, s in dev.points), dev.points
+    return msgs, cfg, dev, clock, stopped, g
+
+
+def test_lost_link_is_back_with_the_start_settings():
+    _msgs, _cfg, dev, _clock, _stopped, g = _run_real_alpha(
+        sim.nth("ZRE?", 2, lambda sess: setattr(sess, "broken", True)))
+    assert dev.opens == 2 and len(dev.points) > 2 and not g._analyzer_problems
+
+
+def test_stop_during_a_reconnect_to_a_dead_alpha():
+    def die(sess):
+        sess.dev.dead = True
+        sess._check_alive("ZRE?")
+    msgs, cfg, _dev, clock, stopped, g = _run_real_alpha(
+        sim.nth("ZRE?", 2, die), stop_when=lambda dev: dev.dead and dev.opens >= 2)
+    assert stopped and clock.now - stopped[0] <= 15.0, (stopped, clock.now)
+    assert not [p for k, p in msgs if k == "error"], S.logs(msgs)
+    assert safety.meta_of(M, cfg)["end_status"] == "stopped by user"
+    assert g._analyzer_problems, "no alarm for a generator that is not confirmed off"
+    assert not any("while connecting" in p for p in S.logs(msgs)), S.logs(msgs)
 
 
 if __name__ == "__main__":

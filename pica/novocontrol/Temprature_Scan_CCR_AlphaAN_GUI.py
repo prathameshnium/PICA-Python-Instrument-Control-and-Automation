@@ -6,7 +6,9 @@ Purpose: Dielectric T-Scan on a CCR warming ramp (GitHub Issue #53 E & F):
            Output 2 -> Output 1, zone table, rate caps)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            in the run log, flagged on dropout; diagnostics CSV + metadata JSON)
-Version: 1.4.2 (28 Dec 2026): a missed Alpha point is followed by a reconnect
+Version: 1.4.3 (28 Dec 2026): a very late answer of the Alpha can neither
+         spoil every later reconnect nor hide a refused generator OFF.
+         1.4.2 (28 Dec 2026): a missed Alpha point is followed by a reconnect
          (since 23 Dec all later points were NaN), with the safety
          cutoff checked meanwhile. Simulated Alpha only.
          1.4.1 (20 Dec 2026): diagnostics CSV gains Heater1_W / Heater2_W
@@ -4055,10 +4057,11 @@ class DurableFiles:
         return self.fh.close()
 
 
-class _CCRHeatingAlphaBackend(AlphaAN_Backend):
-    """AlphaAN_Backend for a run with the heaters on: a silent Alpha must not
-    keep the worker away from the safety cutoff. Kept outside AlphaAN_Backend,
-    which stays identical to the one of the CCR step program."""
+class _CCRAlphaBackend(AlphaAN_Backend):
+    """AlphaAN_Backend with short time limits for a reconnect: a silent Alpha
+    must not keep the worker away from Stop or, with the heaters on, from the
+    safety cutoff. Kept outside AlphaAN_Backend; both are identical in all
+    three CCR programs with the Alpha-AN."""
 
     CLEANUP_TIMEOUT_MS = 2000        # as AlphaDielectric.close()
     SETUP_TIMEOUT_MS = 5000          # per command, until a reconnect is complete
@@ -4066,6 +4069,7 @@ class _CCRHeatingAlphaBackend(AlphaAN_Backend):
     CUTOFF_CHECK_INTERVAL_S = 3.0
 
     in_reconnect = False
+    late_abort = False               # MBK unanswered and no device clear: its OK may still come
     cutoff_check = None              # called during the waits of a reconnect
     _last_cutoff_check = 0.0
 
@@ -4081,6 +4085,7 @@ class _CCRHeatingAlphaBackend(AlphaAN_Backend):
                 if "failed" in state:
                     inst.clear()     # a late answer must not pass for the next one
             except Exception as e:
+                self.late_abort = True
                 print(f"  Device clear after the abort failed: {e}")
             try:
                 inst.timeout = self.SESSION_TIMEOUT_MS
@@ -4088,6 +4093,15 @@ class _CCRHeatingAlphaBackend(AlphaAN_Backend):
                 pass
 
     def _query_idn_until_answered(self, timeout_s, situation):
+        if self.in_reconnect and not self._alpha_rebooting:
+            # New session to the Alpha of this run: drop an answer that is still
+            # waiting from the old one, or every later answer is one too old.
+            cap_timeout(self.instrument, self.CLEANUP_TIMEOUT_MS)
+            try:
+                self.instrument.clear()
+            except Exception as e:
+                print(f"  Device clear before *IDN? failed: {e}")
+            self.instrument.timeout = self.SETUP_TIMEOUT_MS
         try:
             return super()._query_idn_until_answered(timeout_s, situation)
         finally:
@@ -4133,10 +4147,10 @@ class AlphaDielectric:
     ADDRESS_HINT = f"::{DEFAULT_ALPHA_PAD}::"
     OK_STATUS = STATUS_RESULT_VALID
     IDN_KEYS = ("ALPHA", "NOVOCONTROL")
-    cutoff_check = None              # set by the worker while it reconnects
+    cutoff_check = None              # set by a worker with heaters while it reconnects
 
     def __init__(self, stop_event=None):
-        self.backend = _CCRHeatingAlphaBackend()
+        self.backend = _CCRAlphaBackend()
         self.backend.stop_event = stop_event
         self.params = {}
         self.idn = ""
@@ -4240,8 +4254,10 @@ class AlphaDielectric:
         self.params = params
         self.c0 = c0_from_params(params)
         # Never assert GPIB IFC on the shared CCR bus (LS350/LS340).
+        self._late_answer = True      # until every command was answered
         idn, _code = self.backend.connect(params['lcr_visa'], allow_ifc=False)
         self.backend.initialize_instrument(params)
+        self._late_answer = False
         self.idn = idn.strip()
         return self.idn
 
@@ -4254,7 +4270,12 @@ class AlphaDielectric:
             # A reconnect failed part way: the session may answer, but with the
             # settings of a reset Alpha. No point until all are set again.
             raise ConnectionError("the Alpha-AN is not set up again after a lost link")
-        R, X, f_act, status, _ref = self.backend.measure_point(freq)
+        try:
+            R, X, f_act, status, _ref = self.backend.measure_point(freq)
+        except Exception as e:
+            if type(e).__name__ != "StopRequested":
+                self._late_answer = True
+            raise
         if status in STATUS_FATAL:
             raise AlphaFatalStatusError(
                 f"Alpha-AN status {status} at {freq:.6g} Hz: "
@@ -4293,7 +4314,8 @@ class AlphaDielectric:
             backend.connect(self.params['lcr_visa'], allow_ifc=False)
             backend.initialize_instrument(self.params)
         except Exception as e:
-            if not isinstance(e, (StopRequested, RunGuardError)):
+            # Stop and the safety cutoff come out of the waits: nothing is unread.
+            if not {"StopRequested", "RunGuardError"} & {k.__name__ for k in type(e).__mro__}:
                 if getattr(backend, "_alpha_rebooting", False):
                     # Silent after *RST: only closes the session, so that
                     # close() asks the Alpha once more on a new one.
@@ -4307,11 +4329,14 @@ class AlphaDielectric:
         finally:
             backend.in_reconnect, backend.cutoff_check = False, None
         backend.instrument.timeout = backend.SESSION_TIMEOUT_MS
-        self._link_lost = False
+        self._link_lost = self._late_answer = backend.late_abort = False
 
     # A reconnect dropped the session and did not get a new one: the generator
     # may still be on, and close() has no session to switch it off with.
     _link_lost = False
+    # A command failed and its answer may still come: close() drops it first,
+    # or a late "OK" could pass for the answer to ACV=0.
+    _late_answer = False
 
     def close(self):
         """-> list of shutdown problems (empty = none known).
@@ -4319,7 +4344,8 @@ class AlphaDielectric:
         A live Alpha acknowledges ACV=0 at once, so it is asked first, with a
         short timeout: close_instrument() alone would wait 60 s per command
         on a dead bus. If ACV=0 cannot be confirmed OK, returns a non-empty
-        problem list (never silent []) and sets bus_dead iff clear() also failed."""
+        problem list (never silent []) and sets bus_dead iff clear() also failed
+        and nothing was answered."""
         self.bus_dead = False
         inst = self.backend.instrument
         if inst is None and self._link_lost:
@@ -4351,21 +4377,31 @@ class AlphaDielectric:
                 except Exception:
                     clear_failed = True
 
+            if self._late_answer or getattr(self.backend, "late_abort", False) is True:
+                # Not _try_clear(): that one is still needed if MBK is late too.
+                try:
+                    inst.clear()
+                except Exception:
+                    clear_tried = clear_failed = True
+                    cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+            acv_ok = replied = False
             if getattr(self.backend, "_task_may_be_running", False):
                 try:
                     inst.query("MBK")
+                    replied = True
                 except Exception:
                     _try_clear()
 
-            acv_ok = False
             acv_err = None
             for attempt in (1, 2):
                 try:
                     rep = inst.query("ACV=0")
-                    if _is_ok(rep):
+                    replied = True
+                    if _is_ok(rep) and not clear_failed:
                         acv_ok = True
                         break
-                    acv_err = f"unexpected reply {rep!r}"
+                    acv_err = (f"unexpected reply {rep!r}" if not _is_ok(rep)
+                               else "the 'OK' may be an old answer")
                 except Exception as e:
                     acv_err = e
                 if attempt == 1 and not clear_tried:
@@ -4374,7 +4410,7 @@ class AlphaDielectric:
                     break
 
             if not acv_ok:
-                self.bus_dead = clear_failed
+                self.bus_dead = clear_failed and not replied
                 try:
                     inst.close()
                 except Exception:
@@ -6435,7 +6471,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
     Out 1 bumpless handover), LS340 A/B logged, frequency sweeps on the
     analyzer for the whole ramp."""
 
-    PROGRAM_VERSION = "1.4.2"
+    PROGRAM_VERSION = "1.4.3"
     FILE_TAG = "CCR_Heat"
     DEFAULT_SAMPLE = "CCR_Sample"
     ACCENT = '#B85A4A'
@@ -6786,10 +6822,9 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
     LS350_ASK_AGAIN_S = 20.0
 
     def _recover_after_miss(self, analyzer, ls350, inp, cutoff):
-        """Reconnect after a missed point, as the passive and the step program
-        do: an Alpha that restarted during a point answers the next one, but
-        with 0 V. The heaters are on, so the cutoff is checked before, during
-        and after it. -> True on Stop."""
+        """Reconnect after every missed point: an Alpha that restarted during a
+        point answers the next one, but with 0 V. The heaters are on, so the
+        cutoff is checked before, during and after it. -> True on Stop."""
         ask_from = [0.0]              # a dead LS350 costs 15 s per question
 
         def check():

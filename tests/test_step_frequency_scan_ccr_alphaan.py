@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import step_freq_ccr_test_support as st  # noqa: E402
 import ccr_dielectric_safety_test_support as safety  # noqa: E402
 import ccr_dielectric_test_support as sup  # noqa: E402
+import alpha_sim_test_support as sim  # noqa: E402
 
 REL = "pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py"
 MOD = sup.load(REL)
@@ -295,6 +296,153 @@ def test_heater_state_unknown_is_shown_in_red():
 
 def test_hardware_tlimit_is_only_read_when_the_box_is_off():
     safety.check_tlimit_read_only(MOD, safety.STEP)
+
+
+
+# ---- reconnect to the Alpha-AN with the heaters on (28 Dec 2026)
+
+FREQS = (1000.0, 10000.0, 100000.0)
+
+
+def _run_real_alpha(on_command=None, before=None, on_wait=None, cutoff=355.0, setpoints=(5.0,)):
+    """The real worker, AlphaDielectric and AlphaAN_Backend on the simulated
+    Alpha and a virtual clock."""
+    clock = sim.SimClock()
+    dev = sim.SimAlphaDevice(clock)
+    dev.on_command = on_command
+    ls350 = st.FollowLS350(t0=4.0)
+    ls350.asked = []
+    query = ls350.query
+
+    def ask(cmd):
+        if cmd.startswith("KRDG?"):
+            ls350.asked.append(clock.now)
+        return query(cmd)
+    ls350.query = ask
+    orig_time, orig_init = MOD.time, MOD.AlphaAN_Backend.__init__
+
+    def init(self):
+        orig_init(self)
+        self.rm = sim.SimAlphaRM(dev)
+    MOD.time, MOD.AlphaAN_Backend.__init__ = clock, init
+    g = sup.make_gui(MOD, st.GUI_CLASS, ls350, sup.FakeLS340(), MOD.AlphaDielectric)
+    g.stop_event = sim.ClockStopEvent(clock, on_wait=on_wait)
+    if before is not None:
+        before(g, dev, ls350, clock)
+    try:
+        cfg = st.step_cfg(MOD, FREQS, setpoints, cutoff=cutoff)
+        msgs = sup.run_worker(g, cfg)
+    finally:
+        g._restore()
+        MOD.time, MOD.AlphaAN_Backend.__init__ = orig_time, orig_init
+    assert any(w == "RANGE 1,0" for w in ls350.writes[-8:]) and any(w == "RANGE 2,0" for w in ls350.writes[-8:])
+    assert dev.ifc_calls == []
+    return msgs, cfg, ls350, dev, clock, g
+
+
+def _good_points(dev, setpoints=1):
+    """Every frequency once per setpoint, each with the Start settings."""
+    assert [f for f, _s in dev.points] == list(FREQS) * setpoints, dev.points
+    assert all(s == sim.START_SETTINGS for _f, s in dev.points), dev.points
+
+
+def test_normal_sweep_commands_are_unchanged():
+    _msgs, _cfg, _ls, dev, _clock, g = _run_real_alpha()
+    setup = ['*IDN?', 'INTTYP?', '*RST', '*IDN?', 'MODE=IMP', 'INTTYP?', 'ZREFMODE=-3', 'ZLLCOR=1', 'ZSLCAL=1',
+             'FRS=2', 'DRS=0 0', 'ACV=1', 'MTM=0.5']
+    points = [c for f in FREQS for c in (f"GFR={f:.6e}", 'MST', 'ZRE?')]
+    assert [c for _sid, c in dev.log] == setup + points + ['ACV=0', 'ACV=0', 'ZCONSPL=0', '*RST']
+    _good_points(dev)
+    assert not g._analyzer_problems
+
+
+def test_missed_points_are_measured_again_with_the_start_settings():
+    for mode in ("IMP", "NONE"):                                # restart during a point
+        _m, _c, _l, dev, _k, g = _run_real_alpha(
+            sim.nth("MST", 2, lambda sess: sess.dev.power_cycle(mode)),
+            before=lambda _g, d, _ls, _c: sim.restart_loses_the_point(d), setpoints=(5.0, 6.0))
+        _good_points(dev, setpoints=2)
+        assert dev.opens == 2 and not g._analyzer_problems
+    _m, _c, _l, dev, _k, _g = _run_real_alpha(sim.nth("ZRE?", 2, lambda sess: setattr(sess, "broken", True)))
+    _good_points(dev)
+
+
+def test_reconnect_that_fails_part_way_gives_no_point_with_reset_settings():
+    for word in ("MODE=IMP", "ZREFMODE", "FRS", "ACV=1", "MTM"):
+        def glitch(_sess):
+            raise OSError("one glitch in the set-up")
+        lost = sim.nth("ZRE?", 2, lambda sess: setattr(sess, "broken", True))
+        setup = sim.nth(word, 2, glitch)
+
+        def on_cmd(sess, cmd):
+            lost(sess, cmd)
+            setup(sess, cmd)
+        msgs, _c, _l, dev, _k, g = _run_real_alpha(on_cmd)
+        assert dev.opens == 3, word
+        assert sum("Hz again" in p for p in sup.logs(msgs)) == 1, sup.logs(msgs)      # only when it is back
+        _good_points(dev)
+        assert not g._analyzer_problems, word
+
+
+def test_dead_alpha_leaves_no_long_time_without_a_cutoff_check():
+    """197 s before; now 60 s for the command that finds it dead, then 20 s.
+    (After MST it is the time limit of the point, 120 s or more, as before.)"""
+    for word, n in (("ZRE?", 2), ("INTTYP?", 3), ("*RST", 2), ("ACV=1", 2)):
+        died, gui, clock_ref = [], [], []
+        lost = sim.nth("ZRE?", 2, lambda sess: setattr(sess, "broken", True) if word != "ZRE?" else None)
+
+        def die(sess):
+            died.append(sess.dev.clock.now)
+            sess.dev.dead = True
+            sess._check_alive(word)
+        dead = sim.nth(word, n, die)
+
+        def on_cmd(sess, cmd):
+            lost(sess, cmd)
+            dead(sess, cmd)
+
+        def on_wait(_dt):
+            if died and clock_ref[0].now - died[0] > 200.0:
+                gui[0].stop_event.set()
+        msgs, cfg, ls350, _dev, clock, g = _run_real_alpha(
+            on_cmd, on_wait=on_wait, before=lambda g, _d, _l, c: (gui.append(g), clock_ref.append(c)))
+        assert died, word
+        after = [t for t in ls350.asked if t > died[0]]
+        gaps = [b - a for a, b in zip([died[0]] + after, after)]
+        assert gaps[0] <= 61.0 and max(gaps[1:]) <= 20.0, (word, gaps[:12])
+        assert g._analyzer_problems, "no alarm for a generator that is not confirmed off"
+        assert st.load_meta(cfg)["end_status"] == "stopped by user", sup.logs(msgs)
+
+
+def test_cutoff_and_stop_act_during_a_reconnect():
+    def dead_alpha(sess):
+        sess.dev.dead = True
+        sess._check_alive("ZRE?")
+    hot = []
+
+    def before(_g, dev, ls350, _clock):
+        query = ls350.query
+        ls350.query = lambda cmd: ("200.0" if dev.dead and dev.opens >= 2 and cmd.startswith("KRDG?")
+                                   and not hot.append(1) else query(cmd))
+    msgs, cfg, _ls, _dev, _clock, _g = _run_real_alpha(sim.nth("ZRE?", 2, dead_alpha), before=before, cutoff=50.0)
+    assert hot and st.load_meta(cfg)["end_status"].startswith("safety cutoff"), sup.logs(msgs)
+    # out of the reconnect itself, not after it has failed
+    assert not any("reconnect failed" in p for p in sup.logs(msgs)), sup.logs(msgs)
+
+    gui, stopped = [], []
+
+    def on_wait(dt):
+        if gui[0]._dev.opens >= 2 and gui[0]._dev.dead and not stopped:
+            stopped.append(gui[0]._clock.now)
+            gui[0].stop_event.set()
+
+    def keep(g, dev, _ls, clock):
+        g._dev, g._clock = dev, clock
+        gui.append(g)
+    _m, cfg, ls350, _dev, clock, _g = _run_real_alpha(sim.nth("ZRE?", 2, dead_alpha), before=keep, on_wait=on_wait)
+    assert stopped and clock.now - stopped[0] <= 15.0, (stopped, clock.now)
+    assert st.load_meta(cfg)["end_status"] == "stopped by user"
+    assert not [t for t in ls350.asked if t > stopped[0] + 0.01]
 
 
 if __name__ == "__main__":
