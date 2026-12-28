@@ -188,6 +188,42 @@ class SafetyError(ValueError):
     """
 
 
+# --- K2400 OLD REPLY BLOCK (same in every K2400 program) ---
+def drop_k2400_reply(dev):
+    """Device clear: throw away a reply that still waits in the 2400.
+
+    The lab 2400 (firmware C20) keeps an unread reply and gives it as the
+    answer to the next question, and closing the link does not remove it
+    (28 Dec 2026). A device clear does. With the output ON it left the output,
+    the current and the compliance as they were (3 of 3). The short timeout
+    keeps a dead link from holding up the program. Never raises. True if the
+    clear went through: if not, an old reply may still wait."""
+    session, old, cleared = None, None, False
+    try:
+        session = dev.adapter.connection if hasattr(dev, "adapter") else dev
+        old = getattr(session, "timeout", None)
+        if old is not None:
+            session.timeout = 1000
+        session.clear()
+        cleared = True
+        time.sleep(0.2)
+    except Exception:
+        pass
+    if old is not None:
+        try:
+            session.timeout = old
+        except Exception:
+            pass
+    return cleared
+
+
+def is_old_k2400_reply(reply):
+    """True if this answer to *IDN? is an older reply: a reading, '1' or
+    '0,"No error"'. An *IDN? text never starts with a number."""
+    return str(reply or "").strip().lstrip("+-")[:1].isdigit()
+# --- END OF K2400 OLD REPLY BLOCK ---
+
+
 class SourceMeterLimits:
     """Absolute limits for one model, plus the soft ceiling in force."""
 
@@ -475,7 +511,10 @@ class Keithley2400Backend:
         inst.read_termination = '\n'
         inst.write_termination = '\n'
         try:
-            idn = inst.query('*IDN?').strip()
+            for _ in range(3):         # old replies come first. No device clear
+                idn = inst.query('*IDN?').strip()    # yet: it could be another
+                if not is_old_k2400_reply(idn):      # instrument
+                    break
         except Exception:
             inst.close()
             raise
@@ -488,6 +527,7 @@ class Keithley2400Backend:
                 f"It answered: {idn}\n\n"
                 "Refusing to send source commands to it.")
 
+        drop_k2400_reply(inst)         # it is a 2400: nothing old may wait in it
         self.instrument = inst
         self.idn = idn
         self.limits = SourceMeterLimits(model)
@@ -532,7 +572,11 @@ class Keithley2400Backend:
     def _query(self, command):
         if not self.instrument:
             raise ConnectionError("Not connected to instrument.")
-        return self.instrument.query(command).strip()
+        try:
+            return self.instrument.query(command).strip()
+        except Exception:
+            drop_k2400_reply(self.instrument)   # a late reply is not the next answer
+            raise
 
     # -- source configuration ----------------------------------------------
 

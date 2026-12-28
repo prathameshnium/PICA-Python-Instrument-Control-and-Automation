@@ -2165,7 +2165,7 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
             inst.read_termination = item.termination
             inst.write_termination = item.termination
         inst.timeout = timeout_ms
-        lost = False
+        lost = took = False
         try:
             inst.clear()
             sleep_fn(0.2)
@@ -2176,16 +2176,21 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
         for n, cmd in enumerate(item.commands, 1):
             try:
                 inst.write(cmd)
-                lost = False
+                lost, took = False, True
                 sleep_fn(0.1)
             except Exception as e:
                 problems.append(f"{item.name} {cmd} failed: {e}")
                 cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+                took = False
                 if lost and n >= min(2, len(item.commands)):
                     return problems           # dead: no more timeouts
         for idx, (query, accept) in enumerate(item.checks):
             if idx:
                 sleep_fn(LS_COMMAND_GAP_S)
+            # A 6221 needs 2.4 s to answer this after a Delta abort (lab, 28 Dec
+            # 2026). No longer than that: heaters may still wait for their turn.
+            if took and "DELT:ARM?" in query:
+                inst.timeout = max(timeout_ms, 3500)
             reply = str(inst.query(query))
             if not accept(reply):
                 return problems + [f"{item.name} {query} reads '{reply.strip()}'"]

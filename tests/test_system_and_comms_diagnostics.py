@@ -278,6 +278,31 @@ def test_the_comms_survey_groups_addresses_by_bus():
     assert {"GPIB", "USB", "TCPIP", "ASRL"} <= families
 
 
+def test_a_working_driver_without_a_version_key_is_no_warning(monkeypatch):
+    """Lab PC, 28 Dec 2026: Keysight GPIB worked, the check said it would not."""
+    monkeypatch.setattr(sysdiag, "IS_WINDOWS", True)
+    monkeypatch.setattr(sysdiag, "winreg", object())
+    monkeypatch.setattr(sysdiag, "registry_value", lambda *a, **k: None)
+    monkeypatch.setattr(sysdiag, "registry_subkeys", lambda *a, **k: [])
+    monkeypatch.setattr(sysdiag, "loadable_driver", lambda: "visa32.dll")
+    lines, problems, warnings = sysdiag.probe_registry()
+    assert not problems and not warnings and any("visa32.dll" in ln for ln in lines)
+    monkeypatch.setattr(sysdiag, "loadable_driver", lambda: "")
+    _lines, _problems, warnings = sysdiag.probe_registry()
+    assert len(warnings) == 1 and "GPIB will not work" in warnings[0]
+
+
+def test_the_keysight_82357b_is_listed_as_a_gpib_adapter(monkeypatch):
+    monkeypatch.setattr(comms, "IS_WINDOWS", True, raising=False)
+    monkeypatch.setattr(comms, "registry_value", lambda *a, **k: None)
+    monkeypatch.setattr(comms, "registry_subkeys", lambda *a, **k: [])
+    monkeypatch.setattr(comms, "enum_devices", lambda bus: [
+        ("VID_0957&PID_0718", "MY57143184", "Keysight Technologies 82357B", "ktRun"),
+        ("VID_0957&PID_1234", "1", "Some other Keysight thing", "x")] if bus == "USB" else [])
+    text = "\n".join(comms.probe_gpib()[0])
+    assert "82357B" in text and "other Keysight" not in text
+
+
 def test_neither_survey_touches_tk():
     for module in (sysdiag, comms):
         source = inspect.getsource(module.run_survey)
@@ -369,7 +394,12 @@ if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             try:
-                fn()
+                if "monkeypatch" in inspect.signature(fn).parameters:
+                    import pytest
+                    with pytest.MonkeyPatch.context() as patch:
+                        fn(patch)
+                else:
+                    fn()
                 print(f"PASS  {name}")
             except Exception as exc:
                 failures += 1

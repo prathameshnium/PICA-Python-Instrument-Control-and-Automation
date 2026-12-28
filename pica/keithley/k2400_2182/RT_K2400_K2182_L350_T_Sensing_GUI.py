@@ -289,6 +289,42 @@ def validate_k2400_idn(idn):
             "Check that the VISA addresses are not swapped.")
 
 
+# --- K2400 OLD REPLY BLOCK (same in every K2400 program) ---
+def drop_k2400_reply(dev):
+    """Device clear: throw away a reply that still waits in the 2400.
+
+    The lab 2400 (firmware C20) keeps an unread reply and gives it as the
+    answer to the next question, and closing the link does not remove it
+    (28 Dec 2026). A device clear does. With the output ON it left the output,
+    the current and the compliance as they were (3 of 3). The short timeout
+    keeps a dead link from holding up the program. Never raises. True if the
+    clear went through: if not, an old reply may still wait."""
+    session, old, cleared = None, None, False
+    try:
+        session = dev.adapter.connection if hasattr(dev, "adapter") else dev
+        old = getattr(session, "timeout", None)
+        if old is not None:
+            session.timeout = 1000
+        session.clear()
+        cleared = True
+        time.sleep(0.2)
+    except Exception:
+        pass
+    if old is not None:
+        try:
+            session.timeout = old
+        except Exception:
+            pass
+    return cleared
+
+
+def is_old_k2400_reply(reply):
+    """True if this answer to *IDN? is an older reply: a reading, '1' or
+    '0,"No error"'. An *IDN? text never starts with a number."""
+    return str(reply or "").strip().lstrip("+-")[:1].isdigit()
+# --- END OF K2400 OLD REPLY BLOCK ---
+
+
 def open_k2400_checked(address):
     """Open the 2400 and check *IDN? before any write. Returns (session, idn).
 
@@ -296,8 +332,12 @@ def open_k2400_checked(address):
     OUTPUT OFF."""
     dev = Keithley2400(address)
     try:
-        idn = str(dev.id).strip()
+        for _ in range(3):             # old replies come first. No device clear
+            idn = str(dev.id).strip()  # yet: it could be another instrument
+            if not is_old_k2400_reply(idn):
+                break
         validate_k2400_idn(idn)
+        drop_k2400_reply(dev)          # it is a 2400: nothing old may wait in it
     except Exception:
         try:
             dev.adapter.close()
@@ -988,6 +1028,7 @@ class VT_Backend_Passive:
             self.k2400.voltage
             return str(self.k2400.ask(":SENS:VOLT:PROT:TRIP?")).strip().startswith("1")
         except Exception:
+            drop_k2400_reply(self.k2400)
             return False
 
     def read_k2182(self):
@@ -1703,8 +1744,12 @@ class VT_GUI_Passive(SplitReadLoop):
     def _arm_link(self):
         """LINK-RETRY-1: from here on a lost link is waited for until Stop."""
         b = self.backend
-        b.meter = MeterRetry("K2182/2182A", self.log,
-                             check=lambda: source_is_on(b.k2400.ask, "K2400"))
+
+        def source_check():
+            if not drop_k2400_reply(b.k2400):     # a late answer is not this one
+                raise LinkDown("K2400: no device clear got through")
+            source_is_on(b.k2400.ask, "K2400")
+        b.meter = MeterRetry("K2182/2182A", self.log, check=source_check)
         if getattr(b, 'lakeshore', None) is not None:
             b.lakeshore = RetryLink(b.lakeshore, "Lake Shore 350", self.log)
             b.lakeshore.start(lambda: not self.is_running, wait=False,

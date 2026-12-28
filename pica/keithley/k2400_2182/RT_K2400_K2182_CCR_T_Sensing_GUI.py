@@ -2164,7 +2164,7 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
             inst.read_termination = item.termination
             inst.write_termination = item.termination
         inst.timeout = timeout_ms
-        lost = False
+        lost = took = False
         try:
             inst.clear()
             sleep_fn(0.2)
@@ -2175,16 +2175,21 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
         for n, cmd in enumerate(item.commands, 1):
             try:
                 inst.write(cmd)
-                lost = False
+                lost, took = False, True
                 sleep_fn(0.1)
             except Exception as e:
                 problems.append(f"{item.name} {cmd} failed: {e}")
                 cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+                took = False
                 if lost and n >= min(2, len(item.commands)):
                     return problems           # dead: no more timeouts
         for idx, (query, accept) in enumerate(item.checks):
             if idx:
                 sleep_fn(LS_COMMAND_GAP_S)
+            # A 6221 needs 2.4 s to answer this after a Delta abort (lab, 28 Dec
+            # 2026). No longer than that: heaters may still wait for their turn.
+            if took and "DELT:ARM?" in query:
+                inst.timeout = max(timeout_ms, 3500)
             reply = str(inst.query(query))
             if not accept(reply):
                 return problems + [f"{item.name} {query} reads '{reply.strip()}'"]
@@ -3044,6 +3049,42 @@ def close_k2400(k2400) -> None:
         pass
 
 
+# --- K2400 OLD REPLY BLOCK (same in every K2400 program) ---
+def drop_k2400_reply(dev):
+    """Device clear: throw away a reply that still waits in the 2400.
+
+    The lab 2400 (firmware C20) keeps an unread reply and gives it as the
+    answer to the next question, and closing the link does not remove it
+    (28 Dec 2026). A device clear does. With the output ON it left the output,
+    the current and the compliance as they were (3 of 3). The short timeout
+    keeps a dead link from holding up the program. Never raises. True if the
+    clear went through: if not, an old reply may still wait."""
+    session, old, cleared = None, None, False
+    try:
+        session = dev.adapter.connection if hasattr(dev, "adapter") else dev
+        old = getattr(session, "timeout", None)
+        if old is not None:
+            session.timeout = 1000
+        session.clear()
+        cleared = True
+        time.sleep(0.2)
+    except Exception:
+        pass
+    if old is not None:
+        try:
+            session.timeout = old
+        except Exception:
+            pass
+    return cleared
+
+
+def is_old_k2400_reply(reply):
+    """True if this answer to *IDN? is an older reply: a reading, '1' or
+    '0,"No error"'. An *IDN? text never starts with a number."""
+    return str(reply or "").strip().lstrip("+-")[:1].isdigit()
+# --- END OF K2400 OLD REPLY BLOCK ---
+
+
 def connect_k2400(address: str):
     """Open the 2400 and check *IDN? before anything is written to it.
 
@@ -3052,8 +3093,12 @@ def connect_k2400(address: str):
     """
     dev = open_k2400(address)
     try:
-        idn = str(dev.id).strip()
+        for _ in range(3):             # old replies come first. No device clear
+            idn = str(dev.id).strip()  # yet: it could be another instrument
+            if not is_old_k2400_reply(idn):
+                break
         validate_k2400_idn(idn)
+        drop_k2400_reply(dev)          # it is a 2400: nothing old may wait in it
     except Exception:
         close_k2400(dev)
         raise
@@ -4460,8 +4505,12 @@ class K2400K2182CCRSensingGUI:
                 raise ConnectionError("PyVISA is not available.")
             keithley = ls350.rm.open_resource(k_addr)
             keithley.timeout = 3000
-            k_idn = keithley.query("*IDN?").strip()
+            for _ in range(3):                  # old replies come first
+                k_idn = keithley.query("*IDN?").strip()
+                if not is_old_k2400_reply(k_idn):
+                    break
             validate_k2400_idn(k_idn)
+            drop_k2400_reply(keithley)          # leave nothing behind for the next program
             info['k_idn'] = k_idn
             if k2182_addr:
                 k2182_dev = ls350.rm.open_resource(k2182_addr)
@@ -4976,6 +5025,9 @@ class K2400K2182CCRSensingGUI:
                         if k_misses or self._source_suspect:
                             # A power cut leaves the source off; the reading
                             # would look like a real one.
+                            if not drop_k2400_reply(keithley):   # a late answer is not this one
+                                raise ConnectionError(
+                                    "no device clear got through, an old reply may still wait")
                             if float(keithley.ask(":OUTP?")) == 0:
                                 raise ConnectionError(
                                     "the 2400 output is OFF (power cut?); stop and start the run")

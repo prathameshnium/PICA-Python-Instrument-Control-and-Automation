@@ -2162,7 +2162,7 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
             inst.read_termination = item.termination
             inst.write_termination = item.termination
         inst.timeout = timeout_ms
-        lost = False
+        lost = took = False
         try:
             inst.clear()
             sleep_fn(0.2)
@@ -2173,16 +2173,21 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
         for n, cmd in enumerate(item.commands, 1):
             try:
                 inst.write(cmd)
-                lost = False
+                lost, took = False, True
                 sleep_fn(0.1)
             except Exception as e:
                 problems.append(f"{item.name} {cmd} failed: {e}")
                 cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+                took = False
                 if lost and n >= min(2, len(item.commands)):
                     return problems           # dead: no more timeouts
         for idx, (query, accept) in enumerate(item.checks):
             if idx:
                 sleep_fn(LS_COMMAND_GAP_S)
+            # A 6221 needs 2.4 s to answer this after a Delta abort (lab, 28 Dec
+            # 2026). No longer than that: heaters may still wait for their turn.
+            if took and "DELT:ARM?" in query:
+                inst.timeout = max(timeout_ms, 3500)
             reply = str(inst.query(query))
             if not accept(reply):
                 return problems + [f"{item.name} {query} reads '{reply.strip()}'"]
@@ -3069,6 +3074,25 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     return 0.0
 
 
+def _drop_late_k6221_reply(k6221):
+    """Device clear after a missed answer: it changes no setting (6221 manual,
+    DCL) and no sweep or Delta runs in this program. The short timeout keeps a
+    dead 6221 from holding up each point. Never raises."""
+    old = None
+    try:
+        old, k6221.timeout = k6221.timeout, 1000
+        k6221.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass
+    finally:
+        if old is not None:
+            try:
+                k6221.timeout = old
+            except Exception:
+                pass
+
+
 def k6221_compliance_tripped(k6221):
     """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
     STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
@@ -3077,11 +3101,13 @@ def k6221_compliance_tripped(k6221):
     try:
         cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
+        _drop_late_k6221_reply(k6221)
         return None
     even = 0
     try:
         even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
     except Exception:
+        _drop_late_k6221_reply(k6221)
         even = 0
     return bool((cond | even) & K6221_COMPLIANCE_BIT)
 

@@ -191,6 +191,10 @@ class FakeK6517B:
 
     def ask(self, cmd):
         self.events.append(("ask", (cmd,)))
+        if cmd == ":READ?":                      # the one reading of the zero correction
+            return "+9.910000E+37ZOHM,+0000303.77secs,+00518RDNG#"
+        if cmd == ":SYSTem:ERRor?":
+            return '0,"No Error"'
         if cmd != ":OUTP?":
             raise AssertionError(f"unexpected query {cmd!r}")
         return "1\n" if self.output_on else "0\n"

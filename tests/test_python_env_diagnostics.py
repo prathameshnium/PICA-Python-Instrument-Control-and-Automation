@@ -166,6 +166,52 @@ def test_every_builtin_minimum_matches_requirements_txt():
             assert env.parse_version(minimum) == env.parse_version(pinned), name
 
 
+def _verdicts(monkeypatch, versions):
+    """Run the package check as if these versions were installed."""
+    monkeypatch.setattr(env, "_find_version", lambda dist, name: (versions.get(dist.lower()), ""))
+    pins, path = env.read_requirements_file()
+    lines, problems, warnings = env.probe_packages(pins, path)
+    table = {ln.split()[0].lower(): ln for ln in lines if " == " in ln}
+    return table, problems, warnings
+
+
+def test_the_lab_pc_of_28_dec_is_told_about_pymeasure(monkeypatch):
+    """It had PyMeasure 0.10.0 and the check said "ok" for every old package."""
+    table, problems, warnings = _verdicts(monkeypatch, {
+        "numpy": "1.22.4", "pandas": "1.4.2", "matplotlib": "3.5.2", "pyvisa": "1.12.0",
+        "pymeasure": "0.10.0", "pyvisa-py": "0.5.3", "pillow": "9.1.1"})
+    assert len(problems) == 1 and "PyMeasure 0.10.0" in problems[0] and "0.15.0" in problems[0]
+    assert "TOO OLD" in table["pymeasure"] and "DIFFERENT" in table["numpy"]
+    assert any("psutil is not installed" in w for w in warnings)
+    assert any("zeroconf is not installed" in w for w in warnings)
+
+
+def test_a_newer_pymeasure_is_wrong_too_and_the_pinned_set_is_clean(monkeypatch):
+    pins, _path = env.read_requirements_file()
+    table, problems, warnings = _verdicts(monkeypatch, dict(pins))
+    assert problems == [] and not any("tested with" in w for w in warnings)
+    assert all(ln.rstrip().endswith("ok") for ln in table.values())
+    _table, problems, _w = _verdicts(monkeypatch, dict(pins, pymeasure="0.16.0"))
+    assert len(problems) == 1 and "0.16.0" in problems[0]
+
+
+def test_a_missing_or_very_old_main_package_is_still_a_problem(monkeypatch):
+    pins, _path = env.read_requirements_file()
+    _t, problems, _w = _verdicts(monkeypatch, dict(pins, numpy="1.10.0", pyvisa=None))
+    assert len(problems) == 2 and any("older" in p for p in problems)
+
+
+def test_python_version_markers(monkeypatch):
+    here = "%d.%d" % sys.version_info[:2]
+    assert env.marker_applies("") and env.marker_applies(" sys_platform == 'win32'")
+    assert env.marker_applies(f" python_version >= '{here}'")
+    assert not env.marker_applies(f" python_version < '{here}'")
+    assert not env.marker_applies(f" python_version != '{here}'")
+    assert not env.marker_applies(" python_version >= '3.99' and sys_platform == 'linux'")
+    assert env.same_version("0.15", "0.15.0") and not env.same_version("0.15.0rc1", "0.15.0")
+    assert env.marker_applies(" python_version < '3.99'") and not env.marker_applies(" python_version >= '3.99'")
+
+
 def test_every_required_entry_says_what_it_is_for():
     for name, import_name, _min, purpose in env.REQUIRED_PACKAGES:
         assert import_name and purpose.strip(), name
@@ -369,7 +415,12 @@ if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             try:
-                fn()
+                if "monkeypatch" in inspect.signature(fn).parameters:
+                    import pytest
+                    with pytest.MonkeyPatch.context() as patch:
+                        fn(patch)
+                else:
+                    fn()
                 print(f"PASS  {name}")
             except Exception as exc:
                 failures += 1

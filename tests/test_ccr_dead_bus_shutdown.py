@@ -594,3 +594,38 @@ def test_wrong_input_never_raises_and_never_sends():
     assert "could not be sent" in logs[0]
     assert [mod.gpib_board(a) for a in (
         SRC, "GPIB::10", "gpib2::1::INSTR", "USB0::1::INSTR", "", None)] == [0, 0, 2, None, None, None]
+
+
+@pytest.mark.parametrize("clear_ok, fails, commands, query, expected", [
+    (True, (), ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"), "SOUR:DELT:ARM?", 3500),   # it needs 2.4 s after an abort
+    (True, ("SOUR:CLE:IMM",), ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"), "SOUR:DELT:ARM?", 1000),
+    (True, ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"), ("SOUR:SWE:ABOR", "SOUR:CLE:IMM"), "SOUR:DELT:ARM?", 1000),
+    (True, (), ("OUTP OFF",), "OUTP?", 1500),                 # others: as before, the heaters come next
+    (True, ("OUTP OFF",), ("OUTP OFF",), "OUTP?", 1000),
+    (False, (), (), "MBK", 1000)])                            # Alpha: the checks switch it off
+def test_only_the_delta_question_waits_longer_and_only_if_the_6221_is_alive(
+        clear_ok, fails, commands, query, expected):
+    mod = S.load(DELTA[0])
+    assert mod.DEAD_BUS_TIMEOUT_MS == 1000
+    seen = []
+
+    class Inst:
+        timeout = 2000
+
+        def clear(self):
+            if not clear_ok:
+                raise Timeout("clear")
+
+        def write(self, cmd):
+            if cmd in fails:
+                raise Timeout(cmd)
+
+        def query(self, cmd):
+            seen.append(self.timeout)
+            return "0"
+
+        def close(self):
+            pass
+    item = mod.PrimaryOff("X", SRC, True, commands, ((query, lambda r: r == "0"),))
+    mod.off_on_fresh_session(types.SimpleNamespace(open_resource=lambda a: Inst()), item, lambda s: None)
+    assert seen == [expected]

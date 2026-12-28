@@ -412,6 +412,25 @@ def setup_k6221(k6221, compliance_v: float, current_range_a=None,
     return 0.0
 
 
+def _drop_late_k6221_reply(k6221):
+    """Device clear after a missed answer: it changes no setting (6221 manual,
+    DCL) and no sweep or Delta runs in this program. The short timeout keeps a
+    dead 6221 from holding up each point. Never raises."""
+    old = None
+    try:
+        old, k6221.timeout = k6221.timeout, 1000
+        k6221.clear()
+        time.sleep(0.2)
+    except Exception:
+        pass
+    finally:
+        if old is not None:
+            try:
+                k6221.timeout = old
+            except Exception:
+                pass
+
+
 def k6221_compliance_tripped(k6221):
     """Return True if K6221 Measurement Compliance bit B3 (value 8) is set in
     STAT:MEAS:COND? or STAT:MEAS:EVEN?, False if clear, or None if query failed."""
@@ -420,11 +439,13 @@ def k6221_compliance_tripped(k6221):
     try:
         cond = int(float(str(k6221.query("STAT:MEAS:COND?")).strip()))
     except Exception:
+        _drop_late_k6221_reply(k6221)
         return None
     even = 0
     try:
         even = int(float(str(k6221.query("STAT:MEAS:EVEN?")).strip()))
     except Exception:
+        _drop_late_k6221_reply(k6221)
         even = 0
     return bool((cond | even) & K6221_COMPLIANCE_BIT)
 

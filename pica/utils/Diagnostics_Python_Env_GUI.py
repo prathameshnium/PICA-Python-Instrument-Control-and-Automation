@@ -61,27 +61,39 @@ except ImportError:                                            # pragma: no cove
 # found, it wins -- it is the project's own answer -- and the table below is the
 # fallback plus the source of the "why it matters" line.
 #
-#   (distribution name, import name, minimum version, what it is for)
+#   (distribution name, import name, version in requirements.txt, what it is for)
 REQUIRED_PACKAGES = [
-    ("numpy", "numpy", "1.22.4",
+    ("numpy", "numpy", "2.5.5" if sys.version_info >= (3, 14) else "2.2.6",
      "every array of measured points"),
-    ("pandas", "pandas", "1.4.2",
+    ("pandas", "pandas", "2.3.3",
      "reading and writing the data files"),
-    ("matplotlib", "matplotlib", "3.5.2",
+    ("matplotlib", "matplotlib", "3.10.9",
      "the live plots in every measurement GUI"),
-    ("PyVISA", "pyvisa", "1.12.0",
+    ("PyVISA", "pyvisa", "1.16.2",
      "the instrument link itself -- nothing runs without it"),
-    ("PyMeasure", "pymeasure", "0.10.0",
+    ("PyMeasure", "pymeasure", "0.15.0",
      "instrument drivers used by the Keithley modules"),
-    ("pyvisa-py", "pyvisa_py", "0.5.3",
+    ("pyvisa-py", "pyvisa_py", "0.8.1",
      "pure-Python VISA backend (fallback when NI-VISA is absent)"),
-    ("Pillow", "PIL", "10.3.0",
+    ("Pillow", "PIL", "12.3.0",
      "the logo and image handling in the launchers"),
-    ("psutil", "psutil", "5.9.8",
-     "the keep-awake and process checks in long unattended runs"),
-    ("zeroconf", "zeroconf", "0.113.0",
-     "finding LAN instruments (TPG 361, LXI) by name"),
+    ("psutil", "psutil", "7.2.2",
+     "network and process details in the diagnostics"),
+    ("zeroconf", "zeroconf", "0.150.0",
+     "lets pyvisa-py find LAN instruments by name; PICA itself does not use it"),
 ]
+
+# requirements.txt pins exact versions (==). Another version is reported, but
+# only these cases stop a measurement: the package is missing, it is older than
+# the oldest version PICA ran with in the lab, or it is PyMeasure, whose
+# Keithley 2400 and 6517B drivers changed before and after the pinned version.
+OLDEST_THAT_WORKED = {
+    "numpy": "1.22.4", "pandas": "1.4.2", "matplotlib": "3.5.2",
+    "pyvisa": "1.12.0", "pyvisa-py": "0.5.3", "pillow": "9.1.1",
+    "psutil": "5.9.8", "zeroconf": "0.113.0",
+}
+EXACT_VERSION_ONLY = {"pymeasure"}
+NOT_NEEDED_TO_MEASURE = {"pyvisa-py", "psutil", "zeroconf"}
 
 # Not required. Their absence is worth a line, never a failure.
 OPTIONAL_PACKAGES = [
@@ -154,8 +166,28 @@ def version_at_least(found, minimum):
     return got >= want
 
 
+def marker_applies(marker):
+    """True if a requirement's "; python_version < '3.14'" part fits this Python."""
+    here = tuple(sys.version_info[:2])
+    for part in re.split(r"\s+and\s+", marker.strip()):
+        match = re.match(r"""^python_version\s*(<=|>=|==|!=|<|>)\s*['"]([0-9.]+)['"]$""", part)
+        if match:                 # any other condition counts as met
+            want = parse_version(match.group(2))[:2]
+            if not {"<": here < want, "<=": here <= want, ">": here > want, ">=": here >= want,
+                    "==": here == want, "!=": here != want}[match.group(1)]:
+                return False
+    return True
+
+
+def same_version(found, pinned):
+    """True if both are the same release (0.15 = 0.15.0, but not 0.15.0rc1)."""
+    return found == pinned or (
+        re.fullmatch(r"\d+(\.\d+)*", str(found)) is not None
+        and version_at_least(found, pinned) and version_at_least(pinned, found))
+
+
 def read_requirements_file():
-    """Minimum versions from the project's own requirements.txt, if reachable.
+    """Versions from the project's own requirements.txt, if reachable.
 
     Looks beside this file, then one and two levels up. Returns (pins, path);
     ({}, None) when the file is not there -- a frozen build or a loose copy
@@ -175,10 +207,11 @@ def read_requirements_file():
         try:
             with io.open(path, encoding="utf-8") as handle:
                 for line in handle:
-                    line = line.split('#')[0].strip()
-                    if not line:
+                    line, _, marker = line.split('#')[0].partition(';')
+                    line = line.strip()
+                    if not line or not marker_applies(marker):
                         continue
-                    match = re.match(r'^([A-Za-z0-9_.\-]+)\s*>=\s*([0-9.]+)',
+                    match = re.match(r'^([A-Za-z0-9_.\-]+)\s*==\s*(\d[0-9.]*)',
                                      line)
                     if match:
                         pins[match.group(1).lower()] = match.group(2)
@@ -265,30 +298,43 @@ def probe_packages(pins, pins_path):
     problems, warnings = [], []
 
     if pins_path:
-        lines.append(f"  minimums from      {pins_path}")
+        lines.append(f"  versions from      {pins_path}")
     else:
-        lines.append("  minimums from      this program's built-in table "
+        lines.append("  versions from      this program's built-in table "
                      "(requirements.txt not found)")
     lines.append("")
     lines.append(f"  {'PACKAGE':<14}{'NEEDS':<12}{'FOUND':<14}RESULT")
 
-    for dist, import_name, fallback_min, purpose in REQUIRED_PACKAGES:
-        minimum = pins.get(dist.lower(), fallback_min) or fallback_min
+    for dist, import_name, built_in, purpose in REQUIRED_PACKAGES:
+        key = dist.lower()
+        pinned = pins.get(key, built_in) or built_in
+        oldest = OLDEST_THAT_WORKED.get(key, pinned)
+        stops = warnings if key in NOT_NEEDED_TO_MEASURE else problems
         found, how = _find_version(dist, import_name)
-        need_text = f">= {minimum}" if minimum else "any"
+        need_text = f"== {pinned}" if pinned else "any"
         if found is None:
             verdict = "MISSING"
-            problems.append(f"{dist} is not installed - {purpose}.")
+            stops.append(f"{dist} is not installed - {purpose}.")
             found_text = "-"
         else:
             found_text = found
-            if version_at_least(found, minimum):
+            if not pinned or same_version(found, pinned):
                 verdict = "ok"
-            else:
+            elif not version_at_least(found, oldest):
                 verdict = "TOO OLD"
-                problems.append(
-                    f"{dist} {found} is older than the {minimum} PICA asks "
+                stops.append(
+                    f"{dist} {found} is older than the {pinned} PICA asks "
                     f"for - {purpose}.")
+            elif key in EXACT_VERSION_ONLY:
+                verdict = "WRONG VERSION"
+                stops.append(
+                    f"{dist} {found} is installed, PICA needs exactly {pinned} "
+                    f"- {purpose}.")
+            else:
+                verdict = "DIFFERENT"
+                warnings.append(
+                    f"{dist} {found} is not the {pinned} PICA is tested with; "
+                    "it normally still works.")
         lines.append(f"  {dist:<14}{need_text:<12}{found_text:<14}{verdict}"
                      + (f"   [{how}]" if how and found else ""))
 
@@ -567,6 +613,12 @@ def run_survey(selected, emit):
         emit("")
         emit("  To install what is missing, from the repository root:")
         emit("    pip install -r requirements.txt")
+        if getattr(sys, "base_prefix", sys.prefix) == sys.prefix:
+            emit("  If other people's programs use this Python too, make a separate")
+            emit("  environment for PICA first, so that their packages stay as they are:")
+            emit("    python -m venv pica_env")
+            emit("    pica_env\\Scripts\\python -m pip install -r requirements.txt")
+            emit("    pica_env\\Scripts\\python run_pica_v2.py")
     emit("")
     return problems, warnings
 

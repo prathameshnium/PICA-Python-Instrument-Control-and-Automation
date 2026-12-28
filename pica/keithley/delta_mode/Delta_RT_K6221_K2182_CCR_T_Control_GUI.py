@@ -2151,7 +2151,7 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
             inst.read_termination = item.termination
             inst.write_termination = item.termination
         inst.timeout = timeout_ms
-        lost = False
+        lost = took = False
         try:
             inst.clear()
             sleep_fn(0.2)
@@ -2162,16 +2162,21 @@ def off_on_fresh_session(rm: Any, item: PrimaryOff, sleep_fn: Callable[[float], 
         for n, cmd in enumerate(item.commands, 1):
             try:
                 inst.write(cmd)
-                lost = False
+                lost, took = False, True
                 sleep_fn(0.1)
             except Exception as e:
                 problems.append(f"{item.name} {cmd} failed: {e}")
                 cap_timeout(inst, DEAD_BUS_TIMEOUT_MS)
+                took = False
                 if lost and n >= min(2, len(item.commands)):
                     return problems           # dead: no more timeouts
         for idx, (query, accept) in enumerate(item.checks):
             if idx:
                 sleep_fn(LS_COMMAND_GAP_S)
+            # A 6221 needs 2.4 s to answer this after a Delta abort (lab, 28 Dec
+            # 2026). No longer than that: heaters may still wait for their turn.
+            if took and "DELT:ARM?" in query:
+                inst.timeout = max(timeout_ms, 3500)
             reply = str(inst.query(query))
             if not accept(reply):
                 return problems + [f"{item.name} {query} reads '{reply.strip()}'"]
@@ -2995,6 +3000,7 @@ def configure_delta_filters(
                     _log(f"{label} already matches requested state ({_fmt_filter_state(desired)}).")
             except Exception as exc:
                 _log(f"WARN: {label} check failed ({type(exc).__name__}: {exc}).")
+                _drop_late_k6221_reply(keithley)      # Delta is not armed yet
     else:
         _log(
             f"2182 RS-232 link not detected (SOUR:DELT:NVPR? = {nvpr}); "
@@ -3040,6 +3046,7 @@ def configure_delta_filters(
                     _log(f"K6221 Avg Filter (SENS1:AVER) already matches requested state ({_fmt_filter_state(desired)}).")
     except Exception as exc:
         _log(f"WARN: K6221 Avg Filter (SENS1:AVER) check failed ({type(exc).__name__}: {exc}).")
+        _drop_late_k6221_reply(keithley)      # Delta is not armed yet
 
     return results
 
@@ -3081,7 +3088,9 @@ K6221_ON_HELP = (
     "or click Start to auto-recover (the 6221 is cleared before the new run)."
 )
 K6221_FATAL_ARM_ERRORS = (-221, -241, 419)
-K6221_ARM_TIMEOUT_MS = 5000       # SOUR:DELT:ARM? while arming
+# SOUR:DELT:ARM? while arming, and after an abort: the lab 6221 took 2.4 s to
+# answer it then (28 Dec 2026, 6 of 6).
+K6221_ARM_TIMEOUT_MS = 5000
 # After a failed clear or write the next command waits this long only: a live
 # 6221 takes a command within milliseconds, a dead bus takes none.
 K6221_DEAD_TIMEOUT_MS = 1000
@@ -3131,6 +3140,20 @@ def _clear_k6221(inst):
         except Exception as e:
             return e
     return None
+
+
+def _drop_late_k6221_reply(inst):
+    """Device clear with a short timeout. Never while Delta runs: it ends it."""
+    old = _swap_k6221_timeout(inst, K6221_DEAD_TIMEOUT_MS)
+    _clear_k6221(inst)
+    _swap_k6221_timeout(inst, old)
+
+
+def refuse_status_number(reply):
+    """A Delta reading is '+1.2E-06,+2.1E-01'. A bare '136' or '1' is a late
+    answer to a status question and must not be saved as volts."""
+    if str(reply).strip().lstrip("+-").isdigit():
+        raise ValueError(f"the 6221 sent {str(reply).strip()!r} instead of a reading")
 
 
 def _read_k6221_errors(inst, max_reads=8):
@@ -3193,6 +3216,8 @@ def recover_k6221_delta(inst, log_fn=None, timeout_ms=3000, sleep_fn=None):
             if error is not None and not sent:
                 note(f"{tag}: {K6221_BUS_DEAD}")
                 break
+            if sent == 2:         # both commands got through
+                _swap_k6221_timeout(inst, max(timeout_ms, K6221_ARM_TIMEOUT_MS))
             try:
                 armed = str(inst.query("SOUR:DELT:ARM?")).strip()
                 output = str(inst.query("OUTP?")).strip()
@@ -3481,11 +3506,82 @@ def setup_keithley_delta(
         return filter_results
     keithley.write("INIT:IMM")
     return filter_results
+
+
+class K6221LimitWatch:
+    """Warns when a Delta run cannot drive its current (open lead, bad contact).
+
+    With an open current lead the 2182 can still show a few microvolts, which
+    look like a small resistance. Bit 3 (value 8) of STAT:MEAS:COND? is the
+    6221 compliance flag; the lab 6221 answers it while Delta runs (28 Dec
+    2026: 136 with open leads). Only one question, now and then: no reading and
+    no setting is changed, and nothing here ever raises.
+    """
+    CHECK_S = 30.0            # normal time between two questions
+    CHANGE_S = 5.0            # sooner if the readings start or stop to overflow
+    REPEAT_S = 600.0          # the warning comes again while the fault lasts
+
+    def __init__(self, log_fn, current, compliance):
+        self.log_fn, self.current, self.compliance = log_fn, current, compliance
+        self.state = self._pending = ""       # "", "limit" or "overflow"
+        self._asked = self._said = None
+        self._overflow = False
+        self._no_answer = 0
+
+    def after_reading(self, inst, voltage):
+        """Call it after each reading that came; voltage is nan for an overflow."""
+        try:
+            self._look(inst, voltage != voltage)
+        except Exception:
+            pass
+
+    def _look(self, inst, overflow):
+        now = time.monotonic()
+        if self._no_answer >= 2 or not self.current:
+            return
+        wait = self.CHANGE_S if overflow != self._overflow else self.CHECK_S
+        if self._asked is not None and now - self._asked < wait and not self._pending:
+            return
+        self._asked, self._overflow = now, overflow
+        try:
+            at_limit = bool(int(_k6221_query(inst, "STAT:MEAS:COND?")) & 8)
+        except Exception as e:
+            self._pending = ""
+            self._no_answer += 1
+            if self._no_answer == 2:
+                self.log_fn("WARN: the K6221 does not answer STAT:MEAS:COND? "
+                            f"({e}); no voltage-limit warnings in this run.")
+            return
+        self._no_answer = 0
+        state = "limit" if at_limit else "overflow" if overflow else ""
+        if state and state != self.state and state != self._pending:
+            self._pending = state             # look again at the next reading first
+            return
+        self._pending = ""
+        if state and (state != self.state or now - self._said >= self.REPEAT_S):
+            self._said = now
+            self.log_fn(self._text(state))
+        elif self.state and not state:
+            self.log_fn("K6221/K2182: the voltage limit / overflow is gone; readings are normal again.")
+        self.state = state
+
+    def _text(self, state):
+        if state == "overflow":
+            return ("WARNING: the 2182 reads an overflow; it is saved as nan. TO FIX: check the "
+                    "two voltage leads (V+ and V-) and the cable to the 2182. If they are fine, "
+                    "use a smaller current. The run goes on.")
+        amps, volts = abs(self.current), self.compliance
+        return (f"WARNING: the K6221 is at its voltage limit ({volts:g} V) and cannot drive "
+                f"{amps:g} A. The resistance may be false (very small, or nan). TO FIX: 1) check "
+                "both current leads (I+ and I-) and the sample contacts; 2) if they are fine, the "
+                f"resistance in the current path is about {volts / amps:.3g} ohm or more: use a "
+                "smaller current or a higher compliance. The run goes on.")
 # END OF K6221 DELTA RECOVERY BLOCK
 
 
 def read_keithley_delta_voltage(keithley):
     raw = keithley.query("SENSe:DATA:FRESh?").strip()
+    refuse_status_number(raw)
     v = float(raw.split(",")[0])
     if not math.isfinite(v) or abs(v) >= 9.0e37:
         return math.nan
@@ -5177,6 +5273,8 @@ class DeltaCCRTControlGUI:
             t_start = time.time()
             k_misses = 0
             k_next_try = 0.0
+            limit_watch = K6221LimitWatch(
+                lambda text: self.data_queue.put(("log", text)), cfg['current'], cfg['compliance'])
             ls350_misses = 0
             ls350_invalid = 0
             ls340_last_err = 0
@@ -5222,6 +5320,7 @@ class DeltaCCRTControlGUI:
                         voltage = read_keithley_delta_voltage(keithley)
                         res = voltage / cfg['current']
                         k_misses = 0
+                        limit_watch.after_reading(keithley, voltage)
                     except Exception as ke:
                         k_misses += 1
                         voltage, res = math.nan, math.nan
@@ -5234,14 +5333,11 @@ class DeltaCCRTControlGUI:
                                 "USB-GPIB adapter was unplugged, stop and start the run: the "
                                 "link and its settings are not set up again by themselves.")))
                         if k_misses >= 3:
-                            # Ask less and less often, and drop a late reply, which
-                            # would be read as the answer to the next question.
+                            # Ask less and less often. No device clear: it would end a
+                            # Delta run that still goes on (6221 manual p. 8-4); the
+                            # 6221 drops an unread reply itself.
                             k_next_try = time.monotonic() + self.LINK_RETRY_S[
                                 min(k_misses - 3, len(self.LINK_RETRY_S) - 1)]
-                            try:
-                                keithley.clear()
-                            except Exception:
-                                pass
 
                 try:
                     t_after = ls350.get_temperature(inp)

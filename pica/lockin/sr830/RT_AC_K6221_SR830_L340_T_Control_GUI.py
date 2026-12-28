@@ -945,6 +945,19 @@ class K6221WaveSource:
             pass      # OUTP OFF is still tried
         try:
             for attempt in range(2):
+                if attempt:           # drop a late reply before OUTP? is asked again
+                    old = None
+                    try:
+                        old, self.instrument.timeout = self.instrument.timeout, 1000
+                        self.instrument.clear()
+                        time.sleep(0.2)
+                    except Exception:
+                        pass
+                    try:
+                        if old is not None:
+                            self.instrument.timeout = old
+                    except Exception:
+                        pass
                 self.abort()
                 try:
                     self.instrument.write('OUTP OFF')

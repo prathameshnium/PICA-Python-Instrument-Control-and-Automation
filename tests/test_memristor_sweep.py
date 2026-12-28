@@ -830,7 +830,8 @@ def test_sweep_another_instrument_gives_no_2400_output_warning():
                 return "KEITHLEY INSTRUMENTS INC.,MODEL 2182A,1,A07"
             return FakeK2400.query(self, cmd)
 
-    link = make_link(sweep, Other(1e6, fail_output_off=True))
+    other = Other(1e6, fail_output_off=True)
+    link = make_link(sweep, other)
     link.open()
     try:
         link.reset_and_identify()
@@ -838,7 +839,8 @@ def test_sweep_another_instrument_gives_no_2400_output_warning():
         assert "2182A" in str(exc)
     else:
         raise AssertionError("a 2182A was accepted as a 2400")
-    assert link.idn == "" and "*RST" not in link.inst.writes
+    assert link.idn == "" and link.inst is None      # closed: nothing can be sent to it
+    assert not other.writes
 
 
 def test_sweep_a_failed_ramp_with_a_good_output_off_is_not_called_unconfirmed():

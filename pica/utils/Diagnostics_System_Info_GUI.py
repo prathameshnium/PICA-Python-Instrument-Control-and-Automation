@@ -98,6 +98,10 @@ VERSION_KEYS = [
      "Version", "Keysight IO Libraries Suite"),
     (r"SOFTWARE\WOW6432Node\Keysight Technologies\IO Libraries Suite",
      "Version", "Keysight IO Libraries (32-bit view)"),
+    (r"SOFTWARE\Keysight\IO Libraries Suite",
+     "Version", "Keysight IO Libraries Suite"),
+    (r"SOFTWARE\WOW6432Node\Keysight\IO Libraries Suite",
+     "Version", "Keysight IO Libraries (32-bit view)"),
     (r"SOFTWARE\Agilent\IO Libraries Suite", "Version",
      "Agilent IO Libraries Suite"),
 ]
@@ -347,6 +351,19 @@ def _physical_memory():
     return None
 
 
+def loadable_driver():
+    """Name of the first GPIB/VISA library this Python can load, or ""."""
+    if IS_WINDOWS:
+        for name, _purpose in DRIVER_DLLS[:-1]:       # ivi.dll drives no bus
+            for path in find_dll(name):      # the first may be 32-bit
+                try:
+                    ctypes.WinDLL(path)
+                    return name
+                except OSError:
+                    continue
+    return ""
+
+
 def probe_registry():
     """What each vendor's installer recorded about itself."""
     lines = ["INSTALLED VERSIONS (from the registry)", SEPARATOR]
@@ -365,11 +382,18 @@ def probe_registry():
     if not found_any:
         lines.append("  No NI-488.2, NI-VISA or Keysight IO version key "
                      "was found.")
-        warnings.append(
-            "No vendor VISA/GPIB package registered a version on this "
-            "machine. If this is the measurement PC, GPIB will not work "
-            "until NI-488.2 is installed; on a laptop used for analysis, "
-            "this is expected.")
+        driver = loadable_driver()
+        if driver:
+            # The lab PC of 28 Dec 2026: no version key, GPIB working.
+            lines.append(f"  A driver is installed all the same: this Python "
+                         f"loads {driver}.")
+        else:
+            warnings.append(
+                "No vendor VISA/GPIB package registered a version on this "
+                "machine and no driver library loads. If this is the "
+                "measurement PC, GPIB will not work until NI-488.2 or the "
+                "Keysight IO Libraries are installed; on a laptop used for "
+                "analysis, this is expected.")
 
     # The NI tree is worth showing even when the version keys are absent:
     # a partial install (Package Manager but no NI-488.2) looks like nothing

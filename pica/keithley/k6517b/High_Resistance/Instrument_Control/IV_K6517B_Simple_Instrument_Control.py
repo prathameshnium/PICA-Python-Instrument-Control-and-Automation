@@ -40,6 +40,74 @@ HV_RAMP_STEP_V = 10.0
 HV_RAMP_DWELL_S = 0.05
 
 
+# --- K6517B ZERO CORRECTION BLOCK (same in the 8 programs that use it) ---
+ZERO_CORRECTION_TIMEOUT_MS = 3000     # both answers normally come within 0.2 s
+
+
+def _ask_6517b_briefly(keithley, question):
+    """One question with a short timeout. After a miss a late reply is dropped,
+    so that it cannot disturb the next question."""
+    session = getattr(getattr(keithley, "adapter", None), "connection", None)
+    old = getattr(session, "timeout", None)
+    try:
+        if isinstance(old, (int, float)) and old > ZERO_CORRECTION_TIMEOUT_MS:
+            session.timeout = ZERO_CORRECTION_TIMEOUT_MS
+        return str(keithley.ask(question)).strip()
+    except Exception:
+        try:
+            session.clear()
+            time.sleep(0.2)
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            if session.timeout != old:
+                session.timeout = old
+        except Exception:
+            pass
+
+
+def acquire_zero_correction(keithley):
+    """Take one reading, then acquire it as the zero value. Zero check must be on.
+    Returns '' or why there was no reading.
+
+    *RST leaves the 6517B idle. Without a reading there is nothing to acquire
+    and it answers error -200 (lab 6517B, 28 Dec 2026). The value read here is
+    not used. If it does not come, the start goes on as before."""
+    missed = ""
+    try:
+        _ask_6517b_briefly(keithley, ':READ?')
+    except Exception as e:
+        missed = f"no reading with zero check on: {e}"
+    keithley.write(':SYSTem:ZCORrect:ACQuire')
+    return missed
+
+
+def zero_correction_problem(keithley, missed=""):
+    """'' if the 6517B accepted the zero correction, else what is wrong. After
+    a missed reading it is not asked: a silent meter must not hold up Stop."""
+    errors = [missed] if missed else []
+    try:
+        while not missed and len(errors) < 10:
+            reply = _ask_6517b_briefly(keithley, ':SYSTem:ERRor?')
+            code, _, text = reply.partition(',')
+            if '"' not in text:                # a reading, not an error message
+                raise ValueError(f"odd reply {reply!r}")
+            if int(code) == 0:
+                break
+            errors.append(reply)
+    except Exception as e:
+        errors.append(f"error queue not read: {e}")
+    return "; ".join(errors)
+
+
+ZERO_CORRECTION_WARNING = (
+    "WARNING: zero correction was NOT confirmed ({}). The run goes on; very small "
+    "currents may include the meter's own offset.")
+# --- END OF K6517B ZERO CORRECTION BLOCK ---
+
+
 def validate_source_voltage(voltage):
     """Validate finite Keithley 6517B source voltage within +/-1000 V."""
     v = float(voltage)
@@ -220,7 +288,7 @@ def main():
         keithley.write(':SYSTem:ZCHeck ON')  # type: ignore
         time.sleep(5)
         print("Step 2: Acquiring zero correction value...")
-        keithley.write(':SYSTem:ZCORrect:ACQuire')
+        missed = acquire_zero_correction(keithley)
         time.sleep(5)
         print("Step 3: Disabling Zero Check mode...")
         keithley.write(':SYSTem:ZCHeck OFF')
@@ -228,7 +296,8 @@ def main():
         print("Step 4: Enabling Zero Correction...")
         keithley.write(':SYSTem:ZCORrect ON')
         time.sleep(5)
-        print("Zero Correction Complete.")
+        problem = zero_correction_problem(keithley, missed)
+        print(ZERO_CORRECTION_WARNING.format(problem) if problem else "Zero Correction Complete.")
 
         # --- 5. SETUP AND PERFORM I-V SWEEP ---
         print(f"\nStarting I-V sweep from {start_v}V to {stop_v}V...")

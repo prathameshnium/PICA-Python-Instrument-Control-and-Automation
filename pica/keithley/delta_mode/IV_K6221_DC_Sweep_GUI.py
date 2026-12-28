@@ -469,7 +469,9 @@ class Backend_Passthrough:
             inst.write("SOUR:SWE:ABOR")
             inst.write("SOUR:CLE:IMM")
             self.wait(0.2)
+            inst.timeout = 5000       # it can take 2.4 s after an abort (lab, 28 Dec 2026)
             armed = str(inst.query("SOUR:DELT:ARM?")).strip()
+            inst.timeout = 3000
             if armed not in ("0", "OFF"):
                 raise ConnectionError(
                     f"The 6221 is still in Delta Mode (SOUR:DELT:ARM? = {armed}). Press LOCAL, "
@@ -485,11 +487,19 @@ class Backend_Passthrough:
 
     @staticmethod
     def _clear(inst):
-        """Device clear: drops a late reply. Never raises."""
+        """Device clear: drops a late reply. Never raises, 1 s at most."""
+        old = None
         try:
+            old, inst.timeout = inst.timeout, 1000
             inst.clear()
         except Exception:
             pass
+        finally:
+            if old is not None:
+                try:
+                    inst.timeout = old
+                except Exception:
+                    pass
 
     # --- the 2182, through SYST:COMM:SER of the 6221 ---
     def _ser_part(self):
@@ -615,8 +625,8 @@ class Backend_Passthrough:
         try:
             self.k6221.query("STAT:MEAS:EVEN?")       # reading it clears the latch
             self.tripped_at_start = bool(int(float(self.k6221.query("STAT:MEAS:COND?"))) & 8)
-        except Exception:
-            pass                                      # asked again after the reading
+        except Exception:                             # asked again after the reading
+            self._clear(self.k6221)
 
     def compliance_tripped(self):
         """True if compliance was reached during the reading, else False; None if
@@ -626,6 +636,7 @@ class Backend_Passthrough:
             now = int(float(self.k6221.query("STAT:MEAS:COND?")))
             since = int(float(self.k6221.query("STAT:MEAS:EVEN?")))
         except Exception:
+            self._clear(self.k6221)                   # drop a late reply
             return None
         return self.tripped_at_start or bool((now | since) & 8)
 
@@ -677,6 +688,9 @@ class Backend_Passthrough:
 class Passthrough_IV_GUI:
     PROGRAM_VERSION = "1.8"
     MAX_MISSES = 3          # missed 2182 readings in a row that end the sweep
+    # 1 s settling in set_current() and about 4.6 s for the 2182 reading: 13 points of
+    # the lab run of 28 Dec 2026 took 5.85 s each with a step delay of 0.2 s.
+    SECONDS_PER_POINT = 5.65
     CLOSE_WAIT_S = 45.0
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500  # default sash position so the left panel starts fully visible
@@ -1049,7 +1063,7 @@ class Passthrough_IV_GUI:
             self.log(f"Data file: {self.data_filepath}")
             self.log(f"Sweep: {ascii_label(self.params['sweep_type'])}, {len(points)} points, "
                      f"|I|max = {self.params['max_abs_current_A']:.4e} A, about "
-                     f"{len(points) * (4 + self.params['delay']) / 60:.0f} min")
+                     f"{len(points) * (self.SECONDS_PER_POINT + self.params['delay']) / 60:.0f} min")
             self.backend.stop_event.clear()
             self.start_button.config(state='disabled'); self.stop_button.config(state='normal'); self.is_running = True; [self.data_storage[key].clear() for key in self.data_storage]; [line.set_data([], []) for line in [self.line_main, self.line_sub]]; self.ax_main.set_title(f"I-V Curve: {self.params['name']}"); self._last_plot_draw = 0.0; self._plot_dirty = False; self.canvas.draw_idle()
             self.sweep_thread = threading.Thread(target=self._sweep_worker, args=(self.params, points), daemon=True); self.sweep_thread.start()

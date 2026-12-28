@@ -714,6 +714,42 @@ class Reading:
         return resistance_ohm(self.v, self.i)
 
 
+# --- K2400 OLD REPLY BLOCK (same in every K2400 program) ---
+def drop_k2400_reply(dev):
+    """Device clear: throw away a reply that still waits in the 2400.
+
+    The lab 2400 (firmware C20) keeps an unread reply and gives it as the
+    answer to the next question, and closing the link does not remove it
+    (28 Dec 2026). A device clear does. With the output ON it left the output,
+    the current and the compliance as they were (3 of 3). The short timeout
+    keeps a dead link from holding up the program. Never raises. True if the
+    clear went through: if not, an old reply may still wait."""
+    session, old, cleared = None, None, False
+    try:
+        session = dev.adapter.connection if hasattr(dev, "adapter") else dev
+        old = getattr(session, "timeout", None)
+        if old is not None:
+            session.timeout = 1000
+        session.clear()
+        cleared = True
+        time.sleep(0.2)
+    except Exception:
+        pass
+    if old is not None:
+        try:
+            session.timeout = old
+        except Exception:
+            pass
+    return cleared
+
+
+def is_old_k2400_reply(reply):
+    """True if this answer to *IDN? is an older reply: a reading, '1' or
+    '0,"No error"'. An *IDN? text never starts with a number."""
+    return str(reply or "").strip().lstrip("+-")[:1].isdigit()
+# --- END OF K2400 OLD REPLY BLOCK ---
+
+
 def is_k2400_idn(idn):
     """True for a Keithley 24xx *IDN? reply: both the maker and the model must
     match, so another Keithley (2182, 6221) is refused."""
@@ -784,11 +820,24 @@ class K2400Link:
         except Exception as exc:
             raise BusError(f"query {cmd!r}: {exc}")
 
+    def identify(self):
+        """*IDN?, asked again if an old reply came first. A 2400 is then
+        cleared, so that nothing old answers the next question."""
+        for _ in range(3):             # no device clear yet: it could be
+            idn = self.query("*IDN?")  # another instrument
+            if not is_old_k2400_reply(idn):
+                break
+        if is_k2400_idn(idn):
+            drop_k2400_reply(self.inst)
+        return idn
+
     # -- startup (protocol 2.2) -------------------------------------------
     def reset_and_identify(self):
         # Identify first: a wrong instrument must not get the *RST.
-        idn = self.query("*IDN?")
+        idn = self.identify()
         if not is_k2400_idn(idn):
+            if "," in idn and not is_old_k2400_reply(idn):
+                self.close()         # another instrument: shutdown() must not write to it
             raise BusError(f"unexpected *IDN? reply {idn!r}")
         self.idn = idn               # only a 2400: the shutdown warnings ask for it
         self.write("*RST", pace=False)
@@ -958,7 +1007,7 @@ class K2400Link:
         (never switched straight on at the old voltage)."""
         self.close()
         self.open()
-        idn = self.query("*IDN?")
+        idn = self.identify()
         if not is_k2400_idn(idn):
             raise BusError(f"unexpected *IDN? reply after reconnect {idn!r}")
         self.idn = idn

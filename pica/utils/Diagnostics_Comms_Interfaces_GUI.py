@@ -401,8 +401,9 @@ def probe_gpib():
     for hardware_id, instance, description, service in enum_devices("USB"):
         vendor, code = vendor_of(hardware_id, USB_VENDORS)
         text = f"{description} {service}".lower()
-        is_gpib = "gpib" in text or (code in ("3923", "0957")
-                                     and "gpib" in text)
+        # The Keysight 82357A/B adapter has no "GPIB" in its name or driver.
+        is_gpib = "gpib" in text or (code == "0957" and (
+            "82357" in text or "PID_0718" in str(hardware_id).upper()))
         if not is_gpib:
             continue
         usb_found += 1

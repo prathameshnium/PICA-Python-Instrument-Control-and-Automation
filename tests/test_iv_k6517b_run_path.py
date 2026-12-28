@@ -103,6 +103,10 @@ class FakeK6517B:
     def write(self, cmd):
         self._call("write", cmd)
 
+    def ask(self, cmd):
+        self._call("ask", cmd)
+        return {":READ?": "+9.910000E+37ZOHM,+0000303.77secs,+00518RDNG#", ":OUTP?": "0"}.get(cmd, '0,"No Error"')
+
     def enable_source(self):
         self._call("enable_source")
 
@@ -259,6 +263,9 @@ def test_initialize_sends_v5_zero_correct_sequence_then_range_then_output_on_at_
                       ':SYSTem:ZCORrect ON', ':SOURce:VOLTage:RANGe 100'], writes
     names = [e[1] for e in k.events]
     assert names[:2] == ["reset", "measure_resistance"]
+    # One reading before the acquire: without it the lab 6517B answers -200.
+    sent = [e[2][0] for e in k.events if e[1] in ("write", "ask")]
+    assert sent.index(':SYSTem:ZCHeck ON') < sent.index(':READ?') < sent.index(':SYSTem:ZCORrect:ACQuire'), sent
     i_nplc = names.index("current_nplc")
     i_rng = [i for i, e in enumerate(k.events) if e[1] == "write" and "RANGe" in e[2][0]][0]
     i_sv = names.index("source_voltage")
