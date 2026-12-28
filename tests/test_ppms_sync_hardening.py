@@ -710,6 +710,358 @@ def test_other_locked_file_does_not_split_a_frequency_scan(
     assert lines[3:] == ["1000\t1", "2000\t2"]
 
 
+# ------------------------------------------------------------------
+# Initial wait in exported .seq: hold setpoint 1 through PICA sleep
+# ------------------------------------------------------------------
+class _ExportFakeEntry:
+    def __init__(self, v=""):
+        self._v = str(v)
+
+    def get(self):
+        return self._v
+
+    def delete(self, a, b=None):
+        self._v = ""
+
+    def insert(self, i, s):
+        self._v = str(s)
+
+
+class _ExportFakeVar:
+    def __init__(self, v):
+        self._v = v
+
+    def get(self):
+        return self._v
+
+    def set(self, v):
+        self._v = v
+
+
+class _ExportFakeTree:
+    def __init__(self):
+        self.rows = []
+
+    def get_children(self):
+        return [r[0] for r in self.rows]
+
+    def delete(self, iid):
+        self.rows = [r for r in self.rows if r[0] != iid]
+
+    def insert(self, parent, idx, iid=None, values=()):
+        self.rows.append((iid, values))
+
+
+class _ExportFakeLabel:
+    def __init__(self):
+        self.text = ""
+
+    def config(self, **kw):
+        if "text" in kw:
+            self.text = kw["text"]
+
+
+def _make_export_gui(mod, targets, init_sleep="3:30", sleep_enabled=True,
+                     seq_init=None, seq_log=False):
+    gui = object.__new__(mod.PPMSSyncGUI)
+    gui.is_running = False
+    gui.seq_rows = []
+    gui.logs = []
+    gui.log = gui.logs.append
+    gui.sweep_frequencies = mod.np.concatenate([
+        mod.np.geomspace(40, 1000, 10, endpoint=False),
+        mod.np.geomspace(1000, 2e6, 40),
+    ])
+    gui.lcr_entries = {
+        "sample_name": _ExportFakeEntry("SimSample"),
+        "ac_bias": _ExportFakeEntry("1.0"),
+        "dc_bias": _ExportFakeEntry("0.0"),
+        "delay": _ExportFakeEntry("0.2"),
+    }
+    gui.aper_cb = _ExportFakeEntry("MED")
+    gui.entries = {
+        "window_min": {"entry": _ExportFakeEntry("7")},
+        "margin_min": {"entry": _ExportFakeEntry("10")},
+        "max_rate": {"entry": _ExportFakeEntry("8")},
+    }
+    gui.var_sleep_enabled = _ExportFakeVar(sleep_enabled)
+    gui.sleep_entry = _ExportFakeEntry(init_sleep)
+    gui.seq_init_entry = _ExportFakeEntry(
+        init_sleep if seq_init is None else seq_init)
+    gui.var_dwell_table = _ExportFakeVar(True)
+    gui.dwell_table_entry = _ExportFakeEntry(mod.DWELL_TABLE_DEFAULT)
+    gui.seq_mode_cb = _ExportFakeEntry("Fast settle (0)")
+    gui.var_seq_log = _ExportFakeVar(seq_log)
+    gui.timing_tree = _ExportFakeTree()
+    gui.seq_total_lbl = _ExportFakeLabel()
+    gui.time_start_entry = _ExportFakeEntry("")
+    gui._update_scan_estimate = lambda: setattr(
+        gui, "_scan_est_s",
+        mod.estimate_scan_seconds(gui.sweep_frequencies, 0.2, "MED"))
+    gui._update_scan_estimate()
+    sug_s = 7.0 * 60.0 + gui._scan_est_s + 10.0 * 60.0
+    gui._fill_timing_tab(targets, sug_s, keep_edits=False)
+    if seq_init is not None:
+        gui.seq_init_entry = _ExportFakeEntry(seq_init)
+        gui._seq_recompute_total()
+    return gui
+
+
+def _run_seq_timeline(mod, seq_text, targets, start_T=300.0, sleep_min=210.0,
+                      agnostic=True, smart_sleep=True):
+    """Drive a MultiVu fake PPMS from real exported .seq text against
+    the real _sleep_phase and _run_agnostic_loop / _wait_for_stability."""
+    import queue
+    import re
+
+    t = 0.0
+    ramp = (0.0, 0.0, float(start_T), float(start_T))
+
+    def eval_ramp(r, tm):
+        t0, t_arr, T0, T1 = r
+        if t_arr <= t0:
+            return T1
+        if tm <= t0:
+            return T0
+        if tm < t_arr:
+            return T0 + (T1 - T0) * (tm - t0) / (t_arr - t0)
+        return T1
+
+    timeline = []
+    for line in seq_text.splitlines():
+        s = line.strip()
+        m_tmp = re.match(
+            r"^TMP TEMP (\d+(?:\.\d+)?) (\d+(?:\.\d+)?) ([01])$", s)
+        if m_tmp:
+            target, rate = float(m_tmp.group(1)), float(m_tmp.group(2))
+            T_now = eval_ramp(ramp, t)
+            dt = abs(target - T_now) / rate * 60.0 if rate > 0 else 0.0
+            ramp = (t, t + dt, T_now, target)
+            continue
+        m_wai = re.match(
+            r"^WAI WAITFOR (\d+(?:\.\d+)?) ([01]) ([01]) ([01]) ([01]) ([01])$",
+            s)
+        if m_wai:
+            delay = float(m_wai.group(1))
+            t_flag = int(m_wai.group(2))
+            t_next = (max(t, ramp[1]) + delay) if t_flag else (t + delay)
+            timeline.append((t, t_next, ramp))
+            t = t_next
+    total_s = t
+
+    def temp_at(tm):
+        for t0, t1, r in timeline:
+            if tm <= t1:
+                return eval_ramp(r, tm)
+        return eval_ramp(ramp, tm)
+
+    clock = [0.0]
+
+    def fake_time():
+        return clock[0]
+
+    def fake_sleep(dt):
+        clock[0] += dt
+        if clock[0] > total_s + 1800.0:
+            gui.is_running = False
+
+    gui = object.__new__(mod.PPMSSyncGUI)
+    gui.is_running = True
+    gui._paused = False
+    gui._skip_requested = False
+    gui._worker_phase = None
+    gui.cmd_queue = queue.Queue()
+    gui.schedule = list(targets)
+    gui.sweep_frequencies = mod.np.linspace(100, 1e6, 50)
+    gui._last_temp = float(start_T)
+    gui.CLR_ACCENT_GOLD = "#g"
+    gui.CLR_ACCENT_GREEN = "#gr"
+    gui.CLR_SLEEP = "#s"
+    gui.CLR_STABLE_WAIT = "#w"
+    gui.params = {
+        "sleep_enabled": sleep_min > 0,
+        "initial_sleep_min": sleep_min,
+        "smart_sleep": smart_sleep,
+        "smart_arm": 30.0,
+        "agnostic": agnostic,
+        "agn_min_dT": 2.0,
+        "mode": "flat_band",
+        "tol": 0.4,
+        "tol_table": mod.parse_tol_table(
+            mod.TOL_TABLE_PRESETS["Safe (recommended)"]),
+        "window_min": 7.0,
+        "drift": 0.05,
+        "guard": 2.0,
+        "stab_timeout": 35.0,
+        "delay": 10.0,
+        "resync": False,
+    }
+    scanned = []
+    gui._put_gui_msg = lambda kind, **kw: None
+
+    def fake_log_temp(target, measuring_flag=0):
+        T = temp_at(clock[0])
+        gui._last_temp = T
+        return T
+
+    def fake_sweep(target, done_pts, total_pts):
+        T_s = temp_at(clock[0])
+        clock[0] += 32.0
+        scanned.append((round(target, 2), round(T_s, 2)))
+        return done_pts + 50, 32.0, False
+
+    gui._log_temperature_point = fake_log_temp
+    gui._run_frequency_sweep = fake_sweep
+    gui._write_timing_row = lambda *a, **kw: None
+    gui._send_band_msg = lambda *a, **kw: None
+
+    with patch.object(mod.time, "time", fake_time), \
+            patch.object(mod.time, "sleep", fake_sleep):
+        first_target = float("nan") if agnostic else targets[0]
+        _, used = gui._sleep_phase(first_target, sleep_min * 60.0)
+        if agnostic and gui.is_running:
+            gui._run_agnostic_loop(used)
+        elif gui.is_running:
+            for t_set in targets:
+                if not gui.is_running:
+                    break
+                out, _ = gui._wait_for_stability(t_set)
+                if out == "stopped" or not gui.is_running:
+                    break
+                gui._run_frequency_sweep(t_set, 0, 50)
+    return scanned, total_s
+
+
+@all_siblings
+def test_render_fscan_seq_initial_wait_holds_step1_and_zero_is_unchanged(mod):
+    steps = [(10.0, 3.0, 1052.0), (20.0, 0.8, 1052.0), (30.0, 0.8, 1052.0)]
+    base = mod.render_fscan_seq("S", steps, 0)
+    zero = mod.render_fscan_seq("S", steps, 0, initial_wait_s=0.0)
+    assert zero == base
+    assert "0 0 0 0 0" not in base
+
+    held = mod.render_fscan_seq("S", steps, 0, initial_wait_s=12600.0)
+    assert held.isascii()
+    assert mod.validate_ppms_seq(held) == []
+    lines = held.splitlines()
+    s1_idx = lines.index("TMP TEMP 10.000000 3.000000 0")
+    assert lines[s1_idx + 1] == "WAI WAITFOR 12600 0 0 0 0 0"
+    assert lines[s1_idx + 2] == "WAI WAITFOR 1052 1 0 0 0 0"
+    # Step 2 and step 3 are unchanged (no extra WAITFOR or TMP lines)
+    s2_idx = lines.index("TMP TEMP 20.000000 0.800000 0")
+    assert lines[s2_idx + 1] == "WAI WAITFOR 1052 1 0 0 0 0"
+    assert lines.count("WAI WAITFOR 12600 0 0 0 0 0") == 1
+
+
+@all_siblings
+@pytest.mark.parametrize("targets", [
+    [10.0, 20.0, 30.0, 40.0],       # ascending from 10 K
+    [300.0, 280.0, 260.0],          # descending from 300 K
+], ids=["asc_10K", "desc_300K"])
+def test_export_seq_initial_wait_timeline_scans_every_setpoint(
+        mod, monkeypatch, tmp_path, targets):
+    gui = _make_export_gui(mod, targets, init_sleep="3:30", sleep_enabled=True)
+    out = tmp_path / "plan.seq"
+    monkeypatch.setattr(mod.filedialog, "asksaveasfilename",
+                        lambda **kw: str(out))
+    gui._export_seq()
+    text = out.read_text(encoding="utf-8")
+    assert text.isascii()
+    assert mod.validate_ppms_seq(text) == []
+    assert "WAI WAITFOR 12600 0 0 0 0 0" in text
+    assert "is a PC-side sleep" not in text
+    assert not any("WARNING:" in msg for msg in gui.logs), gui.logs
+
+    scanned, ppms_total_s = _run_seq_timeline(
+        mod, text, targets, start_T=300.0, sleep_min=210.0,
+        agnostic=True, smart_sleep=True)
+    scanned_Ts = [actual for _, actual in scanned]
+    missed = [T for T in targets
+              if not any(abs(T - st) < 2.0 for st in scanned_Ts)]
+    assert missed == [], f"Missed {missed}; scanned={scanned}"
+
+    # Exported sequence duration matches Table Total (to within 2 s rounding)
+    table_steps_s = sum(r["_step_s"] for r in gui.seq_rows)
+    table_total_s = 12600.0 + table_steps_s
+    assert abs(ppms_total_s - table_total_s) <= 2.0, (
+        ppms_total_s, table_total_s)
+
+
+@all_siblings
+def test_export_seq_zero_initial_wait_matches_plain_render(
+        mod, monkeypatch, tmp_path):
+    targets = [10.0, 20.0, 30.0]
+    gui = _make_export_gui(mod, targets, init_sleep="3:30",
+                           sleep_enabled=False, seq_init="0")
+    out = tmp_path / "plain.seq"
+    monkeypatch.setattr(mod.filedialog, "asksaveasfilename",
+                        lambda **kw: str(out))
+    gui._export_seq()
+    text = out.read_text(encoding="utf-8")
+    assert mod.validate_ppms_seq(text) == []
+    assert "0 0 0 0 0" not in text
+    # Exact match against render_fscan_seq with no initial_note/initial_wait_s
+    # (ignoring timestamp minute on line 0).
+    steps = [
+        (float(r["target"]),
+         float(r["rate"] or mod.INITIAL_COOL_RATE_DEFAULT),
+         float(r["wait"]) * 60.0)
+        for r in gui.seq_rows
+    ]
+    expected = mod.render_fscan_seq("SimSample", steps, 0)
+    assert text.splitlines()[1:] == expected.splitlines()[1:]
+    assert not any("WARNING:" in msg for msg in gui.logs), gui.logs
+
+
+@all_siblings
+@pytest.mark.parametrize("bad", ["inf", "1e309", "nan", "-30", "abc"])
+def test_export_seq_unusable_wait_warns_and_still_saves(mod, bad, monkeypatch, tmp_path):
+    for field in ("plan", "run"):
+        gui = _make_export_gui(mod, [10.0, 20.0], sleep_enabled=True,
+                               init_sleep=bad if field == "run" else "0",
+                               seq_init=bad if field == "plan" else "0")
+        out = tmp_path / f"{field}.seq"
+        monkeypatch.setattr(mod.filedialog, "asksaveasfilename", lambda **kw: str(out))
+        gui._export_seq()
+        assert "0 0 0 0 0" not in out.read_text(encoding="utf-8")
+        if not (field == "run" and bad == "-30"):          # a negative sleep counts as none
+            assert any("WARNING:" in m for m in gui.logs), (field, gui.logs)
+
+
+@all_siblings
+def test_export_seq_logs_warning_when_initial_wait_differs_from_run_sleep(
+        mod, monkeypatch, tmp_path):
+    targets = [10.0, 20.0]
+    # Case 1: plan has 3:30, run sleep is OFF -> warn, no popup
+    gui1 = _make_export_gui(mod, targets, init_sleep="3:30",
+                            sleep_enabled=False, seq_init="3:30")
+    out1 = tmp_path / "m1.seq"
+    monkeypatch.setattr(mod.filedialog, "asksaveasfilename",
+                        lambda **kw: str(out1))
+    gui1._export_seq()
+    assert any("WARNING:" in msg and "differs from" in msg
+               for msg in gui1.logs), gui1.logs
+
+    # Case 2: plan has 1:00, run sleep is ON at 3:30 -> warn
+    gui2 = _make_export_gui(mod, targets, init_sleep="3:30",
+                            sleep_enabled=True, seq_init="1:00")
+    out2 = tmp_path / "m2.seq"
+    monkeypatch.setattr(mod.filedialog, "asksaveasfilename",
+                        lambda **kw: str(out2))
+    gui2._export_seq()
+    assert any("WARNING:" in msg and "differs from" in msg
+               for msg in gui2.logs), gui2.logs
+
+    # Case 3: matching 3:30 -> no warning
+    gui3 = _make_export_gui(mod, targets, init_sleep="3:30",
+                            sleep_enabled=True, seq_init="3:30")
+    out3 = tmp_path / "m3.seq"
+    monkeypatch.setattr(mod.filedialog, "asksaveasfilename",
+                        lambda **kw: str(out3))
+    gui3._export_seq()
+    assert not any("WARNING:" in msg for msg in gui3.logs), gui3.logs
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn) \

@@ -300,6 +300,18 @@ def test_sync_fscan_sequence_text_is_byte_identical():
         assert sync_cc.validate_ppms_seq(b) == []
 
 
+def test_sync_fscan_sequence_with_initial_wait_is_byte_identical():
+    steps = [(10.0, 3.0, 1052.0), (20.0, 0.8, 1052.0)]
+    for mode in (0, 1):
+        a = sync_ls.render_fscan_seq(
+            "S", steps, mode, initial_note="hold", initial_wait_s=12600.0)
+        b = sync_cc.render_fscan_seq(
+            "S", steps, mode, initial_note="hold", initial_wait_s=12600.0)
+        assert a == b, mode
+        assert "WAI WAITFOR 12600 0 0 0 0 0" in b
+        assert sync_cc.validate_ppms_seq(b) == []
+
+
 def test_sync_sequence_validator_agrees_with_the_parent():
     bad = "TMP TEMP 25.000000 99.000000 1\nWAI WAITFOR 3600 1 0 0 0 0\n"
     assert (sync_ls.validate_ppms_seq(bad)

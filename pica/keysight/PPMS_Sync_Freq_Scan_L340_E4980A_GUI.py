@@ -581,6 +581,8 @@ def parse_duration_min(text):
             h, m, sec = parts
             return float(h) * 60.0 + float(m) + float(sec) / 60.0
         raise ValueError(f"Duration '{s}' must be minutes, H:MM or H:MM:SS.")
+    if not math.isfinite(float(s)):          # "inf" and "nan" are numbers for float()
+        raise ValueError(f"Duration '{s}' must be minutes, H:MM or H:MM:SS.")
     return float(s)
 
 
@@ -700,11 +702,16 @@ def estimate_scan_seconds(freqs, freq_delay, aper):
 # (embedded copy from PPMS_Dielectric_Master_Tscan_Fscan_E4980A_GUI.py —
 # PICA programs never import from each other)
 # ============================================================
-def render_fscan_seq(sample, steps, mode, initial_note=None):
+def render_fscan_seq(sample, steps, mode, initial_note=None,
+                     initial_wait_s=0.0):
     """Render the per-step plan into a MultiVu sequence, in the exact
     line format of the reference Dielectric_Fscan.seq:
         TMP TEMP <target K> <rate K/min> <mode>
         WAI WAITFOR <wait s> 1 0 0 0 0     (temperature-stable + delay)
+    When initial_wait_s > 0, step 1 emits WAI WAITFOR <init s> 0 0 0 0 0
+    before its stable WAITFOR so the PPMS holds at setpoint 1 through the
+    plan's Initial wait (overlapping the initial ramp from sequence start,
+    matching PICA's initial sleep) before step 1's normal dwell begins.
     steps: [(target_K, rate_K_per_min, wait_s), ...]
     mode:  TMP approach — 0 fast settle, 1 no overshoot (reference).
     """
@@ -714,9 +721,13 @@ def render_fscan_seq(sample, steps, mode, initial_note=None):
              f"generated {stamp} ====")
     if initial_note:
         L.append(f"REM {initial_note}")
+    init_s = (int(round(initial_wait_s))
+              if initial_wait_s and initial_wait_s > 0 else 0)
     for i, (target, rate, wait_s) in enumerate(steps, 1):
         L.append(f"REM -- step {i}: {target:g} K --")
         L.append(f"TMP TEMP {target:.6f} {rate:.6f} {int(mode)}")
+        if i == 1 and init_s > 0:
+            L.append(f"WAI WAITFOR {init_s} 0 0 0 0 0")
         L.append(f"WAI WAITFOR {int(round(wait_s))} 1 0 0 0 0")
     L.append("REM ==== End of Fscan plan ====")
     return "\n".join(L) + "\n"
@@ -3472,18 +3483,28 @@ class PPMSSyncGUI:
         # ASCII only: MultiVu/DynaCool reads .seq files as ANSI, so any
         # non-ASCII character (em-dash, arrows, ...) shows up as mojibake
         # like 'a-euro-' garbage in the sequence editor.
-        note = None
         init_txt = self.seq_init_entry.get().strip()
+        init_s = 0
         try:
-            if init_txt and parse_duration_min(init_txt) > 0:
-                note = (f"Initial wait {init_txt} is a PC-side sleep in "
-                        "the measurement program. Each WAITFOR below "
-                        "starts only after the PPMS reports stable.")
+            if init_txt:
+                init_min = parse_duration_min(init_txt)
+                if init_min < 0:
+                    raise ValueError(init_txt)
+                if init_min > 0:
+                    init_s = int(round(init_min * 60.0))
         except ValueError:
-            pass
+            self.log(f"WARNING: Initial wait {init_txt!r} is not usable; "
+                     "exporting without an initial hold.")
+        note = None
+        if init_s > 0:
+            note = (f"Step 1 holds for {fmt_hms(init_s)} ({init_s} s, "
+                    "WAI WAITFOR 0 0 0 0 0 from start) before its stable "
+                    "WAITFOR to match PICA's initial sleep. Each 1 0 0 0 0 "
+                    "WAITFOR starts only after the PPMS reports stable.")
 
         sample = self.lcr_entries["sample_name"].get().strip() or "Sample"
-        text = render_fscan_seq(sample, steps, mode, initial_note=note)
+        text = render_fscan_seq(sample, steps, mode, initial_note=note,
+                                initial_wait_s=init_s)
         errors = validate_ppms_seq(text)
         if errors:
             shown = "\n".join(errors[:8])
@@ -3529,6 +3550,28 @@ class PPMSSyncGUI:
         except OSError as e:
             messagebox.showerror("Save failed", str(e))
             return
+        sleep_var = getattr(self, "var_sleep_enabled", None)
+        sleep_ent = getattr(self, "sleep_entry", None)
+        if sleep_var is not None and sleep_ent is not None:
+            try:
+                if sleep_var.get():
+                    run_min = parse_duration_min(sleep_ent.get() or "0")
+                    run_sleep_s = max(0, int(round(run_min * 60.0)))
+                    run_desc = fmt_hms(run_sleep_s)
+                else:
+                    run_sleep_s = 0
+                    run_desc = "0:00:00 (Initial sleep OFF)"
+                if init_s != run_sleep_s:
+                    self.log(
+                        f"WARNING: Exported .seq initial wait "
+                        f"({fmt_hms(init_s)}) differs from the run's "
+                        f"Initial sleep ({run_desc}) — match them before "
+                        "starting or the PPMS and scanner will start out "
+                        "of sync.")
+            except ValueError:
+                self.log("WARNING: Could not parse the run's Initial sleep "
+                         "entry to compare against the sequence Initial "
+                         "wait.")
         # TIME-1: matched-timeout advice from THIS plan. Rule (Ref-A
         # forensic): the scanner's stabilization Timeout must not exceed
         # one PPMS step period (ramp + WAITFOR) minus the scan, or a

@@ -117,5 +117,22 @@ def test_sync_render_with_log_line_validates():
         assert out.splitlines()[1].startswith("LOG 0 1 13.00 ")
 
 
+def test_sync_render_with_initial_wait_and_log_line_validates():
+    for name in MODULES[:3]:
+        m = importlib.import_module(name)
+        seq = m.render_fscan_seq(
+            "S1", [(10.0, 3.0, 600.0), (20.0, 0.8, 900.0)], 0,
+            initial_note="initial hold", initial_wait_s=12600.0)
+        line = m.render_ppms_log_line(
+            m.ppms_log_path("C:\\runs\\S1_Fscan.seq", "S1"), "S1",
+            m.ppms_log_comment("PPMS Sync Fscan", "1.0", "0.0"))
+        out = m.apply_ppms_log_line(seq, line)
+        assert out.isascii(), name
+        assert m.validate_ppms_seq(out) == [], name
+        lines = out.splitlines()
+        assert lines[1].startswith("LOG 0 1 13.00 "), name
+        assert "WAI WAITFOR 12600 0 0 0 0 0" in lines, name
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q", "-rfE"]))
