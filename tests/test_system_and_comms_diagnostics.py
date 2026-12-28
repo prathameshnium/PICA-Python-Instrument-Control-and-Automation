@@ -294,6 +294,7 @@ def test_a_working_driver_without_a_version_key_is_no_warning(monkeypatch):
 
 def test_the_keysight_82357b_is_listed_as_a_gpib_adapter(monkeypatch):
     monkeypatch.setattr(comms, "IS_WINDOWS", True, raising=False)
+    monkeypatch.setattr(comms, "winreg", comms.winreg or object())   # Linux has none
     monkeypatch.setattr(comms, "registry_value", lambda *a, **k: None)
     monkeypatch.setattr(comms, "registry_subkeys", lambda *a, **k: [])
     monkeypatch.setattr(comms, "enum_devices", lambda bus: [
