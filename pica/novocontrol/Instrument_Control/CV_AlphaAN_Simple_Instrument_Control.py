@@ -891,6 +891,235 @@ def check_v1_coupling(max_bias_v, acv_vrms, frequencies):
     return [f for f in frequencies if f < V1_AC_COUPLED_WARN_HZ]
 
 
+# === ALPHA RESTART CHECK (28 Dec 2026) =======================================
+# Same text in every Alpha-AN program (tests/test_alphaan_restart_check.py
+# compares the copies): edit all of them together.
+# After power-on or *RST the generator is at ACV=0 (Alpha-A User's Manual,
+# Issue 7/2019 Rev. 3.5, p. 99). A point at 0 V still ends normally and ZRE?
+# calls it valid (status 2; 9 of 9 on the instrument, 28 Dec 2026), but the
+# value is noise. A short power cut that gives no GPIB error is therefore only
+# seen by asking ACV?. It is asked after each point, before the point is used:
+# that also finds a restart during the point. Never while a point or a
+# calibration runs: a query would spoil it.
+ALPHA_CHECK_TIMEOUT_MS = 1000     # the answer comes within 16 ms
+ALPHA_SILENT_TIMEOUT_MS = 500     # for a question that was not answered before
+ALPHA_LINK_TIMEOUT_MS = 3000      # for the *IDN? that decides "lost link"
+ALPHA_ACV_READABLE_V = 0.002      # ACV? has 3 decimals: less may read 0.000
+ALPHA_POWER_ON_HZ = 710.0         # GFR? after power-on
+ALPHA_RESTART_TRIES = 3           # per point; then it is discarded
+ALPHA_FINISHED = (2, 3, 4, 5)     # ZRE? status of a point that ran to its end
+
+
+class AlphaRestarted(ConnectionError):
+    """The Alpha has lost its settings. Handled like a lost link: it needs the
+    whole set-up again, and the point is not used."""
+
+
+class AlphaNotChecked(ConnectionError):
+    """The point was read, then the link failed before it could be checked."""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
+class AlphaRestartCheck:
+    """Made at every set-up of the Alpha; compares it with what was set.
+
+    A check that cannot work on an instrument must not cost a good run. A
+    restart ends a running point, so when the sign was right just before MST
+    and wrong after the finished point, the sign is useless. After two of
+    those in a row the check says so and stays off until the next Start."""
+
+    def __init__(self, acv_set, previous=None, run=None):
+        self.acv_set = float(acv_set)
+        self.small = self.acv_set < ALPHA_ACV_READABLE_V
+        self.run = run
+        self.freq_set = None          # of the last good point
+        self.live = False             # the sign was right just before MST
+        self.hz = None                # last answer to GFR?
+        self.unchecked = []           # points kept without an answer
+        # The same run (set up again): what was learned stays. A new Start
+        # begins from zero.
+        old = previous if previous is not None and previous.run is run else None
+        self.proven = old.proven if old else False    # right after a point
+        self.doubts = old.doubts if old else 0
+        self.off = old.off if old else False
+        self.told = old.told if old else False
+        self.silent = old.silent if old else set()    # unanswered questions
+        self.said = old.said if old else False        # and the user knows it
+
+    def before_point(self, inst):
+        """Before GFR=, and only for a voltage too small for ACV?: GFR? must
+        still be the last frequency. After the next GFR= that sign is gone."""
+        freq, self.freq_set, self.live = self.freq_set, None, False
+        if (self.small and not self.off and freq is not None
+                and self._restarted(inst, freq)):
+            self.doubts = max(self.doubts, 1)
+            raise AlphaRestarted("the Alpha has restarted and lost its "
+                                 "settings since the last point.")
+
+    def before_start(self, inst, freq):
+        """Right before MST, until the sign has been right after a point, and
+        again after it was wrong for a small voltage. Else sends nothing."""
+        question = "GFR?" if self.small else "ACV?"
+        if (self.off or question in self.silent
+                or (self.proven and not (self.small and self.doubts))):
+            return
+        value = self._ask(inst, question)
+        if value is None:
+            return
+        if self.small:
+            self.hz = value
+            self.live = not self._other_frequency(freq)
+            if not self.live and self._doubt():
+                return
+        else:
+            self.live = value > 0
+        if not self.live:
+            raise AlphaRestarted(f"the Alpha has lost its settings before the "
+                                 f"point at {freq:.6g} Hz: it has restarted.")
+
+    def after_timeout(self, inst, freq):
+        """No SRQ came and MBK was answered: was it a restart?"""
+        if self.off:
+            return
+        try:
+            restarted = self._restarted(inst, freq)
+        except Exception as exc:
+            print(f"  No answer after the abort: {exc}")
+            return
+        if restarted is None:
+            print(f"  The point at {freq:.6g} Hz has no result. Whether the "
+                  f"Alpha has restarted is not known.")
+        elif restarted:
+            raise AlphaRestarted(f"the Alpha has restarted during the point "
+                                 f"at {freq:.6g} Hz (its AC voltage is 0 V).")
+
+    def after_point(self, inst, freq, result):
+        """Raises unless `result` (from parse_zre) may be used."""
+        if self.off or result[3] in STATUS_FATAL:
+            return                    # status 6 ends the run anyway
+        try:
+            restarted = self._restarted(inst, freq)
+        except Exception as exc:
+            raise AlphaNotChecked(
+                f"the Alpha stopped answering right after the point at "
+                f"{freq:.6g} Hz, so a restart cannot be ruled out ({exc}).",
+                result) from exc
+        if restarted is None:
+            self.unchecked.append(freq)
+            if not self.said:
+                self.said = True
+                question = "ACV?" if "ACV?" in self.silent else "GFR?"
+                print(f"  WARNING: {question} gives no usable answer. The "
+                      f"point at {freq:.6g} Hz and the next ones are kept, "
+                      f"but not checked for a restart until it answers again.")
+            return
+        if restarted:
+            if (self.live and result[3] in ALPHA_FINISHED and self._doubt()):
+                return
+            if self.small:
+                self.doubts = max(self.doubts, 1)
+            text = (f"the Alpha has restarted (its AC voltage is 0 V): the "
+                    f"point at {freq:.6g} Hz is noise and is not used.")
+            if self.unchecked:
+                text += (" The points just before it that could not be checked "
+                         "may be noise too: "
+                         + ", ".join(f"{f:.6g}" for f in self.unchecked[-5:])
+                         + " Hz.")
+            raise AlphaRestarted(text)
+        self.proven, self.doubts, self.unchecked = True, 0, []
+        self.said = False
+        self.freq_set = freq
+
+    def _doubt(self):
+        """The sign was wrong where a restart is not possible. True when that
+        happened twice in a row: the check is then switched off."""
+        if (self.small and abs(self.hz - ALPHA_POWER_ON_HZ)
+                < 0.01 * ALPHA_POWER_ON_HZ):
+            return False              # the power-on value: a real restart
+        self.doubts += 1
+        if self.doubts > 1:
+            self.off = True
+            what = ("GFR? does not show the frequency that was set"
+                    if self.small else
+                    "ACV? reads 0 after a finished point although the voltage "
+                    "was on before it")
+            print(f"  WARNING: {what} (twice in a row). It cannot show a "
+                  f"restart of the Alpha here. Until the next Start the points "
+                  f"are used WITHOUT this check: after a power cut they can be "
+                  f"noise at 0 V.")
+        return self.off
+
+    def _other_frequency(self, freq):
+        return abs(self.hz - freq) > 0.01 * freq
+
+    def _restarted(self, inst, freq):
+        """True, False, or None when the answers do not tell."""
+        volts = self._ask(inst, "ACV?")
+        if volts is None or volts > 0 or not self.small:
+            return None if volts is None else volts == 0
+        if not self.told:
+            self.told = True
+            print(f"  NOTE: ACV={self.acv_set:g} V is too small for ACV? (it "
+                  f"reads 0.000). GFR? is used to find a restart. That does "
+                  f"not work before the first point and near "
+                  f"{ALPHA_POWER_ON_HZ:g} Hz.")
+        self.hz = self._ask(inst, "GFR?")
+        return None if self.hz is None else self._other_frequency(freq)
+
+    def _ask(self, inst, question):
+        """The value the Alpha holds, or None if it answers but not with a
+        value. Raises when it does not answer *IDN? either (lost link). A
+        question that stays unanswered is asked only once from then on, with a
+        shorter time limit: in a heating scan the cutoff waits for this."""
+        quiet = question in self.silent
+        session_timeout = inst.timeout
+        limit = ALPHA_SILENT_TIMEOUT_MS if quiet else ALPHA_CHECK_TIMEOUT_MS
+        try:
+            inst.timeout = limit
+            for _ in range(1 if quiet else 2):
+                try:
+                    reply = inst.query(question).strip(" \t\r\n\x00\x10")
+                    head, _, text = reply.partition("=")
+                    if (head + "?" == question
+                            and (head != "ACV" or text[-4:-3] == ".")):
+                        value = float(text)
+                        if 0 <= value < float("inf"):
+                            self.silent.discard(question)
+                            if quiet:
+                                print(f"  {question} is answered again.")
+                            return value
+                    problem = f"answered {reply!r}"
+                except Exception as exc:
+                    problem = f"failed: {exc}"
+                if not quiet:
+                    print(f"  {question} {problem}")
+                # A late answer must not pass for the next one. An empty
+                # buffer answers at once with a bare CR.
+                try:
+                    for _ in range(3):
+                        if not inst.read().strip(" \t\r\n\x00\x10"):
+                            break
+                except Exception:
+                    # A slow Alpha is not a lost one: more time for this.
+                    inst.timeout = ALPHA_LINK_TIMEOUT_MS
+                    try:
+                        inst.query("*IDN?")      # raises on a lost link
+                    except UnicodeError:
+                        pass                     # damaged, but it answers
+                    inst.timeout = limit
+            self.silent.add(question)
+            return None
+        finally:
+            try:
+                inst.timeout = session_timeout
+            except Exception as exc:  # must not hide the real error
+                print(f"  Warning: session timeout not restored: {exc}")
+# === end of ALPHA RESTART CHECK ==============================================
+
+
 class AlphaAN_Backend:
     """All GPIB traffic with the Novocontrol Alpha-AN mainframe.
 
@@ -1300,6 +1529,8 @@ class AlphaAN_Backend:
 
         self._exec(f"ACV={p['acv']:.6g}")
         self._exec(f"MTM={p['mtm']:.6g}")
+        self._restart_check = AlphaRestartCheck(
+            p['acv'], self._restart_check, p)
 
         # DC bias is not touched here: dc_bias_on() switches it on at
         # 0 V after this configuration (C-V module only).
@@ -1328,6 +1559,8 @@ class AlphaAN_Backend:
 
     # --- per-point -------------------------------------------------------
 
+    _restart_check = None           # made by initialize_instrument()
+
     def measure_point(self, freq, timeout_s=None):
         """Set frequency, trigger one point, wait for SRQ, read the result.
 
@@ -1340,7 +1573,12 @@ class AlphaAN_Backend:
         if timeout_s is None:
             timeout_s = point_timeout_s(freq, self.params.get('mtm', 0.0))
 
+        check = self._restart_check
+        if check is not None:
+            check.before_point(inst)
         self._exec(f"GFR={freq:.6e}")
+        if check is not None:
+            check.before_start(inst, freq)
         # Clear any stale status immediately before triggering, so a fast
         # point cannot let wait_for_srq latch onto a leftover completion.
         inst.read_stb()
@@ -1349,10 +1587,19 @@ class AlphaAN_Backend:
         # is signalled by SRQ and the result is fetched with ZRE?
         # (Alpha-A manual, p. 88).
         inst.write("MST")
-        self._wait_for_srq(timeout_s, f"measurement at {freq:.6g} Hz")
+        try:
+            self._wait_for_srq(timeout_s, f"measurement at {freq:.6g} Hz")
+        except TimeoutError:
+            # After a restart during the point no SRQ ever comes.
+            if check is not None and not self._task_may_be_running:
+                check.after_timeout(inst, freq)
+            raise
 
         # ZRE? also clears status bit 0.
-        return parse_zre(inst.query("ZRE?"))
+        result = parse_zre(inst.query("ZRE?"))
+        if check is not None:
+            check.after_point(inst, freq, result)
+        return result
 
     # --- DC bias (C-V module only) -----------------------------------------
 
@@ -1609,6 +1856,28 @@ class AlphaANLink:
              "max_bias_v": max(abs(v) for _, _, v in p["waveform"])})
         # CV mode: start at 0 V with bias output enabled; sweep sets values.
         self.backend.dc_bias_on()
+        self.sleep(BIAS_ON_SETTLE_S)
+
+    def bias_generator_is_off(self):
+        """True when DCE? says 0 (Alpha-A manual, p. 101). During a run it is
+        on, so 0 means that the Alpha has restarted."""
+        backend = self.backend
+        return backend._restart_check._ask(backend.instrument, "DCE?") == 0
+
+    def set_up_again(self):
+        """After a restart of the Alpha: the whole configuration again, with
+        the DC bias on at 0 V (the caller ramps it back). The restart has
+        switched the bias generator off. If DCE? does not confirm that, the
+        bias is first ramped down as at the end of a run."""
+        backend = self.backend
+        if self.bias_generator_is_off():
+            backend._bias_level = 0.0
+            backend._bias_touched = False
+        elif not backend.dc_bias_off(sleep=self.sleep):
+            raise RuntimeError("the DC bias could not be confirmed off after "
+                               "a restart of the Alpha")
+        backend.initialize_instrument(backend.params)
+        backend.dc_bias_on()
         self.sleep(BIAS_ON_SETTLE_S)
 
     def snapshot(self):
@@ -1930,6 +2199,43 @@ class CVWorker:
         self.points_in_file += 1
         self.points_total += 1
 
+    def _after_restart(self, why, v):
+        """Set the Alpha up again and ramp the bias from 0 V back to v."""
+        self.log(f"WARNING: {why} The DC bias also fell to 0 V. All settings are sent again and "
+                 f"the bias is ramped back to {v:+.3f} V. The bias history of this loop is "
+                 "interrupted here.")
+        self.log_event(f"ALPHA_RESTARTED at_v={v:g} | bias fell to 0 V, set up again, ramped back")
+        self.check_stop()
+        self.link.set_up_again()
+        self.link.ramp_bias(v)
+
+    def _set_bias(self, v):
+        """Ramp the bias to v. After a restart the Alpha refuses DCV= ("NA")."""
+        try:
+            self.link.ramp_bias(v)
+        except RuntimeError as exc:
+            if not self.link.bias_generator_is_off():
+                raise
+            self._after_restart(f"the Alpha has restarted ({exc}).", v)
+
+    def _checked_point(self, v, settle_s):
+        """One point at bias v -> (Zs', Zs'', status, f_actual), measured
+        again if the Alpha has restarted."""
+        for _ in range(ALPHA_RESTART_TRIES):
+            try:
+                return self.link.trigger_and_fetch()
+            except AlphaNotChecked as exc:
+                self.log(f"WARNING: {exc} The point is kept.")
+                zr, zi, f_act, status, _ref = exc.result
+                return zr, zi, status, f_act
+            except AlphaRestarted as exc:
+                self._after_restart(str(exc), v)
+            if wait_with_stop(settle_s, self.stop_event, sleep=self.sleep):
+                raise StopRequested()
+        self.log(f"WARNING: the Alpha restarted {ALPHA_RESTART_TRIES} times at V={v:+.3f} V; "
+                 "no value for this point.")
+        return float("nan"), float("nan"), 0, self.link.freq
+
     # -- run ------------------------------------------------------------------
     def run(self):
         p = self.p
@@ -1977,7 +2283,7 @@ class CVWorker:
             for k, f in enumerate(p["freqs"]):
                 self.check_stop()
                 self.once(lambda f=f: self.link.set_frequency(f), "set frequency")
-                self.once(lambda: self.link.ramp_bias(0.0), "discharge")
+                self.once(lambda: self._set_bias(0.0), "discharge")
                 self._open_data_file(k, f, snap)
                 self.log_event(f"PRE_RAMP from=0 V | to={p['waveform'][0][2]:g} V | freq_hz={f:g}")
                 last_cycle = None
@@ -2002,11 +2308,12 @@ class CVWorker:
                     # discharge the sample (see SAMPLE_CHARGE_TEXT).
                     if abs(v) >= RAMP_SKIP_V:
                         self.last_bias = v
-                    self.once(lambda v=v: self.link.ramp_bias(v), "set bias")
+                    self.once(lambda v=v: self._set_bias(v), "set bias")
                     if wait_with_stop(settle_s if moved else p["delay"],
                                       self.stop_event, sleep=self.sleep):
                         raise StopRequested()
-                    R, X, status, f_act = self.once(self.link.trigger_and_fetch, "measure")
+                    R, X, status, f_act = self.once(
+                        lambda v=v: self._checked_point(v, settle_s), "measure")
                     mons = self.once(self.link.fetch_monitors, "monitors")
                     t_s = self.t_s()
                     stamp = iso_now()

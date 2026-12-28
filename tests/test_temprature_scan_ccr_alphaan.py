@@ -1014,9 +1014,11 @@ def test_normal_run_sends_exact_same_commands_and_rows():
     expected_cmds = (
         ['*IDN?', 'INTTYP?', '*RST', '*IDN?', 'MODE=IMP', 'INTTYP?',
          'ZREFMODE=-3', 'ZLLCOR=1', 'ZSLCAL=1', 'FRS=2', 'DRS=0 0', 'ACV=1', 'MTM=0.5']
-        + ['GFR=1.000000e+03', 'MST', 'ZRE?', 'GFR=1.000000e+04', 'MST', 'ZRE?'] * 5
+        # ACV? once before the first MST, then after every point
+        + (['GFR=1.000000e+03', 'MST', 'ZRE?', 'ACV?', 'GFR=1.000000e+04', 'MST', 'ZRE?', 'ACV?'] * 5)
         + ['ACV=0', 'ACV=0', 'ZCONSPL=0', '*RST']
     )
+    expected_cmds.insert(expected_cmds.index('MST'), 'ACV?')
     assert [c for _, c in dev.log] == expected_cmds
     assert dev.opens == 1 and dev.ifc_calls == []
     _h, rows, data = S.run_log_table(cfg)

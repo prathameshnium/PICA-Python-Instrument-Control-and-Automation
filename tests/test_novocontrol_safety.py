@@ -1107,8 +1107,10 @@ def test_cli_reset_gives_up_after_the_deadline():
 def test_cli_main_no_longer_uses_a_fixed_sleep_after_rst():
     source = SOURCES["CLI"]
     main_src = source[source.index("def main():"):]
-    assert 'inst.write("*RST")' not in main_src
-    assert "reset_and_set_impedance_mode(inst)" in main_src
+    set_up_src = source[source.index("def set_up("):source.index("def main():")]
+    assert 'inst.write("*RST")' not in set_up_src + main_src
+    assert "reset_and_set_impedance_mode(inst)" in set_up_src
+    assert "check = set_up(inst, args)" in main_src
 
 
 # ----------------------------------------------------- setup ordering

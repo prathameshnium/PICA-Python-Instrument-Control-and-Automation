@@ -648,8 +648,8 @@ E4980A_PATTERNS = IEEE488_FULL + [
 ALPHA_AN_PATTERNS = IEEE488_ALPHA + [
     r"^INTTYP\?$",                                                # Sec. 21.5.3.4, p. 98 (ZG4 = 5)
     r"^RSTH$",                                                    # Sec. 21.5.3.5, p. 99 (hardware reset)
-    rf"^ACV={NUM}$",                                              # Sec. 21.5.4.1, p. 99 (Vrms; limits also p. 173)
-    r"^DCE=[01]$",                                                # Sec. 21.5.4.5, p. 101 (DC bias off / on)
+    rf"^ACV(?:={NUM}|\?)$",                                       # Sec. 21.5.4.1-2, pp. 99-100 (Vrms; limits also p. 173)
+    r"^DCE(?:=[01]|\?)$",                                         # Sec. 21.5.4.5-6, p. 101 (DC bias off / on)
     rf"^DCV={NUM}$",                                              # Sec. 21.5.4.7, p. 102 (only after DCE=1)
     rf"^GFR(?:={NUM}|\?)$",                                       # Sec. 21.5.4.9-10, pp. 103-104 (Hz)
     r"^DRS=[01]\s+[01]$",                                         # Sec. 21.5.5.1, p. 105 (driven shields)

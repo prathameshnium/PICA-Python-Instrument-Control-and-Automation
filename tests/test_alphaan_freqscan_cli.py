@@ -166,6 +166,9 @@ class _FakeAlpha:
             return f"ZRE={R:.9e} {X:.9e} {self.freq:.9e} 2 1\x00\x10"
         if cmd.startswith("GFR="):
             self.freq = float(cmd[4:])
+        if cmd == "ACV?":
+            acv = [c for c in self.sent if c.startswith("ACV=")][-1]
+            return f"ACV={float(acv[4:]):.3f}"
         return "OK"
 
     def write(self, cmd):

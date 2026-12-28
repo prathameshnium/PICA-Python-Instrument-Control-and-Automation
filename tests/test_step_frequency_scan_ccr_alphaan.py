@@ -350,7 +350,8 @@ def test_normal_sweep_commands_are_unchanged():
     _msgs, _cfg, _ls, dev, _clock, g = _run_real_alpha()
     setup = ['*IDN?', 'INTTYP?', '*RST', '*IDN?', 'MODE=IMP', 'INTTYP?', 'ZREFMODE=-3', 'ZLLCOR=1', 'ZSLCAL=1',
              'FRS=2', 'DRS=0 0', 'ACV=1', 'MTM=0.5']
-    points = [c for f in FREQS for c in (f"GFR={f:.6e}", 'MST', 'ZRE?')]
+    points = [c for f in FREQS for c in (f"GFR={f:.6e}", 'MST', 'ZRE?', 'ACV?')]
+    points.insert(1, 'ACV?')                                    # once before the first MST
     assert [c for _sid, c in dev.log] == setup + points + ['ACV=0', 'ACV=0', 'ZCONSPL=0', '*RST']
     _good_points(dev)
     assert not g._analyzer_problems

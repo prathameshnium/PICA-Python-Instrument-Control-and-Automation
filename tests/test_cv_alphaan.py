@@ -91,6 +91,8 @@ def test_dc_bias_commands_are_formed_in_one_method_only():
                 text = node.value
             elif isinstance(node, ast.JoinedStr):
                 text = "".join(v.value for v in node.values if isinstance(v, ast.Constant))
+            if text == "DCE?":                 # a question cannot change the bias
+                continue
             if (text and text.startswith(("DCV", "DCE")) and id(node) not in docstrings
                     and id(node) not in allowed):
                 hits.append((node.lineno, text))

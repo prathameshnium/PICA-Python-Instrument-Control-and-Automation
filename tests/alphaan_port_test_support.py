@@ -39,7 +39,7 @@ CAL_TASKS = {"REF_INIT": 2, "REF": 3, "SL_INIT": 6, "SL_SHORT": 7,
 class FakeAlpha:
     """Records every byte sent. Answers 'OK' to set commands by default.
 
-    ZRE? answers with a valid capacitive point unless told otherwise. FRS?
+    ZRE? answers with a valid capacitive point unless told otherwise. ACV?, FRS?
     and IAC? answer what was last set (*RST: 2-wire, DC coupling) and ZTSTAT?
     reports the last ZRUNCAL task as successful, as in the Alpha-A manual
     (Issue 7/2019 Rev. 3.5, pp. 106, 107 and 138).
@@ -84,6 +84,8 @@ class FakeAlpha:
                 elif cmd.startswith(prefix):
                     value = cmd[len(prefix):]
             return value
+        if command == "ACV?":                 # three decimals, 0 after *RST
+            return f"ACV={float(last('ACV=', '0')):.3f}"
         if command == "FRS?":
             return "FRS=" + last("FRS=", "2")
         if command == "IAC?":

@@ -140,6 +140,8 @@ class SimAlphaSession:
         self.dev.log.append((self.sid, cmd))
         if self.dev.on_command is not None:
             override = self.dev.on_command(self, cmd)
+            if self.broken:
+                raise OSError(f"VI_ERROR_CONN_LOST on session {self.sid}: no answer to {cmd}")
             if override is not None:
                 return override
         if cmd == "*IDN?":
@@ -154,6 +156,8 @@ class SimAlphaSession:
             return "OK"
         if cmd == "ZTSTAT?":
             return "0"
+        if cmd == "ACV?":                     # three decimals (bench, 28 Dec 2026)
+            return f"ACV={float(self.dev.settings.get('ACV', 0)):.3f}"
         if "=" in cmd:
             if self.dev.mode != "IMP":
                 return "IM"
