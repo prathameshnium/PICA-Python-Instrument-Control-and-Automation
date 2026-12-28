@@ -347,6 +347,40 @@ def test_disconnect_closes_even_if_output_off_fails():
     assert backend.is_connected is False
 
 
+def test_disconnect_returns_whether_output_off_succeeded():
+    backend, fake = make_backend()
+    assert backend.disconnect() is True
+    assert ":OUTPut OFF" in fake.writes
+    assert fake.closed
+    assert backend.is_connected is False
+    # Calling disconnect when already disconnected is a harmless True.
+    assert backend.disconnect() is True
+
+    backend2, fake2 = make_backend()
+
+    def failing_off(command):
+        if command == ":OUTPut OFF":
+            raise IOError("GPIB timeout")
+        fake2.writes.append(command)
+
+    fake2.write = failing_off
+    assert backend2.disconnect() is False
+    assert fake2.closed, "session must still close when :OUTPut OFF fails"
+    assert backend2.is_connected is False
+
+    # Even if both :OUTPut OFF and close() fail, disconnect returns False
+    # without raising and clears the handle.
+    backend3, fake3 = make_backend()
+    fake3.write = failing_off
+
+    def failing_close():
+        raise IOError("close failed")
+
+    fake3.close = failing_close
+    assert backend3.disconnect() is False
+    assert backend3.is_connected is False
+
+
 def test_rst_is_never_sent():
     """*RST would wipe the user's whole front-panel configuration."""
     backend, fake = make_backend()
@@ -733,6 +767,233 @@ def test_default_terminals_and_sensing_sync_on_connect_without_writing():
             root.destroy()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Headless disconnect & close safety checks (no Tk window, no real dialogs)
+# ---------------------------------------------------------------------------
+
+class _FakeWidget:
+    def __init__(self, **initial):
+        self.props = dict(initial)
+
+    def configure(self, **kwargs):
+        self.props.update(kwargs)
+
+    config = configure
+
+    def cget(self, key):
+        return self.props.get(key)
+
+
+class _FakeVar:
+    def __init__(self, value=False):
+        self._value = value
+
+    def get(self):
+        return self._value
+
+    def set(self, value):
+        self._value = value
+
+
+class _FakeRoot:
+    def __init__(self, on_destroy=None):
+        self.destroyed = False
+        self.cancelled = []
+        self._on_destroy = on_destroy
+
+    def after_cancel(self, after_id):
+        self.cancelled.append(after_id)
+
+    def destroy(self):
+        self.destroyed = True
+        if self._on_destroy is not None:
+            self._on_destroy()
+
+
+def _make_headless_connected_gui(fail_output_off=False, on_destroy=None):
+    """Build a connected K2400DirectControlGUI without opening a Tk window."""
+    backend, fake = make_backend()
+    if fail_output_off:
+        def _fail_off(cmd):
+            if cmd == ":OUTPut OFF":
+                raise IOError("GPIB timeout on output off")
+            fake.writes.append(cmd)
+        fake.write = _fail_off
+
+    gui = object.__new__(k2400.K2400DirectControlGUI)
+    gui.backend = backend
+    gui.root = _FakeRoot(on_destroy=on_destroy)
+    gui.is_connected = True
+    gui.output_live = True
+    gui.compliance_confirmed = True
+    gui._active_compliance = {"current": 1.0}
+    gui._poll_after_id = None
+    gui._blink_after_id = None
+    gui._blink_on = False
+    gui.poll_var = _FakeVar(False)
+    gui.status_label = _FakeWidget(text="● Connected")
+    gui.model_label = _FakeWidget(text="Keithley 2400")
+    gui.connect_btn = _FakeWidget(state="disabled")
+    gui.disconnect_btn = _FakeWidget(state="normal")
+    gui.output_btn = _FakeWidget(text="Turn output OFF", state="normal")
+    gui.live_indicator = _FakeWidget()
+    gui.logs = []
+    gui.log = gui.logs.append
+    return gui, fake
+
+
+def test_do_disconnect_warns_visibly_when_output_off_fails():
+    from unittest.mock import patch
+
+    gui, fake = _make_headless_connected_gui(fail_output_off=True)
+    dialogs = []
+    with patch.object(k2400.messagebox, "showwarning",
+                      side_effect=lambda title, msg: dialogs.append(("warn", title, msg))), \
+         patch.object(k2400.messagebox, "showerror",
+                      side_effect=lambda title, msg: dialogs.append(("err", title, msg))):
+        gui._do_disconnect()
+
+    assert fake.closed is True
+    assert gui.backend.is_connected is False
+    assert gui.is_connected is False
+    assert gui.output_live is False
+    # Must NOT falsely claim the output was switched off.
+    assert not any("Output switched off, then disconnected." in line
+                   for line in gui.logs), gui.logs
+    # Must log the truth and instruct the user to check the front panel.
+    joined = "\n".join(gui.logs).lower()
+    assert "front panel" in joined and ("still be on" in joined or "may still be" in joined), gui.logs
+    # Must leave a persistent visible warning on the status label.
+    status_text = (gui.status_label.cget("text") or "").lower()
+    assert status_text != "● not connected", gui.status_label.props
+    assert "front panel" in status_text or "may be on" in status_text or "still be on" in status_text, (
+        gui.status_label.props)
+    assert gui.status_label.cget("foreground") == gui.CLR_LIVE_ON
+    # Must surface a visible warning dialog mentioning the front panel.
+    assert len(dialogs) == 1, dialogs
+    _kind, title, msg = dialogs[0]
+    assert "front panel" in msg.lower(), dialogs[0]
+    assert "on" in title.lower() or "live" in title.lower(), dialogs[0]
+
+
+def test_do_disconnect_unchanged_when_output_off_succeeds():
+    from unittest.mock import patch
+
+    gui, fake = _make_headless_connected_gui(fail_output_off=False)
+    dialogs = []
+    with patch.object(k2400.messagebox, "showwarning",
+                      side_effect=lambda *a, **kw: dialogs.append(a)), \
+         patch.object(k2400.messagebox, "showerror",
+                      side_effect=lambda *a, **kw: dialogs.append(a)):
+        gui._do_disconnect()
+
+    assert ":OUTPut OFF" in fake.writes
+    assert fake.closed is True
+    assert gui.is_connected is False
+    assert gui.logs == ["Output switched off, then disconnected."], gui.logs
+    assert gui.status_label.cget("text") == "● Not Connected"
+    assert gui.status_label.cget("foreground") == gui.CLR_STATUS_BAD
+    assert dialogs == [], dialogs
+
+
+def test_on_closing_warns_before_destroy_when_output_off_fails():
+    from unittest.mock import patch
+
+    events = []
+    gui, fake = _make_headless_connected_gui(
+        fail_output_off=True,
+        on_destroy=lambda: events.append("destroy"))
+    dialogs = []
+
+    def _capture_warn(title, msg):
+        assert gui.root.destroyed is False, "warning appeared after window destroy"
+        events.append("warn")
+        dialogs.append((title, msg))
+
+    with patch.object(k2400.messagebox, "showwarning", side_effect=_capture_warn), \
+         patch.object(k2400.messagebox, "showerror", side_effect=_capture_warn):
+        gui._on_closing()
+
+    assert fake.closed is True
+    assert gui.backend.is_connected is False
+    assert events == ["warn", "destroy"], events
+    assert len(dialogs) == 1
+    assert "front panel" in dialogs[0][1].lower(), dialogs[0]
+    assert gui.root.destroyed is True
+
+
+def test_on_closing_still_destroys_if_warning_dialog_raises():
+    from unittest.mock import patch
+
+    gui, fake = _make_headless_connected_gui(fail_output_off=True)
+    attempted = []
+
+    def _boom(_title, _msg):
+        attempted.append(True)
+        raise RuntimeError("dialog failed")
+
+    with patch.object(k2400.messagebox, "showwarning", side_effect=_boom), \
+         patch.object(k2400.messagebox, "showerror", side_effect=_boom):
+        gui._on_closing()
+
+    assert attempted == [True], "warning dialog was not attempted"
+    assert fake.closed is True
+    assert gui.root.destroyed is True
+
+
+def test_on_closing_again_while_the_warning_is_open_waits_for_the_box():
+    from unittest.mock import patch
+
+    events = []
+    gui, _fake = _make_headless_connected_gui(
+        fail_output_off=True, on_destroy=lambda: events.append("destroy"))
+
+    def _close_again(_title, _msg):
+        events.append("box open")
+        gui._on_closing()
+        events.append("box closed")
+
+    with patch.object(k2400.messagebox, "showwarning", side_effect=_close_again):
+        gui._on_closing()
+
+    assert events == ["box open", "box closed", "destroy"], events
+
+
+def test_on_closing_warns_even_if_the_log_fails():
+    from unittest.mock import patch
+
+    gui, _fake = _make_headless_connected_gui(fail_output_off=True)
+
+    def _broken_log(_text):
+        raise RuntimeError("console gone")
+
+    gui.log = _broken_log
+    dialogs = []
+    with patch.object(k2400.messagebox, "showwarning",
+                      side_effect=lambda *a: dialogs.append(a)):
+        gui._on_closing()
+
+    assert len(dialogs) == 1
+    assert gui.root.destroyed is True
+
+
+def test_on_closing_silent_when_output_off_succeeds():
+    from unittest.mock import patch
+
+    gui, fake = _make_headless_connected_gui(fail_output_off=False)
+    dialogs = []
+    with patch.object(k2400.messagebox, "showwarning",
+                      side_effect=lambda *a, **kw: dialogs.append(a)), \
+         patch.object(k2400.messagebox, "showerror",
+                      side_effect=lambda *a, **kw: dialogs.append(a)):
+        gui._on_closing()
+
+    assert ":OUTPut OFF" in fake.writes
+    assert fake.closed is True
+    assert gui.root.destroyed is True
+    assert dialogs == [], dialogs
 
 
 # ---------------------------------------------------------------------------

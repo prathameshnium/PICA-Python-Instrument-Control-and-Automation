@@ -498,11 +498,15 @@ class Keithley2400Backend:
 
         The output-off is attempted first and its failure never prevents the
         close, so a dead link cannot leave a dangling VISA handle.
+        Returns True if ':OUTPut OFF' was written without error (or no
+        session was open), False if the output-off write failed.
         """
         if not self.instrument:
-            return
+            return True
+        output_off_ok = False
         try:
             self.instrument.write(':OUTPut OFF')
+            output_off_ok = True
         except Exception as e:
             print(f"  Warning: could not switch output off on disconnect: {e}")
         try:
@@ -512,6 +516,7 @@ class Keithley2400Backend:
         finally:
             self.instrument = None
             self.idn = None
+        return output_off_ok
 
     @property
     def is_connected(self):
@@ -1544,22 +1549,38 @@ class K2400DirectControlGUI:
     def _do_disconnect(self):
         self._stop_polling()
         self._stop_blinking()
+        output_off_ok = False
         try:
-            self.backend.disconnect()
-            self.log("Output switched off, then disconnected.")
+            output_off_ok = bool(self.backend.disconnect())
         except Exception as e:
             self.log(f"Disconnect problem: {e}")
         self.is_connected = False
         self.output_live = False
         self.compliance_confirmed = False
         self._active_compliance = {}
-        self.status_label.configure(text="● Not Connected",
-                                    foreground=self.CLR_STATUS_BAD)
         self.model_label.configure(text="Keithley 2400 | not connected")
         self.connect_btn.configure(state='normal')
         self.disconnect_btn.configure(state='disabled')
         self.output_btn.configure(text="Turn output ON")
         self._set_controls_enabled(False)
+        if output_off_ok:
+            self.status_label.configure(text="● Not Connected",
+                                        foreground=self.CLR_STATUS_BAD)
+            self.log("Output switched off, then disconnected.")
+        else:
+            self.status_label.configure(
+                text="● Disconnected - OUTPUT MAY BE ON\nCheck the front panel!",
+                foreground=self.CLR_LIVE_ON)
+            self.log(
+                "WARNING: Disconnected, but could not switch the output OFF! "
+                "The Keithley 2400 output may still be ON - check the front "
+                "panel and turn it OFF manually.")
+            self._warn(
+                "OUTPUT MAY STILL BE ON",
+                "Disconnected, but switching the Keithley 2400 output OFF "
+                "failed.\n\n"
+                "The output may still be ON. Check the instrument front panel "
+                "and turn the output OFF manually.")
 
     # -----------------------------------------------------------------------
     # SAFETY PANEL
@@ -2291,14 +2312,42 @@ class K2400DirectControlGUI:
     # SHUTDOWN
     # -----------------------------------------------------------------------
 
+    _close_warning_open = False      # the box below is on screen
+
     def _on_closing(self):
+        if self._close_warning_open:
+            return                   # closed again: the window goes after the box
         self._stop_polling()
         self._stop_blinking()
+        output_off_ok = True
         if self.is_connected:
             try:
-                self.backend.disconnect()
+                output_off_ok = bool(self.backend.disconnect())
             except Exception as e:
+                output_off_ok = False
                 print(f"Problem during shutdown: {e}")
+            self.is_connected = False
+            self.output_live = False
+        if not output_off_ok:
+            try:
+                self.log(
+                    "WARNING: Disconnected, but could not switch the output OFF! "
+                    "The Keithley 2400 output may still be ON - check the front "
+                    "panel and turn it OFF manually.")
+            except Exception as e:
+                print(f"Problem logging shutdown warning: {e}")
+            self._close_warning_open = True
+            try:
+                self._warn(
+                    "OUTPUT MAY STILL BE ON",
+                    "Disconnected before closing, but switching the Keithley "
+                    "2400 output OFF failed.\n\n"
+                    "The output may still be ON. Check the instrument front "
+                    "panel and turn the output OFF manually.")
+            except Exception as e:
+                print(f"Problem showing shutdown warning: {e}")
+            finally:
+                self._close_warning_open = False
         try:
             self.root.destroy()
         except tk.TclError:
