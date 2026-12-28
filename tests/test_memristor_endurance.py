@@ -6,14 +6,17 @@ per pulse) and the GUI locks on pulse mode.
 """
 
 import os
+import queue
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from memristor_test_support import (  # noqa: E402
-    FakeK2400, analysis, assert_data_only, comment_lines, end_reason, endurance, log_events, log_path_of,
-    read_file, run_module_tests, _gui_shell, run_endurance)
+    FakeK2400, analysis, assert_data_only, comment_lines, end_reason, endurance, endurance_params, log_events,
+    log_path_of, make_link, make_unconnected_link, close_ended_run, pump_into_gui, read_file, run_module_tests, run_worker,
+    _gui_shell, run_endurance)
 
 def test_endurance_cycle_list_and_failure_rule():
     assert endurance.parse_cycle_list("1,5,10") == {1, 5, 10}
@@ -192,12 +195,15 @@ def test_endurance_closing_the_window_waits_for_the_ramp_down():
             self.destroyed = True
     gui.root = _Root()
     old_ask = endurance.messagebox.askyesno
-    endurance.messagebox.askyesno = lambda *a, **k: True
+    asked = []
+    endurance.messagebox.askyesno = lambda *a, **k: asked.append(1) or True
     try:
         gui._on_closing()
         assert gui.stop_event.is_set() and not gui.root.destroyed
         assert gui.root.cancelled == ["pump1"] and gui.stop_button.state == "disabled"
         assert banners and "ramping to 0 V" in banners[0]
+        gui._on_closing()                               # closed again while waiting: no second poll chain
+        assert len(gui.root.scheduled) == 1 and len(asked) == 1
         for _ in range(5):                              # the worker is still busy: keep polling, never destroy
             gui.root.scheduled.pop(0)()
             assert not gui.root.destroyed
@@ -206,6 +212,13 @@ def test_endurance_closing_the_window_waits_for_the_ramp_down():
         gui.worker_thread.join(5)
         gui.root.scheduled.pop(0)()
         assert gui.root.destroyed and not gui.root.scheduled
+        # "No" keeps the run and the window, and asks again next time
+        gui3 = object.__new__(endurance.EnduranceGUI)
+        gui3.is_running, gui3.stop_event, gui3.root = True, threading.Event(), _Root()
+        endurance.messagebox.askyesno = lambda *a, **k: asked.append(1) and False
+        gui3._on_closing()
+        gui3._on_closing()
+        assert len(asked) == 3 and not gui3.stop_event.is_set() and not gui3.root.destroyed
         # not running: closes at once
         gui2 = object.__new__(endurance.EnduranceGUI)
         gui2.is_running = False
@@ -364,6 +377,116 @@ def test_endurance_compliance_order_follows_the_direction_so_no_error():
             assert worker.outcome == "finished", (extra, worker.reason)
             assert fake.err_queue == [], (extra, fake.err_queue)
             assert assert_compliance_order(endurance, fake.writes) >= 3, extra
+
+
+def test_endurance_closing_the_window_says_when_the_output_is_not_confirmed_off():
+    for fail, during in ((True, False), (True, True), (False, False), (False, True)):
+        with tempfile.TemporaryDirectory() as d:
+            fake = FakeK2400(1e6, fail_output_off=fail)
+            p = endurance_params(d, n_cycles=1, v_set=3.0, v_reset=3.0, step_v=1.0)
+            worker = endurance.EnduranceWorker(p, make_link(endurance, fake), threading.Event(), queue.Queue(),
+                                               sleep=lambda s: None)
+            worker.gui_version = "test"
+            msgs = run_worker(worker)
+            gui, boxes = close_ended_run(endurance, endurance.EnduranceGUI, msgs, ends_during_question=during)
+            assert gui.root.destroyed == 1
+            assert len(boxes) == (1 if fail else 0), boxes
+            if fail:
+                assert "front panel" in boxes[0][1] and "output off" in boxes[0][1]
+                assert any("CHECK THAT THE 2400 OUTPUT IS OFF" in ln for ln in gui.logs), gui.logs
+
+
+def test_endurance_another_instrument_gives_no_2400_output_warning():
+    class Other(FakeK2400):
+        def query(self, cmd):
+            if cmd.strip().upper() == "*IDN?":
+                return "KEITHLEY INSTRUMENTS INC.,MODEL 2182A,1,A07"
+            return FakeK2400.query(self, cmd)
+
+    link = make_link(endurance, Other(1e6, fail_output_off=True))
+    link.open()
+    try:
+        link.reset_and_identify()
+    except endurance.BusError as exc:
+        assert "2182A" in str(exc)
+    else:
+        raise AssertionError("a 2182A was accepted as a 2400")
+    assert link.idn == "" and "*RST" not in link.inst.writes
+
+
+def test_endurance_a_failed_ramp_with_a_good_output_off_is_not_called_unconfirmed():
+    """The warning about the ramp stays, but :OUTP OFF went through (28 Dec 2026)."""
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d, \
+            patch.object(endurance.K2400Link, "ramp_to_zero", side_effect=IOError("late reply")):
+        fake = FakeK2400(1e6)
+        p = endurance_params(d, n_cycles=1, v_set=3.0, v_reset=3.0, step_v=1.0)
+        worker = endurance.EnduranceWorker(p, make_link(endurance, fake), threading.Event(), queue.Queue(),
+                                           sleep=lambda s: None)
+        worker.gui_version = "test"
+        msgs = run_worker(worker)
+        gui = pump_into_gui(endurance.EnduranceGUI, msgs)
+        assert fake.output_on is False
+        assert any("shutdown problem (ramp: late reply)" in ln for ln in gui.logs), gui.logs
+        assert not any("NOT CONFIRMED OFF" in ln for ln in gui.logs), gui.logs
+        assert "NOT CONFIRMED OFF" not in gui.root.titles[-1]
+
+
+def test_endurance_finish_run_reports_unconfirmed_output_off_and_preserves_clean_messages():
+    def _run(fake, folder, stop_at_read=None):
+        p = endurance_params(folder, n_cycles=1, v_set=3.0, v_reset=3.0, step_v=1.0)
+        stop = threading.Event()
+        if stop_at_read is not None:
+            fake.on_read = lambda idx: stop.set() if idx >= stop_at_read else None
+        worker = endurance.EnduranceWorker(p, make_link(endurance, fake), stop, queue.Queue(), sleep=lambda s: None)
+        worker.gui_version = "test"
+        return worker, run_worker(worker)
+
+    # Unconfirmed output off on completed, stopped, and aborted runs.
+    for scenario in ("completed", "stopped", "aborted"):
+        with tempfile.TemporaryDirectory() as d:
+            fake = FakeK2400(1e6, ovp_at=3.0 if scenario == "aborted" else None, fail_output_off=True)
+            worker, msgs = _run(fake, d, stop_at_read=4 if scenario == "stopped" else None)
+            gui = pump_into_gui(endurance.EnduranceGUI, msgs)
+            prefix = {"completed": "COMPLETE", "stopped": "STOPPED", "aborted": "ABORTED"}[scenario]
+            final = [ln for ln in gui.logs if ln.startswith(prefix)]
+            assert len(final) == 1, gui.logs
+            assert "Output is OFF" not in final[0], final[0]
+            assert "OUTPUT NOT CONFIRMED OFF" in final[0] and "front panel" in final[0], final[0]
+            assert "OUTPUT NOT CONFIRMED OFF" in gui.status_labels["state"].text
+            assert "OUTPUT NOT CONFIRMED OFF" in gui.root.titles[-1]
+            assert gui.beeps == [3]
+
+    # Confirmed output off keeps the exact existing messages.
+    for scenario in ("completed", "stopped", "aborted"):
+        with tempfile.TemporaryDirectory() as d:
+            fake = FakeK2400(1e6, ovp_at=3.0 if scenario == "aborted" else None)
+            worker, msgs = _run(fake, d, stop_at_read=4 if scenario == "stopped" else None)
+            gui = pump_into_gui(endurance.EnduranceGUI, msgs)
+            expected = {
+                "completed": f"COMPLETE - {gui.points_written} points written ({worker.reason}).",
+                "stopped": f"STOPPED by user after {gui.points_written} points ({worker.reason}). Output is OFF.",
+                "aborted": f"ABORTED after {gui.points_written} points ({worker.reason}). Output is OFF. See console.",
+            }[scenario]
+            assert expected in gui.logs, gui.logs
+            assert not any("NOT CONFIRMED OFF" in ln for ln in gui.logs)
+            assert "NOT CONFIRMED OFF" not in gui.status_labels["state"].text
+            assert "NOT CONFIRMED OFF" not in gui.root.titles[-1]
+            assert gui.beeps == ([2] if scenario == "completed" else [3])
+
+    # Never connected: no false alarm.
+    with tempfile.TemporaryDirectory() as d:
+        p = endurance_params(d, n_cycles=1, v_set=3.0, v_reset=3.0, step_v=1.0)
+        worker = endurance.EnduranceWorker(p, make_unconnected_link(endurance), threading.Event(), queue.Queue(),
+                                           sleep=lambda s: None)
+        worker.gui_version = "test"
+        msgs = run_worker(worker)
+        gui = pump_into_gui(endurance.EnduranceGUI, msgs)
+        assert f"ABORTED after 0 points ({worker.reason}). Output is OFF. See console." in gui.logs
+        assert not any("NOT CONFIRMED OFF" in ln or "front panel" in ln or "CHECK THAT THE 2400 OUTPUT IS OFF" in ln
+                       for ln in gui.logs), gui.logs
+        assert gui.status_labels["state"].text == "state: error"
+        assert "NOT CONFIRMED OFF" not in gui.root.titles[-1]
 
 
 if __name__ == "__main__":

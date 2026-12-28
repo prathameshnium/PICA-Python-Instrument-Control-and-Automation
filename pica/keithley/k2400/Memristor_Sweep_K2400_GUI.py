@@ -791,9 +791,10 @@ class K2400Link:
     # -- startup (protocol 2.2) -------------------------------------------
     def reset_and_identify(self):
         # Identify first: a wrong instrument must not get the *RST.
-        self.idn = self.query("*IDN?")
-        if not is_k2400_idn(self.idn):
-            raise BusError(f"unexpected *IDN? reply {self.idn!r}")
+        idn = self.query("*IDN?")
+        if not is_k2400_idn(idn):
+            raise BusError(f"unexpected *IDN? reply {idn!r}")
+        self.idn = idn               # only a 2400: the shutdown warnings ask for it
         self.write("*RST", pace=False)
         self.compliance_now = COMPLIANCE_AFTER_RST_A
         self.write("*CLS", pace=False)
@@ -1074,7 +1075,7 @@ class WorkerBase:
     """Owns the instrument from connect to shutdown on every exit path.
     Subclasses implement protocol() and shutdown_step_v(). Messages to the
     GUI go through a queue: ('status', dict), ('row', tag, dict),
-    ('log', text), ('done', outcome, reason)."""
+    ('log', text), ('done', outcome, reason, shutdown_note)."""
 
     def __init__(self, params, link, stop_event, out_queue, sleep=time.sleep):
         self.p = params
@@ -1090,6 +1091,7 @@ class WorkerBase:
         self.last_compliance_flag = 0
         self.state = "idle"
         self.retry_total = 0     # RETRY lines written so far (endurance marks retried=1)
+        self.output_off_sent = False   # shutdown(): the 2400 took :OUTP OFF
 
     # -- plumbing ---------------------------------------------------------
     def post(self, kind, *payload):
@@ -1200,6 +1202,7 @@ class WorkerBase:
         """Ramp to 0 V, output off, close the link. Never raises. Returns a
         text describing anything that went wrong (empty when clean)."""
         problems = []
+        self.output_off_sent = False
         self.status(state="ramping down")
         try:
             if self.link.clear_auto:
@@ -1214,6 +1217,7 @@ class WorkerBase:
             problems.append(f"ramp: {exc}")
         try:
             self.link.output(False)
+            self.output_off_sent = True
         except Exception as exc:
             problems.append(f"output off: {exc}")
             # one more attempt with a short timeout (D4)
@@ -1221,6 +1225,7 @@ class WorkerBase:
                 if self.link.inst is not None:
                     self.link.inst.timeout = 2000
                 self.link.write(":OUTP OFF", pace=False)
+                self.output_off_sent = True
             except Exception as exc2:
                 problems.append(f"output off retry: {exc2}")
         try:
@@ -1258,6 +1263,8 @@ class WorkerBase:
             extra = [("shutdown", shutdown_note)] if shutdown_note else None
             if shutdown_note and self.link.idn:   # 15 Oct 2026: was in the END line only (skipped if never connected)
                 self.log(f"WARNING: shutdown problem ({shutdown_note}). CHECK THAT THE 2400 OUTPUT IS OFF.")
+            # 28 Dec 2026: the last message said "Output is OFF" also when :OUTP OFF failed.
+            shutdown_problem = shutdown_note if self.link.idn and not self.output_off_sent else ""
             for f in self.files:            # END lines first, then close the data files and the log
                 try:
                     self.log_event(f.end_text(self.reason, extra))
@@ -1273,8 +1280,11 @@ class WorkerBase:
                     self.run_log.close()
                 except Exception:
                     pass
-            self.status(state="done" if self.outcome == "finished" else self.outcome)
-            self.post("done", self.outcome, self.reason)
+            state = "done" if self.outcome == "finished" else self.outcome
+            if shutdown_problem:
+                state = f"{state} - OUTPUT NOT CONFIRMED OFF"
+            self.status(state=state)
+            self.post("done", self.outcome, self.reason, shutdown_problem)
 
     def protocol(self):
         raise NotImplementedError
@@ -1904,6 +1914,7 @@ class MemristorGuiBase:
         self.params = params
         self.stop_event.clear()
         self.is_running = True
+        self._close_off_note = ""
         self.points_written = 0
         self.current_files = []
         self.run_t0 = time.perf_counter()
@@ -1972,7 +1983,7 @@ class MemristorGuiBase:
                 elif kind == "log":
                     self.log(msg[1])
                 elif kind == "done":
-                    self._finish_run(msg[1], msg[2])
+                    self._finish_run(msg[1], msg[2], msg[3] if len(msg) > 3 else "")
         except queue.Empty:
             pass
         now = time.perf_counter()
@@ -1996,11 +2007,20 @@ class MemristorGuiBase:
         elif self._draw_pending and not drew:
             self._pump_after_id = self.root.after(100, self._pump)
 
-    def _finish_run(self, outcome, reason):
+    def _finish_run(self, outcome, reason, shutdown_note=""):
         self.is_running = False
+        self._close_off_note = shutdown_note   # the run may end while "Stop and exit?" is open
         self.stop_button.config(state='disabled')
         self._update_start_state()
-        if outcome == "finished":
+        if shutdown_note:
+            off_note = "OUTPUT NOT CONFIRMED OFF - check the 2400 front panel."
+            if outcome == "finished":
+                msg = f"COMPLETE - {self.points_written} points written ({reason}). {off_note}"
+            elif outcome == "stopped":
+                msg = f"STOPPED by user after {self.points_written} points ({reason}). {off_note}"
+            else:
+                msg = f"ABORTED after {self.points_written} points ({reason}). {off_note} See console."
+        elif outcome == "finished":
             msg = f"COMPLETE - {self.points_written} points written ({reason})."
         elif outcome == "stopped":
             msg = f"STOPPED by user after {self.points_written} points ({reason}). Output is OFF."
@@ -2010,8 +2030,12 @@ class MemristorGuiBase:
         for f in self.current_files:
             self.log(f"File: {f}")
         self.set_status("left", "--")
-        self._set_banner(msg.split(' - ')[0].split('.')[0])
-        self._beep(2 if outcome == "finished" else 3)
+        banner = msg.split(' - ')[0].split('.')[0]
+        if shutdown_note:
+            self.set_status("state", f"{'done' if outcome == 'finished' else outcome} - OUTPUT NOT CONFIRMED OFF")
+            banner = f"{banner} - OUTPUT NOT CONFIRMED OFF"
+        self._set_banner(banner)
+        self._beep(2 if (outcome == "finished" and not shutdown_note) else 3)
         try:
             self.redraw()
             self.canvas.draw_idle()
@@ -2095,45 +2119,70 @@ class MemristorGuiBase:
         window stays (greyed, with a banner) until the worker has ramped to
         0 V and turned the output off: the worker thread is a daemon, so
         destroying the window early would kill the ramp-down mid-way and
-        could leave the output on."""
+        could leave the output on. Further clicks on close are ignored from the
+        question on, so there is one question, one warning and one destroy."""
+        if self._closing:
+            return
         if self.is_running:
-            if not messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"):
+            self._closing = True
+            try:
+                self._closing = bool(messagebox.askyesno("Exit", "Measurement is running. Stop and exit?"))
+            except Exception:
+                self._closing = False
+                raise
+            if not self._closing:
                 return
             self.stop_event.set()
+            try:
+                if self._pump_after_id is not None:
+                    self.root.after_cancel(self._pump_after_id)
+                    self._pump_after_id = None
+            except Exception:
+                pass
             t = self.worker_thread
             if t is not None and t.is_alive():
-                try:
-                    if self._pump_after_id is not None:
-                        self.root.after_cancel(self._pump_after_id)
-                        self._pump_after_id = None
-                except Exception:
-                    pass
                 try:
                     self._set_banner("Stopping: ramping to 0 V and switching the output off. The window closes when done.")
                     self.stop_button.config(state='disabled')
                 except Exception:
                     pass
-                self._close_when_worker_done()
-                return
+            self._close_when_worker_done()   # also if the run ended while the question was open
+            return
         self.root.destroy()
+
+    _closing = False                # the question is open, or the window is about to go
+    _close_off_note = ""            # why :OUTP OFF failed in the last run
 
     def _close_when_worker_done(self):
         """Poll (no join: Tk must keep drawing) until the worker thread has
         ended, then destroy the window. Never gives up: the ramp-down has a
         fixed number of steps and every bus write has a timeout, so it ends."""
         t = self.worker_thread
-        if t is not None and t.is_alive():
+        alive = t is not None and t.is_alive()   # before the queue is read: nothing is missed
+        while True:
             try:
-                while True:
-                    msg = self.data_queue.get_nowait()
-                    if msg[0] == "log":
-                        self.log(msg[1])
+                msg = self.data_queue.get_nowait()
             except queue.Empty:
-                pass
+                break
+            try:
+                if msg[0] == "log":
+                    self.log(msg[1])
+                elif msg[0] == "done":
+                    self._close_off_note = msg[3] if len(msg) > 3 else ""
             except Exception:
                 pass
+        if alive:
             self._close_after_id = self.root.after(200, self._close_when_worker_done)
             return
+        if self._close_off_note:
+            try:
+                messagebox.showwarning(
+                    "OUTPUT NOT CONFIRMED OFF",
+                    "The Keithley 2400 output could not be switched off:\n"
+                    f"{self._close_off_note}\n\n"
+                    "Check the 2400 front panel and switch the output OFF there.")
+            except Exception:
+                pass
         self.root.destroy()
 
 
@@ -2361,6 +2410,7 @@ class SweepWorker(WorkerBase):
         sent only when :OUTP OFF succeeded, before the link is closed.
         Copied here for the same reason as startup()."""
         problems = []
+        self.output_off_sent = False
         self.status(state="ramping down")
         try:
             if self.link.clear_auto:
@@ -2377,6 +2427,7 @@ class SweepWorker(WorkerBase):
         try:
             self.link.output(False)
             output_off = True
+            self.output_off_sent = True
         except Exception as exc:
             problems.append(f"output off: {exc}")
             # one more attempt with a short timeout (D4)
@@ -2384,6 +2435,7 @@ class SweepWorker(WorkerBase):
                 if self.link.inst is not None:
                     self.link.inst.timeout = 2000
                 self.link.write(":OUTP OFF", pace=False)
+                self.output_off_sent = True
             except Exception as exc2:
                 problems.append(f"output off retry: {exc2}")
         if output_off:

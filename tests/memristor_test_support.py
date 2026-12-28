@@ -86,7 +86,7 @@ class FakeK2400:
     :OUTP? indices (0-based) that raise (a bus error during a rest)."""
 
     def __init__(self, resistance=1e6, fail_reads=(), fail_forever=False, ovp_at=None, prot_readback=None,
-                 err_queue=None, fail_err_query=False, fail_outp=()):
+                 err_queue=None, fail_err_query=False, fail_outp=(), fail_output_off=False):
         self.r = float(resistance)
         self.writes = []
         self.v = 0.0
@@ -104,6 +104,7 @@ class FakeK2400:
         self.err_queue = list(err_queue or [])
         self.fail_err_query = fail_err_query
         self.fail_outp = set(fail_outp)
+        self.fail_output_off = fail_output_off
         self.outp_queries = 0
         self.queries = []            # every query in order, interleaved with writes in self.log
         self.log = []                # ('w', cmd) / ('q', cmd) in bus order
@@ -135,6 +136,8 @@ class FakeK2400:
         elif key == ":SENS:CURR:RANG:AUTO":
             self.meas_range = _range_of(self.icc)    # worst case: autorange may sit up to the compliance range
         elif key == ":OUTP":
+            if parts[1].upper() == "OFF" and self.fail_output_off:
+                raise IOError("VI_ERROR_TMO: timeout on :OUTP OFF")
             self.output_on = parts[1].upper() == "ON"
         elif key == ":SOUR:CLE:AUTO":
             self.clear_auto = parts[1].upper() == "ON"
@@ -313,6 +316,77 @@ def _gui_shell(cls, mod, values, folder):
     return gui
 
 
+class _DummyWidget:
+    def __init__(self):
+        self.text = ""
+        self.state = "normal"
+
+    def config(self, **kw):
+        if "text" in kw:
+            self.text = kw["text"]
+        if "state" in kw:
+            self.state = kw["state"]
+
+
+class _DummyCanvas:
+    def draw_idle(self):
+        pass
+
+
+class _DummyRoot:
+    def __init__(self):
+        self.titles = []
+
+    def title(self, text):
+        self.titles.append(text)
+
+    def after(self, ms, fn):
+        return None
+
+
+def make_unconnected_link(mod, error="open FAKE::INSTR: no device"):
+    link = mod.K2400Link("FAKE::INSTR", timeout_s=1.0, sleep=lambda s: None)
+
+    def _fail_open():
+        raise mod.BusError(error)
+
+    link.open = _fail_open
+    return link
+
+
+def pump_into_gui(gui_cls, msgs):
+    """Feed queued worker messages through the real _pump() and _finish_run()
+    without creating any Tk window or audio beep."""
+    gui = object.__new__(gui_cls)
+    gui.is_running = True
+    gui.points_written = 0
+    gui.current_files = []
+    gui.run_t0 = None
+    gui.estimate_total_s = None
+    gui.progress_fraction = 0.0
+    gui._last_draw = 0.0
+    gui._draw_pending = False
+    gui._pump_after_id = None
+    gui.vars = {}
+    gui.stop_button = _DummyWidget()
+    gui.start_button = _DummyWidget()
+    gui.start_hint = _DummyWidget()
+    gui.status_labels = {k: _DummyWidget() for k in ("state", "elapsed", "left", "points", "compliance", "file")}
+    gui.canvas = _DummyCanvas()
+    gui.root = _DummyRoot()
+    gui.logs = []
+    gui.beeps = []
+    gui.log = gui.logs.append
+    gui._beep = gui.beeps.append
+    gui.on_row = lambda tag, row: None
+    gui.redraw = lambda: None
+    gui.data_queue = queue.Queue()
+    for m in msgs:
+        gui.data_queue.put(m)
+    gui._pump()
+    return gui
+
+
 # -- worker run helpers (one per measurement module) ---------------------
 
 def sweep_params(folder, **extra):
@@ -402,3 +476,53 @@ def run_module_tests(namespace):
                 failures += 1
                 print("FAIL ", name, "->", type(exc).__name__, exc)
     sys.exit(1 if failures else 0)
+
+
+class _ClosingRoot(_DummyRoot):
+    def __init__(self):
+        super().__init__()
+        self.destroyed = 0
+
+    def after_cancel(self, ident):
+        pass
+
+    def destroy(self):
+        self.destroyed += 1
+
+
+def close_ended_run(mod, gui_cls, msgs, ends_during_question=False):
+    """Close the window of a run whose worker has just ended and whose last
+    messages are still queued, or are shown while the question is open. Close
+    is clicked again at every moment. -> (gui, warning boxes), no Tk window."""
+    from unittest.mock import patch
+    gui = pump_into_gui(gui_cls, [])
+    gui.is_running = True
+    gui.stop_event = threading.Event()
+    gui.worker_thread = threading.Thread(target=lambda: None)
+    gui.worker_thread.start()
+    gui.worker_thread.join()
+    gui.root = _ClosingRoot()
+    for m in msgs:
+        gui.data_queue.put(m)
+    boxes, questions = [], []
+
+    def _ask(_title, _text):
+        questions.append(1)
+        gui._on_closing()
+        if ends_during_question:
+            gui._pump()
+            assert not gui.is_running
+        return True
+
+    def _box(title, text):
+        assert not gui.root.destroyed, "the window went before the warning"
+        boxes.append((title, text))
+        gui._on_closing()
+        assert not gui.root.destroyed, "a second close removed the window under the box"
+
+    with patch.object(mod.messagebox, "askyesno", side_effect=_ask), \
+            patch.object(mod.messagebox, "showwarning", side_effect=_box):
+        gui._on_closing()
+        gui._on_closing()
+    assert len(questions) == 1, "asked more than once"
+    return gui, boxes

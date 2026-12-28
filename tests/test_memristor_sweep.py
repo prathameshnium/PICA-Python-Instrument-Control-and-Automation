@@ -19,7 +19,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from memristor_test_support import (  # noqa: E402
     FakeK2400, MODULES, K2400_DIR, UTILS_DIR, analysis, assert_data_only, comment_lines, end_reason, log_events,
-    make_link, read_file,
+    make_link, make_unconnected_link, close_ended_run, pump_into_gui, read_file,
     run_module_tests, run_worker, sweep, _gui_shell, sweep_params, run_sweep)
 
 def test_half_leg_and_return_leg_hit_vmax_exactly_and_avoid_duplicates():
@@ -808,6 +808,103 @@ def test_sweep_redraw_batches_all_segments_and_only_labels_seg1_loops():
     leg = gui.ax_lin.get_legend()
     assert [t.get_text() for t in leg.texts] == ["loop 1"]
     assert len(gui.ax_lin.lines) + len(gui.ax_log.lines) <= 24
+
+
+def test_sweep_closing_the_window_says_when_the_output_is_not_confirmed_off():
+    for fail, during in ((True, False), (True, True), (False, False), (False, True)):
+        with tempfile.TemporaryDirectory() as d:
+            fake = FakeK2400(1e6, fail_output_off=fail)
+            _, msgs, _ = run_sweep(fake, d, vmax_plus=3.0, vmax_minus=3.0, step_v=1.0)
+            gui, boxes = close_ended_run(sweep, sweep.SweepGUI, msgs, ends_during_question=during)
+            assert gui.root.destroyed == 1
+            assert len(boxes) == (1 if fail else 0), boxes
+            if fail:
+                assert "front panel" in boxes[0][1] and "output off" in boxes[0][1]
+                assert any("CHECK THAT THE 2400 OUTPUT IS OFF" in ln for ln in gui.logs), gui.logs
+
+
+def test_sweep_another_instrument_gives_no_2400_output_warning():
+    class Other(FakeK2400):
+        def query(self, cmd):
+            if cmd.strip().upper() == "*IDN?":
+                return "KEITHLEY INSTRUMENTS INC.,MODEL 2182A,1,A07"
+            return FakeK2400.query(self, cmd)
+
+    link = make_link(sweep, Other(1e6, fail_output_off=True))
+    link.open()
+    try:
+        link.reset_and_identify()
+    except sweep.BusError as exc:
+        assert "2182A" in str(exc)
+    else:
+        raise AssertionError("a 2182A was accepted as a 2400")
+    assert link.idn == "" and "*RST" not in link.inst.writes
+
+
+def test_sweep_a_failed_ramp_with_a_good_output_off_is_not_called_unconfirmed():
+    """The warning about the ramp stays, but :OUTP OFF went through (28 Dec 2026)."""
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d, \
+            patch.object(sweep.K2400Link, "ramp_to_zero", side_effect=IOError("late reply")):
+        fake = FakeK2400(1e6)
+        _, msgs, _ = run_sweep(fake, d, vmax_plus=3.0, vmax_minus=3.0, step_v=1.0)
+        gui = pump_into_gui(sweep.SweepGUI, msgs)
+        assert fake.output_on is False
+        assert any("shutdown problem (ramp: late reply)" in ln for ln in gui.logs), gui.logs
+        assert not any("NOT CONFIRMED OFF" in ln for ln in gui.logs), gui.logs
+        assert "NOT CONFIRMED OFF" not in gui.root.titles[-1]
+
+
+def test_sweep_finish_run_reports_unconfirmed_output_off_and_preserves_clean_messages():
+    # Unconfirmed output off on completed, stopped, and aborted runs.
+    for scenario in ("completed", "stopped", "aborted"):
+        with tempfile.TemporaryDirectory() as d:
+            fake = FakeK2400(1e6, ovp_at=3.0 if scenario == "aborted" else None, fail_output_off=True)
+            worker, msgs, _ = run_sweep(
+                fake, d, stop_at_read=4 if scenario == "stopped" else None,
+                vmax_plus=3.0, vmax_minus=3.0, step_v=1.0)
+            gui = pump_into_gui(sweep.SweepGUI, msgs)
+            prefix = {"completed": "COMPLETE", "stopped": "STOPPED", "aborted": "ABORTED"}[scenario]
+            final = [ln for ln in gui.logs if ln.startswith(prefix)]
+            assert len(final) == 1, gui.logs
+            assert "Output is OFF" not in final[0], final[0]
+            assert "OUTPUT NOT CONFIRMED OFF" in final[0] and "front panel" in final[0], final[0]
+            assert "OUTPUT NOT CONFIRMED OFF" in gui.status_labels["state"].text
+            assert "OUTPUT NOT CONFIRMED OFF" in gui.root.titles[-1]
+            assert gui.beeps == [3]
+
+    # Confirmed output off keeps the exact existing messages.
+    for scenario in ("completed", "stopped", "aborted"):
+        with tempfile.TemporaryDirectory() as d:
+            fake = FakeK2400(1e6, ovp_at=3.0 if scenario == "aborted" else None)
+            worker, msgs, _ = run_sweep(
+                fake, d, stop_at_read=4 if scenario == "stopped" else None,
+                vmax_plus=3.0, vmax_minus=3.0, step_v=1.0)
+            gui = pump_into_gui(sweep.SweepGUI, msgs)
+            expected = {
+                "completed": f"COMPLETE - {gui.points_written} points written ({worker.reason}).",
+                "stopped": f"STOPPED by user after {gui.points_written} points ({worker.reason}). Output is OFF.",
+                "aborted": f"ABORTED after {gui.points_written} points ({worker.reason}). Output is OFF. See console.",
+            }[scenario]
+            assert expected in gui.logs, gui.logs
+            assert not any("NOT CONFIRMED OFF" in ln for ln in gui.logs)
+            assert "NOT CONFIRMED OFF" not in gui.status_labels["state"].text
+            assert "NOT CONFIRMED OFF" not in gui.root.titles[-1]
+            assert gui.beeps == ([2] if scenario == "completed" else [3])
+
+    # Never connected: no false alarm.
+    with tempfile.TemporaryDirectory() as d:
+        p = sweep_params(d, vmax_plus=3.0, vmax_minus=3.0, step_v=1.0)
+        worker = sweep.SweepWorker(p, make_unconnected_link(sweep), threading.Event(), queue.Queue(),
+                                   sleep=lambda s: None)
+        worker.gui_version = "test"
+        msgs = run_worker(worker)
+        gui = pump_into_gui(sweep.SweepGUI, msgs)
+        assert f"ABORTED after 0 points ({worker.reason}). Output is OFF. See console." in gui.logs
+        assert not any("NOT CONFIRMED OFF" in ln or "front panel" in ln or "CHECK THAT THE 2400 OUTPUT IS OFF" in ln
+                       for ln in gui.logs), gui.logs
+        assert gui.status_labels["state"].text == "state: error"
+        assert "NOT CONFIRMED OFF" not in gui.root.titles[-1]
 
 
 if __name__ == "__main__":
