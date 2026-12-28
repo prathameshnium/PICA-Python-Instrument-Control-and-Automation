@@ -6,7 +6,10 @@ Purpose: Dielectric T-Scan on a CCR warming ramp (GitHub Issue #53 E & F):
            Output 2 -> Output 1, zone table, rate caps)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            in the run log, flagged on dropout; diagnostics CSV + metadata JSON)
-Version: 1.4.1 (20 Dec 2026): diagnostics CSV gains Heater1_W / Heater2_W
+Version: 1.4.2 (28 Dec 2026): a missed Alpha point is followed by a reconnect
+         (since 23 Dec all later points were NaN), with the safety
+         cutoff checked meanwhile. Simulated Alpha only.
+         1.4.1 (20 Dec 2026): diagnostics CSV gains Heater1_W / Heater2_W
          (already computed for the plot; no extra queries).
          1.4 (20 Dec 2026): LS340 A/B (cold head / sample stage) + LS340_Dropout
          columns in the data file; LS340 dropout recovery (device clear, *CLS,
@@ -57,7 +60,8 @@ Run sequence (heating):
   Heater logic runs BETWEEN points, so a very long point (long integration
   at a low frequency) delays it; the LS350 keeps ramping on its own
   meanwhile. Tick "LS350 TLIMIT" to make the safety cutoff a hardware limit.
-  Three consecutive failed analyzer points end the run with heaters off.
+  A failed analyzer point is saved as NaN and followed by a reconnect with
+  the Start settings; the ramp goes on until the Alpha is back or Stop.
   Alpha status 6 (signal source disconnected) ends the run at once.
 
 Files (all in the chosen folder, one stamped name per run, never
@@ -4051,6 +4055,75 @@ class DurableFiles:
         return self.fh.close()
 
 
+class _CCRHeatingAlphaBackend(AlphaAN_Backend):
+    """AlphaAN_Backend for a run with the heaters on: a silent Alpha must not
+    keep the worker away from the safety cutoff. Kept outside AlphaAN_Backend,
+    which stays identical to the one of the CCR step program."""
+
+    CLEANUP_TIMEOUT_MS = 2000        # as AlphaDielectric.close()
+    SETUP_TIMEOUT_MS = 5000          # per command, until a reconnect is complete
+    SESSION_TIMEOUT_MS = 60000       # as AlphaAN_Backend.connect()
+    CUTOFF_CHECK_INTERVAL_S = 3.0
+
+    in_reconnect = False
+    cutoff_check = None              # called during the waits of a reconnect
+    _last_cutoff_check = 0.0
+
+    def abort_and_diagnose(self):
+        inst = self.instrument
+        cap_timeout(inst, self.CLEANUP_TIMEOUT_MS)
+        state = "unavailable"
+        try:
+            state = super().abort_and_diagnose()
+            return state
+        finally:
+            try:
+                if "failed" in state:
+                    inst.clear()     # a late answer must not pass for the next one
+            except Exception as e:
+                print(f"  Device clear after the abort failed: {e}")
+            try:
+                inst.timeout = self.SESSION_TIMEOUT_MS
+            except Exception:
+                pass
+
+    def _query_idn_until_answered(self, timeout_s, situation):
+        try:
+            return super()._query_idn_until_answered(timeout_s, situation)
+        finally:
+            if self.in_reconnect:    # it has just restored the long timeout
+                cap_timeout(self.instrument, self.SETUP_TIMEOUT_MS)
+
+    def release_for_reconnect(self):
+        """Generator off, then a device clear: an answer that came too late
+        must not wait for the new session."""
+        inst = self.instrument
+        if inst is None:
+            return
+        cap_timeout(inst, self.CLEANUP_TIMEOUT_MS)
+        self.safe_state()
+        for step in (inst.clear, inst.close):
+            try:
+                step()
+            except Exception as e:
+                print(f"  Warning while the old session is dropped: {e}")
+        self.instrument = None
+        self._task_may_be_running = False      # *RST or a new session follows
+
+    def close_instrument(self):
+        if self.in_reconnect:
+            cap_timeout(self.instrument, self.CLEANUP_TIMEOUT_MS)
+        super().close_instrument()
+
+    def _pause(self, seconds):
+        super()._pause(seconds)
+        if (self.in_reconnect and self.cutoff_check is not None
+                and time.monotonic() - self._last_cutoff_check >= self.CUTOFF_CHECK_INTERVAL_S):
+            self.cutoff_check()
+            self._last_cutoff_check = time.monotonic()
+            super()._pause(0.0)      # Stop pressed during a slow LS350 answer
+
+
 class AlphaDielectric:
     """The Alpha-AN as the CCR GUIs use it: open, one point, reconnect,
     close, plus the per-frequency PICA (.dat) and WinDETA (.txt) files in
@@ -4060,9 +4133,10 @@ class AlphaDielectric:
     ADDRESS_HINT = f"::{DEFAULT_ALPHA_PAD}::"
     OK_STATUS = STATUS_RESULT_VALID
     IDN_KEYS = ("ALPHA", "NOVOCONTROL")
+    cutoff_check = None              # set by the worker while it reconnects
 
     def __init__(self, stop_event=None):
-        self.backend = AlphaAN_Backend()
+        self.backend = _CCRHeatingAlphaBackend()
         self.backend.stop_event = stop_event
         self.params = {}
         self.idn = ""
@@ -4176,6 +4250,10 @@ class AlphaDielectric:
 
     def measure(self, freq):
         """-> (Zs', Zs'', status, f_actual). Status 6 ends the run."""
+        if self._link_lost:
+            # A reconnect failed part way: the session may answer, but with the
+            # settings of a reset Alpha. No point until all are set again.
+            raise ConnectionError("the Alpha-AN is not set up again after a lost link")
         R, X, f_act, status, _ref = self.backend.measure_point(freq)
         if status in STATUS_FATAL:
             raise AlphaFatalStatusError(
@@ -4195,17 +4273,40 @@ class AlphaDielectric:
         # Never assert GPIB IFC mid-run: it resets EVERY instrument on the
         # bus, including LS350/LS340.
         self._link_lost = True        # until the Alpha is set up again
-        self.backend.release_for_reconnect()
+        backend, check = self.backend, self.cutoff_check
+        stop = getattr(backend, "stop_event", None)
+
+        def raise_on_stop():
+            if stop is not None and stop.is_set():
+                raise StopRequested("Stop pressed during a reconnect.")
+
+        raise_on_stop()
+        if backend.instrument is not None:
+            backend.release_for_reconnect()
+            raise_on_stop()
+            if check is not None:
+                check()
+            raise_on_stop()
+        backend.in_reconnect, backend.cutoff_check = True, check
+        backend._last_cutoff_check = time.monotonic()
         try:
-            self.backend.connect(self.params['lcr_visa'], allow_ifc=False)
-            self.backend.initialize_instrument(self.params)
+            backend.connect(self.params['lcr_visa'], allow_ifc=False)
+            backend.initialize_instrument(self.params)
         except Exception as e:
-            if (type(e).__name__ != "StopRequested"
-                    and getattr(self.backend, "_alpha_rebooting", False)):
-                # Silent after *RST: only closes the session, so that close()
-                # asks the Alpha once more on a new one.
-                self.backend.close_instrument()
+            if not isinstance(e, (StopRequested, RunGuardError)):
+                if getattr(backend, "_alpha_rebooting", False):
+                    # Silent after *RST: only closes the session, so that
+                    # close() asks the Alpha once more on a new one.
+                    backend.close_instrument()
+                    backend._alpha_rebooting = False
+                else:
+                    # Half set up. The answer to the command that failed may
+                    # still come: close() must not take it for its ACV=0.
+                    backend.release_for_reconnect()
             raise
+        finally:
+            backend.in_reconnect, backend.cutoff_check = False, None
+        backend.instrument.timeout = backend.SESSION_TIMEOUT_MS
         self._link_lost = False
 
     # A reconnect dropped the session and did not get a new one: the generator
@@ -6334,7 +6435,7 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
     Out 1 bumpless handover), LS340 A/B logged, frequency sweeps on the
     analyzer for the whole ramp."""
 
-    PROGRAM_VERSION = "1.4.1"
+    PROGRAM_VERSION = "1.4.2"
     FILE_TAG = "CCR_Heat"
     DEFAULT_SAMPLE = "CCR_Sample"
     ACCENT = '#B85A4A'
@@ -6682,6 +6783,45 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
 
     # ------------------------------------------------------- I/O worker thread
 
+    LS350_ASK_AGAIN_S = 20.0
+
+    def _recover_after_miss(self, analyzer, ls350, inp, cutoff):
+        """Reconnect after a missed point, as the passive and the step program
+        do: an Alpha that restarted during a point answers the next one, but
+        with 0 V. The heaters are on, so the cutoff is checked before, during
+        and after it. -> True on Stop."""
+        ask_from = [0.0]              # a dead LS350 costs 15 s per question
+
+        def check():
+            if self.stop_event.is_set() or time.monotonic() < ask_from[0]:
+                return
+            try:
+                t = ls350.get_temperature(inp)
+            except Exception:         # its own retry is in the run loop
+                ask_from[0] = time.monotonic() + self.LS350_ASK_AGAIN_S
+                return
+            self._check_cutoff(ls350, inp, t, cutoff)
+
+        if self.stop_event.is_set():
+            return True
+        check()
+        analyzer.cutoff_check = check
+        try:
+            analyzer.reconnect()
+            self._put("log", f"{self.ANALYZER_NAME} reconnected.")
+        except RunGuardError:
+            raise
+        except Exception as e:
+            if type(e).__name__ == "StopRequested":
+                return True
+            self._put("log", f"WARN: {self.ANALYZER_NAME} reconnect failed ({e}).")
+        finally:
+            analyzer.cutoff_check = None
+        if self.stop_event.is_set():
+            return True
+        check()
+        return False
+
     def _keep_point_without_t_after(self, f, t_before, R, X, status, f_act, sweep, t_start,
                                     analyzer, ls340, diag, fh, writer, pending_rows, zone=""):
         """The analyzer point is good but the LS350 reading after it failed:
@@ -6924,6 +7064,8 @@ class DielectricCCRHeatingGUI(DielectricCCRBase):
                         if a_misses >= 3 and self._wait_watching_cutoff(
                                 self.LINK_RETRY_S[min(a_misses - 3, len(self.LINK_RETRY_S) - 1)],
                                 ls350, inp, cfg['cutoff']):
+                            break
+                        if self._recover_after_miss(analyzer, ls350, inp, cfg['cutoff']):
                             break
                     try:
                         t_after = ls350.get_temperature(inp)

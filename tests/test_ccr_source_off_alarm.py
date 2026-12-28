@@ -385,3 +385,18 @@ def test_lcr_bias_is_read_back_at_a_normal_stop(rel, monkeypatch):
 def test_lcr_run_without_a_bias_gets_no_extra_command(rel, monkeypatch):
     a, meter = open_lcr(rel, monkeypatch, 0.0, ignored=0)
     assert a.close() == [] and ":BIAS:STAT OFF" in meter.log and ":BIAS:STAT?" not in meter.log
+
+
+@D.each(D.ALPHA)
+def test_alpha_gives_no_point_until_it_is_set_up_again(rel):
+    """A reconnect that failed after *RST: the session answers, but at 0 V (28 Dec 2026)."""
+    mod = D.S.load(rel)
+    a = object.__new__(mod.AlphaDielectric)
+    a.backend = MagicMock()
+    a._link_lost = True
+    with pytest.raises(ConnectionError, match="not set up again"):
+        a.measure(1000.0)
+    assert not a.backend.measure_point.called
+    a._link_lost = False
+    a.backend.measure_point.return_value = (1.0, -1.0, 1000.0, 2, 1)
+    assert a.measure(1000.0)[2] == 2

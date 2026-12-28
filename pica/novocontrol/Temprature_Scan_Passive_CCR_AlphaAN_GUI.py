@@ -4155,6 +4155,10 @@ class AlphaDielectric:
 
     def measure(self, freq):
         """-> (Zs', Zs'', status, f_actual). Status 6 ends the run."""
+        if self._link_lost:
+            # A reconnect failed part way: the session may answer, but with the
+            # settings of a reset Alpha. No point until all are set again.
+            raise ConnectionError("the Alpha-AN is not set up again after a lost link")
         R, X, f_act, status, _ref = self.backend.measure_point(freq)
         if status in STATUS_FATAL:
             raise AlphaFatalStatusError(
