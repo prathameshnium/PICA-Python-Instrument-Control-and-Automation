@@ -1407,6 +1407,7 @@ class Active_Delta_Backend(K6221BackendMixin):
 # -------------------------------------------------------------------------------
 class Advanced_Delta_GUI(K6221GuiMixin):
     PROGRAM_VERSION = "2.1"
+    MAX_SAFE_TEMP_K = 350.0  # Upper safety limit (K), matching E4980A (28 Dec 2026)
     LOGO_SIZE = 110
     LOGO_FILE_PATH = _pica_logo_path()
 
@@ -2079,6 +2080,14 @@ class Advanced_Delta_GUI(K6221GuiMixin):
                     self.params['start_temp'] > self.params['end_temp'] > self.params['cutoff']):
                 raise ValueError(
                     "For cooling, temperatures must be in order: start > end > cutoff.")
+            # Upper safety limit on highest requested temperature (28 Dec 2026).
+            max_req_temp = (
+                self.params['cutoff'] if self.params['rate'] > 0
+                else self.params['start_temp'])
+            if max_req_temp > self.MAX_SAFE_TEMP_K:
+                raise ValueError(
+                    f"Maximum requested temperature ({max_req_temp:.10g} K) exceeds "
+                    f"the safety limit of {self.MAX_SAFE_TEMP_K:g} K.")
 
             self.backend.initialize_instruments(
                 self.params['keithley_visa'],

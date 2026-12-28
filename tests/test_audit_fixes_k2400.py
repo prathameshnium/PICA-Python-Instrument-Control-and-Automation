@@ -823,3 +823,52 @@ def test_h1_21_visa_scan_guards_list_resources_errors(rel, _be, gui_cls, _two):
 def test_h1_14_isfinite_validation_present(rel):
     assert "math.isfinite" in _src(rel), rel
 
+
+def test_k2400_l350_upper_temp_safety_limit():
+    mod = _load(K + "k2400/RT_K2400_L350_T_Control_GUI.py")
+    assert mod.RT_GUI_Active.MAX_SAFE_TEMP_K == 350.0
+
+    def _validate(start, end, rate, cutoff):
+        g = object.__new__(mod.RT_GUI_Active)
+        g.terminals_var = types.SimpleNamespace(get=lambda: mod.TERMINAL_REAR)
+        g.sense_mode_var = types.SimpleNamespace(get=lambda: mod.SENSE_4WIRE)
+        g.ls_cb = types.SimpleNamespace(get=lambda: "GPIB0::12::INSTR")
+        g.k2400_cb = types.SimpleNamespace(get=lambda: "GPIB0::24::INSTR")
+        vals = {
+            "Sample Name": "TestSample",
+            "Save Location": "/tmp",
+            "Start Temp (K)": str(start),
+            "End Temp (K)": str(end),
+            "Ramp Rate (K/min)": str(rate),
+            "Safety Cutoff (K)": str(cutoff),
+            "Source Current (mA)": "1",
+            "Compliance (V)": "10",
+            "Logging Delay (s)": "1",
+        }
+        g.entries = {k: types.SimpleNamespace(get=lambda v=v: v) for k, v in vals.items()}
+        return g._validate_and_get_params()
+
+    # Defaults and exact 350 K accepted
+    assert _validate(300, 310, 2, 320)["cutoff"] == 320.0
+    assert _validate(300, 340, 2, 350)["cutoff"] == 350.0
+
+    # Valid cooling runs (including starting at 350 K) accepted
+    assert _validate(300, 100, -2, 90)["cutoff"] == 90.0
+    assert _validate(350, 100, -2, 90)["start_temp"] == 350.0
+
+    # Heating cutoff above 350 K refused
+    for bad_cutoff in (351, 3200):
+        with pytest.raises(ValueError, match="350"):
+            _validate(300, 340, 2, bad_cutoff)
+
+    # Cooling start_temp above 350 K refused
+    for bad_start in (351, 3200):
+        with pytest.raises(ValueError, match="350"):
+            _validate(bad_start, 100, -2, 90)
+
+    # Non-finite values refused
+    for bad in ("nan", "inf", "-inf"):
+        with pytest.raises(ValueError):
+            _validate(300, 310, 2, bad)
+        with pytest.raises(ValueError):
+            _validate(bad, 100, -2, 90)

@@ -239,7 +239,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'End Temp (K)',
@@ -250,7 +250,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'Ramp Rate (K/min)',
@@ -271,7 +271,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'Apply Current (A)',
@@ -2041,7 +2041,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'End Temp (K)',
@@ -2051,7 +2051,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'Ramp Rate (K/min)',
@@ -2070,7 +2070,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'Source Current (mA)',
@@ -3531,7 +3531,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'End Temp (K)',
@@ -3542,7 +3542,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'Ramp Rate (K/min)',
@@ -3563,7 +3563,7 @@ KEITHLEY_MODULES = {
                 numeric='float',
                 min_val=0.0,
                 strict_min=True,
-                max_val=500.0,
+                max_val=350.0,
             ),
             field_spec(
                 'Source Voltage (V)',

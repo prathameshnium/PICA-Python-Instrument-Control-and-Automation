@@ -501,9 +501,9 @@ def test_final_b_004_rt_fresh_queue_on_start_clears_stale_items(
     gui.entries = {
         "Sample Name": _EntryStub("S1"),
         "Start Temp": _EntryStub("300"),
-        "End Temp": _EntryStub("350"),
+        "End Temp": _EntryStub("310"),
         "Rate": _EntryStub("5"),
-        "Cutoff": _EntryStub("380"),
+        "Cutoff": _EntryStub("320"),
         "Source Voltage": _EntryStub("10"),
         "Delay": _EntryStub("0"),
     }
@@ -1158,11 +1158,11 @@ def test_final_b_019_startup_csv_open_failure_closes_instruments(
     gui.entries = {
         "Sample Name": _EntryStub(bad_name),
         "Start Temp": _EntryStub("300"),
-        "End Temp": _EntryStub("350"),
+        "End Temp": _EntryStub("310"),
         "Ramp Rate": _EntryStub("5"),
         "Rate": _EntryStub("5"),
-        "Safety Cutoff": _EntryStub("380"),
-        "Cutoff": _EntryStub("380"),
+        "Safety Cutoff": _EntryStub("320"),
+        "Cutoff": _EntryStub("320"),
         "Source Voltage": _EntryStub("10"),
         "Delay": _EntryStub("0"),
     }

@@ -713,9 +713,9 @@ def test_h3_08_15_20_21_rt_l350_control_fixes(monkeypatch, tmp_path):
     gui.entries = {
         "Sample Name": _Entry("S1"),
         "Start Temp": _Entry("300"),
-        "End Temp": _Entry("350"),
+        "End Temp": _Entry("310"),
         "Rate": _Entry("-2"),
-        "Cutoff": _Entry("380"),
+        "Cutoff": _Entry("320"),
         "Source Voltage": _Entry("10"),
         "Delay": _Entry("0.5"),
     }

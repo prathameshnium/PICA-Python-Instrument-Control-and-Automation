@@ -88,3 +88,59 @@ def test_cutoff_still_stops_on_nonzero_rdgst():
     gui.stop_measurement.assert_called_once_with()
     gui.root.after.assert_not_called()
     assert any("SAFETY CUTOFF REACHED" in call.args[0] for call in gui.log.call_args_list)
+
+
+def test_delta_l350_upper_temp_safety_limit(monkeypatch):
+    import types
+    import pica.keithley.delta_mode.Delta_RT_K6221_K2182_L350_T_Control_GUI as mod
+
+    assert Advanced_Delta_GUI.MAX_SAFE_TEMP_K == 350.0
+
+    def _attempt(start, end, rate, cutoff):
+        gui = Advanced_Delta_GUI.__new__(Advanced_Delta_GUI)
+        gui.file_location_path = "/tmp"
+        gui.lakeshore_cb = types.SimpleNamespace(get=lambda: "GPIB0::12::INSTR")
+        gui.keithley_cb = types.SimpleNamespace(get=lambda: "GPIB0::13::INSTR")
+        vals = {
+            "Sample Name": "TestSample",
+            "Start Temp": str(start),
+            "End Temp": str(end),
+            "Rate": str(rate),
+            "Cutoff": str(cutoff),
+            "Apply Current": "1e-6",
+            "Compliance": "10",
+        }
+        gui.entries = {k: types.SimpleNamespace(get=lambda v=v: v) for k, v in vals.items()}
+        gui.backend = MagicMock()
+        gui.backend.initialize_instruments.side_effect = RuntimeError("REACHED_HARDWARE")
+        gui.log = MagicMock()
+        gui.show_k6221_state = MagicMock()
+        errors = []
+        monkeypatch.setattr(mod.messagebox, "showerror", lambda _t, m: errors.append(m))
+        gui.start_measurement()
+        return gui.backend.initialize_instruments.called, errors
+
+    # Defaults, exact 350 K, and valid cooling runs (including start=350 K) accepted
+    for case in ((300, 310, 2, 320), (300, 340, 2, 350),
+                 (300, 100, -2, 90), (350, 100, -2, 90)):
+        reached, errs = _attempt(*case)
+        assert reached is True, (case, errs)
+
+    # Heating cutoff > 350 K refused before hardware init
+    for bad_cutoff in (351, 3200):
+        reached, errs = _attempt(300, 340, 2, bad_cutoff)
+        assert reached is False
+        assert errs and "350" in errs[0]
+
+    # Cooling start_temp > 350 K refused before hardware init
+    for bad_start in (351, 3200):
+        reached, errs = _attempt(bad_start, 100, -2, 90)
+        assert reached is False
+        assert errs and "350" in errs[0]
+
+    # Non-finite values refused before hardware init
+    for bad in ("nan", "inf", "-inf"):
+        reached, _ = _attempt(300, 310, 2, bad)
+        assert reached is False
+        reached, _ = _attempt(bad, 100, -2, 90)
+        assert reached is False

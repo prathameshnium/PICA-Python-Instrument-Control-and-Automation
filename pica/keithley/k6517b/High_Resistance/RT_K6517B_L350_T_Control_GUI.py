@@ -925,6 +925,7 @@ class Combined_Backend:
 
 class Integrated_RT_GUI:
     PROGRAM_VERSION = "3.9"
+    MAX_SAFE_TEMP_K = 350.0  # Upper safety limit (K), matching E4980A (28 Dec 2026)
     LOGO_SIZE = 110
     LEFT_PANEL_WIDTH = 500
     LOGO_FILE_PATH = _pica_logo_path()
@@ -1715,6 +1716,11 @@ class Integrated_RT_GUI:
             if params['rate'] <= 0 or not (0.001 <= params['rate'] <= 100):
                 raise ValueError(
                     "Ramp rate must be a positive value (0.001-100 K/min) on a Model 350.")
+            # Upper safety limit on highest requested temperature (28 Dec 2026).
+            if params['cutoff'] > self.MAX_SAFE_TEMP_K:
+                raise ValueError(
+                    f"Safety cutoff ({params['cutoff']:.10g} K) exceeds "
+                    f"the safety limit of {self.MAX_SAFE_TEMP_K:g} K.")
 
             self.backend.initialize_instruments(params)
             self.last_htr_error = 0

@@ -191,3 +191,56 @@ def test_l350_sensing_does_not_send_rst(monkeypatch):
 
     assert "*RST" not in fake_inst.writes
     assert "*CLS" in fake_inst.writes
+
+
+def test_l350_control_upper_temp_safety_limit(monkeypatch):
+    import types
+    from unittest.mock import MagicMock
+
+    mod = _load_module("RT_K6517B_L350_T_Control_GUI.py")
+    assert mod.Integrated_RT_GUI.MAX_SAFE_TEMP_K == 350.0
+
+    def _attempt(start, end, rate, cutoff):
+        gui = mod.Integrated_RT_GUI.__new__(mod.Integrated_RT_GUI)
+        gui.file_location_path = "/tmp"
+        gui.lakeshore_cb = types.SimpleNamespace(get=lambda: "GPIB0::12::INSTR")
+        gui.keithley_cb = types.SimpleNamespace(get=lambda: "GPIB0::27::INSTR")
+        vals = {
+            "Sample Name": "TestSample",
+            "Start Temp": str(start),
+            "End Temp": str(end),
+            "Rate": str(rate),
+            "Cutoff": str(cutoff),
+            "Source Voltage": "10",
+            "Delay": "1",
+        }
+        gui.entries = {k: types.SimpleNamespace(get=lambda v=v: v) for k, v in vals.items()}
+        gui.backend = MagicMock()
+        gui.backend.initialize_instruments.side_effect = RuntimeError("REACHED_HARDWARE")
+        gui.log = MagicMock()
+        gui.start_button = MagicMock()
+        gui.stop_button = MagicMock()
+        errors = []
+        monkeypatch.setattr(mod.messagebox, "showerror", lambda _t, m: errors.append(m))
+        gui.start_measurement()
+        return gui.backend.initialize_instruments.called, errors
+
+    # Defaults (end=310, cutoff=320) and exact 350 K accepted
+    for case in ((300, 310, 2, 320), (300, 340, 2, 350)):
+        reached, errs = _attempt(*case)
+        assert reached is True, (case, errs)
+
+    # Cutoff > 350 K refused before hardware init
+    for bad_cutoff in (351, 3200):
+        reached, errs = _attempt(300, 340, 2, bad_cutoff)
+        assert reached is False
+        assert errs and "350" in errs[0]
+
+    # Non-finite values refused before hardware init
+    for bad in ("nan", "inf", "-inf"):
+        reached, _ = _attempt(300, 310, 2, bad)
+        assert reached is False
+
+    # K6517B L350 is heating-only (cooling sweeps remain rejected by order/rate checks)
+    reached, _ = _attempt(300, 100, -2, 90)
+    assert reached is False

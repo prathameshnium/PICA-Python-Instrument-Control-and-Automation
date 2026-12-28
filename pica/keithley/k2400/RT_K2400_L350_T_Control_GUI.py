@@ -883,6 +883,7 @@ class RT_Backend_Active:
 
 class RT_GUI_Active:
     PROGRAM_VERSION = "3.2"  # Rear/Front terminals, 2/4-wire sensing, K2400 fixes
+    MAX_SAFE_TEMP_K = 350.0  # Upper safety limit (K), matching E4980A (28 Dec 2026)
     CLR_BG = '#B8A392'
     CLR_HEADER = '#E5DCD3'
     CLR_FG = '#2C2825'
@@ -1691,6 +1692,14 @@ class RT_GUI_Active:
                     params['start_temp'] > params['end_temp'] > params['cutoff']):
                 raise ValueError(
                     "For cooling, temperatures must be in order: start > end > cutoff.")
+            # Upper safety limit on highest requested temperature (28 Dec 2026).
+            max_req_temp = (
+                params['cutoff'] if params['rate'] > 0
+                else params['start_temp'])
+            if max_req_temp > self.MAX_SAFE_TEMP_K:
+                raise ValueError(
+                    f"Maximum requested temperature ({max_req_temp:.10g} K) exceeds "
+                    f"the safety limit of {self.MAX_SAFE_TEMP_K:g} K.")
             return params
         except Exception as e:
             raise ValueError(f"Invalid parameter input: {e}")
