@@ -178,7 +178,7 @@ class _FakeAlpha:
         pass
 
     def read_stb(self):
-        return 0x41
+        return 0x01      # as in the lab after the SRQ wait, 28 Dec 2026 (15 of 15)
 
     def clear(self):
         pass

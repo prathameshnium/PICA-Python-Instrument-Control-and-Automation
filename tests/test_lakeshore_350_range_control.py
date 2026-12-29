@@ -22,7 +22,9 @@ MOD = "pica.lakeshore.T_Control_L350_RangeControl_GUI"
 
 
 class Fake350:
-    IDN = "LSCI,MODEL350,FAKE000,1.0"
+    """Replies as the lab 350 sends them (28 Dec 2026), with the CR that a
+    read up to the line feed leaves."""
+    IDN = "LSCI,MODEL350,LSA0000/#######,1.7"
 
     def __init__(self, idn=None):
         self.idn = idn or self.IDN
@@ -43,10 +45,10 @@ class Fake350:
         self.htr = {1: 10.0, 2: 0.0}
         self.htrst = {1: 0, 2: 0}
         # CRVHDR? replies; every other slot answers as an empty curve.
-        self.curves = {1: "DT-470,STANDARD,2,+475.000,1",
-                       6: "PT-100,STANDARD,3,+800.000,2",
-                       7: "PT-1000,STANDARD,3,+800.000,2",
-                       21: "CX-1050,X999999,4,+325.000,1"}
+        self.curves = {1: "DT-470         ,STANDARD  ,2,+475.000,1",
+                       6: "PT-100         ,STANDARD  ,3,+800.000,2",
+                       7: "PT-1000        ,STANDARD  ,3,+800.000,2",
+                       21: "CX-1050        ,X999999   ,4,+325.000,1"}
         self.timeout = None
         self.read_termination = None
         self.write_termination = None
@@ -61,7 +63,8 @@ class Fake350:
 
     def query(self, cmd):
         self.writes.append(cmd)
-        return self._exec(cmd)
+        reply = self._exec(cmd)
+        return reply if reply is None else reply + "\r"
 
     def close(self):
         self.closed = True
@@ -87,12 +90,12 @@ class Fake350:
             return None
         if name == 'PID?':
             p, i, d = self.pid[int(a[0])]
-            return f"+{p:.1f},+{i:.1f},+{d:.0f}"
+            return f"+{p:06.1f},+{i:06.1f},+{d:05.1f}"
         if name == 'MOUT':
             self.mout[int(a[0])] = float(a[1])
             return None
         if name == 'MOUT?':
-            return f"+{self.mout[int(a[0])]:.2f}"
+            return f"+{self.mout[int(a[0])]:06.2f}"
         if name == 'RANGE':
             assert len(a) == 2, f"350 RANGE takes <output>,<range>: '{cmd}'"
             self.range[int(a[0])] = int(a[1])
@@ -107,7 +110,7 @@ class Fake350:
             self.setp[int(a[0])] = float(a[1])
             return None
         if name == 'SETP?':
-            return f"+{self.setp[int(a[0])]:.3f}"
+            return f"{self.setp[int(a[0])]:+#.6g}"
         if name == 'HTRSET':
             assert len(a) == 5, cmd
             self.htrset[int(a[0])] = [int(a[1]), int(a[2]), float(a[3]), int(a[4])]
@@ -143,12 +146,12 @@ class Fake350:
         if name.startswith('CRV'):
             raise AssertionError(f"curve write sent: '{cmd}'")
         if name == 'KRDG?':
-            return f"+{self.temps[a[0]]:.4f}"
+            return f"{self.temps[a[0]]:+#.6g}"
         if name == 'RDGST?':
             return f"{self.rdgst[a[0]]:03d}"
         if name == 'HTR?':
             assert len(a) == 1, f"350 HTR? takes the output: '{cmd}'"
-            return f"+{self.htr[int(a[0])]:.1f}"
+            return f"+{self.htr[int(a[0])]:05.1f}"
         if name == 'HTRST?':
             assert len(a) == 1, cmd
             return str(self.htrst[int(a[0])])

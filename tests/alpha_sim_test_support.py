@@ -129,7 +129,8 @@ class SimAlphaSession:
             self._srq_ready = not getattr(self, "_lost_point", False)
 
     def query(self, cmd):
-        """An answer that was not read in time is what the next query gets."""
+        """An answer that was not read in time is what the next query gets. (Worse
+        than the lab Alpha, where the next command overwrote it, 28 Dec 2026.)"""
         self._check_alive(cmd)
         reply = self._reply(cmd)
         if cmd == "MBK" and self.dev.mbk_delay_s * 1000 > self.timeout:
@@ -160,7 +161,7 @@ class SimAlphaSession:
             self._srq_ready = False
             return "OK"
         if cmd == "ZTSTAT?":
-            return "0"
+            return "ZTSTAT=1 1"
         if cmd == "ACV?":                     # three decimals (bench, 28 Dec 2026)
             return f"ACV={float(self.dev.settings.get('ACV', 0)):.3f}"
         if "=" in cmd:

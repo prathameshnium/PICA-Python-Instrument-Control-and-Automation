@@ -184,7 +184,7 @@ class FakeK6517B:
         self.reads += 1
         if self.fail_after_reads is not None and self.reads > self.fail_after_reads:
             raise IOError("simulated GPIB timeout on :READ?")
-        return 9.9e37 if self._sv == 0 else self.R_SAMPLE   # instrument overflows at 0 V
+        return 0.0 if self._sv == 0 else self.R_SAMPLE   # the lab 6517B says 0 ohm at 0 V
 
     def enable_source(self):
         self.events.append(("enable_source", ()))
@@ -405,7 +405,7 @@ def sim_k6517b(tmp):
     check(vs == [-10, -5, 0, 5, 10], f"applied voltages {vs}")
     cur = [r.split(",")[2] for r in body]
     check(abs(float(cur[0]) - (-5e-9)) < 1e-15 and cur[2] == "nan" and abs(float(cur[4]) - 5e-9) < 1e-15,
-          "I = V/R, nan at 0 V (instrument overflow)")
+          "I = V/R, nan at 0 V (the instrument says 0 ohm)")
     writes = [e[1][0] for e in inst.events if e[0] == "write"]
     check(writes == [':SYSTem:ZCHeck ON', ':SYSTem:ZCORrect:ACQuire', ':SYSTem:ZCHeck OFF',
                      ':SYSTem:ZCORrect ON', ':SOURce:VOLTage:RANGe 100', ':SYST:ZCH ON'],

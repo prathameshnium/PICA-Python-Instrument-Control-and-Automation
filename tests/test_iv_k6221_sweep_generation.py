@@ -287,7 +287,11 @@ class Units:
     """A 6221 on GPIB with a 2182 on its RS-232 port, on a clock of its own.
 
     replies: what READ? gives for each point: a str (sent whole), a list of
-    str (sent in parts) or (delay_s, str) for a late one."""
+    str (sent in parts) or (delay_s, str) for a late one.
+
+    As in the lab logs of 28 Dec 2026: a 2182 answer comes with two line feeds,
+    nothing to hand over is one; SOUR:DELT:ARM? takes 2.42 s after an abort;
+    STAT:MEAS:COND? is 128 or, in compliance, 136; EVEN? is 0 or, after it, 169."""
     K6221 = {"*RST", "*CLS", "*IDN?", "SOUR:SWE:ABOR", "SOUR:CLE:IMM", "SOUR:DELT:ARM?", "SOUR:CURR",
              "SOUR:CURR:RANG:AUTO", "SOUR:CURR:COMP", "OUTP:STAT", "OUTP?", "SYST:ERR?",
              "STAT:MEAS:COND?", "STAT:MEAS:EVEN?", "SYST:COMM:SER:SEND", "SYST:COMM:SER:ENT?"}
@@ -306,7 +310,7 @@ class Units:
         self.deaf, self.silent_ent, self.ent_faults = deaf, silent_ent, list(ent_faults)
         self.output, self.closed, self.rx = False, False, []
         self.writes, self.relayed, self.refused = [], [], []
-        self.timeout = None
+        self.timeout, self.aborted = None, False
 
     def sleep(self, seconds):
         self.now += seconds
@@ -329,7 +333,7 @@ class Units:
         if head == "OUTP:STAT":
             self.output = (rest == "ON" and self.output_works) or self.stuck_on
         elif head == "SOUR:SWE:ABOR":
-            self.armed = False
+            self.armed, self.aborted = False, True
         elif head == "SYST:COMM:SER:SEND":
             relayed = rest[1:-1]
             if rest != f'"{relayed}"' or '"' in relayed:
@@ -365,16 +369,22 @@ class Units:
             if self.ent_faults and ":READ?" in self.relayed:
                 raise self.ent_faults.pop(0)
             if self.rx and self.rx[0][0] <= self.now:
-                return self.rx.pop(0)[1] + "\n"
+                part = self.rx.pop(0)[1]
+                return part + ("\n" if self.rx else "\n\n")
             if self.silent_ent:
                 self.now += self.timeout / 1000
                 raise TimeoutError("VI_ERROR_TMO")
             return "\n"
         if command == "STAT:MEAS:COND?":
-            return str(self.comp("steady"))
+            return f"{128 | self.comp('steady')}\n"
         if command == "STAT:MEAS:EVEN?":
             latch, self.latch = self.latch, 0
-            return str(latch)
+            return f"{161 | latch if latch else 0}\n"
+        if command == "SOUR:DELT:ARM?" and self.aborted:
+            self.aborted = False
+            self.now += min(2.42, self.timeout / 1000)
+            if self.timeout < 2420:
+                raise TimeoutError("VI_ERROR_TMO")
         return {"*IDN?": self.idn, "OUTP?": "1" if self.output else "0", "SYST:ERR?": '0,"No error"',
                 "SOUR:DELT:ARM?": "1" if self.armed else "0"}[command]
 

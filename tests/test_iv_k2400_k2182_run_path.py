@@ -86,12 +86,14 @@ class FakeK2400:
         object.__setattr__(self, "events", [])
         object.__setattr__(self, "id", "KEITHLEY INSTRUMENTS INC.,MODEL 2400,1,C32")
         object.__setattr__(self, "trip", "0")
+        object.__setattr__(self, "measured", False)
         object.__setattr__(self, "fail_shutdown", False)
         object.__setattr__(self, "source_current", 0.0)
 
     def __setattr__(self, name, value):
         if name in self.TRACKED:
             self.events.append(("set", name, value))
+            object.__setattr__(self, "measured", False)
         object.__setattr__(self, name, value)
 
     def _call(self, name, *args):
@@ -115,6 +117,7 @@ class FakeK2400:
     @property
     def voltage(self):
         self._call("read_voltage")
+        object.__setattr__(self, "measured", True)
         return 1.0e-3
 
     def enable_source(self):
@@ -122,11 +125,13 @@ class FakeK2400:
 
     def ramp_to_current(self, target, steps=30, pause=20e-3):
         self._call("ramp_to_current", target)
+        object.__setattr__(self, "measured", False)
         object.__setattr__(self, "source_current", target)
 
     def ask(self, cmd):
         self._call("ask", cmd)
-        return self.trip if "TRIP" in cmd else "0"
+        # The lab 2400 answered 0 until the next :READ? (28 Dec 2026, 3 of 3).
+        return self.trip if "TRIP" in cmd and self.measured else "0"
 
     def write(self, cmd):
         self._call("write", cmd)

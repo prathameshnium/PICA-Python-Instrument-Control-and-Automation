@@ -165,6 +165,25 @@ def test_a_late_status_number_is_not_saved_as_volts(rel):
     assert len(re.findall(r"FRESh\?.*\n( +try:\n)? +refuse_status_number\(raw", text)) == 1
 
 
+@base.each_gui
+def test_the_overflow_as_the_lab_6221_sends_it_is_nan(rel):
+    """Open leads, 28 Dec 2026; read by the real reading function of each program."""
+    m = base.S.load(rel)
+    k = type("K", (), {"query": lambda self, cmd: "+9.9E37,+2.140E-01\n"})()
+    if hasattr(m, "read_keithley_delta_voltage"):
+        volts = m.read_keithley_delta_voltage(k)
+    else:
+        names = ("_read_voltage", "get_delta_measurement", "get_measurement")
+        cls, name = next((c, n) for n in names for c in vars(m).values()
+                         if isinstance(c, type) and n in vars(c) and "Backend" in c.__name__)
+        b = object.__new__(cls)
+        b.keithley, b.cryocon, b.params = k, object(), {"apply_current": 1e-5}
+        b.read_temperature = lambda: 300.0
+        volts = getattr(b, name)()
+        volts = volts[1] if isinstance(volts, tuple) else volts
+    assert volts != volts
+
+
 def test_a_late_status_number_costs_the_cc34_program_one_point_not_a_reconnect(monkeypatch):
     m = base.S.load(base.CC34)
     cls = next(c for c in vars(m).values() if isinstance(c, type) and "get_measurement" in vars(c))

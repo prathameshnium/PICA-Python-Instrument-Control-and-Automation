@@ -25,7 +25,9 @@ Runnable as plain Python as well as under pytest.
 """
 
 import ast
+import contextlib
 import importlib.util
+import io
 import math
 import os
 import sys
@@ -98,7 +100,7 @@ class FakeAlpha:
 
     def read_stb(self):
         self.stb_reads += 1
-        return 0x41
+        return 0x01      # as in the lab after the SRQ wait, 28 Dec 2026 (15 of 15)
 
     def wait_for_srq(self, timeout_ms=25000):
         self.traffic.append(("wait_for_srq", timeout_ms))
@@ -196,7 +198,8 @@ def test_the_error_code_table_is_the_same_in_every_edition():
 
 
 def test_mst_is_written_directly_and_never_through_the_ack_path():
-    """MST leaves no buffered ack; querying it would hang until timeout."""
+    """MST answers OK within 0.2 s, long before the point is done (lab, 28 Dec
+    2026): read as its answer it would pass for "finished". ZRE? overwrites it."""
     for label, source in SOURCES.items():
         for node in ast.walk(ast.parse(source)):
             if not isinstance(node, ast.Call):
@@ -544,7 +547,7 @@ def test_closing_a_backend_that_never_connected_is_a_no_op():
 def test_an_srq_timeout_aborts_first_and_only_then_asks_for_the_state():
     """ZTSTAT? during a live measurement degrades point accuracy."""
     for label, module in GUI_EDITIONS:
-        fake = FakeAlpha(answers={"ZTSTAT?": "idle"}, srq_raises=True)
+        fake = FakeAlpha(answers={"ZTSTAT?": "ZTSTAT=1 1\x00\r"}, srq_raises=True)
         backend = _backend(module, fake)
         try:
             backend._wait_for_srq(1.0, "a measurement")
@@ -555,6 +558,15 @@ def test_an_srq_timeout_aborts_first_and_only_then_asks_for_the_state():
         commands = fake.commands
         assert commands.index("MBK") < commands.index("ZTSTAT?"), \
             (label, commands)
+
+
+def test_a_finished_point_gives_no_warning():
+    """After the SRQ wait the lab Alpha shows bit 0 only (28 Dec 2026)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        for _label, module in GUI_EDITIONS:
+            _backend(module, FakeAlpha())._wait_for_srq(1.0, "a measurement")
+    assert "WARNING" not in out.getvalue()
 
 
 def test_ztstat_is_never_queried_on_the_happy_path():
@@ -622,6 +634,15 @@ def test_parse_zre_strips_the_alpha_padding_and_the_prefix():
             "ZRE=1.0e3 -2.0e3 1000.0 2 1\x00\x10\r\n")
         assert (zr, zi, freq) == (1000.0, -2000.0, 1000.0), label
         assert (status, ref) == (2, 1), label
+
+
+def test_an_aborted_point_of_the_lab_alpha_is_no_result():
+    """ZRE? after MBK in the middle of a point, and after *RST (28 Dec 2026)."""
+    for label, module in ALL_EDITIONS:
+        for last in ("0 1", "0 0"):
+            reply = f"ZRE=0.000000e+00 0.000000e+00 0.000000e+00 {last}\x00\r"
+            assert module.parse_zre(reply) == (0.0, 0.0, 0.0, 0, int(last[-1])), (label, last)
+            assert module.STATUS_RESULT_VALID != 0
 
 
 def test_parse_inttyp_reads_the_numeric_interface_code():

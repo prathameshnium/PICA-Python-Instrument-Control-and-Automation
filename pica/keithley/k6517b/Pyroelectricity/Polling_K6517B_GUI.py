@@ -390,7 +390,8 @@ class Keithley6517B_Backend:
                 # V SOURCE HI to INPUT would see almost none of the voltage, and
                 # the input almost all of it (250 V maximum). With zero check on
                 # it is 10 Mohm and an insulator gets nearly all. The two manuals
-                # disagree on which one *RST gives, so set amps: the input sits
+                # disagree on which one *RST gives (the lab 6517B: zero check on,
+                # 28 Dec 2026), so set amps: the input sits
                 # near 0 V; 20 mA is above the source's own limit (10 mA, or 1 mA
                 # on 1000 V). A sample that breaks down above 250 V can still
                 # damage the input (user's manual p. 3-3).

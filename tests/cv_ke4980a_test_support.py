@@ -54,7 +54,7 @@ class FakeE4980A:
     :FETC? raises. Records every write."""
 
     def __init__(self, c_f=1e-9, r_ohm=100.0, status_at=None, fail_reads=(),
-                 fail_forever=False, opt="001,710", idn="Keysight Technologies,E4980A,MY46000000,A.06.17"):
+                 fail_forever=False, opt="200,001,710,710", idn="Agilent Technologies,E4980A,MY12345678,A.06.15"):
         self.c = c_f
         self.r = r_ohm
         self.status_at = dict(status_at or {})
@@ -135,7 +135,7 @@ class FakeE4980A:
         if c == ":FETC:SMON:IAC?":
             return f"{self.ac / 1000.0:+.6E}\n"
         if c == ":APER?":
-            return "MED,1\n"
+            return "MED,+1\n"
         if c == ":VOLT?":
             return f"{self.ac:+.6E}\n"
         if c in (":AMPL:ALC?", ":CORR:OPEN:STAT?", ":CORR:SHOR:STAT?",

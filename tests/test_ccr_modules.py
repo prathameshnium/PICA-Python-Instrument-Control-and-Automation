@@ -556,6 +556,48 @@ def test_ls340_read_ab_and_never_raises():
     assert all("RANGE" not in c and "SETP" not in c for c in inst.writes)
 
 
+def test_replies_of_the_lab_lakeshores():
+    """Reply forms of 28 Dec 2026, with the CR that a read up to the line feed leaves."""
+    ctl, _inst = _ls350({
+        "KRDG? A": "+298.779\r", "RDGST? A": "000\r", "RDGST? B": "016\r", "INTYPE? A": "3,1,3,1,1,1\r",
+        "INCRV? B": "06\r", "TLIMIT? A": "+0315\r", "PID? 1": "+0000.5,+0004.0,+000.0\r",
+        "SETP? 2": "+72.7960\r", "MOUT? 1": "+000.00\r", "HTR? 1": "+000.0\r", "HTRST? 1": "0\r",
+        "HTRSET? 1": "1,2,+0.100,1\r", "OUTMODE? 1": "1,1,0\r", "RANGE? 1": "0\r",
+        "CRVHDR? 21": "CX-1050-CU-HT-1,X00000    ,4,+325.000,1\r"})
+    assert ctl.get_temperature("A") == 298.779 and ctl.get_reading_status("A") == ""
+    assert ctl.get_reading_status("B") == "temp underrange"
+    assert ctl.get_input_type("A") == dict(sensor=3, autorange=1, range=3, compensation=1, units=1, excitation=1)
+    assert ctl.get_input_curve("B") == 6 and ctl.get_tlimit("A") == 315.0
+    assert ctl.get_pid(1) == (0.5, 4.0, 0.0) and ctl.get_setpoint(2) == 72.796 and ctl.get_mout(1) == 0
+    assert ctl.get_heater_output(1) == 0 and ctl.get_heater_status(1)[0] == 0 and ctl.get_heater_range(1) == 0
+    assert ctl.get_output_mode(1)["mode"] == 1 and ctl.get_heater_setup(1)
+    assert ctl.read_curve_headers() == {21: dict(name="CX-1050-CU-HT-1", serial="X00000", format=4,
+                                                 limit=325.0, coeff=1)}
+    inst = FakeInst("LSCI,MODEL340,123456,111196\r", {
+        "KRDG? A": "+297.223E+0\r", "KRDG? B": "+0.00000E+0\r", "RDGST? A": "000\r", "RDGST? B": "016\r"})
+    r = M.LS340Reader(resource_manager=FakeRM(inst), sleep_fn=lambda s: None)
+    r.connect("GPIB0::19::INSTR")
+    assert r.read_ab(now=0.0) == (297.223, 0.0, "OK", "temp underrange")
+
+
+def test_a_name_in_place_of_a_temperature_is_one_missed_reading():
+    """29 Dec 2026: a scan in another PICA window asked *IDN? on the same bus, and
+    the running measurement got the answer to it as its temperature."""
+    ctl, inst = _ls350({"KRDG? A": "LSCI,MODEL350,LSA0000/#######,1.7\r"})
+    try:
+        ctl.get_temperature("A")
+    except ValueError:
+        pass                                  # the run loop counts it as a miss
+    else:
+        raise AssertionError("a name was taken as a temperature")
+    inst.state["KRDG? A"] = "+298.820\r"
+    assert ctl.get_temperature("A") == 298.82
+    inst = FakeInst("LSCI,MODEL340,1,1", {"KRDG? A": "LSCI,MODEL340,123456,111196\r", "KRDG? B": "+297.195E+0\r"})
+    r = M.LS340Reader(resource_manager=FakeRM(inst), sleep_fn=lambda s: None)
+    r.connect("GPIB0::19::INSTR")
+    assert math.isnan(r.read_ab(now=0.0)[0])
+
+
 def test_ls340_recovery_backs_off_and_never_raises():
     class CountingDeadRM:
         def __init__(self):

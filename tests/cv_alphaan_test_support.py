@@ -108,6 +108,10 @@ class FakeCVAlpha(FakeAlpha):
         self.task_running = False
 
     def query(self, command):
+        reply = self._answer(command)
+        return reply + self.reply_end if isinstance(reply, str) else reply
+
+    def _answer(self, command):
         self.traffic.append(("query", command))
         self._check_alive()
         cmd = command.strip()
@@ -141,7 +145,7 @@ class FakeCVAlpha(FakeAlpha):
             f_act = self.freq * (1.0 + self.f_offset)
             x = -1.0 / (2 * math.pi * f_act * self.c)
             status = self.status_at.get(idx, 2)
-            return f"ZRE={self.r:.9E} {x:.9E} {f_act:.9E} {status} 1"
+            return f"ZRE={self.r:.6e} {x:.6e} {f_act:.6e} {status} 0"
         if cmd in self.answers:
             return self.answers[cmd]
         return self._state_answer(cmd)

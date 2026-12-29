@@ -172,9 +172,11 @@ def test_k6517b_overflow_is_nan_and_not_a_silent_meter(rel, monkeypatch):
 
 
 @pytest.mark.parametrize("rel", K65, ids=L.ids)
-def test_k6517b_zero_check_reading_is_reported(rel, monkeypatch):
-    """+9.91E37: zero check is on, for example after a power cut. Not silent."""
-    r = _k65_run(rel, monkeypatch, {(":READ?", n): "+9.91E37" for n in range(4, 500)})
+@pytest.mark.parametrize("reply", ["+9.910000E+37ZVDC,+0000109.807048secs,+00502RDNG#", "+9.91E37"])
+def test_k6517b_zero_check_reading_is_reported(reply, rel, monkeypatch):
+    """After a power cut: volts with zero check on, as the lab 6517B sends it
+    (28 Dec 2026). Without a unit it is no overflow either (that is 9.9E37)."""
+    r = _k65_run(rel, monkeypatch, {(":READ?", n): reply for n in range(4, 500)})
     assert "not answering" in r.log and math.isnan(r.ohms[-1])
 
 
@@ -571,11 +573,14 @@ def _iv65(monkeypatch, bad):
 
 
 def test_iv_6517b_overflow_is_nan_and_the_sweep_goes_on(monkeypatch):
-    """0 V gives no current, which the 6517B reports as an overflow."""
+    """An overflow is an open circuit; at 0 V the lab 6517B says 0 ohm (23, 28 Dec)."""
     _, meter, b, log = _iv65(monkeypatch, {(":READ?", 1): OVERFLOW})
     got = [b.measure_at_voltage(v, 0) for v in (0.0, 10.0)]
     assert math.isnan(got[0][0]) and got[0][2] == 0.0 and got[1] == (2e9, 10 / 2e9, 10.0)
     assert not log and not meter.clears
+    _, meter, b, log = _iv65(monkeypatch, {(":READ?", 1): "+0.000000E+00NOHM,+0000125.750208secs,+00507RDNG#"})
+    r, i, v = b.measure_at_voltage(0.0, 0)
+    assert (r, v) == (0.0, 0.0) and math.isnan(i) and not log
 
 
 @pytest.mark.parametrize("cmd", [":READ?", ":SOUR:VOLT?"])

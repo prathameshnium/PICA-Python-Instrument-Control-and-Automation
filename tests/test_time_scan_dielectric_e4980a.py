@@ -435,6 +435,7 @@ class FakeE4980A:
         self.log = log
         self.freq = 1000.0
         self.bias = 0.0
+        self.bias_on = False
         self.fetches = 0
         self.fail_fetch_on = set(fail_fetch_on)
         self.timeout = None
@@ -447,6 +448,8 @@ class FakeE4980A:
             self.freq = float(cmd.split()[1])
         elif cmd.startswith(":BIAS:VOLT "):
             self.bias = float(cmd.split()[1])
+        elif cmd.startswith(":BIAS:STAT "):
+            self.bias_on = cmd.endswith("ON")
 
     def query(self, cmd):
         self.log.append(cmd)
@@ -460,6 +463,8 @@ class FakeE4980A:
             return "1\n"
         if cmd == ":BIAS:VOLT?":
             return f"{self.bias}\n"
+        if cmd == ":BIAS:STAT?":
+            return "1\n" if self.bias_on else "0\n"
         return "\n"
 
     def query_ascii_values(self, cmd):
@@ -798,9 +803,11 @@ class BiasE4980A(FakeE4980A):
         if cmd == "*IDN?" and self.slow_idn:
             time.sleep(self.slow_idn)
         if cmd == "*OPT?":
-            return "001\n"
+            return "200,001,710,710\n"
         if cmd == ":BIAS:VOLT?":
             return f"{self.state['V']}\n"
+        if cmd == ":BIAS:STAT?":
+            return "1\n" if self.state["on"] else "0\n"
         if cmd == ":SYST:ERR?" and self.scpi_error:
             self.scpi_error = False
             return '-222,"Data out of range"\n'
@@ -838,6 +845,17 @@ def test_init_failure_after_bias_on_closes_and_zeroes_bias(no_sleep):
         b.initialize_instruments(BIAS_PARAMS)
     assert rm.state["on"] is False and rm.state["V"] == 0.0
     assert rm.state["open"] == 0
+    assert b.lcr.bias_uncertain is False          # :BIAS:STAT? was asked and said 0
+
+
+def test_bias_that_stays_on_is_not_called_off(no_sleep):
+    rm = BiasRM()
+    b = ts.TimeScan_Backend()
+    b.lcr.rm = rm
+    b.initialize_instruments(BIAS_PARAMS)
+    write = rm.sessions[-1].write
+    rm.sessions[-1].write = lambda cmd: None if cmd == ":BIAS:STAT OFF" else write(cmd)
+    assert b.lcr.close_instrument() is False and b.lcr.bias_uncertain is True
 
 
 def test_reinitialise_never_leaks_a_session(no_sleep):

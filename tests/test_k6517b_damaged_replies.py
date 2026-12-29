@@ -244,6 +244,16 @@ def test_the_voltage_is_ramped_down_before_the_device_clear(volts, p, monkeypatc
     assert not [e for e in getattr(b, "_last_shutdown_errors", []) if "Keithley" in e]
 
 
+@pytest.mark.parametrize("p", VOLTAGE_PROGRAMS, ids=stem)
+def test_a_damaged_source_voltage_does_not_stop_the_switch_off(p, monkeypatch):
+    """The reply of 29 Dec 2026 on which PyMeasure's shutdown() broke off."""
+    mod, meter, b, go = start(p, monkeypatch)
+    go()
+    meter.bad = {(":SOUR:VOLT?", n): "00.00000000EE+00" for n in range(1, 500)}
+    b.close_instruments()
+    assert meter.replies[":OUTP?"] == "0" and float(meter.replies[":SOUR:VOLT?"]) == 0
+
+
 @pytest.mark.parametrize("r", F.K65, ids=L.ids)
 def test_a_late_reading_does_not_cost_the_source(r, monkeypatch):
     """A device clear after it switched the source off and ended the run."""

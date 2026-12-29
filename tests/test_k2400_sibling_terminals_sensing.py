@@ -66,10 +66,12 @@ class FakeK2400:
         object.__setattr__(self, "voltage_value", voltage_value)
         object.__setattr__(self, "fail_shutdown", fail_shutdown)
         object.__setattr__(self, "compliance_tripped", compliance_tripped)
+        object.__setattr__(self, "measured", False)
 
     def __setattr__(self, name, value):
         if name in self.TRACKED:
             self.events.append(("set", name, value))
+            object.__setattr__(self, "measured", False)
         object.__setattr__(self, name, value)
 
     def reset(self):
@@ -96,7 +98,8 @@ class FakeK2400:
     def ask(self, cmd):
         self.events.append(("ask", cmd))
         if "PROT:TRIP?" in cmd.upper():
-            return "1" if self.compliance_tripped else "0"
+            # The lab 2400 answered 0 until the next :READ? (28 Dec 2026, 3 of 3).
+            return "1" if self.compliance_tripped and self.measured else "0"
         return "0"
 
     def shutdown(self):
@@ -106,6 +109,7 @@ class FakeK2400:
 
     @property
     def voltage(self):
+        object.__setattr__(self, "measured", True)
         return self.voltage_value
 
 

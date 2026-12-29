@@ -143,7 +143,7 @@ class MockK6221:
         if up == "SYST:COMM:SER:ENT?":
             reply = self._last_ser_reply
             self._last_ser_reply = ""
-            return reply
+            return reply + "\n\n" if reply else "\n"     # as in the lab, 28 Dec 2026
         if up == "SENS1:AVER:STAT?":
             if self.reject_aver:
                 self.error_queue.append('-113,"Undefined header"')
@@ -514,7 +514,7 @@ def test_filter_probes_skip_on_off_when_baseline_unknown():
     def empty_lpas_query(cmd):
         if cmd.upper() == "SYST:COMM:SER:ENT?" and mock._last_ser_reply in ("0", "1"):
             mock._last_ser_reply = ""
-            return ""
+            return "\n"
         return orig_query(cmd)
 
     mock.query = empty_lpas_query

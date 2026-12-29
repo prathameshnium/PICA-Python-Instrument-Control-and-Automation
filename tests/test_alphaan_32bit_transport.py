@@ -136,6 +136,19 @@ def test_query_writes_then_reads_and_strips_alpha_padding():
     assert ("ibwrt", "*IDN?") in driver.calls
 
 
+def test_replies_of_the_lab_alpha():
+    """Bytes of 28 Dec 2026: each reply ends in NUL and CR, and a read with
+    nothing waiting gives a lone CR at once, not a timeout."""
+    def ask(raw):
+        return _session(reply=raw)[1].query("?")
+    idn = "ALPHA Analyzer, Novocontrol Technologies, 6.25_200_40_284_ANB_16012009_G2"
+    assert ask(idn.encode() + b"\x00\r") == idn
+    assert ask(b"OK\x00\r") == "OK" and ask(b"\r") == ""
+    assert alpha.parse_inttyp(ask(b"INTTYP=5 12345\x00\r")) == 5
+    assert alpha.parse_zre(ask(b"ZRE=1.470481e+06 -1.222462e+06 9.999983e+02 2 0\x00\r")) == (
+        1470481.0, -1222462.0, 999.9983, 2, 0)
+
+
 def test_write_sends_ascii_without_a_terminator():
     driver, session = _session()
     session.write("ACV=1.0")

@@ -23,14 +23,20 @@ if REPO_ROOT not in sys.path:
 # A fake Model 340 on the other end of a pyvisa-like session
 # ---------------------------------------------------------------------------
 
+def _num(value):
+    """Six digits and a one-digit exponent, as the lab 340 (28 Dec 2026)."""
+    return f"{value:+#.6g}E+0"
+
+
 class Fake340:
-    """Minimal Model 340 command interpreter.
+    """Minimal Model 340 command interpreter. Its replies look like those of
+    the lab 340, with the CR that a read up to the line feed leaves.
 
     Raises on the 350-only forms so a port that still sends them fails the
     test instead of silently timing out on the bench.
     """
 
-    IDN = "LSCI,MODEL340,340219,111196"
+    IDN = "LSCI,MODEL340,123456,111196"
 
     def __init__(self, idn=None):
         self.idn = idn or self.IDN
@@ -69,7 +75,8 @@ class Fake340:
 
     def query(self, cmd):
         self.writes.append(cmd)
-        return self._exec(cmd)
+        reply = self._exec(cmd)
+        return reply if reply is None else reply + "\r"
 
     def close(self):
         self.closed = True
@@ -98,26 +105,26 @@ class Fake340:
             return str(self.range)
         if name == 'HTR?':
             assert not args, f"340 HTR? takes no argument: '{cmd}'"
-            return f"{self.htr:.1f}"
+            return f"{self.htr:05.1f}"
         if name == 'HTRST?':
             return f"{self.htrst:02d}"
         if name == 'KRDG?':
-            return f"{self.temps[args[0]]:+.3E}"
+            return _num(self.temps[args[0]])
         if name == 'SRDG?':
             return "+1.234E+03"
         if name == 'RDGST?':
-            return str(self.rdgst.get(args[0], 0))
+            return f"{self.rdgst.get(args[0], 0):03d}"
         if name == 'SETP':
             self.setp[int(args[0])] = float(args[1])
             return None
         if name == 'SETP?':
-            return f"{self.setp[int(args[0])]:+.3E}"
+            return _num(self.setp[int(args[0])])
         if name == 'RAMP':
             self.ramp[int(args[0])] = (int(args[1]), float(args[2]))
             return None
         if name == 'RAMP?':
             on, rate = self.ramp[int(args[0])]
-            return f"{on},{rate:.1f}"
+            return f"{on},{rate:05.1f}"
         if name == 'RAMPST?':
             return "0"
         if name == 'PID':
@@ -125,7 +132,7 @@ class Fake340:
             return None
         if name == 'PID?':
             p, i, d = self.pid[int(args[0])]
-            return f"{p:.1f},{i:.1f},{d:.0f}"
+            return f"{p:06.1f},{i:06.1f},{d:04.0f}"
         if name == 'CSET':
             loop = int(args[0])
             cur = self.cset[loop]
@@ -156,13 +163,13 @@ class Fake340:
             return None
         if name == 'CLIMIT?':
             v = self.climit[int(args[0])]
-            return f"{v[0]:+.3E},{v[1]:.1f},{v[2]:.1f},{v[3]},{v[4]}"
+            return f"{_num(v[0])},{v[1]:05.1f},{v[2]:05.1f},{v[3]},{v[4]}"
         if name == 'CDISP':
             assert len(args) == 5 and int(args[0]) == 1, cmd
             self.cdisp = [int(args[1]), int(args[2]), int(args[3]), int(args[4])]
             return None
         if name == 'CDISP?':
-            return ",".join(str(x) for x in self.cdisp)
+            return "{},{:04d},{},{}".format(*self.cdisp)
         if name == 'CLIMI':
             assert len(args) == 1 and 0.1 <= float(args[0]) <= 2.0, cmd
             self.climi = float(args[0])
@@ -180,7 +187,7 @@ class Fake340:
             self.mout[int(args[0])] = float(args[1])
             return None
         if name == 'MOUT?':
-            return f"{self.mout[int(args[0])]:+.2f}"
+            return f"{self.mout[int(args[0])]:06.2f}"
         if name == 'FILTER':
             self.filters[args[0]] = args[1:]
             return None
@@ -191,12 +198,12 @@ class Fake340:
             self.intype[args[0]][0] = int(args[1])
             return None
         if name == 'INTYPE?':
-            return ",".join(str(x) for x in self.intype[args[0]])
+            return "{},{},{},{:02d},{:02d}".format(*self.intype[args[0]])
         if name == 'INCRV':
             self.incrv[args[0]] = int(args[1])
             return None
         if name == 'INCRV?':
-            return str(self.incrv[args[0]])
+            return f"{self.incrv[args[0]]:02d}"
         if name == 'ZONE':
             assert len(args) == 8, f"340 ZONE has 8 fields (no input/rate): '{cmd}'"
             self.zones[(int(args[0]), int(args[1]))] = args[2:]
@@ -217,9 +224,9 @@ class Fake340:
             return f"{inp},{src}"
         if name == 'CRVHDR?':
             assert len(args) == 1 and 1 <= int(args[0]) <= 60, cmd
-            return {1: "DT-470,Standard C,2,+475.000,1",
-                    6: "PT-100,STANDARD,3,+800.000,2",
-                    21: "CX-1050,X999999,4,+325.000,1"}.get(
+            return {1: "DT-470         ,STANDARD  ,2,+475.000E+0,1",
+                    6: "PT-100         ,STANDARD  ,3,+800.000E+0,2",
+                    21: "CX-1050        ,X999999   ,4,+325.000E+0,1"}.get(
                 int(args[0]), "               ,          ,0,+000.000,0")
         if name.startswith('CRV'):
             raise AssertionError(f"curve write sent: '{cmd}'")

@@ -353,7 +353,8 @@ def test_ccr_whole_run_never_saves_cp_d_numbers(name, fault, clock, monkeypatch,
 
 class SimByFrequency(SimE4980A):
     """R = f/10, X = -f, so a value in the wrong file shows. Replies wait in an
-    output queue: a late one answers the next question unless it is cleared."""
+    output queue: a late one answers the next question unless it is cleared.
+    (Worse than the lab E4980A: it drops the old reply, with -410, 28 Dec 2026.)"""
 
     def __init__(self):
         super().__init__()

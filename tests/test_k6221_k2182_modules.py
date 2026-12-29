@@ -902,6 +902,9 @@ def test_setup_k6221_outp_readback_interlock_and_compliance_states():
     k_even = FakeK6221(cond=2, even=8)
     assert mod.k6221_compliance_tripped(k_even) is True
     assert mod.k6221_compliance_tripped(k_even) is False  # cleared on read
+    # Numbers of the lab 6221, 28 Dec 2026: 128 is no fault, bit 3 is compliance.
+    for cond, even, tripped in (("128\n", "0\n", False), ("136\n", "0\n", True), ("128\n", "169\n", True)):
+        assert mod.k6221_compliance_tripped(FakeK6221(cond=cond, even=even)) is tripped, (cond, even)
 
     # Query failure returns None (unknown), never silently False
     k_fail = FakeK6221(fail_cond=True)

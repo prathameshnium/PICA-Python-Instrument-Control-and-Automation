@@ -120,7 +120,7 @@ class BenchAlpha:
         if cmd == "*IDN?":
             return "ALPHA Analyzer, Novocontrol Technologies, 6.25_200_40_284"
         if cmd == "INTTYP?":
-            return "INTTYP=5 4544"
+            return "INTTYP=5 12345"
         if cmd == "MBK":
             self.task = (self.task[0], 1)
             self.running = False
@@ -218,7 +218,7 @@ class Session:
         return self.read()
 
     def read_stb(self):
-        return 0x41 if self.dev.srq else 0
+        return 0x01 if self.dev.srq else 0
 
     def wait_for_srq(self, ms):
         self.dev.clock.now += 0.001

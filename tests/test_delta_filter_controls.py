@@ -107,7 +107,7 @@ class FakeK6221:
         if up == "SYST:COMM:SER:ENT?":
             reply = self._last_ser_reply
             self._last_ser_reply = ""
-            return reply
+            return reply + "\n\n" if reply else "\n"     # as in the lab, 28 Dec 2026
         if up == "SENS1:AVER:STAT?":
             if self.aver_error:
                 raise RuntimeError("timeout")
@@ -335,7 +335,8 @@ def test_configure_delta_filters_polls_slow_serial_reply():
 
         def query(self, cmd):
             if cmd == "SYST:COMM:SER:ENT?":
-                return self._pending.pop(0) if self._pending else ""
+                part = self._pending.pop(0) if self._pending else ""
+                return part + "\n\n" if part else "\n"
             return super().query(cmd)
 
     mod = _load("Delta_vs_Time_K6221_K2182_GUI.py")

@@ -421,13 +421,14 @@ class FakeAlphaInstrument:
     every executable (set) command leaves an 'OK' in the result buffer that
     MUST be read before the next response. A bare write() of a set command
     therefore poisons the buffer, and the next query returns the stale
-    'OK' instead of data - exactly like the real instrument.
+    'OK' instead of data.
     """
 
     EPS1, EPS2 = 100.0, 10.0
 
-    # Commands that leave NO buffered ack (per manual/JUMP): task starters
-    # signalled by SRQ, and IEEE-488.2 common commands.
+    # No answer that must be read. (The lab Alpha does answer MST with OK, and
+    # the next command overwrites an unread answer, 28 Dec 2026. The queue here
+    # is stricter on purpose: a set command whose OK is not read shows up.)
     NO_ACK = ("MST", "*RST", "RSTH")
 
     def __init__(self, c0):
@@ -477,7 +478,7 @@ class FakeAlphaInstrument:
         return self.read()
 
     def read_stb(self):
-        return 0x41  # SRQ + bit 0, as after a completed task
+        return 0x01  # bit 0; the SRQ wait has cleared bit 6 (lab, 28 Dec 2026)
 
     def wait_for_srq(self, timeout_ms):
         return None  # every point completes instantly

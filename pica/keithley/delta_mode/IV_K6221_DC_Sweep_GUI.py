@@ -504,8 +504,9 @@ class Backend_Passthrough:
     # --- the 2182, through SYST:COMM:SER of the 6221 ---
     def _ser_part(self):
         """What the 6221 has received from the 2182 so far, '' for nothing.
-        The manual does not say what ENT? does with nothing to hand over; if it
-        keeps silent, that is "nothing" too, not a fault."""
+        With nothing to hand over the lab 6221 gives a lone line feed within
+        0.05 s, and a complete reply ends in two (28 Dec 2026). The manual does
+        not say; if ENT? keeps silent, that is "nothing" too, not a fault."""
         try:
             return str(self.k6221.query("SYST:COMM:SER:ENT?")).strip()
         except Exception as exc:

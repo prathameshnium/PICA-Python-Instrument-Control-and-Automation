@@ -479,11 +479,11 @@ def test_header_states_everything_a_reader_needs():
     worker, msgs, files, log_path = run_cv(fake, folder, n_cycles=2, delay=0.0)
     header, columns, rows, _ = read_data_file(files[0])
     joined = "\n".join(header)
-    for needle in ("[instrument] idn=Keysight Technologies,E4980A", "opt=001,710", "visa=FAKE::INSTR",
+    for needle in ("[instrument] idn=Agilent Technologies,E4980A", "opt=200,001,710,710", "visa=FAKE::INSTR",
                    "[sample] name=Sample_A", "mode=cycle", "shape=positive first", "v_max_v=1", "v_step_v=0.5",
                    "n_cycles=2", "points_per_file=%d" % len(rows), "delay_s=0", "ramp_step_v=0.5",
                    "ramp_dwell_s=0.1", "v_abs_max_v=20", "pre_ramp=", "this_hz=1000", "ac_level_vrms_set=1",
-                   "ac_level_vrms_read=", "aperture=MED,1", "alc=1", "open_corr=1", "short_corr=1", "cable_m=1",
+                   "ac_level_vrms_read=", "aperture=MED,+1", "alc=1", "open_corr=1", "short_corr=1", "cable_m=1",
                    "bias_range_auto=1", "monitors=VDC,IDC,VAC,IAC", "trigger=BUS", "run_start=", "file_start=",
                    "waveform: DC staircase 0 -> +1 -> 0 -> -1 -> 0 V", "segments: 1 = 0 -> +V",
                    "no current compliance", "status: 0 normal", "NaN when status is -1 or 1",

@@ -146,6 +146,7 @@ SKIP_GPIB_ADDRESSES = set()
 PROBE_RESOURCE_PREFIXES = ("GPIB", "USB", "TCPIP")
 
 # Short per-resource *IDN? timeout so unresponsive addresses never stall scans.
+# The Keysight VISA of the lab PC waits about 2 s all the same (28 Dec 2026).
 IDN_TIMEOUT_MS = 900
 TEMP_TIMEOUT_MS = 1500
 GAUGE_TIMEOUT_MS = 1500

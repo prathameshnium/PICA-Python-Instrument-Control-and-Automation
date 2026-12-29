@@ -105,7 +105,7 @@ class FakeAlpha:
         return answer + self.reply_end if isinstance(answer, str) else answer
 
     def read_stb(self):
-        return 0x41
+        return 0x01      # as in the lab after the SRQ wait, 28 Dec 2026 (15 of 15)
 
     def wait_for_srq(self, timeout_ms=25000):
         self.traffic.append(("wait_for_srq", timeout_ms))
