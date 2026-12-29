@@ -568,3 +568,780 @@ def test_apply_in_fixed_mode_drops_an_unfinished_zone_change(tmp_path):
         sim.r[1] = r
         g._monitoring_tick()
         assert g.is_running
+
+
+class _LabOutmodeSim(TripSim):
+    """Simulates LS350 firmware 1.7 lab behaviour (likely, not proven): setting
+    OUTMODE of one output to an input already held by the other output clears
+    the other output's input to 0 and sets its RANGE to 0."""
+
+    def __init__(self):
+        super().__init__("350")
+        self.both_on = False
+
+    def write(self, cmd):
+        super().write(cmd)
+        head, _, args = cmd.partition(" ")
+        parts = [p.strip() for p in args.split(",")]
+        if head == "OUTMODE" and len(parts) >= 4:
+            out, inp = int(parts[0]), int(parts[2])
+            other = 3 - out
+            om = self.outmode[other].split(",")
+            if inp != 0 and int(om[1]) == inp:
+                self.outmode[other] = f"{om[0]},0,{om[2]}"
+                self.r[other] = 0
+        if self.r[1] > 0 and self.r[2] > 0:
+            self.both_on = True
+
+
+class _AnyCmdDropsOldSim(TripSim):
+    """Stricter fake: ANY write or query addressed to `new_out` drops `old_out`
+    to RANGE 0."""
+
+    def __init__(self, old_out):
+        super().__init__("350")
+        self.old_out = old_out
+        self.new_out = 3 - old_out
+        self.armed = False
+        self.both_on = False
+
+    def _drop_if_new(self, cmd):
+        if not self.armed:
+            return
+        head, _, args = cmd.partition(" ")
+        first = args.split(",", 1)[0].strip()
+        if first == str(self.new_out) and head != "*IDN?":
+            self.r[self.old_out] = 0
+
+    def write(self, cmd):
+        self._drop_if_new(cmd)
+        super().write(cmd)
+        if self.r[1] > 0 and self.r[2] > 0:
+            self.both_on = True
+
+    def query(self, cmd):
+        self._drop_if_new(cmd)
+        return super().query(cmd)
+
+
+def _run_with_sim(tmp_path, sim, temp=4.0, target="100"):
+    rel, cls = sup.CCR_MODULES[0]
+    mod, g, _root = sup.build_gui(rel, cls)
+    g.save_dir = str(tmp_path)
+    g.ctrl_mode_var.set(mod.CTRL_350)
+    g._on_ctrl_mode_changed()
+    g.ls350.rm = g.ls340.rm = RM(s350=sim)
+    g.ls350._sleep = lambda s: None
+    g.logs, g.status = [], []
+    g.log = g.logs.append
+    g._set_status = lambda text, color=None: g.status.append(text)
+    g._schedule_poll = lambda ms: None
+    g.entries["target"].delete(0, "end")
+    g.entries["target"].insert(0, target)
+    g.pid_mode_var.set("zones")
+    g.ls350.connect("GPIB0::12::INSTR")
+    _heat(sim, temp)
+    g.start_ramp()
+    assert g.is_running, g.logs
+    return mod, g, sim
+
+
+def _setup_direction(tmp_path, sim, direction):
+    """Prepare a running GUI ready to hand over in `direction` ('2->1' or '1->2')."""
+    if direction == "2->1":
+        mod, g, sim = _run_with_sim(tmp_path, sim, temp=4.0, target="100")
+        assert sim.r == {1: 0, 2: 5}
+        _heat(sim, 7.0)
+        sim.reg["SETP? 2"] = "6.800"
+        return mod, g, sim, 2, 1, 4
+    mod, g, sim = _run_with_sim(tmp_path, sim, temp=10.0, target="4")
+    assert sim.r == {1: 4, 2: 0}
+    assert sim.outmode[1] == "1,1,0"
+    g.handover_state.out2_latched_off = False
+    _heat(sim, 4.5)
+    sim.reg["SETP? 1"] = "4.500"
+    real_q = sim.query
+    sim.query = lambda cmd: "1.0" if cmd == "HTR? 1" else real_q(cmd)
+    return mod, g, sim, 1, 2, 5
+
+
+@pytest.mark.parametrize("fake_kind", ["lab_outmode", "any_cmd"])
+@pytest.mark.parametrize("direction", ["2->1", "1->2"])
+def test_gui_handover_survives_lab_and_strict_fakes_both_directions(tmp_path, fake_kind, direction):
+    old_out = 2 if direction == "2->1" else 1
+    sim = _LabOutmodeSim() if fake_kind == "lab_outmode" else _AnyCmdDropsOldSim(old_out)
+    _mod, g, sim, f_out, t_out, r_to = _setup_direction(tmp_path, sim, direction)
+    ho_start = []
+    real_ho = g.ls350.handover
+
+    def track_ho(*a, **k):
+        ho_start.append(len(sim.sent))
+        if fake_kind == "any_cmd":
+            sim.armed = True
+        try:
+            return real_ho(*a, **k)
+        finally:
+            if fake_kind == "any_cmd":
+                sim.armed = False
+
+    g.ls350.handover = track_ho
+    g._monitoring_tick()
+    assert ho_start and g.is_running and g._switch is None, g.logs
+    assert sim.r == {f_out: 0, t_out: r_to} and g.ls350.on_range == sim.r
+    assert not sim.both_on
+    # One more tick confirms no delayed false trip
+    g._monitoring_tick()
+    assert g.is_running and sim.r == {f_out: 0, t_out: r_to}
+    sent = [c for c in sim.sent[ho_start[0]:] if "?" not in c]
+    first_to = next(i for i, c in enumerate(sent) if " " in c and c.split(" ", 1)[1].startswith(f"{t_out},"))
+    assert sent.index(f"RANGE {f_out},0") < sent.index(f"MOUT {f_out},0.00") < first_to, sent
+    assert sent.index(f"SETP {t_out},{'6.800' if direction == '2->1' else '4.500'}") < sent.index(f"RAMP {t_out},1,1.5")
+
+
+@pytest.mark.parametrize("direction", ["2->1", "1->2"])
+@pytest.mark.parametrize("arrived", [False, True], ids=["write_lost", "reply_lost"])
+def test_lost_command_at_each_handover_step_then_retry(tmp_path, direction, arrived):
+    """Lose every single I/O step inside handover() (before or after it reaches
+    the controller), then confirm the next tick finishes cleanly with no false
+    trip, never both heaters on, and no setpoint jump."""
+    # First count exact I/O steps inside a clean handover()
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    _m, g0, sim0, f_out, t_out, r_to = _setup_direction(probe_dir, _LabOutmodeSim(), direction)
+    ho_span = []
+    real_ho0 = g0.ls350.handover
+
+    def measure_ho(*a, **k):
+        a0 = len(sim0.sent)
+        try:
+            return real_ho0(*a, **k)
+        finally:
+            ho_span.append((a0, len(sim0.sent)))
+
+    g0.ls350.handover = measure_ho
+    g0._monitoring_tick()
+    assert g0.is_running and g0._switch is None and len(ho_span) == 1
+    ho_cmds = sim0.sent[ho_span[0][0]:ho_span[0][1]]
+    total_steps = len(ho_cmds)
+    assert total_steps >= 15 and ho_cmds[:2] == [f"RANGE? {f_out}", f"RANGE {f_out},0"], ho_cmds
+
+    for step in range(1, total_steps + 1):
+        sub = tmp_path / f"s{step}"
+        sub.mkdir()
+        _m, g, sim, f_out, t_out, r_to = _setup_direction(sub, _LabOutmodeSim(), direction)
+        real_w, real_q, real_ho = sim.write, sim.query, g.ls350.handover
+        state = {"in_ho": False, "n": 0, "lost": None}
+
+        def wrapped_ho(*a, **k):
+            state["in_ho"] = True
+            try:
+                return real_ho(*a, **k)
+            finally:
+                state["in_ho"] = False
+
+        def intercept(fn, cmd):
+            if state["lost"] is not None:
+                # Keep link down for the rest of this tick so _query()'s
+                # immediate retry also fails and retry_handover() is exercised.
+                raise ConnectionError(f"VI_ERROR_TMO {cmd}")
+            if state["in_ho"]:
+                state["n"] += 1
+                if state["n"] == step:
+                    state["lost"] = cmd
+                    if arrived:
+                        fn(cmd)
+                    raise ConnectionError(f"VI_ERROR_TMO {cmd}")
+            return fn(cmd)
+
+        g.ls350.handover = wrapped_ho
+        sim.write = lambda cmd, _w=real_w: intercept(_w, cmd)
+        sim.query = lambda cmd, _q=real_q: intercept(_q, cmd)
+
+        g._monitoring_tick()
+        assert state["lost"] is not None, (direction, arrived, step)
+        assert g.is_running, (direction, arrived, step, state["lost"], g.logs)
+        assert g._switch is not None, (direction, arrived, step, state["lost"])
+        assert not sim.both_on, (direction, arrived, step, state["lost"])
+
+        # Restore link and let the next tick run retry_handover()
+        sim.write, sim.query = real_w, real_q
+        g._monitoring_tick()
+        assert g.is_running and g._switch is None, (direction, arrived, step, state["lost"], g.logs)
+        assert sim.r == {f_out: 0, t_out: r_to}, (direction, arrived, step, sim.r)
+        assert g.ls350.on_range == sim.r
+        assert not sim.both_on
+
+        # One more tick confirms no delayed trip
+        g._monitoring_tick()
+        assert g.is_running and sim.r == {f_out: 0, t_out: r_to}
+
+
+@pytest.mark.parametrize("direction", ["2->1", "1->2"])
+def test_real_trip_just_before_handover_stops_and_never_touches_new_output(tmp_path, direction):
+    """A genuine trip of the outgoing output right before handover() must still
+    stop the run and never send any config write to the incoming output."""
+    _mod, g, sim, f_out, t_out, _r_to = _setup_direction(tmp_path, _LabOutmodeSim(), direction)
+    ho_start = []
+    real_ho = g.ls350.handover
+
+    def trip_right_before_handover(*a, **k):
+        sim.trip(f_out, 0)
+        ho_start.append(len(sim.sent))
+        return real_ho(*a, **k)
+
+    g.ls350.handover = trip_right_before_handover
+    g._monitoring_tick()
+    assert ho_start
+    _stopped(g, sim, ho_start[0])
+    assert "gone off by itself" in _notes(tmp_path)
+    # No config write went to t_out before safe_off (safe_off only sends 0s)
+    writes_to_new = [
+        c for c in sim.sent[ho_start[0]:]
+        if "?" not in c and " " in c and c.split(" ", 1)[1].startswith(f"{t_out},")
+        and c not in (f"RANGE {t_out},0", f"RAMP {t_out},0,0", f"MOUT {t_out},0")
+    ]
+    assert writes_to_new == [], writes_to_new
+
+
+# --------------------------------- Round 2: Start prepare order & both-outputs
+
+import ccr_dielectric_test_support as _diel_sup  # noqa: E402
+import step_freq_ccr_test_support as _step_sup  # noqa: E402
+import test_ccr_dead_bus_shutdown as _dead_bus  # noqa: E402
+
+_KEITHLEY_HEATING = [r for r in _dead_bus.KEITHLEY if "T_Control" in r]
+_DIEL_TSCAN_HEATING = [
+    "pica/keysight/Temprature_Scan_CCR_E4980A_GUI.py",
+    "pica/novocontrol/Temprature_Scan_CCR_AlphaAN_GUI.py",
+]
+_STEP_HEATING = [
+    "pica/keysight/Step_Frequency_Scan_CCR_E4980A_GUI.py",
+    "pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py",
+]
+_T_CONTROL = "pica/lakeshore/T_Control_L350_L340_CCR_GUI.py"
+_ALL_10_HEATING = [_T_CONTROL] + _KEITHLEY_HEATING + _DIEL_TSCAN_HEATING + _STEP_HEATING
+
+
+def _rel_id(rel):
+    return os.path.basename(rel)[:-7]
+
+
+def _apply_lab_outmode_rule(outmode_map, range_map, cmd):
+    """Apply the lab-like LS350 OUTMODE rule (likely, not proven): setting
+    OUTMODE of one output to a non-zero input clears the other output's input
+    to 0 and sets its RANGE to 0."""
+    head, _, args = cmd.partition(" ")
+    parts = [p.strip() for p in args.split(",")]
+    if head == "OUTMODE" and len(parts) >= 4:
+        out, inp = int(parts[0]), int(parts[2])
+        other = 3 - out
+        om = str(outmode_map.get(other, "0,0,0")).split(",")
+        if inp != 0 and len(om) >= 3 and int(om[1]) == inp:
+            outmode_map[other] = f"{om[0]},0,{om[2]}"
+            range_map[other] = 0
+
+
+def _both_zones(mod):
+    z = mod.ZONES_CCR_DUAL
+    return [(350.0, 3, z[1][2], z[0][3])]
+
+
+def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
+                     lab_fake=True, zones_override=None, live_zones=None):
+    """Run any of the 10 CCR heating programs against a lab-like or permissive
+    fake LS350. Returns dict with first_on, errors, logs, statuses, ranges,
+    popups, handed_over, and meta_closed."""
+    first_on = []
+    popups = []
+
+    if rel == _T_CONTROL:
+        sim = _LabOutmodeSim() if lab_fake else TripSim("350")
+        real_w = sim.write
+
+        def track_w(cmd):
+            head, _, args = cmd.partition(" ")
+            parts = args.split(",")
+            if head == "RANGE" and len(parts) == 2 and int(parts[1]) > 0 and not first_on:
+                out = int(parts[0])
+                first_on.append((out, int(sim.outmode[out].split(",")[1])))
+            real_w(cmd)
+
+        sim.write = track_w
+        mod_rel, cls = sup.CCR_MODULES[0]
+        mod, g, _root = sup.build_gui(mod_rel, cls)
+        monkeypatch.setattr(mod.messagebox, "showerror", lambda *a, **k: popups.append(a))
+        g.save_dir = str(tmp_path)
+        g.ctrl_mode_var.set(mod.CTRL_350)
+        g._on_ctrl_mode_changed()
+        g.ls350.rm = g.ls340.rm = RM(s350=sim)
+        g.ls350._sleep = lambda s: None
+        g.logs, g.status = [], []
+        g.log = g.logs.append
+        g._set_status = lambda text, color=None: g.status.append(text)
+        g._schedule_poll = lambda ms: None
+        t_start = 4.0 if start_side == "below_6K" else 10.0
+        target = "100" if start_side == "below_6K" else "4"
+        g.entries["target"].delete(0, "end")
+        g.entries["target"].insert(0, target)
+        g.pid_mode_var.set("zones")
+        if zones_override is not None:
+            z_use = zones_override(mod)
+            g._collect_zones = lambda _z=z_use: list(_z)
+        g.ls350.connect("GPIB0::12::INSTR")
+        _heat(sim, t_start)
+        real_q = sim.query
+        sim.query = lambda cmd: "1.0" if cmd == "HTR? 1" else real_q(cmd)
+        g.start_ramp()
+        live_refused = False
+        old_zones = list(g.zones)
+        if g.is_running and live_zones is not None:
+            g._collect_zones = lambda _z=live_zones(mod): list(_z)
+            ok = g._apply_zone_table()
+            live_refused = (not ok) and (g.zones == old_zones)
+        handed_over = False
+        if g.is_running and zones_override is None:
+            g.handover_state.out2_latched_off = False
+            if start_side == "below_6K":
+                _heat(sim, 7.0)
+                sim.reg["SETP? 2"] = "6.800"
+            else:
+                _heat(sim, 4.5)
+                sim.reg["SETP? 1"] = "4.500"
+            g._monitoring_tick()
+            handed_over = g.is_running and g._switch is None and any("HANDOVER" in m for m in g.logs)
+        meta_closed = (g.data_file is None) if not g.is_running else True
+        return {
+            "running": g.is_running,
+            "first_on": first_on,
+            "errors": [m for m in g.logs if "ERROR" in m],
+            "logs": list(g.logs),
+            "statuses": list(g.status),
+            "ranges": dict(sim.r),
+            "popups": popups,
+            "handed_over": handed_over,
+            "live_refused": live_refused,
+            "meta_closed": meta_closed,
+            "writes": list(sim.sent),
+        }
+
+    if rel in _KEITHLEY_HEATING:
+        real_write = _dead_bus.Session.write
+        real_ls350 = _dead_bus.ls350_device
+        outmodes = {1: "0,0,0", 2: "0,0,0"}
+        ranges = {1: 0, 2: 0}
+        live_sent = []
+        live_refused_check = {"ok": False}
+
+        def ls350_dev():
+            dev = real_ls350()
+            dev.replies["OUTMODE? 1"] = "0,0,0"
+            dev.replies["OUTMODE? 2"] = "0,0,0"
+            dev.replies["HTR? 1"] = "1.0"
+            return dev
+
+        def write(self, cmd):
+            real_write(self, cmd)
+            if self.addr == _dead_bus.LS350:
+                head, _, args = cmd.partition(" ")
+                parts = [p.strip() for p in args.split(",")]
+                if head == "OUTMODE" and len(parts) >= 4:
+                    outmodes[int(parts[0])] = ",".join(parts[1:])
+                    if lab_fake:
+                        _apply_lab_outmode_rule(outmodes, ranges, cmd)
+                        for n in (1, 2):
+                            self.dev.replies[f"OUTMODE? {n}"] = outmodes[n]
+                            self.dev.replies[f"RANGE? {n}"] = str(ranges[n])
+                elif head == "RANGE" and len(parts) == 2:
+                    out, code = int(parts[0]), int(parts[1])
+                    if code > 0 and not first_on:
+                        first_on.append((out, int(outmodes[out].split(",")[1])))
+                    ranges[out] = code
+                elif head == "SETP" and len(parts) == 2:
+                    self.dev.replies[f"SETP? {parts[0]}"] = parts[1]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_dead_bus, "ls350_device", ls350_dev)
+            mp.setattr(_dead_bus.Session, "write", write)
+            mod = _dead_bus.S.load(rel)
+            extra = {}
+            if zones_override is not None:
+                extra["zones"] = zones_override(mod)
+            if start_side == "below_6K":
+                temps = lambda n: 4.0 if n <= 2 else 7.0
+                extra["target_t"] = 100.0
+            else:
+                temps = lambda n: 10.0 if n <= 2 else 4.5
+                extra["target_t"] = 4.0
+            if live_zones is not None:
+                _lz = live_zones(mod)
+                cls = next(c for c in vars(mod).values() if isinstance(c, type) and hasattr(c, "_run_worker"))
+                orig_rw = cls._run_worker
+
+                def inject_live(self, cfg):
+                    self.cmd_queue.put(("apply_zones", _lz))
+                    live_sent.append(True)
+                    return orig_rw(self, cfg)
+
+                mp.setattr(cls, "_run_worker", inject_live)
+            after_n = 1 if (zones_override is not None and lab_fake) else 8
+            r = _dead_bus.run_worker(rel, mp, tmp_path, (), after=after_n, temps=temps, **extra)
+        errors = [str(p) for k, p in r.msgs if k == "error"]
+        logs = [str(p) for k, p in r.msgs if k == "log"]
+        statuses = [p[0] for k, p in r.msgs if k == "status"]
+        live_refused_check["ok"] = (
+            bool(live_sent)
+            and any("Live zone table refused" in m for m in logs)
+            and any("LIVE ZONE TABLE REFUSED" in s for s in statuses)
+            and not errors
+        )
+        return {
+            "running": not errors,
+            "first_on": first_on,
+            "errors": errors,
+            "logs": logs,
+            "statuses": statuses,
+            "ranges": {1: int(r.ls350.replies["RANGE? 1"]), 2: int(r.ls350.replies["RANGE? 2"])},
+            "popups": popups,
+            "handed_over": any("HANDOVER" in m for m in logs),
+            "live_refused": live_refused_check["ok"],
+            "meta_closed": os.path.exists(str(tmp_path / "run_metadata.json")),
+            "writes": list(r.ls350.log),
+        }
+
+    # Dielectric T-Scan or Step Frequency Scan
+    mod = _diel_sup.load(rel)
+    is_step = rel in _STEP_HEATING
+    t0 = 4.0 if start_side == "below_6K" else 10.0
+    goal = 8.0 if start_side == "below_6K" else 4.0
+
+    class LabDielLS350(_step_sup.FollowLS350 if is_step else _diel_sup.FakeLS350):
+        def __init__(self):
+            if is_step:
+                super().__init__(t0=t0, step=0.6)
+            else:
+                super().__init__(t0=t0, goal=goal, step=0.8)
+            self.state["OUTMODE? 1"] = "0,0,0"
+            self.state["OUTMODE? 2"] = "0,0,0"
+            self.state["HTR? 1"] = "1.0"
+            self.state["HTR? 2"] = "40.0"
+
+        def write(self, cmd):
+            super().write(cmd)
+            head, _, args = cmd.partition(" ")
+            parts = [p.strip() for p in args.split(",")]
+            if head == "OUTMODE" and len(parts) >= 4 and lab_fake:
+                om = {1: self.state["OUTMODE? 1"], 2: self.state["OUTMODE? 2"]}
+                rm = {1: int(self.state["RANGE? 1"]), 2: int(self.state["RANGE? 2"])}
+                _apply_lab_outmode_rule(om, rm, cmd)
+                for n in (1, 2):
+                    self.state[f"OUTMODE? {n}"] = om[n]
+                    self.state[f"RANGE? {n}"] = str(rm[n])
+            elif head == "RANGE" and len(parts) == 2 and int(parts[1]) > 0 and not first_on:
+                out = int(parts[0])
+                first_on.append((out, int(self.state[f"OUTMODE? {out}"].split(",")[1])))
+
+    ls350 = LabDielLS350()
+    ls340 = _diel_sup.FakeLS340()
+    if is_step:
+        sps = [5.0, 8.0] if start_side == "below_6K" else [9.5, 4.2]
+        cfg = _step_sup.step_cfg(mod, (1000.0,), sps, str(tmp_path), soak=0.2, poll=0.02)
+        if zones_override is not None:
+            cfg["zones"] = zones_override(mod)
+        before = (lambda g: g.cmd_queue.put(("apply_zones", live_zones(mod)))) if live_zones else None
+        msgs, _g, _fake = _step_sup.run_step(mod, ls350, ls340, cfg, before=before)
+        meta_path = _step_sup.companion_paths(cfg)["meta"]
+    else:
+        cfg = _diel_sup.heating_cfg(mod, (1000.0,), str(tmp_path), target_t=goal, rate=2.0, dwell=0.05, delay=0.01)
+        if zones_override is not None:
+            cfg["zones"] = zones_override(mod)
+        cls_name = "DielectricCCRHeatingGUI"
+        fake = _diel_sup.fake_adapter_class(mod)
+        g = _diel_sup.make_gui(mod, cls_name, ls350, ls340, fake)
+        try:
+            if live_zones is not None:
+                g.cmd_queue.put(("apply_zones", live_zones(mod)))
+            msgs = _diel_sup.run_worker(g, cfg, timeout=60.0)
+        finally:
+            g._restore()
+        meta_path = mod.CCRRunMetadata.path_for(cfg["filepath"])
+    errors = [str(p) for k, p in msgs if k == "error"]
+    logs = [str(p) for k, p in msgs if k == "log"]
+    statuses = [p[0] for k, p in msgs if k == "status"]
+    return {
+        "running": not errors,
+        "first_on": first_on,
+        "errors": errors,
+        "logs": logs,
+        "statuses": statuses,
+        "ranges": {1: int(ls350.state["RANGE? 1"]), 2: int(ls350.state["RANGE? 2"])},
+        "popups": popups,
+        "handed_over": any("HANDOVER" in m for m in logs),
+        "live_refused": (
+            live_zones is not None
+            and any("Live zone table refused" in m for m in logs)
+            and any("LIVE ZONE TABLE REFUSED" in s for s in statuses)
+            and not errors
+        ),
+        "meta_closed": os.path.exists(meta_path),
+        "writes": list(ls350.writes),
+    }
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=_rel_id)
+@pytest.mark.parametrize("start_side", ["below_6K", "above_6K"])
+def test_all_10_heating_programs_start_order_and_handover_on_lab_fake(
+        rel, start_side, tmp_path, monkeypatch):
+    """For all 10 CCR heating programs: starting below 6 K (Out 2 first) and
+    above 6 K (Out 1 first) against the lab-like fake always leaves the first
+    heating output holding the control input when its RANGE goes on, and a
+    subsequent handover completes cleanly."""
+    res = _run_any_heating(rel, tmp_path, monkeypatch, start_side=start_side, lab_fake=True)
+    assert res["running"] and not res["errors"], (rel, start_side, res["errors"], res["logs"])
+    want_out = 2 if start_side == "below_6K" else 1
+    assert res["first_on"] == [(want_out, 1)], (rel, start_side, res["first_on"])
+    assert res["handed_over"], (rel, start_side, res["logs"])
+    # Starting on Out 2 prepares Out 1 then Out 2 (identical command order as before)
+    om_writes = [c for c in res["writes"] if c.startswith("OUTMODE ")]
+    if start_side == "below_6K":
+        assert om_writes[:2] == ["OUTMODE 1,1,1,0", "OUTMODE 2,1,1,0"], (rel, om_writes[:4])
+    else:
+        assert om_writes[:2] == ["OUTMODE 2,1,1,0", "OUTMODE 1,1,1,0"], (rel, om_writes[:4])
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=_rel_id)
+def test_both_outputs_zone_checked_at_start_and_refused_live(rel, tmp_path, monkeypatch):
+    """Both-outputs zone (code 3): lab-like fake aborts Start cleanly (heaters
+    off, no pop-up, error logged, files closed); permissive fake starts cleanly;
+    live zone table with a both row is refused without stopping the run."""
+    # 1. Lab-like fake: Start fails cleanly, both heaters off, no pop-up
+    d1 = tmp_path / "lab_fail"
+    d1.mkdir()
+    r_fail = _run_any_heating(rel, d1, monkeypatch, start_side="above_6K",
+                              lab_fake=True, zones_override=_both_zones)
+    assert not r_fail["running"], (rel, r_fail)
+    assert r_fail["ranges"] == {1: 0, 2: 0}, (rel, r_fail["ranges"])
+    assert r_fail["first_on"] == [], (rel, r_fail["first_on"])
+    assert not r_fail["popups"], (rel, r_fail["popups"])
+    assert any("did not let input A control Out 1 and Out 2 together" in m
+               for m in r_fail["errors"] + r_fail["logs"]), (rel, r_fail)
+    assert r_fail["meta_closed"], rel
+
+    # 2. Permissive fake (allows two outputs on one input): Start succeeds
+    d2 = tmp_path / "perm_ok"
+    d2.mkdir()
+    r_ok = _run_any_heating(rel, d2, monkeypatch, start_side="above_6K",
+                            lab_fake=False, zones_override=_both_zones)
+    assert r_ok["running"] and not r_ok["errors"], (rel, r_ok["errors"], r_ok["logs"])
+    assert r_ok["first_on"] and r_ok["first_on"][0][1] == 1, (rel, r_ok["first_on"])
+
+    # 3. Live zone table with a "both" row: refused, old table kept, run goes on
+    d3 = tmp_path / "live_refuse"
+    d3.mkdir()
+    r_live = _run_any_heating(rel, d3, monkeypatch, start_side="below_6K",
+                              lab_fake=True, live_zones=_both_zones)
+    assert r_live["running"] and not r_live["errors"], (rel, r_live["errors"], r_live["logs"])
+    assert r_live["live_refused"], (rel, r_live["logs"], r_live["statuses"])
+    assert r_live["handed_over"], (rel, r_live["logs"])
+
+
+def test_t_control_fixed_both_outputs_and_ls340_heating(tmp_path, monkeypatch):
+    """Fixed mode with both outputs is checked at Start on LS350; LS340 heating
+    never runs OUTMODE? and starts normally."""
+    rel, cls = sup.CCR_MODULES[0]
+    # Fixed mode both outputs on lab-like fake -> fails cleanly, no pop-up
+    d1 = tmp_path / "fixed_fail"
+    d1.mkdir()
+    mod, g, _root = sup.build_gui(rel, cls)
+    popups = []
+    monkeypatch.setattr(mod.messagebox, "showerror", lambda *a, **k: popups.append(a))
+    sim = _LabOutmodeSim()
+    g.save_dir = str(d1)
+    g.ctrl_mode_var.set(mod.CTRL_350)
+    g._on_ctrl_mode_changed()
+    g.ls350.rm = g.ls340.rm = RM(s350=sim)
+    g.ls350._sleep = lambda s: None
+    g.logs, g.status = [], []
+    g.log = g.logs.append
+    g._set_status = lambda text, color=None: g.status.append(text)
+    g._schedule_poll = lambda ms: None
+    g.pid_mode_var.set("fixed")
+    g.fixed_heater_var.set(mod.FIXED_HEATER_LABELS[3])
+    g.ls350.connect("GPIB0::12::INSTR")
+    _heat(sim, 10.0)
+    g.start_ramp()
+    assert not g.is_running and sim.r == {1: 0, 2: 0} and not popups
+    assert any("did not let input A control Out 1 and Out 2 together" in m for m in g.logs)
+    assert g.status and "ERROR:" in g.status[-1]
+    assert g.data_file is None
+
+    # LS340 heating mode -> never sends OUTMODE? and starts cleanly
+    d2 = tmp_path / "ls340_ok"
+    d2.mkdir()
+    _m2, g2, sim340 = _run(d2, model="340", temp=10.0)
+    assert g2.is_running and sim340.r[1] > 0
+    assert not any(c.startswith("OUTMODE") for c in sim340.sent)
+
+
+def test_live_fixed_settings_during_a_zone_run_on_the_lab_fake(tmp_path):
+    """A zone run on Out 1 left Out 2 without its input. Fixed settings applied
+    live: both outputs refused, Out 2 alone gets the input back before its range."""
+    _mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    assert sim.r == {1: 4, 2: 0} and sim.outmode[2] == "1,0,0"
+    g.pid_mode_var.set("fixed")
+    g._fixed_settings = lambda: {n: (15.0, 1.0, 0.0, 0.0, 5) for n in (1, 2)}
+    n = len(sim.sent)
+    g._apply_fixed_live()
+    assert g.is_running and len(sim.sent) == n and sim.r == {1: 4, 2: 0}
+    assert any("Live fixed settings refused" in m for m in g.logs)
+    g._fixed_settings = lambda: {2: (15.0, 1.0, 0.0, 0.0, 5)}
+    g._apply_fixed_live()
+    assert g.is_running and sim.r == {1: 0, 2: 5} and sim.outmode[2] == "1,1,0"
+    sent = sim.sent[n:]
+    assert sent.index("RANGE 1,0") < sent.index("OUTMODE 2,1,1,0") < sent.index("RANGE 2,5")
+    # Out 1 stops its ramp, Out 2 ramps from the present temperature.
+    assert sent.index("RANGE 1,0") < sent.index("RAMP 1,0,0") < sent.index("SETP 1,10.000")
+    ramp = [c for c in sent if c.startswith(("RAMP 2,", "SETP 2,"))]
+    assert ramp[:2] == ["RAMP 2,0,0", "SETP 2,10.000"] and ramp[2].startswith("RAMP 2,1,")
+    assert ramp[3] == "SETP 2,100.000" and sent.index(ramp[3]) < sent.index("RANGE 2,5")
+    # The same output again: its ramp is left alone.
+    n = len(sim.sent)
+    g._apply_fixed_live()
+    assert not [c for c in sim.sent[n:] if c.startswith(("RAMP 2,", "SETP 2,"))]
+
+
+def test_live_fixed_output_change_needs_a_valid_temperature(tmp_path):
+    _mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    g.pid_mode_var.set("fixed")
+    g._fixed_settings = lambda: {2: (15.0, 1.0, 0.0, 0.0, 5)}
+    _heat(sim, math.nan)
+    g._apply_fixed_live()
+    assert g.is_running and sim.r == {1: 4, 2: 0}
+    assert any("no valid temperature" in m for m in g.logs)
+
+
+@pytest.mark.parametrize("new_out", [1, 2])
+def test_live_fixed_settings_stop_for_a_trip_without_a_temperature(tmp_path, new_out):
+    _mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    g.pid_mode_var.set("fixed")
+    g._fixed_settings = lambda: {new_out: (15.0, 1.0, 0.0, 0.0, 5)}
+    _heat(sim, math.nan)
+    n = len(sim.sent)
+    sim.trip(1, 0)
+    g._apply_fixed_live()
+    _stopped(g, sim, n)
+
+
+@pytest.mark.parametrize("reached", [False, True])
+def test_live_output_change_ends_a_lag_guard_pause(tmp_path, reached):
+    _mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    g.lag_watchdog.enabled = g.lag_watchdog.paused = True
+    g.reached = reached
+    g.pid_mode_var.set("fixed")
+    g._fixed_settings = lambda: {2: (15.0, 1.0, 0.0, 0.0, 5)}
+    g._apply_fixed_live()
+    assert not g.lag_watchdog.paused and sim.r == {1: 0, 2: 5}
+    assert [c for c in sim.sent if c.startswith("SETP 2,")][-1] == "SETP 2,100.000"
+
+
+@pytest.mark.parametrize("bad", ["nan", "status"])
+def test_an_output_that_goes_off_stops_its_ramp_without_a_temperature(tmp_path, bad):
+    _mod, g, sim = _run_with_sim(tmp_path, TripSim("350"), temp=10.0)
+    g._both_allowed = True
+    g.pid_mode_var.set("fixed")
+    g._fixed_settings = lambda: {n: (15.0, 1.0, 0.0, 0.0, 5) for n in (1, 2)}
+    g._apply_fixed_live()
+    assert sim.r == {1: 5, 2: 5}
+    if bad == "nan":
+        _heat(sim, math.nan)
+    else:
+        _heat(sim, 0.0)
+        g.ls350.get_reading_status = lambda inp: "temp underrange"
+    n = len(sim.sent)
+    g._fixed_settings = lambda: {1: (15.0, 1.0, 0.0, 0.0, 5)}
+    g._apply_fixed_live()
+    sent = sim.sent[n:]
+    assert g.is_running and sim.r == {1: 5, 2: 0} and "RAMP 2,0,0" in sent
+    assert not [c for c in sent if c.startswith("SETP 2,")]
+
+
+def test_lost_reply_in_a_live_output_change_says_so_and_a_later_trip_is_seen(tmp_path):
+    _mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    g.pid_mode_var.set("fixed")
+    g._fixed_settings = lambda: {2: (15.0, 1.0, 0.0, 0.0, 5)}
+    real = sim.query
+
+    def lose_after_on(cmd):
+        if cmd == "RANGE? 2" and sim.r[2] > 0:
+            raise RuntimeError("VI_ERROR_TMO")
+        return real(cmd)
+
+    sim.query = lose_after_on
+    g._apply_fixed_live()
+    sim.query = real
+    assert g.is_running and sim.r == {1: 0, 2: 5}
+    assert g.status[-1].startswith("LIVE SETTINGS NOT FINISHED")
+    g._monitoring_tick()
+    assert g.is_running
+    n = len(sim.sent)
+    sim.trip(2, 0)
+    g._monitoring_tick()
+    _stopped(g, sim, n)
+
+
+def test_a_typing_mistake_in_live_fixed_settings_changes_nothing(tmp_path):
+    _mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    g.pid_mode_var.set("fixed")
+
+    def typo():
+        raise ValueError("could not convert string to float: 'abc'")
+
+    g._fixed_settings = typo
+    n, status = len(sim.sent), list(g.status)
+    g._apply_fixed_live()
+    assert g.is_running and len(sim.sent) == n and g.status == status
+    assert any("Nothing was changed" in m for m in g.logs)
+
+
+def test_refused_then_allowed_live_table_and_the_next_start(tmp_path):
+    mod, g, sim = _run_with_sim(tmp_path, _LabOutmodeSim(), temp=10.0)
+    old, both = g.zones, _both_zones(mod)
+    collect = g._collect_zones
+    g._collect_zones = lambda: list(both)
+    assert g._apply_zone_table() is False and g.zones is old
+    g._collect_zones = collect
+    g.lbl_status.config(text="LIVE ZONE TABLE REFUSED (BOTH OUTPUTS)")
+    assert g._apply_zone_table() is True
+    assert g.status[-1].startswith("RAMPING TO")
+    # A check passed in an earlier run does not count for the next one.
+    g.stop_ramp()
+    g._both_allowed = True
+    g.start_ramp()
+    assert g.is_running and g._both_allowed is False
+
+
+def test_old_start_order_fails_above_6k_on_lab_fake():
+    """Show the old Start prepare loop (Out 1 then Out 2) leaves Out 1 with
+    input 0 on the lab-like fake when starting above 6 K, whereas the new
+    order (first heating output prepared last) keeps Out 1 on input A."""
+    rel, cls = sup.CCR_MODULES[0]
+    mod = sup.load_with_fake_tk(rel)
+    zones = mod.ZONES_CCR_DUAL
+    run_outputs = (1, 2)
+    t0 = 10.0
+
+    # Old order: Out 1 then Out 2 -> Out 1 loses input A before RANGE 1,4
+    sim_old = _LabOutmodeSim()
+    ctl_old = mod.LS350Control(resource_manager=RM(s350=sim_old), sleep_fn=lambda s: None)
+    ctl_old.connect("GPIB0::12::INSTR")
+    for n in run_outputs:
+        ctl_old.prepare_output(n, "A")
+    assert ctl_old.get_output_mode(1)["input"] == 0, sim_old.outmode
+
+    # New order: first heating output (Out 1 at 10 K) prepared last -> keeps input A
+    sim_new = _LabOutmodeSim()
+    ctl_new = mod.LS350Control(resource_manager=RM(s350=sim_new), sleep_fn=lambda s: None)
+    ctl_new.connect("GPIB0::12::INSTR")
+    first = mod.HEATER_OUTPUTS[zones[mod.select_zone(zones, t0)][1]]
+    for n in sorted(run_outputs, key=lambda n: n in first):
+        ctl_new.prepare_output(n, "A")
+    assert ctl_new.get_output_mode(1)["input"] == 1, sim_new.outmode

@@ -760,7 +760,7 @@ CTRL = [r for r in D.KEITHLEY if "T_Control" in r]
 
 def _switch_run(rel, monkeypatch, tmp_path, fail_at, long_gap):
     """Run through the 6 K crossover and lose the fail_at-th exchange with the
-    LS350 after the handover began (RAMP 1,0,0 while Out 2 heats)."""
+    LS350 after the handover began (RANGE 2,0 while Out 2 heats)."""
     state = {"n": None, "lost": None, "both": []}
     real = D.Session._io
 
@@ -770,7 +770,7 @@ def _switch_run(rel, monkeypatch, tmp_path, fail_at, long_gap):
             on = [n for n in "12" if dev.replies.get(f"RANGE? {n}", "0") not in ("0", "")]
             if len(on) == 2:
                 state["both"].append(what)
-            if state["n"] is None and what == "RAMP 1,0,0" and on == ["2"]:
+            if state["n"] is None and what == "RANGE 2,0" and on == ["2"]:
                 state["n"] = 0
             if state["n"] is not None and state["lost"] is None:
                 state["n"] += 1

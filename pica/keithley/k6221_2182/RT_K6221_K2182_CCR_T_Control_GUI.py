@@ -10,7 +10,11 @@ Purpose: R-T (CCR Heating) with a Keithley 6221 (Non-Delta, Separate GPIB) curre
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            in the data file, flagged on dropout; diagnostics CSV + metadata JSON)
          GitHub Issue #53 Sections E & F.
-Version: 1.3.1 (20 Dec 2026): diagnostics CSV gains Heater1_W / Heater2_W
+Version: 1.3.2 (30 Dec 2026): handover switches the old output off before
+         any command to the new one, Start prepares the first heating output
+         last, and both-outputs zones are checked against the LS350. Tested
+         with a simulated controller only.
+         1.3.1 (20 Dec 2026): diagnostics CSV gains Heater1_W / Heater2_W
          (already computed for the plot; no extra queries).
          1.3 (20 Dec 2026): LS340 A/B (cold head / sample stage) + LS340_Dropout
          columns in the data file; LS340 dropout recovery (device clear, *CLS,
@@ -1359,16 +1363,23 @@ class LS350Control:
     ) -> None:
         """Bumpless handover between Output 2 and Output 1.
 
-        Exact safety order (outgoing heater OFF before incoming RANGE ON):
-          1. RAMP to,0,0 ; SETP to,<carry_sp>
-          2. Verify/set OUTMODE to,1,<in>,0
-          3. PID to,P,I,D ; MOUT to,<seed>
-          4. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
-          5. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+        Exact safety order (outgoing heater OFF before any command to new output):
+          1. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+          2. RAMP to,0,0 ; SETP to,<carry_sp>
+          3. Verify/set OUTMODE to,1,<in>,0
+          4. PID to,P,I,D ; MOUT to,<seed>
+          5. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
           6. RANGE to,<range_to> (verified)                     [new heater ON last]
           7. RAMP from,0,0 ; SETP from,<current_temp>           [idle output pinned]
         """
         sp_carry = float(current_temp if carry_sp is None else carry_sp)
+        # Switch the old output off before any command goes to the new one
+        # (30 Dec 2026): on a Model 350 with firmware 1.7, commands to the new
+        # output switched the old one off by itself (likely, not proven:
+        # OUTMODE on the same input took the input from the old output),
+        # causing a false heater trip when RANGE from,0 ran afterwards.
+        self.set_heater_range(from_output, 0)
+        self.set_mout(from_output, 0.0)
         self._write(f"RAMP {to_output},0,0")
         self._write(f"SETP {to_output},{sp_carry:.3f}")
         self._sleep(0.05)
@@ -1380,10 +1391,6 @@ class LS350Control:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
         else:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
-
-        # Outgoing heater OFF first, then incoming heater ON last
-        self.set_heater_range(from_output, 0)
-        self.set_mout(from_output, 0.0)
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
@@ -3538,7 +3545,7 @@ class _ToolTip:
 class K6221K2182CCRTControlGUI:
     """K6221 + K2182/2182A R-T (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
-    PROGRAM_VERSION = "1.3.1"
+    PROGRAM_VERSION = "1.3.2"
     # Window close waits this long for the worker: longer than one 15 s read
     # plus the LS350 queries around it and the shutdown writes.
     CLOSE_WAIT_S = 45.0
@@ -5155,8 +5162,21 @@ class K6221K2182CCRTControlGUI:
             for n in (1, 2):
                 ls350.set_heater_range(n, 0)
                 ls350.set_mout(n, 0.0)
-            for n in run_outputs:
+            # Prepare the output that heats first last (30 Dec 2026): on a
+            # Model 350 with firmware 1.7, OUTMODE on the same input may clear
+            # the other output's input (likely, not proven).
+            first = HEATER_OUTPUTS[zones[select_zone(zones, t0)][1]]
+            for n in sorted(run_outputs, key=lambda n: n in first):
                 ls350.prepare_output(n, inp)
+            both_allowed = False
+            if any(z[1] == 3 for z in zones):
+                want = ls350.INPUT_NUMBERS[inp]
+                if any(ls350.get_output_mode(n)["input"] != want for n in (1, 2)):
+                    raise RuntimeError(
+                        f"The LS350 did not let input {inp} control Out 1 and Out 2 together. "
+                        "Use one output per zone."
+                    )
+                both_allowed = True
             ls350.pin_setpoints(run_outputs, t0)
 
             hstate = HandoverState()
@@ -5201,11 +5221,20 @@ class K6221K2182CCRTControlGUI:
                         self.stop_event.set()
                         break
                     if ctype == "apply_zones":
-                        zones = list(payload)
-                        run_outputs = tuple(sorted({n for z in zones for n in HEATER_OUTPUTS[z[1]]}))
-                        hstate.active_zone = None
-                        hstate.forced_range_override.clear()
-                        self.data_queue.put(("log", "Worker applied updated zone table."))
+                        new_zones = list(payload)
+                        if any(z[1] == 3 for z in new_zones) and not both_allowed:
+                            self.data_queue.put((
+                                "log",
+                                "WARN: Live zone table refused: both outputs on one input "
+                                "were not verified at Start. Keeping the current zone table.",
+                            ))
+                            self.data_queue.put(("status", ("LIVE ZONE TABLE REFUSED (BOTH OUTPUTS)", self.CLR_STABLE_WAIT)))
+                        else:
+                            zones = new_zones
+                            run_outputs = tuple(sorted({n for z in zones for n in HEATER_OUTPUTS[z[1]]}))
+                            hstate.active_zone = None
+                            hstate.forced_range_override.clear()
+                            self.data_queue.put(("log", "Worker applied updated zone table."))
                 if self.stop_event.is_set():
                     break
 

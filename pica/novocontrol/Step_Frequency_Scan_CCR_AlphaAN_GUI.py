@@ -8,7 +8,9 @@ Purpose: Temperature-STEPPED dielectric scan on the CCR (GitHub Issue #53 T):
            Output 2 -> Output 1, zone table, low-T rate caps)
          * Lake Shore Model 340 (optional, read only: Sensor A = cold head,
            B = sample stage, written into the main data file)
-Version: 1.1 (28 Dec 2026): a reconnect to a silent Alpha has short time
+Version: 1.1.1 (30 Dec 2026): handover turns old heater off first, Start
+         prepares first heater last, both-outputs checked. Simulated only.
+         1.1 (28 Dec 2026): a reconnect to a silent Alpha has short time
          limits, and the safety cutoff and Stop are checked meanwhile; before,
          the heaters could be on for minutes without a check. Simulated Alpha only.
          1.0 (20 Dec 2026): LS340 dropout recovery, A/B + LS340_Dropout
@@ -1446,16 +1448,23 @@ class LS350Control:
     ) -> None:
         """Bumpless handover between Output 2 and Output 1.
 
-        Exact safety order (outgoing heater OFF before incoming RANGE ON):
-          1. RAMP to,0,0 ; SETP to,<carry_sp>
-          2. Verify/set OUTMODE to,1,<in>,0
-          3. PID to,P,I,D ; MOUT to,<seed>
-          4. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
-          5. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+        Exact safety order (outgoing heater OFF before any command to new output):
+          1. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+          2. RAMP to,0,0 ; SETP to,<carry_sp>
+          3. Verify/set OUTMODE to,1,<in>,0
+          4. PID to,P,I,D ; MOUT to,<seed>
+          5. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
           6. RANGE to,<range_to> (verified)                     [new heater ON last]
           7. RAMP from,0,0 ; SETP from,<current_temp>           [idle output pinned]
         """
         sp_carry = float(current_temp if carry_sp is None else carry_sp)
+        # Switch the old output off before any command goes to the new one
+        # (30 Dec 2026): on a Model 350 with firmware 1.7, commands to the new
+        # output switched the old one off by itself (likely, not proven:
+        # OUTMODE on the same input took the input from the old output),
+        # causing a false heater trip when RANGE from,0 ran afterwards.
+        self.set_heater_range(from_output, 0)
+        self.set_mout(from_output, 0.0)
         self._write(f"RAMP {to_output},0,0")
         self._write(f"SETP {to_output},{sp_carry:.3f}")
         self._sleep(0.05)
@@ -1467,10 +1476,6 @@ class LS350Control:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
         else:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
-
-        # Outgoing heater OFF first, then incoming heater ON last
-        self.set_heater_range(from_output, 0)
-        self.set_mout(from_output, 0.0)
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
@@ -7105,7 +7110,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
     handover to Out 1) ramps and stabilises the sample, then one full
     frequency sweep runs on the analyzer."""
 
-    PROGRAM_VERSION = "1.1"
+    PROGRAM_VERSION = "1.1.1"
     FILE_TAG = "CCR_Step"
     DEFAULT_SAMPLE = "CCR_Sample"
     ACCENT = '#B85A4A'
@@ -7727,8 +7732,21 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             for n in (1, 2):
                 ls350.set_heater_range(n, 0)
                 ls350.set_mout(n, 0.0)
-            for n in run_outputs:
+            # Prepare the output that heats first last (30 Dec 2026): on a
+            # Model 350 with firmware 1.7, OUTMODE on the same input may clear
+            # the other output's input (likely, not proven).
+            first = HEATER_OUTPUTS[zones[select_zone(zones, t0)][1]]
+            for n in sorted(run_outputs, key=lambda n: n in first):
                 ls350.prepare_output(n, inp)
+            run.both_allowed = False
+            if any(z[1] == 3 for z in zones):
+                want = ls350.INPUT_NUMBERS[inp]
+                if any(ls350.get_output_mode(n)["input"] != want for n in (1, 2)):
+                    raise RuntimeError(
+                        f"The LS350 did not let input {inp} control Out 1 and Out 2 together. "
+                        "Use one output per zone."
+                    )
+                run.both_allowed = True
             ls350.pin_setpoints(run_outputs, t0)
             hs = run.hstate
             init_idx = select_zone(zones, t0)
@@ -7900,11 +7918,20 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             elif ctype == "pause" and run.skip:
                 self._put("log", "Pause ignored: a skip is being carried out. Press Pause again.")
             elif ctype == "apply_zones":
-                run.zones = list(payload)
-                run.run_outputs = tuple(sorted({n for z in run.zones for n in HEATER_OUTPUTS[z[1]]}))
-                run.hstate.active_zone = None
-                run.hstate.forced_range_override.clear()
-                self._put("log", "Worker applied the updated zone table.")
+                new_zones = list(payload)
+                if any(z[1] == 3 for z in new_zones) and not getattr(run, "both_allowed", False):
+                    self._put(
+                        "log",
+                        "WARN: Live zone table refused: both outputs on one input "
+                        "were not verified at Start. Keeping the current zone table.",
+                    )
+                    self._put("status", ("LIVE ZONE TABLE REFUSED (BOTH OUTPUTS)", self.CLR_STABLE_WAIT))
+                else:
+                    run.zones = new_zones
+                    run.run_outputs = tuple(sorted({n for z in run.zones for n in HEATER_OUTPUTS[z[1]]}))
+                    run.hstate.active_zone = None
+                    run.hstate.forced_range_override.clear()
+                    self._put("log", "Worker applied the updated zone table.")
             elif ctype == "pause" and not run.paused:
                 run.paused = True
                 self._hold_setpoint(run, True)

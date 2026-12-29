@@ -1356,16 +1356,23 @@ class LS350Control:
     ) -> None:
         """Bumpless handover between Output 2 and Output 1.
 
-        Exact safety order (outgoing heater OFF before incoming RANGE ON):
-          1. RAMP to,0,0 ; SETP to,<carry_sp>
-          2. Verify/set OUTMODE to,1,<in>,0
-          3. PID to,P,I,D ; MOUT to,<seed>
-          4. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
-          5. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+        Exact safety order (outgoing heater OFF before any command to new output):
+          1. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+          2. RAMP to,0,0 ; SETP to,<carry_sp>
+          3. Verify/set OUTMODE to,1,<in>,0
+          4. PID to,P,I,D ; MOUT to,<seed>
+          5. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
           6. RANGE to,<range_to> (verified)                     [new heater ON last]
           7. RAMP from,0,0 ; SETP from,<current_temp>           [idle output pinned]
         """
         sp_carry = float(current_temp if carry_sp is None else carry_sp)
+        # Switch the old output off before any command goes to the new one
+        # (30 Dec 2026): on a Model 350 with firmware 1.7, commands to the new
+        # output switched the old one off by itself (likely, not proven:
+        # OUTMODE on the same input took the input from the old output),
+        # causing a false heater trip when RANGE from,0 ran afterwards.
+        self.set_heater_range(from_output, 0)
+        self.set_mout(from_output, 0.0)
         self._write(f"RAMP {to_output},0,0")
         self._write(f"SETP {to_output},{sp_carry:.3f}")
         self._sleep(0.05)
@@ -1377,10 +1384,6 @@ class LS350Control:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
         else:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
-
-        # Outgoing heater OFF first, then incoming heater ON last
-        self.set_heater_range(from_output, 0)
-        self.set_mout(from_output, 0.0)
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 

@@ -5,7 +5,12 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.1 (26 Dec 2026): a tripped heater ends the run and stays off
+Version: 2.4.2 (30 Dec 2026): handover turns the old output off before any
+         command goes to the new one, Start prepares the first heating output
+         last, and a both-outputs zone/setting is verified against the LS350
+         (avoiding a false heater trip on LS350 firmware 1.7). Tested with a
+         simulated controller only.
+         2.4.1 (26 Dec 2026): a tripped heater ends the run and stays off
          (HEATER-TRIP-1); the next zone switched it on again. Simulated only.
          2.4 (23 Dec 2026): controller selector (LS350 + LS340, LS350 only,
          LS340 only) and heater selector (LS350 Out 1, Out 2 or both; LS340
@@ -1362,16 +1367,23 @@ class LS350Control:
     ) -> None:
         """Bumpless handover between Output 2 and Output 1.
 
-        Exact safety order (outgoing heater OFF before incoming RANGE ON):
-          1. RAMP to,0,0 ; SETP to,<carry_sp>
-          2. Verify/set OUTMODE to,1,<in>,0
-          3. PID to,P,I,D ; MOUT to,<seed>
-          4. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
-          5. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+        Exact safety order (outgoing heater OFF before any command to new output):
+          1. RANGE from,0 (verified) ; MOUT from,0              [old heater OFF first]
+          2. RAMP to,0,0 ; SETP to,<carry_sp>
+          3. Verify/set OUTMODE to,1,<in>,0
+          4. PID to,P,I,D ; MOUT to,<seed>
+          5. (if ramping) RAMP to,1,<rate> ; SETP to,<target>   [to still RANGE 0]
           6. RANGE to,<range_to> (verified)                     [new heater ON last]
           7. RAMP from,0,0 ; SETP from,<current_temp>           [idle output pinned]
         """
         sp_carry = float(current_temp if carry_sp is None else carry_sp)
+        # Switch the old output off before any command goes to the new one
+        # (30 Dec 2026): on a Model 350 with firmware 1.7, commands to the new
+        # output switched the old one off by itself (likely, not proven:
+        # OUTMODE on the same input took the input from the old output),
+        # causing a false heater trip when RANGE from,0 ran afterwards.
+        self.set_heater_range(from_output, 0)
+        self.set_mout(from_output, 0.0)
         self._write(f"RAMP {to_output},0,0")
         self._write(f"SETP {to_output},{sp_carry:.3f}")
         self._sleep(0.05)
@@ -1383,10 +1395,6 @@ class LS350Control:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
         else:
             self._write(f"SETP {to_output},{float(target_k):.3f}")
-
-        # Outgoing heater OFF first, then incoming heater ON last
-        self.set_heater_range(from_output, 0)
-        self.set_mout(from_output, 0.0)
         self.set_heater_range(to_output, int(range_to))
         self.pin_idle(from_output, current_temp, stop_ramp_first=True)
 
@@ -3251,7 +3259,7 @@ class _ToolTip:
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.1"
+    PROGRAM_VERSION = "2.4.2"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -3350,6 +3358,7 @@ class CCRTempControlGUI:
         self.sat_warned = set()
         self.ls350_misses = 0
         self._switch = None
+        self._both_allowed = False
         self.ls340_last_logged_err = 0
         self.ls340_high_warned = False
         self.poll_job = None
@@ -4722,6 +4731,14 @@ class CCRTempControlGUI:
             self.log(f"ERROR in zone table: {e}")
             return False
         if self.is_running:
+            if (self.heat_dev == "LS350" and any(z[1] == 3 for z in zones)
+                    and not getattr(self, "_both_allowed", False)):
+                self.log(
+                    "WARN: Live zone table refused: both outputs on one input "
+                    "were not verified at Start. Keeping the current zone table."
+                )
+                self._set_status("LIVE ZONE TABLE REFUSED (BOTH OUTPUTS)", self.CLR_STABLE_WAIT)
+                return False
             needed = {n for z in zones for n in HEATER_OUTPUTS[z[1]]}
             extra = sorted(needed - set(self.run_outputs))
             if extra:
@@ -4733,6 +4750,7 @@ class CCRTempControlGUI:
         self.zones = zones
         self.handover_state.active_zone = None
         self.handover_state.forced_range_override.clear()
+        self._clear_refused_status()
         self.log("Zone table applied: " + "; ".join(
             f"<={z[0]:g}K: {self._zone_text(z)}" for z in zones
         ))
@@ -4794,6 +4812,10 @@ class CCRTempControlGUI:
             return
         try:
             settings = self._fixed_settings()
+        except Exception as e:
+            self.log(f"ERROR in the fixed settings: {e}. Nothing was changed.")
+            return
+        try:
             extra = sorted(set(settings) - set(self.run_outputs))
             if extra:
                 self.log(
@@ -4801,28 +4823,66 @@ class CCRTempControlGUI:
                     f"(run uses {list(self.run_outputs)}). Stop and Start to use them."
                 )
                 return
+            if self.heat_dev == "LS350" and len(settings) > 1 and not self._both_allowed:
+                self.log("WARN: Live fixed settings refused: both outputs on one input were not "
+                         "verified at Start. Keeping the current settings.")
+                self._set_status("LIVE SETTINGS REFUSED (BOTH OUTPUTS)", self.CLR_STABLE_WAIT)
+                return
+            # An output that comes on now ramps from the present temperature, and
+            # one that goes off stops its ramp (30 Dec 2026). Before, the new one
+            # stayed at an old setpoint and the old one ramped on while off.
+            starts, t_now = [], math.nan
+            if self.heat_dev == "LS350" and len(self.run_outputs) > 1:
+                for n in self.run_outputs:       # a trip counts first, also without a temperature
+                    if self.handover_state.active_range.get(n, 0) and self.ls350.went_off(n):
+                        raise HeaterTripped(n, f"Out {n}: the output had gone off by itself")
+                starts = [n for n in settings if not self.handover_state.active_range.get(n, 0)
+                          or self.ls350.get_heater_range(n) == 0]
+                t_now = self.ls350.get_temperature(self.params['input'])
+                if self.ls350.get_reading_status(self.params['input']):
+                    t_now = math.nan
+                if starts and not math.isfinite(t_now):
+                    self.log("WARN: Live fixed settings not applied: no valid temperature to start "
+                             "the ramp from. Try again when the reading is back.")
+                    return
             for n in self.run_outputs:
                 if n not in settings:
                     self.ls350.set_heater_range(n, 0)
                     self.ls350.set_mout(n, 0.0)
+                    if self.heat_dev == "LS350":
+                        self.ls350.set_ramp_paused(n, True)
+                        if math.isfinite(t_now):
+                            self.ls350.pin_idle(n, t_now)
                     self.handover_state.active_range[n] = 0
                     self.handover_state.active_mout[n] = 0.0
                     stop_mout_bleed(self.handover_state, n)
             for n, vals in settings.items():
-                self.ls350.send_output_settings(n, *vals)
+                if self.heat_dev == "LS350":
+                    # A heater change may have taken the input from this output
+                    # (30 Dec 2026, likely, not proven). Writes only if needed.
+                    self.ls350.prepare_output(n, self.params['input'])
+                if n in starts:
+                    self.ls350.start_ramp_single(n, self.params['target'], self.params['rate'], t_now)
+                    # The setpoint starts at T, so a pause of the lag guard is over.
+                    self.lag_watchdog.paused, self.lag_retry = False, None
+                # Set first: if a reply is lost the output may be on, and a trip must be seen.
                 self.handover_state.active_range[n] = int(vals[4])
                 self.handover_state.active_mout[n] = float(vals[3])
+                self.ls350.send_output_settings(n, *vals)
                 stop_mout_bleed(self.handover_state, n)
                 self.log(f"Applied Out {n}: P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} MOUT={vals[3]:g}% R{vals[4]}")
                 self._csv_note(f"manual out{n} P{vals[0]:g}/I{vals[1]:g}/D{vals[2]:g} M{vals[3]:g} R{vals[4]}")
             self._switch = None      # an unfinished zone change is replaced by these settings
+            self._clear_refused_status()
             active_outs = sorted(settings.keys())
             self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
             self._update_pid_tile()
         except HeaterTripped as e:
             self._stop_for_trip(self._trip_text(e.output, 0, detail=str(e)))
         except Exception as e:
-            self.log(f"ERROR applying fixed PID: {e}")
+            self.log(f"ERROR applying fixed PID: {e}. Not finished, a heater may be off: apply again.")
+            self._set_status("LIVE SETTINGS NOT FINISHED: APPLY AGAIN", self.CLR_ACCENT_RED)
+            self._beep()
 
     # ------------------------------------------------------- heater & sensor setup
 
@@ -5674,8 +5734,24 @@ class CCRTempControlGUI:
             for n in (1, 2):
                 self.ls350.set_heater_range(n, 0)
                 self.ls350.set_mout(n, 0.0)
-            for n in self.run_outputs:
+            # Prepare the output that heats first last (30 Dec 2026): on a
+            # Model 350 with firmware 1.7, OUTMODE on the same input may clear
+            # the other output's input (likely, not proven).
+            first = (HEATER_OUTPUTS[self.zones[select_zone(self.zones, current_t)][1]]
+                     if mode == 'zones' else self.run_outputs)
+            for n in sorted(self.run_outputs, key=lambda n: n in first):
                 self.ls350.prepare_output(n, inp)
+            self._both_allowed = False
+            uses_both = (any(z[1] == 3 for z in self.zones)
+                         if mode == 'zones' else self.run_outputs == (1, 2))
+            if self.heat_dev == "LS350" and uses_both:
+                want = self.ls350.INPUT_NUMBERS[inp]
+                if any(self.ls350.get_output_mode(n)["input"] != want for n in (1, 2)):
+                    raise RuntimeError(
+                        f"The LS350 did not let input {inp} control Out 1 and Out 2 together. "
+                        "Use one output per zone."
+                    )
+                self._both_allowed = True
             self.ls350.pin_setpoints(self.run_outputs, current_t)
 
             if mode == 'zones':
@@ -5738,10 +5814,17 @@ class CCRTempControlGUI:
                     self._heater_off_unconfirmed = True
                     self.log(f"CRITICAL: partial-start aborted while {self.heat_dev} disconnected; heater state unknown.")
             self._close_data_file(status=f"start failed: {e}")
+            if touched:
+                self._beep()                      # no pop-up here
+            if getattr(self, "_heater_off_unconfirmed", False):
+                self._set_status(f"HEATER OFF NOT CONFIRMED — CHECK {self.heat_dev} FRONT PANEL", self.CLR_ACCENT_RED)
+            else:
+                self._set_status(f"ERROR: {str(e)[:60]}", self.CLR_ACCENT_RED)
             self._refresh_states()
             if self.ls350.is_connected:
                 self._schedule_poll(500)
-            messagebox.showerror("Start Error", str(e))
+            if not touched:
+                messagebox.showerror("Start Error", str(e))
 
     def stop_ramp(self, reason="Stopped by user", turn_off=True, banner_color=None):
         was_running = self.is_running
@@ -6643,6 +6726,14 @@ class CCRTempControlGUI:
 
     def _set_status(self, text, color):
         self.lbl_status.config(text=text, bg=color)
+
+    def _clear_refused_status(self):
+        """Put the run status back after a refused or unfinished live change."""
+        text = str(self.lbl_status.cget('text'))
+        if self.is_running and ("REFUSED" in text or "NOT FINISHED" in text):
+            p = self.params
+            self._set_status(f"HOLDING AT {p['target']:g} K (HEATER ON)" if self.reached
+                             else f"RAMPING TO {p['target']:g} K @ {p['rate']:g} K/min", self.CLR_OK_GREEN)
 
     def _beep(self):
         try:

@@ -470,6 +470,159 @@ def test_ls350_handover_turns_old_heater_off_before_new_on():
     assert w[-1] == "SETP 2,6.000"          # idle output pinned to T_meas
 
 
+def test_handover_order_in_all_18_ccr_modules():
+    """All 18 CCR copies switch the old output off before the first write to
+    the new output, and turn the new RANGE on last before pinning idle."""
+    assert len(ALL_CCR_FILES) == 18
+    for rel in ALL_CCR_FILES:
+        mod = _load(rel)
+        for f_out, t_out, r_to in ((2, 1, 4), (1, 2, 5)):
+            inst = FakeInst(
+                "LSCI,MODEL350,1234,1.7",
+                {f"RANGE? {f_out}": "5", f"RANGE? {t_out}": "0",
+                 f"OUTMODE? {f_out}": "1,1,0", f"OUTMODE? {t_out}": "1,0,0"},
+            )
+            ctl = mod.LS350Control(resource_manager=FakeRM(inst), sleep_fn=lambda s: None)
+            ctl.connect("GPIB0::12::INSTR")
+            inst.writes.clear()
+            ctl.handover(f_out, t_out, "A", (6.3, 2.0, 0.0), 30.0, r_to,
+                         target_k=300.0, rate_k_min=0.3, current_temp=6.0, carry_sp=6.4)
+            w = [c for c in inst.writes if "?" not in c]
+            assert "*RST" not in w, rel
+            first_to = next(
+                i for i, c in enumerate(w)
+                if " " in c and c.split(" ", 1)[1].startswith(f"{t_out},")
+            )
+            off = w.index(f"RANGE {f_out},0")
+            mout_off = w.index(f"MOUT {f_out},0.00")
+            on = w.index(f"RANGE {t_out},{r_to}")
+            assert off < mout_off < first_to, (rel, f_out, t_out, w)
+            assert on == len(w) - 3, (rel, f_out, t_out, w)
+            assert w[-2:] == [f"RAMP {f_out},0,0", f"SETP {f_out},6.000"], (rel, w)
+
+
+class _LabOutmodeLS350(FakeInst):
+    """Fake LS350 matching the 29 Dec 2026 lab behaviour (likely, not proven):
+    setting OUTMODE of one output to an input the other output already uses
+    clears the other output's input to 0 and sets its RANGE to 0."""
+
+    def __init__(self, active_out, active_range):
+        other = 3 - active_out
+        super().__init__(
+            "LSCI,MODEL350,1234,1.7",
+            {
+                f"RANGE? {active_out}": str(active_range),
+                f"RANGE? {other}": "0",
+                f"OUTMODE? {active_out}": "1,1,0",
+                f"OUTMODE? {other}": "1,0,0",
+            },
+        )
+        self.both_on = False
+
+    def _check_both(self):
+        if int(self.state["RANGE? 1"]) > 0 and int(self.state["RANGE? 2"]) > 0:
+            self.both_on = True
+
+    def write(self, cmd):
+        super().write(cmd)
+        head, _, args = cmd.partition(" ")
+        parts = [p.strip() for p in args.split(",")]
+        if head == "OUTMODE" and len(parts) >= 4:
+            out, inp = int(parts[0]), int(parts[2])
+            other = 3 - out
+            om = self.state.get(f"OUTMODE? {other}", "0,0,0").split(",")
+            if inp != 0 and int(om[1]) == inp:
+                self.state[f"OUTMODE? {other}"] = f"{om[0]},0,{om[2]}"
+                self.state[f"RANGE? {other}"] = "0"
+        self._check_both()
+
+
+class _AnyCmdDropsOldLS350(FakeInst):
+    """Stricter fake: ANY command addressed to new_out switches old_out off."""
+
+    def __init__(self, old_out, old_range):
+        new_out = 3 - old_out
+        self.old_out, self.new_out = old_out, new_out
+        super().__init__(
+            "LSCI,MODEL350,1234,1.7",
+            {
+                f"RANGE? {old_out}": str(old_range),
+                f"RANGE? {new_out}": "0",
+                f"OUTMODE? {old_out}": "1,1,0",
+                f"OUTMODE? {new_out}": "1,1,0",
+            },
+        )
+        self.both_on = False
+
+    def _maybe_drop(self, cmd):
+        head, _, args = cmd.partition(" ")
+        first = args.split(",", 1)[0].strip()
+        if first == str(self.new_out) and head != "*IDN?":
+            self.state[f"RANGE? {self.old_out}"] = "0"
+
+    def write(self, cmd):
+        self._maybe_drop(cmd)
+        super().write(cmd)
+        if int(self.state["RANGE? 1"]) > 0 and int(self.state["RANGE? 2"]) > 0:
+            self.both_on = True
+
+    def query(self, cmd):
+        if cmd != "*IDN?":
+            self._maybe_drop(cmd)
+        return super().query(cmd)
+
+
+def _old_handover_order(ctl, from_output, to_output, control_input, pid,
+                        mout_to, range_to, target_k, rate_k_min, current_temp, carry_sp):
+    """Pre-30-Dec-2026 handover order: configures to_output before RANGE from,0."""
+    ctl._write(f"RAMP {to_output},0,0")
+    ctl._write(f"SETP {to_output},{carry_sp:.3f}")
+    ctl.prepare_output(to_output, control_input)
+    ctl.set_pid(to_output, *pid)
+    ctl.set_mout(to_output, mout_to)
+    ctl._write(f"RAMP {to_output},1,{rate_k_min:g}")
+    ctl._write(f"SETP {to_output},{target_k:.3f}")
+    ctl.set_heater_range(from_output, 0)
+    ctl.set_mout(from_output, 0.0)
+    ctl.set_heater_range(to_output, int(range_to))
+    ctl.pin_idle(from_output, current_temp, stop_ramp_first=True)
+
+
+def test_handover_old_order_trips_and_new_order_succeeds_both_directions():
+    """Both directions (2->1 and 1->2) against both the lab-like OUTMODE fake
+    and the stricter any-command-to-new-output fake."""
+    for fake_cls in (_LabOutmodeLS350, _AnyCmdDropsOldLS350):
+        for f_out, t_out, r_from, r_to in ((2, 1, 5, 4), (1, 2, 4, 5)):
+            # 1. Old order trips TripSafeLS350 when RANGE from,0 runs last
+            inst_old = fake_cls(f_out, r_from)
+            ctl_old = M.TripSafeLS350(resource_manager=FakeRM(inst_old), sleep_fn=lambda s: None)
+            ctl_old.connect("GPIB0::12::INSTR")
+            assert ctl_old.get_heater_range(f_out) == r_from
+            try:
+                _old_handover_order(ctl_old, f_out, t_out, "A", (6.3, 2.0, 0.0),
+                                    25.0, r_to, 300.0, 0.5, 6.0, 6.2)
+            except M.HeaterTripped as exc:
+                assert exc.output == f_out and "gone off by itself" in str(exc)
+            else:
+                raise AssertionError(f"Old order did not trip on {fake_cls.__name__} {f_out}->{t_out}")
+            assert inst_old.state[f"RANGE? {t_out}"] == "0"
+
+            # 2. New order completes cleanly with no trip and never both heaters on
+            inst_new = fake_cls(f_out, r_from)
+            ctl_new = M.TripSafeLS350(resource_manager=FakeRM(inst_new), sleep_fn=lambda s: None)
+            ctl_new.connect("GPIB0::12::INSTR")
+            assert ctl_new.get_heater_range(f_out) == r_from
+            inst_new.writes.clear()
+            ctl_new.handover(f_out, t_out, "A", (6.3, 2.0, 0.0), 25.0, r_to,
+                             target_k=300.0, rate_k_min=0.5, current_temp=6.0, carry_sp=6.2)
+            assert not inst_new.both_on
+            assert inst_new.state[f"RANGE? {f_out}"] == "0"
+            assert inst_new.state[f"RANGE? {t_out}"] == str(r_to)
+            assert ctl_new.on_range[f_out] == 0 and ctl_new.on_range[t_out] == r_to
+            w = [c for c in inst_new.writes if "?" not in c]
+            assert w.index(f"SETP {t_out},6.200") < w.index(f"RAMP {t_out},1,0.5") < w.index(f"SETP {t_out},300.000")
+
+
 def test_lower_power_first_ordering():
     ctl, inst = _ls350({"RANGE? 1": "5"})
     ctl.send_output_settings(1, 6.3, 2.0, 0.0, 0.0, 4)
