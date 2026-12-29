@@ -209,3 +209,6 @@ def mock_tkinter():
             'warnings': sys.modules['warnings'],
         }):
             yield
+    # A program that chose TkAgg left the stub above in pyplot; matplotlib 3.5
+    # (lab PC) keeps it, and the next test that plots fails.
+    plt.switch_backend('Agg')

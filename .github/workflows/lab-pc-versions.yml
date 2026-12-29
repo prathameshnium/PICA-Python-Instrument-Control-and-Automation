@@ -1,0 +1,169 @@
+# Will PICA work on the lab PC?
+#
+# The lab PC keeps an older Python and older packages, because other programs
+# there use them too. This workflow runs the whole test suite with exactly those
+# versions, so a change that needs something newer turns red here before it
+# reaches the lab.
+#
+#   green: PICA works with the lab PC's Python and packages.
+#   red:   it does not. Do not update the lab PC to this commit.
+#
+# It cannot test the instruments, their drivers or the GPIB bus: GitHub's
+# machines have none, and they run Windows Server. The instruments in the tests
+# are simulated.
+#
+# The versions below belong to the lab PC, not to PICA, and the packages in
+# requirements.txt and pyproject.toml are not installed here. So DO NOT update
+# them together with PICA's requirements. Change them only after the lab PC
+# itself was changed.
+#
+# This file is public: only version numbers belong in it. No names, folder
+# paths, addresses or serial numbers.
+
+name: Lab PC versions
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths-ignore:
+      - 'docs/**'
+      - 'paper/**'
+      - 'publications/**'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'LICENSE'
+      - 'CODE_OF_CONDUCT.md'
+      - '.gitattributes'
+  pull_request:
+    branches: [ "main", "master" ]
+    paths-ignore:
+      - 'docs/**'
+      - 'paper/**'
+      - 'publications/**'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'LICENSE'
+      - 'CODE_OF_CONDUCT.md'
+      - '.gitattributes'
+  workflow_dispatch:          # "Run workflow" button in the Actions tab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LAB_PYTHON: "3.10.11"
+  # What PICA uses on the lab PC (checked in Dec 2026). psutil and zeroconf are
+  # missing there, so they are left out here too. PyMeasure 0.10.0 needs the old
+  # setuptools (pkg_resources).
+  LAB_PACKAGES: >-
+    numpy==1.22.4
+    pandas==1.4.2
+    matplotlib==3.5.2
+    PyVISA==1.12.0
+    PyMeasure==0.10.0
+    pyvisa-py==0.5.3
+    Pillow==9.1.1
+    pyserial==3.5
+    pyusb==1.2.1
+    scipy==1.13.0
+    gpib-ctypes==0.3.0
+    pyqtgraph==0.12.4
+    kiwisolver==1.4.2
+    packaging==23.2
+    python-dateutil==2.8.2
+    pytz==2022.1
+    typing_extensions==4.2.0
+    cycler==0.11.0
+    fonttools==4.33.3
+    pyparsing==3.0.9
+    six==1.16.0
+    setuptools==65.5.0
+  # Only to run the tests; pinned so that this check does not change by itself.
+  # A newer exceptiongroup would need a newer typing_extensions than the lab has.
+  TEST_PACKAGES: >-
+    pytest==9.1.1
+    pytest-xdist==3.9.0
+    exceptiongroup==1.2.2
+    colorama==0.4.6
+    execnet==2.1.2
+    iniconfig==2.3.1
+    pluggy==1.7.0
+    pygments==2.21.1
+    tomli==2.5.0
+
+jobs:
+  test:
+    name: Lab PC versions (part ${{ matrix.part }} of 2)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    env:
+      PICA_REAL_WINDOWS: "1"                    # see test.yml
+      PICA_TEST_SHARD: "${{ matrix.part }}/2"
+      UV_LINK_MODE: copy
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Set up the lab PC's Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ env.LAB_PYTHON }}
+        architecture: x64
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+
+    # bash stops at the first command that fails; PowerShell would go on.
+    # --no-deps: nothing that is not in the two lists above.
+    - name: Install the lab PC's packages
+      shell: bash
+      run: |
+        uv pip install --system --no-deps ${{ env.LAB_PACKAGES }} ${{ env.TEST_PACKAGES }}
+        python --version
+        uv pip list --system
+        python -c "import tkinter, numpy, pandas, matplotlib, PIL, pyvisa, pyvisa_py, serial; from pymeasure.instruments.keithley import Keithley2400, Keithley6517B"
+
+    # PICA itself is not installed: the lab PC runs it from the unpacked ZIP.
+    - name: Run All Tests
+      run: python -B -m pytest -p no:cacheprovider -n auto --dist loadgroup --junitxml=junit.xml tests/
+
+    # Each part has more than 5000 tests. Skipped tests must not count as a yes.
+    - name: Did the tests really run?
+      shell: python
+      run: |
+        import xml.etree.ElementTree as ET
+        suites = list(ET.parse("junit.xml").getroot().iter("testsuite"))
+        count = lambda key: sum(int(s.get(key, 0)) for s in suites)
+        ran = count("tests") - count("skipped")
+        print(f"{ran} tests ran, {count('skipped')} skipped")
+        if ran < 4000:
+            raise SystemExit("Too few tests ran")
+
+  answer:
+    name: Works on the lab PC?
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - name: Yes or no
+      env:
+        RESULT: ${{ needs.test.result }}
+      run: |
+        if [ "$RESULT" = "success" ]; then
+          echo "**YES.** All tests pass with the lab PC's Python and packages (instruments simulated)." >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "**NO.** Do not update the lab PC to this commit. See the failed tests in the parts above." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+        fi

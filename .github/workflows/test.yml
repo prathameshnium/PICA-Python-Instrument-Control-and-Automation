@@ -44,7 +44,7 @@ env:
 # PICA_TEST_SHARD tells tests/conftest.py which files to collect. The job
 # "Every test ran exactly once" compares the parts with an unsplit collection,
 # and the coverage job joins their data into one upload per platform.
-# 15 jobs start at once here and up to 3 in the other workflows; a free GitHub
+# 15 jobs start at once here and up to 5 in the other workflows; a free GitHub
 # account runs 20 at a time, so further parts would only wait in the queue.
 jobs:
   test:
