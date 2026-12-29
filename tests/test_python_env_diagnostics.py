@@ -175,13 +175,13 @@ def _verdicts(monkeypatch, versions):
     return table, problems, warnings
 
 
-def test_the_lab_pc_of_28_dec_is_told_about_pymeasure(monkeypatch):
-    """It had PyMeasure 0.10.0 and the check said "ok" for every old package."""
+def test_the_lab_pc_of_28_dec_can_measure(monkeypatch):
+    """PyMeasure 0.10.0 is tested too, so its packages may stay as they are."""
     table, problems, warnings = _verdicts(monkeypatch, {
         "numpy": "1.22.4", "pandas": "1.4.2", "matplotlib": "3.5.2", "pyvisa": "1.12.0",
         "pymeasure": "0.10.0", "pyvisa-py": "0.5.3", "pillow": "9.1.1"})
-    assert len(problems) == 1 and "PyMeasure 0.10.0" in problems[0] and "0.15.0" in problems[0]
-    assert "TOO OLD" in table["pymeasure"] and "DIFFERENT" in table["numpy"]
+    assert problems == [] and not any("PyMeasure" in w for w in warnings)
+    assert table["pymeasure"].rstrip().endswith("ok (also tested)") and "DIFFERENT" in table["numpy"]
     assert any("psutil is not installed" in w for w in warnings)
     assert any("zeroconf is not installed" in w for w in warnings)
 
@@ -193,6 +193,13 @@ def test_a_newer_pymeasure_is_wrong_too_and_the_pinned_set_is_clean(monkeypatch)
     assert all(ln.rstrip().endswith("ok") for ln in table.values())
     _table, problems, _w = _verdicts(monkeypatch, dict(pins, pymeasure="0.16.0"))
     assert len(problems) == 1 and "0.16.0" in problems[0]
+
+
+def test_an_untested_old_pymeasure_is_still_a_problem(monkeypatch):
+    pins, _path = env.read_requirements_file()
+    for old in ("0.9.0", "0.11.0", "0.14.0"):
+        table, problems, _w = _verdicts(monkeypatch, dict(pins, pymeasure=old))
+        assert len(problems) == 1 and old in problems[0] and "TOO OLD" in table["pymeasure"]
 
 
 def test_a_missing_or_very_old_main_package_is_still_a_problem(monkeypatch):

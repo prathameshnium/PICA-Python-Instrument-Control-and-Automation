@@ -67,7 +67,7 @@ myst:
 * **PyMeasure Documentation**
     * **Creator:** PyMeasure Developers
     * **Link:** [https://pymeasure.readthedocs.io/](https://pymeasure.readthedocs.io/)
-    * **Version Note:** PICA requires PyMeasure 0.15.0 exactly; 0.16.0 changed the Keithley 6517B and 2400 drivers.
+    * **Version Note:** PICA installs PyMeasure 0.15.0 and is also tested with 0.10.0; 0.16.0 changed the Keithley 6517B and 2400 drivers.
 
 * **Keithley 2400 SourceMeter (PyMeasure API)**
     * **Creator:** PyMeasure Developers

@@ -93,6 +93,8 @@ OLDEST_THAT_WORKED = {
     "psutil": "5.9.8", "zeroconf": "0.113.0",
 }
 EXACT_VERSION_ONLY = {"pymeasure"}
+# Also tested with PICA (tests/test_pymeasure_versions.py), so equally good.
+ALSO_TESTED = {"pymeasure": ("0.10.0",)}
 NOT_NEEDED_TO_MEASURE = {"pyvisa-py", "psutil", "zeroconf"}
 
 # Not required. Their absence is worth a line, never a failure.
@@ -320,6 +322,8 @@ def probe_packages(pins, pins_path):
             found_text = found
             if not pinned or same_version(found, pinned):
                 verdict = "ok"
+            elif any(same_version(found, v) for v in ALSO_TESTED.get(key, ())):
+                verdict = "ok (also tested)"
             elif not version_at_least(found, oldest):
                 verdict = "TOO OLD"
                 stops.append(

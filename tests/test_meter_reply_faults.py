@@ -89,6 +89,12 @@ def k6517b(meter):
 
         def close(self):
             pass
+
+        if not hasattr(Adapter, "_write"):    # PyMeasure 0.10: no underscore names
+            def ask(self, command):
+                self._write(command)
+                return self._read()
+            write, read = _write, _read
     adapter = Fake()
     adapter.connection = meter            # as with a real VISA session
     return Keithley6517B(adapter)
@@ -529,7 +535,7 @@ class Source(Meter):
     """A 6517B that remembers its source voltage, output and function."""
 
     def __init__(self, clock, bad=None, reading=GOOD, idn=IDN):
-        super().__init__(clock, {":READ?": reading, ":MEAS?": reading, "*IDN?": idn, "SYST:ERR?": '0,"No error"',
+        super().__init__(clock, {":READ?": reading, ":MEAS?": reading, "*IDN?": idn, "SYST:ERR?": '0,"No error"', ":system:error?": '0,"No error"',
                                  ":SOUR:VOLT?": "0", "OUTP?": "0", ":OUTP?": "0"}, bad)
         self.volts_when_on, self.function = [], "VOLT"
 

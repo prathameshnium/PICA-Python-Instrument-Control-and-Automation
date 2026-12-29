@@ -20,6 +20,31 @@ import math
 import time
 from pymeasure.instruments.keithley import Keithley6517B
 
+# --- PYMEASURE 0.10 BLOCK (same in every program that uses PyMeasure) ---
+try:
+    from pymeasure.adapters import Adapter as _PyMeasureAdapter
+    if not hasattr(_PyMeasureAdapter, "close"):     # only 0.10; 0.15 has its own
+        def _close_adapter(adapter):
+            if adapter.connection is not None:
+                adapter.connection.close()
+        _PyMeasureAdapter.close = _close_adapter
+
+        # As in 0.15. The 0.10 one reads twice after a short reply (a timeout)
+        # and never ends on a reply that is no number.
+        def _check_errors(instrument):
+            errors = []
+            while True:
+                err = instrument.values("SYST:ERR?")
+                if int(err[0]) == 0:
+                    return errors
+                errors.append(err)
+        from pymeasure.instruments import keithley as _pymeasure_keithley
+        _pymeasure_keithley.Keithley2400.check_errors = _check_errors
+        _pymeasure_keithley.Keithley6517B.check_errors = _check_errors
+except Exception:       # PyMeasure missing: the program says so itself
+    pass
+# --- END OF PYMEASURE 0.10 BLOCK ---
+
 K6517B_OVERFLOW = 9.9e37
 K6517B_LOW_RANGE_V = 100.0
 K6517B_MAX_VOLTAGE_V = 1000.0

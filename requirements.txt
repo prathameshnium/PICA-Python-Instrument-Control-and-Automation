@@ -6,6 +6,7 @@ pandas==2.3.3  # PyMeasure 0.15.0 needs pandas below 3
 matplotlib==3.10.9
 PyVISA==1.16.2
 # PyMeasure 0.16.0 changed how 6517B replies are read and rewrote the Keithley 2400 driver: test both before updating.
+# PICA is also tested with PyMeasure 0.10.0 (tests/test_pymeasure_versions.py).
 PyMeasure==0.15.0
 pyvisa-py==0.8.1
 # scipy: not imported by PICA, so not required; add it back if a future module needs fits or interpolation

@@ -785,7 +785,8 @@ def test_sweep_legend_adds_a_column_per_25_loops_and_redraws_fast():
         gui.redraw()
         gui.figure.canvas.draw()
         leg = gui.ax_lin.get_legend()
-        assert leg._ncols == ncol and len(leg.texts) == n, n
+        ncols = leg._ncols if hasattr(leg, "_ncols") else leg._ncol     # matplotlib 3.5: _ncol
+        assert ncols == ncol and len(leg.texts) == n, n
         assert len(gui.ax_lin.lines) + len(gui.ax_log.lines) <= 24, n
         assert time.time() - t0 < 5, n
 

@@ -84,6 +84,31 @@ except ImportError:
 
 import runpy
 
+# --- PYMEASURE 0.10 BLOCK (same in every program that uses PyMeasure) ---
+try:
+    from pymeasure.adapters import Adapter as _PyMeasureAdapter
+    if not hasattr(_PyMeasureAdapter, "close"):     # only 0.10; 0.15 has its own
+        def _close_adapter(adapter):
+            if adapter.connection is not None:
+                adapter.connection.close()
+        _PyMeasureAdapter.close = _close_adapter
+
+        # As in 0.15. The 0.10 one reads twice after a short reply (a timeout)
+        # and never ends on a reply that is no number.
+        def _check_errors(instrument):
+            errors = []
+            while True:
+                err = instrument.values("SYST:ERR?")
+                if int(err[0]) == 0:
+                    return errors
+                errors.append(err)
+        from pymeasure.instruments import keithley as _pymeasure_keithley
+        _pymeasure_keithley.Keithley2400.check_errors = _check_errors
+        _pymeasure_keithley.Keithley6517B.check_errors = _check_errors
+except Exception:       # PyMeasure missing: the program says so itself
+    pass
+# --- END OF PYMEASURE 0.10 BLOCK ---
+
 
 def _is_gpib_address(resource, hint):
     """True if resource is on the GPIB primary address named in hint, such
@@ -847,14 +872,18 @@ class PyroelectricBackend:
         def keep(reply):
             raw.append(reply)
             return reply
-        self.keithley.preprocess_reply = keep
+        # PyMeasure 0.15 calls this on the instrument, 0.10 on its adapter.
+        hooks = [h for h in (self.keithley, getattr(self.keithley, "adapter", None)) if h is not None]
+        for hook in hooks:
+            hook.preprocess_reply = keep
         try:
             value = self.keithley.current
         except (TypeError, IndexError):
             value = None
             raw = raw or ["?"]
         finally:
-            self.keithley.preprocess_reply = None
+            for hook in hooks:
+                hook.preprocess_reply = None
         if value is None and raw and not is_6517b_overflow(raw[-1]):
             raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
         # After a power cut the 6517B wakes up in its volts function; the unit

@@ -49,7 +49,8 @@ def library_attributes(kind):
         return set(dir(socket.socket))
     if kind == "adapter":
         from pymeasure.adapters import VISAAdapter
-        return set(dir(VISAAdapter)) | {"connection", "manager", "resource_name", "query_delay", "log"}
+        # close: PyMeasure 0.10 has none, the PYMEASURE 0.10 BLOCK adds it (tests/test_pymeasure_versions.py).
+        return set(dir(VISAAdapter)) | {"connection", "manager", "resource_name", "query_delay", "log", "close"}
     if kind.startswith("pm:"):
         from pymeasure.instruments import keithley
         return set(dir(getattr(keithley, kind[3:]))) | {"adapter", "name", "isShutdown", "SCPI", "log",
