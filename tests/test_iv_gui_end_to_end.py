@@ -155,6 +155,7 @@ class FakeK6517B:
         self._sv = 0.0
         self.output_on = False
         self.adapter = SimpleNamespace(
+            connection=SimpleNamespace(timeout=2000, clear=lambda: None),
             close=lambda: self.events.append(("adapter.close", ())))
         self.fail_after_reads = None
         self.reads = 0
@@ -476,6 +477,7 @@ def _run(sim):
         print("SKIP (no Tk)")
         return
     del FAIL[:]
+    real_sleep = time.sleep
     try:
         with tempfile.TemporaryDirectory() as tmp:
             sim(tmp)
@@ -484,6 +486,8 @@ def _run(sim):
             pytest.skip(f"Tk root unavailable in this process: {e}")
         print(f"SKIP (Tk root unavailable: {e})")
         return
+    finally:
+        time.sleep = real_sleep       # a failed run must not disturb the tests after it
     assert not FAIL, "failed checks: " + "; ".join(FAIL)
 
 
