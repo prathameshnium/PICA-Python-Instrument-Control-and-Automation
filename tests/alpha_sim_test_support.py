@@ -88,6 +88,11 @@ class SimAlphaDevice:
             s._srq_ready = False
 
 
+REAL_IDN = ("ALPHA Analyzer, Novocontrol Technologies, "
+            "6.25_200_40_284_ANB_16012009_G2")
+REPLY_END = "\x00\r"        # after every reply of the lab Alpha (28 Dec 2026)
+
+
 class SimAlphaSession:
     def __init__(self, dev, sid):
         self.dev = dev
@@ -133,8 +138,8 @@ class SimAlphaSession:
             raise SimVisaErr(VI_ERROR_TMO, cmd)
         if self.dev.unread:
             self.dev.unread.append(reply)
-            return self.dev.unread.pop(0)
-        return reply
+            reply = self.dev.unread.pop(0)
+        return reply + REPLY_END
 
     def _reply(self, cmd):
         self.dev.log.append((self.sid, cmd))
@@ -145,7 +150,7 @@ class SimAlphaSession:
             if override is not None:
                 return override
         if cmd == "*IDN?":
-            return "ALPHA Analyzer, Novocontrol Technologies,FAKE"
+            return REAL_IDN
         if cmd == "INTTYP?":
             return f"INTTYP={ZG4_INTERFACE_CODE} 12345"
         if cmd == "MODE=IMP":

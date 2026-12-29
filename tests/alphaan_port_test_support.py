@@ -45,8 +45,9 @@ class FakeAlpha:
     (Issue 7/2019 Rev. 3.5, pp. 106, 107 and 138).
     """
 
-    def __init__(self, answers=None, srq_raises=False):
+    def __init__(self, answers=None, srq_raises=False, reply_end="\x00\r"):
         self.traffic = []
+        self.reply_end = reply_end      # of the lab Alpha, 28 Dec 2026
         self.answers = dict(answers or {})
         self.answers.setdefault("ZRE?", "ZRE=1.0E+05 -2.0E+06 1.0E+03 2 1")
         self.answers.setdefault("INTTYP?", "INTTYP=5 284")
@@ -72,7 +73,7 @@ class FakeAlpha:
             answer = answer.pop(0) if answer else "OK"
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return answer + self.reply_end if isinstance(answer, str) else answer
 
     def _state_answer(self, command):
         """The answer to a query about a setting or task; "OK" otherwise."""
@@ -100,7 +101,8 @@ class FakeAlpha:
 
     def read(self):
         self.traffic.append(("read", None))
-        return self.answers.get("__read__", "OK")
+        answer = self.answers.get("__read__", "OK")
+        return answer + self.reply_end if isinstance(answer, str) else answer
 
     def read_stb(self):
         return 0x41

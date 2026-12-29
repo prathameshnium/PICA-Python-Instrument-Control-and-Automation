@@ -114,6 +114,14 @@ def test_alpha_that_answers_is_reported_in_one_sentence():
     assert inst.closed and rm.closed
 
 
+def test_the_nul_after_a_real_reply_is_in_the_log_line_but_not_in_the_headline():
+    """The lab Alpha ends every reply with b"\\x00\\r" (28 Dec 2026)."""
+    inst = FakeInstrument({"*IDN?": "ALPHA Analyzer, G2\x00\r", "INTTYP?": "INTTYP=5 284\x00\r"})
+    ok, headline, lines, _rm = _run(inst)
+    assert ok and headline.endswith("G2") and "\x00" not in headline + "".join(lines)
+    assert any(r"G2\x00" in line for line in lines), "the log still shows the raw reply"
+
+
 def test_another_instrument_gets_idn_only():
     inst = FakeInstrument({"*IDN?": "Keysight Technologies,E4991B,MY1,A.01"})
     ok, headline, _, rm = _run(inst)

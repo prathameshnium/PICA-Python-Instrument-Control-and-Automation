@@ -437,7 +437,6 @@ class Bench:
     def _ccr(self, p, _sweeps, out):
         mod, dev = self.mod, self.dev
         self.monkeypatch.setattr(mod, "LS_COMMAND_GAP_S", 0.0)      # a real pause between LS340 commands
-        dev.tail = "\r"         # csv.writer of Python 3.10 refuses the NUL in *IDN?
         cls, ls350, cfg = {
             CCR[0]: ("DielectricCCRHeatingGUI", ccr.FakeLS350(t0=4.0, goal=10.0, step=0.25),
                      lambda **k: ccr.heating_cfg(mod, p["frequencies"], target=10.0, **k)),

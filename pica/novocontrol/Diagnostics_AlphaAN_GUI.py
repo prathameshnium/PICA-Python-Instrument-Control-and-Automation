@@ -218,8 +218,9 @@ def run_checks(address, emit, visa=None, find_windows=None):
         for cmd in ("*IDN?", "INTTYP?"):
             t = time.monotonic()
             try:
-                answers[cmd] = safe_query(inst, cmd).strip()
-                emit(f"  {cmd:8} -> {answers[cmd]!r}  "
+                reply = safe_query(inst, cmd).strip()
+                answers[cmd] = reply.strip(" \t\r\n\x00\x10")
+                emit(f"  {cmd:8} -> {reply!r}  "
                      f"({time.monotonic() - t:.2f} s)")
             except Exception as exc:
                 emit(f"  {cmd:8} FAILED after {time.monotonic() - t:.2f} s: "

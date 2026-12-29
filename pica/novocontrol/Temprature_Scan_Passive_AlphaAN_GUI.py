@@ -1246,7 +1246,9 @@ class AlphaAN_Backend:
                         except Exception as clear_exc:
                             print(f"  Device clear failed: {clear_exc}")
                         idn = inst.query("*IDN?")
-                    return idn
+                    # The Alpha ends its ID text with a NUL (lab, 23 Oct and 28 Dec 2026);
+                    # Python 3.10 cannot write that to a CSV file.
+                    return idn.strip(" \t\r\n\x00\x10")
                 except Exception as exc:
                     code = visa_error_code(exc)
                     if code not in (VI_ERROR_NLISTENERS, VI_ERROR_TMO):
@@ -1405,7 +1407,7 @@ class AlphaAN_Backend:
         except Exception as e:
             return f"MBK failed: {e}"
         try:
-            state = self.instrument.query("ZTSTAT?").strip()
+            state = self.instrument.query("ZTSTAT?").strip(" \t\r\n\x00\x10")
         except Exception as e:
             state = f"ZTSTAT? failed: {e}"
         return state

@@ -228,6 +228,46 @@ def test_no_fixed_one_second_sleep_follows_rst_directly():
     assert source.count("self._reset_and_set_impedance_mode()") == 2
 
 
+# --------------------------------------------- NUL at the end of the ID text
+
+def test_no_program_passes_on_the_nul_at_the_end_of_the_id_text():
+    """The lab Alpha ends every reply with b"\\x00\\r" (23 Oct, 28 Dec 2026).
+    str.strip() keeps the NUL, and csv.writer on Python 3.10 refuses it: the
+    three CCR programs stopped at Start when they wrote the file header."""
+    folder = os.path.dirname(MODULE_PATH)
+    paths = [os.path.join(d, f) for d in (folder, os.path.join(folder, "Instrument_Control"))
+             for f in sorted(os.listdir(d)) if f.endswith(".py")]
+    checked = 0
+    for path in paths:
+        with open(path, encoding="utf-8") as fh:
+            if "query_idn_until_answered" not in fh.read() or "32bit" in path:
+                continue            # 32-bit: test_alphaan_32bit_transport.py
+        name = os.path.basename(path)[:-3]
+        module = _load("nul_" + name, path)
+        raw = ALPHA_IDN + "\x00\r"
+        # The Alpha answers at once, and after a try that timed out.
+        for answers in ([raw], [VI_ERROR_TMO, raw, raw]):
+            fake = FakeAlpha({"*IDN?": answers})
+            with patch.object(module.time, "sleep"):
+                if hasattr(module, "AlphaAN_Backend"):
+                    backend = module.AlphaAN_Backend()
+                    backend.instrument = fake
+                    idn = backend._query_idn_until_answered(30, "while connecting")
+                else:
+                    idn = module.query_idn_until_answered(fake, 30, "while connecting")
+            assert idn == ALPHA_IDN, f"{name}: {idn!r}"
+        # The status text after a failed point goes into logs and files too.
+        fake = FakeAlpha({"MBK": "OK\x00\r", "ZTSTAT?": "ZTSTAT=1 3\x00\r"})
+        if hasattr(module, "AlphaAN_Backend"):
+            backend.instrument = fake
+            state = backend.abort_and_diagnose()
+        else:
+            state = module.abort_and_diagnose(fake)
+        assert state == "ZTSTAT=1 3", f"{name}: {state!r}"
+        checked += 1
+    assert checked == 15
+
+
 # --------------------------------------------- Controller-In-Charge
 
 def _connect(fake):
@@ -376,6 +416,15 @@ def test_scan_clears_a_not_cic_board_once_and_finds_the_alpha():
         gui._scan_for_visa()
     assert rm.ifc == ["IFC"], "Interface Clear must be sent once per board"
     assert ALPHA_IDN in gui.visa_combobox["selected"]
+
+
+def test_scan_shows_the_id_text_without_the_nul_at_its_end():
+    rm = FakeRM({"GPIB0::10::INSTR": FakeAlpha({"*IDN?": ALPHA_IDN + "\x00\r"})})
+    gui = _bare_gui(rm)
+    with patch.object(alpha, "PYVISA_AVAILABLE", True):
+        gui._scan_for_visa()
+    assert ALPHA_IDN in gui.visa_combobox["selected"]
+    assert "\x00" not in gui.visa_combobox["selected"]
 
 
 if __name__ == "__main__":

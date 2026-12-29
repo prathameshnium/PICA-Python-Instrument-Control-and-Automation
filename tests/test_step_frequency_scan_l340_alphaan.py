@@ -643,7 +643,7 @@ def test_a_soft_limit_still_reaches_the_worker():
 # --- Lakeshore 340 identity guard --------------------------------------------
 
 def _ls_backend(idn):
-    fake = FakeAlpha({"*IDN?": idn})       # any recording VISA stand-in
+    fake = FakeAlpha({"*IDN?": idn}, reply_end="")       # any recording VISA stand-in
     ls = mod.Lakeshore_Backend.__new__(mod.Lakeshore_Backend)
     ls.lakeshore = None
     ls.last_visa = None
@@ -688,7 +688,7 @@ def _reconnect_backend(idns):
     """A backend that was connected to a 340 at the right address and
     whose fresh session answers *IDN? with idns in turn."""
     ls, _ = _ls_backend("unused")
-    fake = _ClearingSession({"*IDN?": list(idns)})
+    fake = _ClearingSession({"*IDN?": list(idns)}, reply_end="")
     ls.rm = FakeRM(fake)
     ls.last_visa = "GPIB0::19::INSTR"
     ls.was_connected = True
