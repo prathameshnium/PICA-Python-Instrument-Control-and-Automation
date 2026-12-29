@@ -57,6 +57,7 @@ def _load(rel_path, prefix="audit_k6517b_"):
 class _FakeAdapter:
     def __init__(self):
         self.closed = False
+        self.connection = types.SimpleNamespace(timeout=2000, clear=lambda: None)
 
     def close(self):
         self.closed = True
@@ -105,11 +106,13 @@ class _FakeK6517B:
     def write(self, cmd):
         self.writes.append(cmd)
         self.calls.append(("write", cmd))
+        if cmd in (":OUTP OFF", "OUTPUT OFF"):
+            self.source_enabled = False
 
     def ask(self, cmd):
         self.queries.append(cmd)
         if cmd == ":OUTP?":
-            return self.outp_reply
+            return "1" if self.source_enabled else self.outp_reply
         return "0"
 
     def enable_source(self):
@@ -201,7 +204,7 @@ def test_h3_01_pyro_working_ls350_scpi_idn_overflow_and_shutdown(monkeypatch, tm
         open_resource=lambda addr: ls,
     )
     monkeypatch.setattr(mod.pyvisa, "ResourceManager", lambda: fake_rm)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     mod.main()
 
@@ -260,7 +263,7 @@ def test_h3_02_iv_gui_stepped_hv_ramp_stop_fallback_readback_and_adapter_close(m
     monkeypatch.setattr(mod, "PYMEASURE_AVAILABLE", True)
 
     fake_k = _FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.Keithley6517B_Backend()
     be.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "max_abs_voltage": 500.0},
@@ -294,7 +297,7 @@ def test_h3_02_iv_gui_stepped_hv_ramp_stop_fallback_readback_and_adapter_close(m
 
     # Stuck :OUTP? == "1" marks shutdown unconfirmed
     fake_k2 = _FakeK6517B(outp_reply="1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k2)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k2)
     be2 = mod.Keithley6517B_Backend()
     be2.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "max_abs_voltage": 50.0},
                                log=lambda m: None)
@@ -303,7 +306,7 @@ def test_h3_02_iv_gui_stepped_hv_ramp_stop_fallback_readback_and_adapter_close(m
 
     # Wrong *IDN? rejected before *RST
     fake_bad = _FakeK6517B(idn="LSCI,MODEL350,1,1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_bad)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_bad)
     be3 = mod.Keithley6517B_Backend()
     with pytest.raises(ConnectionError, match="not a Keithley 6517B"):
         be3.initialize_instruments({"keithley_visa": "GPIB1::12::INSTR", "max_abs_voltage": 50.0},
@@ -320,7 +323,7 @@ def test_h3_02_poling_cli_stepped_hv_ramp_idn_and_fallback(monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
 
     fake_k = _FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
     mod.main(poling_voltage=100.0, duration_s=1)
 
     assert ("enable_source", 0.0) in fake_k.calls
@@ -334,7 +337,7 @@ def test_h3_02_poling_cli_stepped_hv_ramp_idn_and_fallback(monkeypatch):
 
     # Shutdown failure triggers raw fallback + adapter.close()
     fake_k2 = _FakeK6517B(fail_shutdown=True)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k2)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k2)
     mod.main(poling_voltage=50.0, duration_s=0)
     assert ":SOUR:VOLT:LEV 0" in fake_k2.writes
     assert ":OUTP OFF" in fake_k2.writes
@@ -343,7 +346,7 @@ def test_h3_02_poling_cli_stepped_hv_ramp_idn_and_fallback(monkeypatch):
 
     # Wrong *IDN? never enables HV
     fake_bad = _FakeK6517B(idn="LSCI,MODEL350,1,1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_bad)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_bad)
     mod.main(poling_voltage=100.0, duration_s=0)
     assert not any(c[0] == "enable_source" for c in fake_bad.calls)
     assert fake_bad.adapter.closed is True
@@ -398,7 +401,7 @@ def test_h3_03_08_14_21_25_iv_l350_cli_fixes(monkeypatch, tmp_path):
             pass
 
     monkeypatch.setattr(mod, "Lakeshore350", _LSStub)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: _FakeK6517B())
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: _FakeK6517B())
     monkeypatch.setattr(
         mod, "stabilize_temperature",
         lambda ls_obj, t, safety_cutoff=None: received.update(t=t, cutoff=safety_cutoff))
@@ -431,7 +434,7 @@ def test_h3_04_ccr_k_sourcing_callback_runs_before_outp_on(rel_path):
         def write(self, cmd):
             events.append(("write", cmd))
         def query(self, cmd):
-            return '0,"No error"'
+            return "1" if "OUTP" in cmd else '0,"No error"'
 
     mod.setup_keithley_6517b(
         _K(), 20.0, sleep_fn=lambda s: None,
@@ -512,7 +515,7 @@ def test_h3_05_pyro_rejects_wrong_keithley_idn(rel_path, monkeypatch):
     ls_sess.query = _q
 
     wrong_k = _FakeK6517B(idn="KEITHLEY INSTRUMENTS INC.,MODEL 2400,1,1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: wrong_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: wrong_k)
 
     be = mod.PyroelectricBackend()
     be.rm = types.SimpleNamespace(open_resource=lambda addr: ls_sess)
@@ -640,7 +643,7 @@ def test_h3_12_current_simple_cli_finally_shutdown_and_overflow(monkeypatch, tmp
             pass
 
     fk = _FailAfterOne()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fk)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fk)
     out_file = tmp_path / "curr.dat"
 
     mod.main(output_path=str(out_file))
@@ -741,7 +744,7 @@ def test_h3_15_16_21_rt_l350_sensing_passive_opt_in_and_no_modals(monkeypatch):
     fake_rm = types.SimpleNamespace(open_resource=lambda addr, **kw: ls_sess)
     monkeypatch.setattr(mod.pyvisa, "ResourceManager", lambda: fake_rm)
     fake_k = _FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.Combined_Backend()
     be.initialize_instruments({
@@ -880,7 +883,7 @@ def test_opus_blocker1_second_ctrl_c_during_ramp_down_still_kills_hv(kind, monke
             "Poling_K6517B_Instrument_Control.py"
         )
         monkeypatch.setattr(mod.time, "sleep", lambda s: None)
-        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fk)
+        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fk)
         mod.main(poling_voltage=950.0, duration_s=0)
     elif kind == "iv_simple":
         mod = _load(
@@ -891,7 +894,7 @@ def test_opus_blocker1_second_ctrl_c_during_ramp_down_still_kills_hv(kind, monke
         monkeypatch.setattr(
             mod, "get_sweep_parameters",
             lambda: (0.0, 950.0, 2, 0.0, str(tmp_path / "iv.csv")))
-        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fk)
+        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fk)
         monkeypatch.setattr(mod, "plot_results", lambda data: None)
         mod.main()
     else:
@@ -917,7 +920,7 @@ def test_opus_blocker1_second_ctrl_c_during_ramp_down_still_kills_hv(kind, monke
                 pass
 
         monkeypatch.setattr(mod, "Lakeshore350", _LS)
-        monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fk)
+        monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fk)
         monkeypatch.setattr(mod, "stabilize_temperature", lambda ls, t, safety_cutoff=None: None)
         monkeypatch.setattr(mod, "run_measurement_loop", lambda *a, **k: None)
         monkeypatch.setattr(mod.plt, "ion", lambda: None)
@@ -958,7 +961,7 @@ def test_opus_blocker1_cli_l350_ctrl_c_during_lakeshore_close_still_kills_hv(mon
 
     fk = _FakeK6517B()
     monkeypatch.setattr(mod, "Lakeshore350", _InterruptingLS)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fk)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fk)
     monkeypatch.setattr(mod, "stabilize_temperature", lambda ls, t, safety_cutoff=None: None)
     monkeypatch.setattr(mod, "run_measurement_loop", lambda *a, **k: None)
     monkeypatch.setattr(mod.plt, "ion", lambda: None)
@@ -978,7 +981,7 @@ def test_opus_high2_iv_gui_unconfirmed_shutdown_shows_critical_banner_and_warns_
     monkeypatch.setattr(mod, "PYMEASURE_AVAILABLE", True)
 
     fk = _FakeK6517B(outp_reply="1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fk)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fk)
     be = mod.Keithley6517B_Backend()
     be.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "max_abs_voltage": 50.0},
                               log=lambda m: None)
@@ -1246,6 +1249,8 @@ def test_opus_med5_ccr_k6517b_control_live_worker_tripped_heater_latched_htrst_a
                 self.writes = []
             def write(self, cmd):
                 self.writes.append(cmd)
+                if cmd.startswith("OUTP "):
+                    self.on = cmd == "OUTP ON"
             def query(self, cmd):
                 if cmd == "*IDN?":
                     return "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A13"
@@ -1254,7 +1259,7 @@ def test_opus_med5_ccr_k6517b_control_live_worker_tripped_heater_latched_htrst_a
                 if cmd == ":SYST:ERR?":
                     return '0,"No error"'
                 if cmd == ":OUTP?":
-                    return "1" if scenario == "trip" else "0"
+                    return "1" if self.on or scenario == "trip" else "0"
                 return "0"
             def clear(self):
                 pass
@@ -1396,7 +1401,7 @@ def test_opus_med7_stale_shutdown_errors_cleared_on_reconnect_and_reinit(monkeyp
             pass
 
     monkeypatch.setattr(mod_cc, "Cryocon34_Backend", _FakeCC)
-    monkeypatch.setattr(mod_cc, "Keithley6517B", lambda addr, timeout=None: _FakeK6517B())
+    monkeypatch.setattr(mod_cc, "Keithley6517B", lambda addr, **kw: _FakeK6517B())
 
     be = mod_cc.Combined_Backend()
     be.params = {"cryocon_visa": "GPIB0::23::INSTR", "keithley_visa": "GPIB0::27::INSTR",
@@ -1421,7 +1426,7 @@ def test_opus_med7_stale_shutdown_errors_cleared_on_reconnect_and_reinit(monkeyp
             pass
 
     monkeypatch.setattr(mod_340, "Lakeshore340_Backend", _FakeLS340)
-    monkeypatch.setattr(mod_340, "Keithley6517B", lambda addr: _FakeK6517B())
+    monkeypatch.setattr(mod_340, "Keithley6517B", lambda addr, **kw: _FakeK6517B())
 
     be2 = mod_340.Combined_Backend()
     be2._last_shutdown_errors = ["stale error from run 1"]
@@ -1502,7 +1507,8 @@ def test_l340_sensing_goes_on_after_a_late_6517b_reply(monkeypatch):
                 raise TypeError("'float' object is not subscriptable")
             return float(reply.split(",")[0])
     k = K()
-    k.adapter = types.SimpleNamespace(connection=types.SimpleNamespace(clear=late.clear))
+    k.adapter = types.SimpleNamespace(connection=types.SimpleNamespace(
+        timeout=2000, clear=late.clear, read=lambda: late.pop(0)))
     b = object.__new__(next(v for n, v in vars(mod).items()
                             if isinstance(v, type) and hasattr(v, "_read_resistance")))
     b.keithley, b.lakeshore = k, types.SimpleNamespace(instrument=None)

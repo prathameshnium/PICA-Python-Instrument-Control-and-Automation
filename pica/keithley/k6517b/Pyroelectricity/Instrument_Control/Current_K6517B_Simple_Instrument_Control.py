@@ -79,14 +79,8 @@ def _readback_output_off(keithley):
         resp = str(query_fn(":OUTP?")).strip().upper()
     except Exception:
         return False
-    if resp in ("0", "OFF", "0.0", "FALSE"):
-        return True
-    if resp in ("1", "ON", "1.0", "TRUE"):
-        return False
-    try:
-        return float(resp) == 0.0
-    except (TypeError, ValueError):
-        return False
+    # Nothing else is proof: a late ':SOUR:VOLT?' answer is 0.0000000E+00.
+    return resp in ("0", "OFF")
 
 
 def main(visa_address="GPIB1::27::INSTR", output_path="demo_data.dat"):
@@ -96,10 +90,14 @@ def main(visa_address="GPIB1::27::INSTR", output_path="demo_data.dat"):
     k_verified = False
 
     try:
-        keithley = Keithley6517B(visa_address)
+        # The line feeds matter: without them the lab 6517B sent
+        # characters twice, digits too (29 Dec 2026).
+        keithley = Keithley6517B(
+            visa_address, read_termination='\n', write_termination='\n')
         time.sleep(0.5)
         k_idn = str(keithley.id or "").strip()
-        if "6517" not in k_idn.upper():
+        if not k_idn.upper().startswith(tuple(
+                "KEITHLEY INSTRUMENTS INC.,MODEL 6517" + end for end in ("B,", "A,", ","))):
             raise ConnectionError(
                 f"Instrument at {visa_address} answered {k_idn!r}, not a Keithley 6517B.")
         k_verified = True

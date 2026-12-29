@@ -105,7 +105,7 @@ def k6517b(meter):
 def _k65_run(rel, monkeypatch, bad, keeps=True, until=1200, dead=None):
     mod, clock = L.load(rel), L.Clock()
     monkeypatch.setattr(mod, "time", clock)
-    meter = Meter(clock, {":READ?": "+2.000000E+09NOHM,+0000012.5SECS,+00003RDNG#", "OUTP?": "1"}, bad, keeps)
+    meter = Meter(clock, {":READ?": "+2.000000E+09NOHM,+0000012.5SECS,+00003RDNG#", ":OUTP?": "1"}, bad, keeps)
     lake = L.Lake(clock, "340" if "L340" in rel else "350", lambda t: 100 + (t - 1000) / 60.0)
     ls = object.__new__(next(v for k, v in vars(mod).items() if k.startswith("Lakeshore3")))
     ls.instrument, ls.control_input = lake, "A"
@@ -146,14 +146,14 @@ def _nans(values):
 @pytest.mark.parametrize("reply", DAMAGED)
 def test_k6517b_damaged_reply_is_one_missed_reading(reply, rel, monkeypatch):
     r = _k65_run(rel, monkeypatch, {(":READ?", 4): reply})
-    assert r.meter.clears == 1 and "read miss 1: not a 6517B reading" in r.log, r.log
+    assert r.meter.clears == 0 and "read miss 1: not a 6517B reading" in r.log, r.log
     assert _nans(r.ohms) == 1 and {v for v in r.ohms if not math.isnan(v)} == {2e9}, (r.ohms, r.log)
     assert all(math.isfinite(t) for t in r.temps)
 
 
 @pytest.mark.parametrize("rel", K65, ids=L.ids)
 @pytest.mark.parametrize("keeps", [True, False])
-@pytest.mark.parametrize("late", [[(":READ?", 4)], [(":READ?", 4), ("OUTP?", 1)]])
+@pytest.mark.parametrize("late", [[(":READ?", 4)], [(":READ?", 4), (":OUTP?", 1)]])
 def test_k6517b_late_reply_costs_that_reading_only(late, keeps, rel, monkeypatch):
     r = _k65_run(rel, monkeypatch, dict.fromkeys(late, "late"), keeps)
     assert _nans(r.ohms) == len(late) and {v for v in r.ohms if not math.isnan(v)} == {2e9}, (r.ohms, r.log)
@@ -543,7 +543,7 @@ class Source(Meter):
         super().write(cmd, **kw)
         up = cmd.upper()
         if up.startswith(":SOUR:VOLT:LEV "):
-            self.replies[":SOUR:VOLT?"] = up.split()[1]
+            self.replies[":SOUR:VOLT?"] = f"{float(up.split()[1]):.7E}"
         elif up in ("OUTPUT ON", "OUTPUT OFF", ":OUTP OFF"):
             self.replies["OUTP?"] = self.replies[":OUTP?"] = "1" if up.endswith("ON") else "0"
             if up.endswith("ON"):
@@ -586,7 +586,7 @@ def test_iv_6517b_one_bad_reply_does_not_end_the_sweep(cmd, reply, monkeypatch):
     _, meter, b, log = _iv65(monkeypatch, {(cmd, 2): reply})
     got = [b.measure_at_voltage(v, 0) for v in (10.0, 20.0, 30.0)]
     assert got == [(2e9, v / 2e9, v) for v in (10.0, 20.0, 30.0)]
-    assert meter.clears == 1 and len(log) == 1
+    assert meter.clears == 0 and len(log) == 1       # a clear may switch the source off
 
 
 def test_iv_6517b_a_silent_meter_or_a_power_cut_ends_the_sweep(monkeypatch):
@@ -682,7 +682,7 @@ def test_poling_puts_the_meter_in_amps_before_the_output_goes_on(monkeypatch):
     b = mod.Keithley6517B_Backend()
     b.initialize_instruments({"keithley_visa": "K", "voltage": 500.0})
     assert b.set_voltage(500.0) and float(meter.replies[":SOUR:VOLT?"]) == 500.0
-    assert meter.volts_when_on == [("CURR", "0")]
+    assert [(f, float(v)) for f, v in meter.volts_when_on] == [("CURR", 0)]
     zch = [c for c in meter.sent if "ZCH" in c]
     assert ":SENS:CURR:RANG:AUTO 0;:SENS:CURR:RANG 0.02" in meter.sent
     order = [next(i for i, c in enumerate(meter.sent) if c.upper().startswith(want)) for want in (
@@ -760,7 +760,7 @@ def test_cc34_a_silent_6517b_in_a_reconnect_can_still_be_switched_off(monkeypatc
     b = object.__new__(mod.Combined_Backend)
     b.params, b._verified_visa = {"keithley_visa": "K", "source_voltage": 10.0}, "K"
     del meter.replies["*IDN?"]
-    with pytest.raises(L.VisaIOError):
+    with pytest.raises(ConnectionError, match="did not identify itself"):
         b._open_keithley()
     assert b.keithley is not None
 
@@ -845,7 +845,7 @@ def test_poling_script_is_in_amps_on_20_ma_with_the_output_off_first(monkeypatch
         ":OUTP OFF", ":SYST:ZCH ON", ":SENS:FUNC 'CURR'", ":SENS:CURR:RANG:AUTO 0", ":SYST:ZCH OFF", "OUTPUT ON",
         ":SENS:CURR:RANG:AUTO 1", ":MEAS?")]
     assert order == sorted(order), sent
-    assert meter.volts_when_on == [("CURR", "0")] and meter.replies[":OUTP?"] == "0"
+    assert [(f, float(v)) for f, v in meter.volts_when_on] == [("CURR", 0)] and meter.replies[":OUTP?"] == "0"
 
 
 def test_rt_l340_control_reading_status_has_its_own_column():

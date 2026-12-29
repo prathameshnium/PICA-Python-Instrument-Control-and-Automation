@@ -15,6 +15,7 @@ import importlib.util
 import math
 import os
 import sys
+import types
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 if ROOT not in sys.path:
@@ -67,6 +68,8 @@ class Fake6517B:
             return self.reading
         if cmd == ":SYST:ERR?":
             return '0,"No error"'
+        if cmd == ":OUTP?":
+            return "1" if "OUTP OFF" not in self.writes and "OUTP ON" in self.writes else "0"
         return ""
 
     def close(self):
@@ -102,12 +105,18 @@ def test_launch_paths_reach_pica_root():
 
 
 def test_idn_check():
+    def check(M, name):
+        session = types.SimpleNamespace(query=lambda q: name, close=lambda: None)
+        rm = types.SimpleNamespace(open_resource=lambda address: session)
+        assert M.open_6517b(rm, "GPIB0::27::INSTR", 3000) == (session, name)
+        assert session.read_termination == session.write_termination == "\n"
+
     for M in MODS:
-        M.validate_6517b_idn("KEITHLEY INSTRUMENTS INC.,MODEL 6517B,4096017,A13/700x")
+        check(M, "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,4096017,A13/700x")
         for bad in ("KEITHLEY INSTRUMENTS INC.,MODEL 6221,1,D04",
                     "LSCI,MODEL350,1,1", ""):
             try:
-                M.validate_6517b_idn(bad)
+                check(M, bad)
             except RuntimeError as e:
                 assert "6517B" in str(e)
             else:

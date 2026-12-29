@@ -43,6 +43,7 @@ Architecture & Safety:
 # sample outside the meter and short it first (INPUT limit: 250 V peak).
 # ---------------------------------------------------------------------------
 
+import re
 import csv
 import ctypes
 import math
@@ -2913,13 +2914,113 @@ K6517B_MAX_SOURCE_V = 100.0   # 6517B 100 V source range; 1000 V needs the inter
 K6517B_OVERFLOW = 9.0e37      # the 6517B reports +9.9E37 for an overflowed reading
 
 
-def validate_6517b_idn(idn):
-    """Refuse to configure anything that is not a Keithley 6517B (swapped address)."""
-    up = (idn or "").upper().replace(" ", "")
-    if "6517" not in up:
-        raise RuntimeError(
-            f"Keithley address answered '{idn}', not a Keithley 6517B "
-            "(check for swapped VISA addresses).")
+# --- K6517B REPLY BLOCK (same in the 11 programs of the 6517B) ---
+# On 23 and 29 Dec 2026 the lab 6517B sent characters twice: 'KKEITHHLEY',
+# '++22.644167E+09'. A doubled digit is still a number: 5.4e3 ohm was saved as
+# 5.4e33. With a line feed as terminator, the way Scan & Identify always opened
+# it, 0 of 40 replies were damaged; without it 40 of 40. Why is not known, so
+# the replies are checked as well.
+K6517B_LINE_END = {"read_termination": "\n", "write_termination": "\n"}
+_K6517B_NAME = re.compile(r"KEITHLEY INSTRUMENTS INC\.,\s*MODEL 6517[AB]?\b")
+# '+2.644167E+09NOHM': 7 digits at most, 2 in the exponent, a status letter.
+_K6517B_READING = re.compile(
+    r"[+-]?(?=[\d.]{2,8}E)\d+\.\d*E[+-]\d\d([A-Z]?(OHMS?|ADC|VDC|COUL))?")
+
+
+def name_6517b(ask):
+    """(name, '') for a 6517B whose name comes clean 5 times in a row, else
+    (last answer, what is wrong). ask() returns the answer to *IDN?."""
+    name = first = None
+    try:
+        for _ in range(5):
+            name = str(ask() or "").strip()
+            first = first or name
+            if name != first or not _K6517B_NAME.match(name.upper()):
+                break
+        else:
+            return name, ""
+    except Exception:
+        name = "no reply"         # so not known to be a 6517B
+    if "6517" in re.sub(r"(.)\1+", r"\1", name):
+        return name, (f"answered {name!r}. This is the 6517B, but its replies arrive damaged. "
+                      "The address is right: check the GPIB cables and the USB-GPIB adapter")
+    return name, f"answered {name!r}, not a Keithley 6517B (check for swapped VISA addresses)"
+
+
+def check_6517b_reading(reply):
+    """Raise ValueError, a missed reading, if characters came twice."""
+    field = str(reply).split(",")[0].strip().upper()
+    if not (_K6517B_READING.fullmatch(field) or field in ("9.9E37", "+9.9E37", "-9.9E37")):
+        raise ValueError(f"not a 6517B reading: {reply!r}")
+
+
+def check_6517b_source(ask, session, tries=1):
+    """Raise ConnectionError if the voltage source is off, ValueError if the
+    6517B does not say. ask(question) returns the answer.
+
+    No device clear while the source is on: in all 4 lab runs of 29 Dec 2026
+    with one, the source was off right after it. Only a 6517B that does not
+    answer this question either gets one; tries=2 then asks once more."""
+    try:
+        reply, late = "", False
+        for _ in range(4):
+            reply = str(session.read() if late else ask(":OUTP?")).strip().upper()
+            if reply in ("1", "ON"):
+                return
+            if reply in ("0", "OFF"):
+                raise ConnectionError(
+                    "the 6517B output is OFF (power cut or link reset?); stop and start the run")
+            # Anything but a doubled 0 or 1 is a late reply to an earlier
+            # question: the answer to this one is still to be read.
+            late = reply not in ("00", "11", "")
+    except ConnectionError:
+        raise
+    except Exception:
+        normal, session.timeout = session.timeout, 2000    # it may be dead
+        try:
+            session.clear()
+            time.sleep(0.2)
+        finally:
+            session.timeout = normal
+        if tries > 1:
+            return check_6517b_source(ask, session, tries - 1)
+        raise
+    raise ValueError(f":OUTP? was answered with {reply!r}")
+
+
+def confirm_6517b_source_on(ask, session):
+    """Right after OUTPUT ON: asks up to 3 times, 0.3 s apart, as the quick fix
+    that worked in the lab does. Raises if the source is still off."""
+    for left in (2, 1, 0):
+        time.sleep(0.3)
+        try:
+            return check_6517b_source(ask, session)
+        except ConnectionError as e:
+            if not left:
+                raise ConnectionError(
+                    "The 6517B was told to switch its voltage source ON, but its output is OFF "
+                    "(:OUTP? = 0). The run was not started.") from e
+# --- END OF K6517B REPLY BLOCK ---
+
+
+def open_6517b(rm, address, timeout_ms):
+    """-> (session, name). Refuses anything that is not a Keithley 6517B with
+    clean replies (swapped address, bad bus) before a setting is sent."""
+    session = rm.open_resource(address)
+    try:
+        for name, value in K6517B_LINE_END.items():
+            setattr(session, name, value)
+        session.timeout = timeout_ms
+        idn, wrong_name = name_6517b(lambda: session.query("*IDN?"))
+        if wrong_name:
+            raise RuntimeError(f"Keithley address {wrong_name}.")
+    except Exception:
+        try:
+            session.close()
+        except Exception:
+            pass                  # the first error is the one to report
+        raise
+    return session, idn
 
 
 def validate_6517b_source(source_v):
@@ -2974,7 +3075,9 @@ def setup_keithley_6517b(keithley, source_v, log_fn=None, sleep_fn=time.sleep, s
             log_fn(f"WARN: 6517B reports after setup: {err}")
     except Exception:
         if on_no_reply is not None:       # the reply can still come
-            on_no_reply()
+            on_no_reply()                 # the source is checked before the first reading
+        return True
+    confirm_6517b_source_on(keithley.query, keithley)
     return True
 
 
@@ -2994,6 +3097,7 @@ def parse_6517b_reading(raw):
 
 def read_6517b_resistance(keithley):
     raw = keithley.query(":READ?")
+    check_6517b_reading(raw)
     # After a power cut the 6517B wakes up in its volts function; the unit is
     # in the reply, so volts are never saved as ohms.
     unit = str(raw).split(",")[0].upper()
@@ -3040,12 +3144,23 @@ def shutdown_6517b(keithley, source_v=0.0, steps=30, pause_s=0.02, sleep_fn=time
                 if dead is not None and not cleared[0]:
                     dead.append(True)
                 break
-    try:
-        outp = str(keithley.query(":OUTP?")).strip()
-        if outp and not reads_off(outp):
+    for last_try in (bool(cleared), True):
+        try:
+            outp = str(keithley.query(":OUTP?")).strip()
+            if outp.upper() in ("0", "OFF"):
+                break
+            if not last_try:              # a late reading? drop it and ask again
+                after_failure()
+                if cleared[0]:
+                    sleep_fn(0.2)
+                    continue
             problems.append(f"6517B :OUTP? readback still ON ({outp!r})")
-    except Exception as e:
-        problems.append(f"6517B :OUTP? readback failed: {e}")
+            break
+        except Exception as e:
+            after_failure()
+            if last_try or not cleared[0]:
+                problems.append(f"6517B :OUTP? readback failed: {e}")
+                break
     try:
         keithley.write(":SYST:ZCH ON")
     except Exception as e:
@@ -4190,10 +4305,7 @@ class K6517BCCRTControlGUI:
         try:
             if ls350.rm is None:
                 raise ConnectionError("PyVISA is not available.")
-            keithley = ls350.rm.open_resource(k_addr)
-            keithley.timeout = 3000
-            k_idn = keithley.query("*IDN?").strip()
-            validate_6517b_idn(k_idn)
+            keithley, k_idn = open_6517b(ls350.rm, k_addr, 3000)
             info['k_idn'] = k_idn
 
             idn350 = ls350.connect(l350_addr, timeout_ms=4000)
@@ -4579,10 +4691,8 @@ class K6517BCCRTControlGUI:
 
             if self._stopped_early():
                 return
-            keithley = ls350.rm.open_resource(cfg['k_visa'])
-            keithley.timeout = max(25000, int(cfg['delay'] * 3000))
-            k_idn = keithley.query("*IDN?").strip()
-            validate_6517b_idn(k_idn)
+            keithley, k_idn = open_6517b(
+                ls350.rm, cfg['k_visa'], max(25000, int(cfg['delay'] * 3000)))
             self.data_queue.put(("log", f"K6517B connected: {k_idn}"))
             if self._stopped_early():
                 return
@@ -4756,17 +4866,10 @@ class K6517BCCRTControlGUI:
                 else:
                     try:
                         if k_misses or self._source_suspect:
-                            # Drop a late reply first: read as the answer to the
-                            # next question, the 1 of OUTP? is saved as 1 ohm.
-                            # A clear that fails is a miss like any other: the
-                            # LS350 must not wait for a second timeout.
-                            keithley.clear()
-                            time.sleep(0.2)
                             # A power cut leaves the source off; the reading
-                            # would look like a real one.
-                            if float(keithley.query(":OUTP?")) == 0:
-                                raise ConnectionError(
-                                    "the 6517B output is OFF (power cut?); stop and start the run")
+                            # would look like a real one. Takes out a late reply
+                            # too, or the 1 of OUTP? would be saved as 1 ohm.
+                            check_6517b_source(keithley.query, keithley)
                             self._source_suspect = False
                         res = read_6517b_resistance(keithley)
                         cur = (cfg['source_v'] / res
@@ -5176,7 +5279,8 @@ class K6517BCCRTControlGUI:
             k_probs, probs, _sent = last_resort_ifc(
                 ls350, PrimaryOff(
                     "K6517B", cfg['k_visa'], bool(k_dead),
-                    ("OUTP OFF", ":SOUR:VOLT:LEV 0", ":SYST:ZCH ON"), (("OUTP?", reads_off),)),
+                    ("OUTP OFF", ":SOUR:VOLT:LEV 0", ":SYST:ZCH ON"), (("OUTP?", reads_off),),
+                    termination=K6517B_LINE_END["read_termination"]),
                 k_probs, probs, log_fn=lambda m: self.data_queue.put(("log", m)))
             # Read by the GUI thread once worker_done is set.
             self._heater_problems = [p for p in probs if p.startswith(("RANGE", "LS350"))]
@@ -5185,7 +5289,9 @@ class K6517BCCRTControlGUI:
             if probs:
                 self.data_queue.put(("log", f"CRITICAL SHUTDOWN WARNINGS: {'; '.join(probs)}"))
             else:
-                self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, K6517B source 0 V / OFF, sessions closed."))
+                self.data_queue.put(("log", "Shutdown clean: LS350 heaters OFF, " + (
+                    "K6517B source 0 V / OFF" if k_sourcing
+                    else "K6517B left as it was") + ", sessions closed."))
             # The rows first; the metadata, which may wait for a dead drive, last.
             if fh is not None:
                 warn = fh.close()

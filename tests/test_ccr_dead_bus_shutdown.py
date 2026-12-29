@@ -118,6 +118,10 @@ class Session:
             return "1" if "out" in self.dev.on else "0"
         return self.dev.replies.get(cmd, "0")
 
+    def read(self):                  # nothing is waiting
+        self.bus.clock.now += self.timeout / 1000.0
+        raise Timeout("<read>")
+
     def query_ascii_values(self, cmd):
         self.query(cmd)
         return [1e-3, 1e-3]
@@ -225,7 +229,7 @@ def run_worker(rel, monkeypatch, folder, dies, ifc_helps=False, after=6, guard="
     mod = S.load(rel)
     no_error = {"*OPC?": "1", "SYST:ERR?": '0,"No error"', ":SYST:ERR?": '0,"No error"'}
     bus = Bus({SRC: Device({"*IDN?": SOURCE_IDN[rel.split("/")[2]], "SOUR:DELT:NVPR?": "1",
-                            "SENSe:DATA:FRESh?": "+1.0E-03,+1.0E+00", ":READ?": "1e-3", **no_error}),
+                            "SENSe:DATA:FRESh?": "+1.0E-03,+1.0E+00", ":READ?": "+1.000000E-03", **no_error}),
                NANO: Device({"*IDN?": S.K2182_IDN, **no_error}),
                ls350_at: ls350_device(), LS340: ls340_device()}, ifc_helps)
     monkeypatch.setattr(mod, "time", bus.clock)

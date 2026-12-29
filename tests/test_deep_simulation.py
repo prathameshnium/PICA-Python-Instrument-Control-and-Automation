@@ -135,11 +135,13 @@ class TestDeepSimulation(unittest.TestCase):
         self.addCleanup(mock_sleep.stop)
         with patch('pymeasure.instruments.keithley.Keithley6517B') as MockInst:
             spy = MockInst.return_value
+            spy.id = "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A14/700x"
             spy.current = 1.23e-9
             with patch('pandas.DataFrame.to_csv'):
                 self.run_module_safely(
                     "pica.keithley.k6517b.Pyroelectricity.Instrument_Control."
                     "Current_K6517B_Simple_Instrument_Control", {})
+            spy.write.assert_called()          # not refused by its name
 
     @pytest.mark.usefixtures("mock_tkinter")
     def test_04_lcr_keysight_backend(self):
@@ -254,11 +256,13 @@ class TestDeepSimulation(unittest.TestCase):
         mock_sleep = patch('time.sleep', side_effect=self.get_circuit_breaker(5))
         mock_sleep.start()
         self.addCleanup(mock_sleep.stop)
-        with patch('pymeasure.instruments.keithley.Keithley6517B'):
+        with patch('pymeasure.instruments.keithley.Keithley6517B') as MockInst:
+            MockInst.return_value.id = "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A14/700x"
             inputs = ['100', '10', 'y']
             with patch('builtins.input', side_effect=inputs):
                 self.run_module_safely(
                     "pica.keithley.k6517b.Pyroelectricity.Instrument_Control.Poling_K6517B_Instrument_Control", {})
+            MockInst.return_value.write.assert_called()
 
     @pytest.mark.usefixtures("mock_tkinter")
     def test_10_high_resistance(self):
@@ -268,7 +272,7 @@ class TestDeepSimulation(unittest.TestCase):
             self.addCleanup(mock_sleep.stop)
 
             spy = Mock6517.return_value
-            spy.id = "Mocked Keithley 6517B"
+            spy.id = "KEITHLEY INSTRUMENTS INC.,MODEL 6517B,1,A14/700x"
             spy.resistance = 1.23e12  # Provide a mock resistance
 
             # Correct inputs for: start_v, stop_v, steps, delay, filename
@@ -277,6 +281,7 @@ class TestDeepSimulation(unittest.TestCase):
             with patch('builtins.input', side_effect=inputs), \
                  patch('builtins.open', mock_open()):
                 self.run_module_safely("pica.keithley.k6517b.High_Resistance.Instrument_Control.IV_K6517B_Simple_Instrument_Control", {})
+            spy.write.assert_called()
 
     @pytest.mark.usefixtures("mock_tkinter")
     def test_12_k197a_monitor_backend(self):

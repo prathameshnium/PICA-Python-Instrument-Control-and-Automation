@@ -153,6 +153,94 @@ except Exception:       # PyMeasure missing: the program says so itself
     pass
 # --- END OF PYMEASURE 0.10 BLOCK ---
 
+# --- K6517B REPLY BLOCK (same in the 11 programs of the 6517B) ---
+# On 23 and 29 Dec 2026 the lab 6517B sent characters twice: 'KKEITHHLEY',
+# '++22.644167E+09'. A doubled digit is still a number: 5.4e3 ohm was saved as
+# 5.4e33. With a line feed as terminator, the way Scan & Identify always opened
+# it, 0 of 40 replies were damaged; without it 40 of 40. Why is not known, so
+# the replies are checked as well.
+K6517B_LINE_END = {"read_termination": "\n", "write_termination": "\n"}
+_K6517B_NAME = re.compile(r"KEITHLEY INSTRUMENTS INC\.,\s*MODEL 6517[AB]?\b")
+# '+2.644167E+09NOHM': 7 digits at most, 2 in the exponent, a status letter.
+_K6517B_READING = re.compile(
+    r"[+-]?(?=[\d.]{2,8}E)\d+\.\d*E[+-]\d\d([A-Z]?(OHMS?|ADC|VDC|COUL))?")
+
+
+def name_6517b(ask):
+    """(name, '') for a 6517B whose name comes clean 5 times in a row, else
+    (last answer, what is wrong). ask() returns the answer to *IDN?."""
+    name = first = None
+    try:
+        for _ in range(5):
+            name = str(ask() or "").strip()
+            first = first or name
+            if name != first or not _K6517B_NAME.match(name.upper()):
+                break
+        else:
+            return name, ""
+    except Exception:
+        name = "no reply"         # so not known to be a 6517B
+    if "6517" in re.sub(r"(.)\1+", r"\1", name):
+        return name, (f"answered {name!r}. This is the 6517B, but its replies arrive damaged. "
+                      "The address is right: check the GPIB cables and the USB-GPIB adapter")
+    return name, f"answered {name!r}, not a Keithley 6517B (check for swapped VISA addresses)"
+
+
+def check_6517b_reading(reply):
+    """Raise ValueError, a missed reading, if characters came twice."""
+    field = str(reply).split(",")[0].strip().upper()
+    if not (_K6517B_READING.fullmatch(field) or field in ("9.9E37", "+9.9E37", "-9.9E37")):
+        raise ValueError(f"not a 6517B reading: {reply!r}")
+
+
+def check_6517b_source(ask, session, tries=1):
+    """Raise ConnectionError if the voltage source is off, ValueError if the
+    6517B does not say. ask(question) returns the answer.
+
+    No device clear while the source is on: in all 4 lab runs of 29 Dec 2026
+    with one, the source was off right after it. Only a 6517B that does not
+    answer this question either gets one; tries=2 then asks once more."""
+    try:
+        reply, late = "", False
+        for _ in range(4):
+            reply = str(session.read() if late else ask(":OUTP?")).strip().upper()
+            if reply in ("1", "ON"):
+                return
+            if reply in ("0", "OFF"):
+                raise ConnectionError(
+                    "the 6517B output is OFF (power cut or link reset?); stop and start the run")
+            # Anything but a doubled 0 or 1 is a late reply to an earlier
+            # question: the answer to this one is still to be read.
+            late = reply not in ("00", "11", "")
+    except ConnectionError:
+        raise
+    except Exception:
+        normal, session.timeout = session.timeout, 2000    # it may be dead
+        try:
+            session.clear()
+            time.sleep(0.2)
+        finally:
+            session.timeout = normal
+        if tries > 1:
+            return check_6517b_source(ask, session, tries - 1)
+        raise
+    raise ValueError(f":OUTP? was answered with {reply!r}")
+
+
+def confirm_6517b_source_on(ask, session):
+    """Right after OUTPUT ON: asks up to 3 times, 0.3 s apart, as the quick fix
+    that worked in the lab does. Raises if the source is still off."""
+    for left in (2, 1, 0):
+        time.sleep(0.3)
+        try:
+            return check_6517b_source(ask, session)
+        except ConnectionError as e:
+            if not left:
+                raise ConnectionError(
+                    "The 6517B was told to switch its voltage source ON, but its output is OFF "
+                    "(:OUTP? = 0). The run was not started.") from e
+# --- END OF K6517B REPLY BLOCK ---
+
 
 # A reading of 9.9e37 or more is the 6517B overflow code (manual p. 11-59:
 # "An overflow reading reads as +9.9e37"; zero-check reads +9.91E37).
@@ -489,6 +577,10 @@ def identify_resources(rm, resources):
             inst = rm.open_resource(res)
             inst.timeout = IDN_SCAN_TIMEOUT_MS
             idn = inst.query('*IDN?').strip()
+            if "6517" in re.sub(r"(.)\1+", r"\1", idn) and "MODEL 6517" not in idn:
+                # A 6517B with doubled characters (lab, 29 Dec 2026): a line feed cures it.
+                inst.read_termination = inst.write_termination = "\n"
+                idn = inst.query('*IDN?').strip()
             if idn:
                 found[res] = idn
         except Exception:
@@ -847,9 +939,9 @@ ZERO_CORRECTION_WARNING = (
 
 
 def _drop_late_reply(keithley):
-    """Before a shutdown: a reading that came after its timeout is still in the
-    6517B and would answer the next question. A device clear changes no setting
-    (reference manual p. 2-8)."""
+    """In a shutdown: a reading that came after its timeout is still in the 6517B
+    and would answer the next question. Only at 0 V: the clear may switch the
+    source off (see check_6517b_source)."""
     try:
         keithley.adapter.connection.clear()
         time.sleep(0.2)
@@ -866,14 +958,8 @@ def _readback_output_off(keithley):
         resp = str(query_fn(":OUTP?")).strip().upper()
     except Exception:
         return False
-    if resp in ("0", "OFF", "0.0", "FALSE"):
-        return True
-    if resp in ("1", "ON", "1.0", "TRUE"):
-        return False
-    try:
-        return float(resp) == 0.0
-    except (TypeError, ValueError):
-        return False
+    # Nothing else is proof: a late ':SOUR:VOLT?' answer is 0.0000000E+00.
+    return resp in ("0", "OFF")
 
 
 def _sanitize_sample_filename(name):
@@ -921,6 +1007,7 @@ class Combined_Backend:
         validate_source_voltage(parameters['source_voltage'])
         with self._lock:
             self._last_shutdown_errors = []
+            self._verified_visa = None         # a new Start checks the name anew
             self.params = parameters
             print("\n--- [Backend] Initializing Instruments ---")
             try:
@@ -964,16 +1051,16 @@ class Combined_Backend:
         """
         source_v = validate_source_voltage(self.params['source_voltage'])
         self.keithley = Keithley6517B(
-            self.params['keithley_visa'], timeout=K6517B_TIMEOUT_MS)
-        try:
-            k_idn = str(self.keithley.id or "").strip()
-        except Exception:
+            self.params['keithley_visa'], timeout=K6517B_TIMEOUT_MS, **K6517B_LINE_END)
+        k_idn, wrong_name = name_6517b(lambda: self.keithley.id)
+        if wrong_name:
             # In a reconnect this address is known to be the 6517B: keep the
             # session, so that Stop can still switch its output off.
-            if getattr(self, '_verified_visa', None) == self.params['keithley_visa']:
-                raise
-            k_idn = "no reply"
-        if "6517" not in k_idn.upper():
+            if ((k_idn == "no reply" or "damaged" in wrong_name)
+                    and getattr(self, '_verified_visa', None) == self.params['keithley_visa']):
+                raise ConnectionError(
+                    f"The Keithley 6517B {wrong_name}." if "damaged" in wrong_name
+                    else f"The Keithley 6517B did not identify itself ({k_idn!r}).")
             # Not ours: close it without sending it a ramp or OUTPUT OFF.
             wrong, self.keithley = self.keithley, None
             try:
@@ -981,8 +1068,7 @@ class Combined_Backend:
             except Exception:
                 pass
             raise ConnectionError(
-                f"Instrument at {self.params['keithley_visa']} answered "
-                f"{k_idn!r}, not a Keithley 6517B.")
+                f"Instrument at {self.params['keithley_visa']} {wrong_name}.")
         self._verified_visa = self.params['keithley_visa']
         print(f"Keithley Connected: {k_idn}")
         self._perform_keithley_zero_check()
@@ -993,6 +1079,7 @@ class Combined_Backend:
         self._current_source_voltage = 0.0
         self.keithley.resistance_nplc = 1
         self.keithley.enable_source()
+        confirm_6517b_source_on(self.keithley.ask, self.keithley.adapter.connection)
         if source_v != 0.0:
             self._ramp_keithley_voltage(source_v, stop_event=stop_event)
         print(f"Keithley source enabled: {source_v} V (range {rng:g} V)")
@@ -1048,6 +1135,8 @@ class Combined_Backend:
                 hook.preprocess_reply = None
         if value is None and raw and not is_6517b_overflow(raw[-1]):
             raise ValueError(f"not a 6517B reading: {raw[-1]!r}")
+        if raw:
+            check_6517b_reading(raw[-1])
         # After a power cut the 6517B wakes up in its volts function; the unit
         # is in the reply, so volts are never saved as ohms.
         unit = str(raw[-1]).split(",")[0].upper() if raw else ""
@@ -1086,9 +1175,9 @@ class Combined_Backend:
             if self.keithley:
                 k = self.keithley
                 try:
-                    _drop_late_reply(k)
-                    if abs(self._current_source_voltage) > HV_RAMP_STEP_V:
+                    if self._current_source_voltage != 0.0:
                         self._ramp_keithley_voltage(0.0)
+                    _drop_late_reply(k)
                     k.shutdown()
                     if callable(getattr(k, "ask", None) or getattr(k, "query", None)):
                         try:
@@ -1101,12 +1190,16 @@ class Combined_Backend:
                 except Exception as e:
                     msg = f"Keithley shutdown did not complete: {e}"
                     print(f"  Warning: {msg}")
-                    errors.append(msg)
+                    _drop_late_reply(k)
                     for cmd in (":SOUR:VOLT:LEV 0", ":OUTP OFF", ":SYST:ZCH ON"):
                         try:
                             k.write(cmd)
                         except Exception:
                             pass
+                    if _readback_output_off(k):
+                        print("  Output is OFF all the same (:OUTP? = 0).")
+                    else:
+                        errors.append(msg)
                 try:
                     # shutdown() turns the source off but leaves the VISA
                     # session open, and a reconnect opens a fresh one.

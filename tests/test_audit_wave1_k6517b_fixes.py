@@ -62,6 +62,7 @@ def _load(rel_path, cache_prefix="w1b_test_"):
 class FakeAdapter:
     def __init__(self):
         self.closed = False
+        self.connection = types.SimpleNamespace(timeout=2000, clear=lambda: None)
 
     def close(self):
         self.closed = True
@@ -111,6 +112,11 @@ class FakeK6517B:
     def write(self, cmd):
         self.writes.append(cmd)
         self.calls.append(("write", cmd))
+        if cmd in (":OUTP OFF", "OUTPUT OFF"):
+            self.source_enabled = False
+
+    def ask(self, cmd):
+        return ("1" if self.source_enabled else "0") if cmd == ":OUTP?" else '0,"No error"'
 
     def enable_source(self):
         self.source_enabled = True
@@ -379,7 +385,7 @@ def test_final_b_002_cli_keithley_shutdown_error_never_skips_lakeshore_close(mon
     monkeypatch.setattr(mod.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "out.csv"))
     monkeypatch.setattr(mod, "get_user_parameters", lambda: (300.0, 310.0, 2.0, 320.0, 10.0, 0.0))
     monkeypatch.setattr(mod, "Lakeshore350", _FakeLS)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
     monkeypatch.setattr(mod, "stabilize_temperature", lambda ls, t: (_ for _ in ()).throw(RuntimeError("abort")))
     monkeypatch.setattr(mod.plt, "ion", lambda: None)
     monkeypatch.setattr(mod.plt, "ioff", lambda: None)
@@ -816,7 +822,7 @@ def test_final_b_007_and_048_pyro_disables_hv_before_zch_off_and_resets_zcor(
 
     ls_session = FakeLakeShoreSession(model=model)
     fake_k = FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.PyroelectricBackend()
     be.rm = MagicMock()
@@ -866,7 +872,7 @@ def test_final_b_016_017_polling_bounds_range_stepped_ramp_and_emergency_fallbac
 
     # 2. Stepped ramp UP to +500 V selects 1000 V range, enables at 0 V, steps <= 10 V
     fake_k = FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
     be = mod.Keithley6517B_Backend()
     be.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "voltage": 500.0})
     assert ":SOURce:VOLTage:RANGe 1000" in fake_k.writes
@@ -894,7 +900,7 @@ def test_final_b_016_017_polling_bounds_range_stepped_ramp_and_emergency_fallbac
 
     # 4. Mid-ramp-up Stop interrupts immediately and ramps cleanly back down to 0 V
     fake_k2 = FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k2)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k2)
     be2 = mod.Keithley6517B_Backend()
     be2.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "voltage": -200.0})
     stop_ev = threading.Event()
@@ -913,7 +919,7 @@ def test_final_b_016_017_polling_bounds_range_stepped_ramp_and_emergency_fallbac
     # 5. Guaranteed raw :SOUR:VOLT:LEV 0 + :OUTP OFF fallback if shutdown() raises
     fake_k3 = FakeK6517B()
     fake_k3.fail_shutdown = True
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k3)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k3)
     be3 = mod.Keithley6517B_Backend()
     be3.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "voltage": 250.0})
     be3.set_voltage(250.0, step_v=25.0, dwell_s=0.0)
@@ -926,7 +932,7 @@ def test_final_b_016_017_polling_bounds_range_stepped_ramp_and_emergency_fallbac
     # 6. VISA session cleanup if reset() raises BEFORE is_connected=True
     fake_k4 = FakeK6517B()
     fake_k4.fail_reset = True
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k4)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k4)
     be4 = mod.Keithley6517B_Backend()
     with pytest.raises(RuntimeError, match="reset"):
         be4.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "voltage": 100.0})
@@ -1041,7 +1047,7 @@ def test_final_b_018_pyro_l350_verified_commands(monkeypatch):
 
     ls = FakeLakeShoreSession(model="MODEL350", temp=298.5, rdgst=0, htrst=0)
     fake_k = FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.PyroelectricBackend()
     be.rm = MagicMock()
@@ -1297,7 +1303,7 @@ def test_final_b_099_iv_gui_sets_resistance_nplc(monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(mod, "PYMEASURE_AVAILABLE", True)
     fake_k = FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.Keithley6517B_Backend()
     be.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "max_abs_voltage": 250.0},

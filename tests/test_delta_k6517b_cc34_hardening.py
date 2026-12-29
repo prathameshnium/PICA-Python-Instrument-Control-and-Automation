@@ -326,6 +326,7 @@ def _fake_pyvisa(bus):
 class FakeAdapter:
     def __init__(self):
         self.closed = False
+        self.connection = types.SimpleNamespace(timeout=2000, clear=lambda: None)
 
     def close(self):
         self.closed = True
@@ -335,7 +336,7 @@ class FakeK6517B:
     """pymeasure's Keithley6517B, recording the configuration it is given."""
     instances = []
 
-    def __init__(self, address, timeout=None):
+    def __init__(self, address, timeout=None, **_kw):
         self.__dict__["calls"] = []
         self.__dict__["adapter"] = FakeAdapter()
         self.__dict__["address"] = address
@@ -362,6 +363,11 @@ class FakeK6517B:
 
     def write(self, command):
         self.calls.append(("write", command))
+
+    def ask(self, question):
+        if question == ":OUTP?":
+            return "0" if "shutdown" in self.calls else "1"
+        return '0,"No error"'
 
     def enable_source(self):
         self.calls.append("enable_source")
@@ -774,7 +780,8 @@ def test_the_k6517b_backend_reconnect_keeps_the_settled_heater_query():
         first_k, second_k = FakeK6517B.instances[0], FakeK6517B.instances[-1]
         assert len(FakeK6517B.instances) == 2, FakeK6517B.instances
         assert "shutdown" in first_k.calls and first_k.adapter.closed
-        start_calls = [c for c in first_k.calls if c != "shutdown"]
+        start_calls = first_k.calls[:first_k.calls.index("shutdown")]
+        assert start_calls.pop() == ("source_voltage", 0.0)        # ramped down first
         assert second_k.calls == start_calls, second_k.calls
         assert ("source_voltage", 10.0) in second_k.calls
         assert "enable_source" in second_k.calls

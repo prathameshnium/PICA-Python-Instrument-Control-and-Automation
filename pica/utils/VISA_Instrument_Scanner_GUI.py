@@ -185,6 +185,10 @@ def _query_idn_safe(inst, addr=None):
     try:
         raw_reply = inst.query("*IDN?")
         cleaned = str(raw_reply).strip("\x00 \r\n\t") if raw_reply is not None else ""
+        if "6517" in re.sub(r"(.)\1+", r"\1", cleaned) and "MODEL 6517" not in cleaned:
+            # A 6517B with doubled characters (lab, 29 Dec 2026): a line feed cures it.
+            inst.read_termination = inst.write_termination = "\n"
+            cleaned = str(inst.query("*IDN?")).strip()
         return (cleaned or None), None
     except UnicodeDecodeError:
         # Real PyVISA decodes replies as strict ASCII; fall back to raw bytes

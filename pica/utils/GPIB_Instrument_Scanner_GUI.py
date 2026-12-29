@@ -800,6 +800,10 @@ class GPIB_Instrument_Scanner_GUI:
                         with rm.open_resource(address) as instrument:
                             instrument.timeout = 2000  # 2-second timeout
                             idn = instrument.query('*IDN?')
+                            if "6517" in re.sub(r"(.)\1+", r"\1", idn) and "MODEL 6517" not in idn:
+                                # A 6517B with doubled characters (lab, 29 Dec 2026): a line feed cures it.
+                                instrument.read_termination = instrument.write_termination = "\n"
+                                idn = instrument.query('*IDN?')
                             result = (f"Address: {address}\n"
                                       f"    ID: {idn.strip()}\n\n")
                             self.result_queue.put(result)

@@ -163,14 +163,8 @@ def _readback_output_off(keithley):
         resp = str(query_fn(":OUTP?")).strip().upper()
     except Exception:
         return False
-    if resp in ("0", "OFF", "0.0", "FALSE"):
-        return True
-    if resp in ("1", "ON", "1.0", "TRUE"):
-        return False
-    try:
-        return float(resp) == 0.0
-    except (TypeError, ValueError):
-        return False
+    # Nothing else is proof: a late ':SOUR:VOLT?' answer is 0.0000000E+00.
+    return resp in ("0", "OFF")
 
 
 class Lakeshore350:
@@ -659,9 +653,13 @@ def main():
             MAX_HEATER_CURRENT_CODE)
 
         print(f"\nAttempting to connect to Keithley at: {KEITHLEY_VISA}")
-        keithley = Keithley6517B(KEITHLEY_VISA)
+        # The line feeds matter: without them the lab 6517B sent
+        # characters twice, digits too (29 Dec 2026).
+        keithley = Keithley6517B(
+            KEITHLEY_VISA, read_termination='\n', write_termination='\n')
         k_idn = str(keithley.id or "").strip()
-        if "6517" not in k_idn.upper():
+        if not k_idn.upper().startswith(tuple(
+                "KEITHLEY INSTRUMENTS INC.,MODEL 6517" + end for end in ("B,", "A,", ","))):
             raise ConnectionError(
                 f"Instrument at {KEITHLEY_VISA} answered {k_idn!r}, not a Keithley 6517B.")
         k_verified = True

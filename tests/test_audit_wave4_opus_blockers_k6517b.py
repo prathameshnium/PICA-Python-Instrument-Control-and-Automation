@@ -56,6 +56,7 @@ def _load(rel_path, prefix="w4a_opus_"):
 class FakeAdapter:
     def __init__(self):
         self.closed = False
+        self.connection = types.SimpleNamespace(timeout=2000, clear=lambda: None)
 
     def close(self):
         self.closed = True
@@ -290,7 +291,7 @@ def test_blocker1_polling_mid_ramp_stop_no_deadlock_no_off_thread_tk(monkeypatch
     monkeypatch.setattr(
         mod.time, "sleep",
         lambda s: real_sleep(0.002) if s < 0.5 else None)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     root = StrictMainThreadTkRoot()
     gui = _make_polling_gui(mod, root, voltage_str="500")
@@ -348,7 +349,7 @@ def test_blocker1_polling_on_closing_mid_ramp_defers_destroy(monkeypatch):
     monkeypatch.setattr(
         mod.time, "sleep",
         lambda s: real_sleep(0.002) if s < 0.5 else None)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     root = StrictMainThreadTkRoot()
     gui = _make_polling_gui(mod, root, voltage_str="400")
@@ -400,7 +401,7 @@ def test_blocker1_polling_real_tk_mid_ramp_stop_500v_at_160v(monkeypatch):
     monkeypatch.setattr(
         mod.time, "sleep",
         lambda s: real_sleep(0.005) if s < 0.5 else None)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     try:
         gui = mod.VoltagePolling_GUI(root)
@@ -450,7 +451,7 @@ def test_minor_polling_rejects_wrong_idn_before_rst_and_closes_session(monkeypat
     mod = _load("pica/keithley/k6517b/Pyroelectricity/Polling_K6517B_GUI.py")
     monkeypatch.setattr(mod, "PYMEASURE_AVAILABLE", True)
     fake_k = FakeK6517B(idn=bad_idn)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.Keithley6517B_Backend()
     with pytest.raises(ConnectionError, match="not a Keithley 6517B"):
@@ -480,7 +481,7 @@ def test_blocker3_polling_dead_bus_never_logs_output_off(monkeypatch):
     monkeypatch.setattr(mod.messagebox, "showerror", lambda *a, **k: errors.append(a))
 
     fake_k = FakeK6517B()
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     root = StrictMainThreadTkRoot()
     gui = _make_polling_gui(mod, root, voltage_str="800")
@@ -518,7 +519,7 @@ def test_blocker3_polling_outp_readback_stuck_on_flags_unconfirmed(monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
 
     fake_k = FakeK6517B(outp_readback="1")
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, timeout=None: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
 
     be = mod.Keithley6517B_Backend()
     be.initialize_instruments({"keithley_visa": "GPIB1::27::INSTR", "voltage": 200.0})
@@ -734,7 +735,7 @@ def test_blocker2_cli_l350_t_control_stepped_hv_ramp_up_and_down(monkeypatch, tm
     monkeypatch.setattr(mod.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "rt.csv"))
     monkeypatch.setattr(mod, "get_user_parameters", lambda: (300.0, 310.0, 2.0, 320.0, 500.0, 0.0))
     monkeypatch.setattr(mod, "Lakeshore350", _FakeLS)
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
     monkeypatch.setattr(mod, "stabilize_temperature", lambda ls, t: None)
     monkeypatch.setattr(mod, "run_measurement_loop", lambda *a, **k: None)
     monkeypatch.setattr(mod.plt, "ion", lambda: None)
@@ -765,7 +766,7 @@ def test_blocker2_cli_simple_iv_stepped_hv_ramp_to_start_between_points_and_down
     monkeypatch.setattr(
         mod, "get_sweep_parameters",
         lambda: (-500.0, 500.0, 3, 0.0, csv_path))
-    monkeypatch.setattr(mod, "Keithley6517B", lambda addr: fake_k)
+    monkeypatch.setattr(mod, "Keithley6517B", lambda addr, **kw: fake_k)
     monkeypatch.setattr(mod, "plot_results", lambda data: None)
 
     mod.main()

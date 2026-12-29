@@ -1460,6 +1460,10 @@ def scan_instruments(skip_addresses=None, gauge=None, progress=None,
                         except Exception:
                             pass
                     idn = inst.query("*IDN?").strip("\x00 \r\n\t")
+                    if "6517" in re.sub(r"(.)\1+", r"\1", idn) and "MODEL 6517" not in idn:
+                        # A 6517B with doubled characters (lab, 29 Dec 2026): a line feed cures it.
+                        inst.read_termination = inst.write_termination = "\n"
+                        idn = inst.query("*IDN?").strip()
                 except Exception:
                     idn = None
                 finally:

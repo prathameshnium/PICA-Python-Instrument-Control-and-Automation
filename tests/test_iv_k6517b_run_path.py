@@ -34,6 +34,7 @@ import queue
 import sys
 import tempfile
 import threading
+import types
 import time
 from unittest.mock import MagicMock
 
@@ -76,6 +77,9 @@ class FakeK6517B:
         object.__setattr__(self, "fail_shutdown", False)
         object.__setattr__(self, "fail_on_reset", False)
         object.__setattr__(self, "_sv", 0.0)
+        object.__setattr__(self, "on", False)
+        object.__setattr__(self, "adapter", types.SimpleNamespace(
+            connection=types.SimpleNamespace(timeout=2000, clear=lambda: None), close=lambda: None))
 
     def __setattr__(self, name, value):
         if name in self.TRACKED:
@@ -105,10 +109,11 @@ class FakeK6517B:
 
     def ask(self, cmd):
         self._call("ask", cmd)
-        return {":READ?": "+9.910000E+37ZOHM,+0000303.77secs,+00518RDNG#", ":OUTP?": "0"}.get(cmd, '0,"No Error"')
+        return {":READ?": "+9.910000E+37ZOHM,+0000303.77secs,+00518RDNG#", ":OUTP?": "1" if self.on else "0"}.get(cmd, '0,"No Error"')
 
     def enable_source(self):
         self._call("enable_source")
+        object.__setattr__(self, "on", True)
 
     def disable_source(self):
         self._call("disable_source")
