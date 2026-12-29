@@ -36,6 +36,17 @@ class TripSim(Sim):
         return super().query(cmd)
 
 
+class _PopupRecorder:
+    """Stands in for the messagebox of one program and lists every pop-up. The
+    fake tkinter.messagebox is shared by all test files, so it is not changed."""
+
+    def __init__(self, popups):
+        self._popups = popups
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self._popups.append((name,) + a)
+
+
 def _run(tmp_path, model="350", temp=12.0, mode="zones", target="100"):
     rel, cls = sup.CCR_MODULES[0]
     mod, g, _root = sup.build_gui(rel, cls)
@@ -869,7 +880,7 @@ def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
         sim.write = track_w
         mod_rel, cls = sup.CCR_MODULES[0]
         mod, g, _root = sup.build_gui(mod_rel, cls)
-        monkeypatch.setattr(mod.messagebox, "showerror", lambda *a, **k: popups.append(a))
+        monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
         g.save_dir = str(tmp_path)
         g.ctrl_mode_var.set(mod.CTRL_350)
         g._on_ctrl_mode_changed()
@@ -1153,7 +1164,7 @@ def test_t_control_fixed_both_outputs_and_ls340_heating(tmp_path, monkeypatch):
     d1.mkdir()
     mod, g, _root = sup.build_gui(rel, cls)
     popups = []
-    monkeypatch.setattr(mod.messagebox, "showerror", lambda *a, **k: popups.append(a))
+    monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
     sim = _LabOutmodeSim()
     g.save_dir = str(d1)
     g.ctrl_mode_var.set(mod.CTRL_350)
