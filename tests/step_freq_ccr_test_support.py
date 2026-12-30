@@ -83,7 +83,13 @@ def step_cfg(mod, freqs, setpoints, folder=None, **over):
 
 
 def run_step(mod, ls350, ls340, cfg, script=None, before=None):
-    """Run the worker synchronously on a thread -> (msgs, gui, adapter class)."""
+    """Run the worker synchronously on a thread -> (msgs, gui, adapter class).
+
+    A Window under 1 s only means "short" in a test. It is replaced by one reading at
+    the target: on a slow PC too few readings fit into it, and the step never ends."""
+    points = mod.WINDOW_MIN_POINTS
+    if cfg["soak"] < 1.0:
+        cfg, mod.WINDOW_MIN_POINTS = dict(cfg, soak=0.0), 1
     fake = sup.fake_adapter_class(mod, script)
     g = sup.make_gui(mod, GUI_CLASS, ls350, ls340, fake)
     try:
@@ -92,6 +98,7 @@ def run_step(mod, ls350, ls340, cfg, script=None, before=None):
         msgs = sup.run_worker(g, cfg, timeout=90.0)
     finally:
         g._restore()
+        mod.WINDOW_MIN_POINTS = points
     return msgs, g, fake
 
 

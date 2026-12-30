@@ -482,13 +482,7 @@ def _run_h9_worker(rel, cls_name, tmp_path, sim, *, zones=None, target_t=100.0,
         mod, (1000.0,), sps, str(tmp_path),
         soak=0.0, drift=100.0, poll=0.01, zones=z_use, tlimit=False,
     )
-    # One reading at the target is enough here. A short real hold (it was 0.08 s with
-    # five readings) never ends on a slow PC: too few readings fit into it.
-    points, mod.WINDOW_MIN_POINTS = mod.WINDOW_MIN_POINTS, 1
-    try:
-        msgs, g, _fake = step_sup.run_step(mod, sim, RealisticLS340(), cfg, before=before)
-    finally:
-        mod.WINDOW_MIN_POINTS = points
+    msgs, g, _fake = step_sup.run_step(mod, sim, RealisticLS340(), cfg, before=before)
     return mod, g, msgs
 
 
