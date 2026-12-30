@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.5 (30 Dec 2026): Out 1 current limit shown and safely editable in the GUI.
+Version: 2.4.6 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
+         2.4.5 (30 Dec 2026): Out 1 current limit shown and safely editable in the GUI.
          2.4.4 (30 Dec 2026): Safety Max 315 K and LS350 TLIMIT on by default.
          2.4.3 (30 Dec 2026): default CCR preset is Out 1 only for
          compressor-on heating (R5, P 30, I 10, MOUT 10 %), default ramp
@@ -1072,6 +1073,10 @@ def handover_decision(
     # single output, emit a safe cross-output 'handover' so the outgoing heater
     # turns OFF first and the incoming output starts its ramp cleanly.
     if state.active_zone is None:
+        if getattr(state, "_live_reload", False):
+            desired_idx = live_reload_zone_index(state, zones, temp, setpoint)
+            desired_zone = zones[desired_idx]
+            desired_outs = HEATER_OUTPUTS[desired_zone[1]]
         if state.active_output in (1, 2) and len(desired_outs) == 1 and desired_outs[0] != state.active_output:
             f_out = state.active_output
             t_out = desired_outs[0]
@@ -1235,6 +1240,25 @@ LS_COMMAND_GAP_S = 0.05
 # Once a write has failed at shutdown the next ones wait this long only: a live
 # instrument takes a command within milliseconds, a dead bus takes none.
 DEAD_BUS_TIMEOUT_MS = 1000
+
+
+def parse_heater_range(reply: Any) -> int:
+    """RANGE? reply -> 0 to 5. Both Lake Shores answer with one digit. Any other
+    text is a reply to another question: a late HTR? reply "+000.0" must not
+    be read as "heater off"."""
+    text = str(reply).strip()
+    if text not in ("0", "1", "2", "3", "4", "5"):
+        raise ValueError(f"'{text[:20]}' is not a heater range (0 to 5)")
+    return int(text)
+
+
+def parse_heater_status(reply: Any) -> int:
+    """HTRST? reply -> error code: one digit from an LS350, two from an LS340.
+    A late reply to another question must not stop a run as a heater fault."""
+    text = str(reply).strip()
+    if not (text.isascii() and text.isdigit() and len(text) <= 2):
+        raise ValueError(f"'{text[:20]}' is not a heater status")
+    return int(text)
 
 
 class LS350Control:
@@ -1543,7 +1567,7 @@ class LS350Control:
             )
 
     def get_heater_range(self, output: int) -> int:
-        return int(float(self._query(f"RANGE? {output}")))
+        return self._query_parsed(f"RANGE? {output}", parse_heater_range)
 
     def send_output_settings(self, output: int, p: float, i: float, d: float, mout: float, rng: int) -> None:
         """Lower-power-first sequencing for same-output range/PID changes."""
@@ -2117,7 +2141,8 @@ class LS350Control:
         return float(self._query(f"HTR? {output}"))
 
     def get_heater_status(self, output: int) -> Tuple[int, str]:
-        code = int(float(self._query(f"HTRST? {output}")))
+        cmd = f"HTRST? {output}"
+        code = self._query_parsed(cmd, parse_heater_status)
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
     def _analog_output_modes(self) -> Dict[int, int]:
@@ -2170,7 +2195,7 @@ class LS350Control:
             self._write(f"RANGE {output},0")
             sent = True
             if verify:
-                back = int(float(self._paced(self.lakeshore.query, f"RANGE? {output}").strip()))
+                back = parse_heater_range(self._paced(self.lakeshore.query, f"RANGE? {output}"))
                 if back != 0:
                     return f"RANGE? {output} read back {back} after RANGE {output},0", sent
         except Exception as e:
@@ -2434,7 +2459,11 @@ class LS340Reader:
     def get_heater_range(self) -> int:
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        return int(float(self._paced(self.instrument.query, "RANGE?").strip()))
+        try:
+            return parse_heater_range(self._paced(self.instrument.query, "RANGE?"))
+        except ValueError:                      # a late reply to another question: ask again
+            self._sleep(0.2)
+            return parse_heater_range(self._paced(self.instrument.query, "RANGE?"))
 
     def get_heater_output(self) -> float:
         if not self.instrument:
@@ -2685,6 +2714,11 @@ def reads_off(reply: Any) -> bool:
         return False
 
 
+def reads_range_off(reply: Any) -> bool:
+    """True only for the reply "0" to RANGE?: "+000.0" answers another question."""
+    return str(reply).strip() == "0"
+
+
 def gpib_board(address: Any) -> Optional[int]:
     """'GPIB0::12::INSTR' -> 0; None for anything that is not GPIB."""
     head = str(address or "").strip().upper().split("::", 1)[0]
@@ -2809,7 +2843,7 @@ def last_resort_ifc(
     heaters = PrimaryOff(
         "LS350", ls350.address, True,
         ("RANGE 1,0", "RANGE 2,0", "RAMP 1,0,0", "RAMP 2,0,0", "MOUT 1,0", "MOUT 2,0"),
-        (("RANGE? 1", reads_off), ("RANGE? 2", reads_off)), "\n")
+        (("RANGE? 1", reads_range_off), ("RANGE? 2", reads_range_off)), "\n")
     results = []
     for item, before in ((source, src), (heaters, lak)):      # current / HV first
         after = off_on_fresh_session(ls350.rm, item, sleep)
@@ -3389,6 +3423,250 @@ class CCRRunMetadata:
         except Exception as e:
             return f"metadata file not written: {e}"
 
+
+# --- Stage 3B helpers ---
+
+def zone_active_spec(zone: tuple) -> Tuple[int, Tuple[Tuple[int, float, float, float, Any, int], ...]]:
+    """Active heater outputs and their (P, I, D, MOUT, range) for a zone row."""
+    heater = int(zone[1])
+    items = []
+    for n in HEATER_OUTPUTS[heater]:
+        cfg = zone[2] if n == 1 else zone[3]
+        mout = MOUT_AUTO if cfg[3] == MOUT_AUTO else float(cfg[3])
+        items.append((n, float(cfg[0]), float(cfg[1]), float(cfg[2]), mout, int(cfg[4])))
+    return (heater, tuple(items))
+
+
+def record_active_zone_spec(state: "HandoverState", zone: tuple) -> None:
+    """Remember the settings of the zone currently active on the controller."""
+    state._active_spec = zone_active_spec(zone)
+    state._live_reload = False
+
+
+def forget_active_zone_spec(state: "HandoverState") -> None:
+    """The heater no longer has the settings of a zone row (a change has begun,
+    or a fixed setting was sent): the next zone is always sent in full."""
+    state._active_spec = ()
+
+
+def begin_live_zone_reload(
+    state: "HandoverState",
+    old_zones: Sequence[tuple],
+) -> None:
+    """Mark a live zone-table reload without clearing an active auto-upshift.
+    The override is only cleared if the active zone's own settings change."""
+    idx = state.active_zone
+    if idx is not None and 0 <= idx < len(old_zones):       # else: two reloads in a row, keep the first
+        if getattr(state, "_active_spec", None) is None:
+            state._active_spec = zone_active_spec(old_zones[idx])
+        state._reload_from = (tuple(old_zones), idx)
+    state._live_reload = True
+    state.active_zone = None
+
+
+def live_reload_zone_index(state: "HandoverState", zones: Sequence[tuple], temp: float,
+                           setpoint: Optional[float] = None) -> int:
+    """Row of a new live table that goes on with the heater in use, as if the
+    table had always been this one: the bounds keep their hysteresis, and a
+    finished Out 2 -> Out 1 handover is not undone. A row that the user moved
+    to the other heater still changes the heater."""
+    want = select_zone(zones, temp)
+    old_zones, old_idx = getattr(state, "_reload_from", None) or ((), None)
+    f = state.active_output
+    if old_idx is None or f not in (1, 2):
+        return want
+    bound = old_zones[old_idx][0]
+    same = next((i for i, z in enumerate(zones) if z[0] == bound), None)     # the row in use
+    low = old_zones[old_idx - 1][0] if old_idx else None
+    if low is not None and temp <= low:      # held a little below its lower bound: keep that bound
+        same = next((i + 1 for i, z in enumerate(zones[:-1]) if z[0] == low), same)
+    if f == 1 and HEATER_OUTPUTS[zones[want][1]] == (2,):
+        old_want = old_zones[select_zone(old_zones, temp)]
+        moved = HEATER_OUTPUTS[old_want[1]] != (2,)   # the user moved this temperature to Out 2
+        if moved and (setpoint is None or setpoint < zones[want][0] + HANDOVER_HYSTERESIS_K):
+            return want                     # else the next reading would go back to Out 1
+        if not moved and same is not None and HEATER_OUTPUTS[zones[same][1]] == (1,):
+            return same
+        nxt = _find_next_out1_zone(zones, want + 1)
+        return want if nxt is None or HEATER_OUTPUTS[zones[nxt][1]] != (1,) else nxt
+    if same is not None:
+        held = select_zone(zones, temp, cur_idx=same)
+        if HEATER_OUTPUTS[zones[held][1]] == (f,):
+            return held
+    return want
+
+
+def consume_live_reload_override(state: "HandoverState") -> None:
+    """Called just before the settings of a zone are sent: clear
+    forced_range_override if a live zone reload changed the settings."""
+    forget_active_zone_spec(state)          # until all of the new settings are sent
+    if getattr(state, "_live_reload", False):
+        state.forced_range_override.clear()
+        state._live_reload = False
+
+
+def zone_settings_unchanged(
+    state: "HandoverState",
+    new_zone: tuple,
+    old_zones: Optional[Sequence[tuple]] = None,
+) -> bool:
+    """True if switching to new_zone keeps the exact same active output(s),
+    range, P, I, D and MOUT already running on the controller."""
+    prev = getattr(state, "_active_spec", None)
+    if prev is None and old_zones and state.active_zone is not None and 0 <= state.active_zone < len(old_zones):
+        prev = zone_active_spec(old_zones[state.active_zone])
+    if prev is None:
+        return False
+    if prev != zone_active_spec(new_zone):
+        return False
+    active_outs = HEATER_OUTPUTS[int(new_zone[1])]
+    for n in (1, 2):
+        r_now = int(state.active_range.get(n, 0) or 0)
+        if n in active_outs:
+            cfg = new_zone[2] if n == 1 else new_zone[3]
+            want_r = int(cfg[4])
+            if want_r > 0 and r_now <= 0:
+                return False
+            if want_r == 0 and r_now != 0:
+                return False
+        elif r_now != 0:
+            return False
+    return True
+
+
+def format_zone_row_text(zone: tuple) -> str:
+    ub, heater, o1, o2 = zone
+    parts = []
+    for n, o in ((1, o1), (2, o2)):
+        if n in HEATER_OUTPUTS[heater]:
+            m_str = o[3] if isinstance(o[3], str) else f"{o[3]:g}%"
+            parts.append(f"O{n} P{o[0]:g}/I{o[1]:g}/D{o[2]:g} M={m_str} R{o[4]}")
+    return f"<={ub:g}K: " + " + ".join(parts)
+
+
+def format_zone_table_text(zones: Sequence[tuple]) -> str:
+    return "; ".join(format_zone_row_text(z) for z in zones)
+
+
+def _num_text_differs(old_s: str, new_s: str) -> bool:
+    os_, ns_ = str(old_s).strip(), str(new_s).strip()
+    if os_ == ns_:
+        return False
+    try:
+        return float(os_) != float(ns_)
+    except ValueError:
+        return True
+
+
+def preset_change_messages(
+    old_cutoff: str,
+    new_cutoff: str,
+    cutoff_label: str = "Safety Cutoff",
+    old_rate_cap: Optional[bool] = None,
+    new_rate_cap: Optional[bool] = None,
+    rate_cap_label: str = "Rate cap",
+    old_rate_table: Optional[str] = None,
+    new_rate_table: Optional[str] = None,
+    rate_table_label: str = "Rate table",
+) -> List[str]:
+    """Log lines for each non-zone setting changed by selecting a preset."""
+    msgs: List[str] = []
+    if _num_text_differs(old_cutoff, new_cutoff):
+        msgs.append(f"Preset changed {cutoff_label} from {old_cutoff.strip()} to {new_cutoff.strip()} K.")
+    if old_rate_cap is not None and new_rate_cap is not None and bool(old_rate_cap) != bool(new_rate_cap):
+        msgs.append(
+            f"Preset changed {rate_cap_label} from {'ON' if old_rate_cap else 'OFF'} "
+            f"to {'ON' if new_rate_cap else 'OFF'}."
+        )
+    if old_rate_table is not None and new_rate_table is not None:
+        ot, nt = str(old_rate_table).strip(), str(new_rate_table).strip()
+        if ot != nt:
+            msgs.append(f"Preset changed {rate_table_label} from '{ot}' to '{nt}'.")
+    return msgs
+
+
+def validate_compact_zone_rows(
+    raw_rows: Sequence[Dict[str, Any]],
+    target_k: Optional[float] = None,
+    min_range: int = 1,
+    max_range: int = 5,
+) -> Tuple[List[tuple], int]:
+    """Validate and sort compact (H9) zone table rows; errors always name the row.
+    Returns (sorted_zones, max_bound_row_number)."""
+    if not raw_rows:
+        raise ValueError("Zone table has no rows (at least one row is required).")
+    parsed = []
+    seen_bounds: Dict[float, int] = {}
+    for row_num, raw in enumerate(raw_rows, start=1):
+        ub_s = str(raw.get("ub", "")).strip()
+        if not ub_s:
+            raise ValueError(f"Row {row_num}: 'Up to K' is empty.")
+        try:
+            ub = float(ub_s)
+        except ValueError:
+            raise ValueError(f"Row {row_num}: 'Up to K' ('{ub_s}') is not a number.") from None
+        if not math.isfinite(ub) or ub <= 0:
+            raise ValueError(f"Row {row_num}: 'Up to K' must be a finite number above 0.")
+        if ub in seen_bounds:
+            raise ValueError(
+                f"Row {seen_bounds[ub]} and Row {row_num}: duplicate 'Up to K' ({ub:g} K)."
+            )
+        seen_bounds[ub] = row_num
+
+        htr_s = str(raw.get("htr", "")).strip()
+        if htr_s == "Out 1":
+            heater = 1
+        elif htr_s == "Out 2":
+            heater = 2
+        else:
+            raise ValueError(f"Row {row_num}: invalid heater '{htr_s}'.")
+
+        nums = {}
+        for key, label in (("p", "P"), ("i", "I"), ("d", "D")):
+            s = str(raw.get(key, "")).strip()
+            if not s:
+                raise ValueError(f"Row {row_num}: '{label}' is empty.")
+            try:
+                v = float(s)
+            except ValueError:
+                raise ValueError(f"Row {row_num}: '{label}' ('{s}') is not a number.") from None
+            nums[key] = v
+        try:
+            validate_pid(nums["p"], nums["i"], nums["d"])
+        except ValueError as e:
+            raise ValueError(f"Row {row_num}: {e}") from None
+
+        mout_s = str(raw.get("mout", "")).strip()
+        if not mout_s:
+            raise ValueError(f"Row {row_num}: 'MOUT' is empty.")
+        try:
+            mout = validate_mout(mout_s)
+        except ValueError as e:
+            raise ValueError(f"Row {row_num}: {e}") from None
+
+        rng_s = str(raw.get("range", "")).strip()
+        if not rng_s:
+            raise ValueError(f"Row {row_num}: 'Rng' is empty.")
+        try:
+            rng = int(rng_s)
+        except ValueError:
+            raise ValueError(f"Row {row_num}: invalid range '{rng_s}'.") from None
+        if not (min_range <= rng <= max_range):
+            raise ValueError(f"Row {row_num}: range must be {min_range} to {max_range}.")
+
+        tup = (nums["p"], nums["i"], nums["d"], mout, rng)
+        o1 = tup if heater == 1 else (PID_CCR1_LOW + (0.0, 4))
+        o2 = tup if heater == 2 else (PID_CCR_OUT2_STAGE + (0.0, 5))
+        parsed.append((ub, row_num, (ub, heater, o1, o2)))
+
+    max_ub, max_row_num, _ = max(parsed, key=lambda item: item[0])
+    if target_k is not None and math.isfinite(float(target_k)) and max_ub < float(target_k):
+        raise ValueError(
+            f"Row {max_row_num}: last 'Up to K' ({max_ub:g} K) is below target ({float(target_k):g} K)."
+        )
+    parsed.sort(key=lambda item: item[0])
+    return [item[2] for item in parsed], max_row_num
+
 # END OF CCR COMMON BLOCK
 
 
@@ -3619,13 +3897,14 @@ class LS340HeaterControl(TripSafeLS350):
                 self._after_off(1, range_code)
 
     def get_heater_range(self, output: int) -> int:
-        return self._seen_range(1, int(float(self._query("RANGE?")))) if output == 1 else 0
+        return self._seen_range(1, self._query_parsed("RANGE?", parse_heater_range)) if output == 1 else 0
 
     def get_heater_output(self, output: int) -> float:
         return float(self._query("HTR?")) if output == 1 else 0.0
 
     def get_heater_status(self, output: int) -> Tuple[int, str]:
-        code = int(float(self._query("HTRST?"))) if output == 1 else 0
+        code = (self._query_parsed("HTRST?", parse_heater_status)
+                if output == 1 else 0)
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
     def set_mout(self, output: int, value: float) -> None:
@@ -3652,7 +3931,7 @@ class LS340HeaterControl(TripSafeLS350):
             sent = True
             if verify:
                 self._sleep(0.1)
-                back = int(float(self._paced(self.lakeshore.query, "RANGE?").strip()))
+                back = parse_heater_range(self._paced(self.lakeshore.query, "RANGE?"))
                 if back != 0:
                     return f"RANGE? read back {back} after RANGE 0", sent
         except Exception as e:
@@ -3824,10 +4103,14 @@ class _ToolTip:
             self._tip = None
 
 
+# Shown next to "Apply live" until the LS350 has the new table.
+ZONES_TAKEN_TEXT = "Taken over, sent at the next good reading"
+
+
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.5"
+    PROGRAM_VERSION = "2.4.6"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -3919,6 +4202,10 @@ class CCRTempControlGUI:
         self.diag = CCRDiagnosticsFile(extra_columns=CCR_DIAG_HEATER_W_COLUMNS)
         self.meta = CCRRunMetadata()
         self.zones = []
+        self._applied_zones = None
+        self._zone_applied_text = ""
+        self._zone_refused = None         # (table as typed, reason)
+        self._last_zone_max_row = 1
         self.run_outputs = (1, 2)
         self.stable_since = None
         self.reached = False
@@ -4002,6 +4289,12 @@ class CCRTempControlGUI:
         style.configure('Small.TButton', font=self.FONT_SMALL, padding=(6, 2),
                         foreground=self.CLR_FG_LIGHT, background=self.CLR_CARD_BG,
                         borderwidth=1, bordercolor=self.CLR_CARD_BORDER)
+        style.configure('ApplyAccent.TButton', font=('Segoe UI', 10, 'bold'), padding=(8, 4),
+                        background=self.CLR_ACCENT_GOLD, foreground='#FFFFFF',
+                        borderwidth=1, bordercolor=self.CLR_ACCENT_GOLD)
+        style.map('ApplyAccent.TButton',
+                  background=[('active', '#8B3E33'), ('hover', '#BC6354'), ('disabled', '#DCD3CA')],
+                  foreground=[('disabled', '#9A8E84'), ('active', '#FFFFFF')])
         style.configure('Start.TButton', font=('Segoe UI', 11, 'bold'), padding=(10, 6),
                         background=self.CLR_ACCENT_GREEN, foreground='#FFFFFF')
         style.map('Start.TButton',
@@ -4111,8 +4404,15 @@ class CCRTempControlGUI:
                 self.root.after(100, lambda: self._set_default_sash_position(attempt + 1))
 
     def _populate_left_panel(self, panel):
-        canvas = tk.Canvas(panel, bg=self.CLR_BG_DARK, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(panel, orient='vertical', command=canvas.yview)
+        action_bar = tk.Frame(panel, bg=self.CLR_FRAME_BG,
+                              highlightbackground=self.CLR_CARD_BORDER, highlightthickness=1)
+        action_bar.pack(side='bottom', fill='x', padx=8, pady=(4, 6))
+        self._populate_action_bar(action_bar)
+
+        scroll_area = ttk.Frame(panel)
+        scroll_area.pack(side='top', fill='both', expand=True)
+        canvas = tk.Canvas(scroll_area, bg=self.CLR_BG_DARK, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_area, orient='vertical', command=canvas.yview)
         frame = ttk.Frame(canvas)
         frame.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
         window_id = canvas.create_window((0, 0), window=frame, anchor='nw')
@@ -4141,6 +4441,18 @@ class CCRTempControlGUI:
         self._create_pid_panel(frame, 3)
         self._create_heater_setup_panel(frame, 4)
         self._create_sensor_panel(frame, 5)
+
+    def _populate_action_bar(self, parent):
+        btns = ttk.Frame(parent, style='Card.TFrame')
+        btns.pack(fill='x', padx=6, pady=6)
+        btns.grid_columnconfigure((0, 1), weight=1)
+        self.start_button = ttk.Button(btns, text="Start CCR Ramp", style='Start.TButton',
+                                       command=self.start_ramp)
+        self.start_button.grid(row=0, column=0, sticky='ew', padx=4)
+        self.stop_button = ttk.Button(btns, text="Stop (Both Heaters Off)", style='Stop.TButton',
+                                      command=self.stop_ramp)
+        self._mode_text(self.stop_button, "Stop (Heater Off)")
+        self.stop_button.grid(row=0, column=1, sticky='ew', padx=4)
 
     def _section(self, parent, grid_row, title):
         frame = ttk.LabelFrame(parent, text=title)
@@ -4366,17 +4678,6 @@ class CCRTempControlGUI:
         self.browse_btn.pack(side='right')
         _ToolTip(self.browse_btn, "Choose where sample CSV and companion *_diagnostics.csv / *_metadata.json files are saved.")
 
-        btns = ttk.Frame(frame, style='Card.TFrame')
-        btns.grid(row=7, column=0, columnspan=4, sticky='ew', padx=6, pady=(4, 6))
-        btns.grid_columnconfigure((0, 1), weight=1)
-        self.start_button = ttk.Button(btns, text="Start CCR Ramp", style='Start.TButton',
-                                       command=self.start_ramp)
-        self.start_button.grid(row=0, column=0, sticky='ew', padx=4)
-        self.stop_button = ttk.Button(btns, text="Stop (Both Heaters Off)", style='Stop.TButton',
-                                      command=self.stop_ramp)
-        self._mode_text(self.stop_button, "Stop (Heater Off)")
-        self.stop_button.grid(row=0, column=1, sticky='ew', padx=4)
-
     def _create_pid_panel(self, parent, grid_row):
         frame = self._section(parent, grid_row, '3. Heater Zones (Out 1 default, Out 2 -> Out 1 handover optional)')
         self._mode_text(frame, '3. Heater Zones & PID')
@@ -4472,16 +4773,22 @@ class CCRTempControlGUI:
             self._add_zone_row(*z)
 
         zb = ttk.Frame(zf, style='Card.TFrame')
-        zb.pack(fill='x', padx=6, pady=(2, 4))
-        zb.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        zb.pack(fill='x', padx=6, pady=(2, 2))
+        zb.grid_columnconfigure((0, 1, 2), weight=1)
         self.zone_add_btn = ttk.Button(zb, text="+ Add zone", command=self._add_default_zone_row)
         self.zone_add_btn.grid(row=0, column=0, sticky='ew', padx=2)
         self.zone_del_btn = ttk.Button(zb, text="- Remove", command=self._remove_zone_row)
         self.zone_del_btn.grid(row=0, column=1, sticky='ew', padx=2)
         self.zone_reset_btn = ttk.Button(zb, text="Reset preset", command=self._on_preset_selected)
         self.zone_reset_btn.grid(row=0, column=2, sticky='ew', padx=2)
-        self.zone_apply_btn = ttk.Button(zb, text="Apply live", command=self._apply_zone_table)
-        self.zone_apply_btn.grid(row=0, column=3, sticky='ew', padx=2)
+
+        za = ttk.Frame(zf, style='Card.TFrame')
+        za.pack(fill='x', padx=6, pady=(0, 4))
+        self.zone_apply_btn = ttk.Button(za, text="Apply live", command=self._apply_zone_table)
+        self.zone_apply_btn.pack(side='left', padx=2)
+        self.lbl_zone_apply_state = ttk.Label(za, text="", style='Muted.TLabel',
+                                              wraplength=260, justify='left')
+        self.lbl_zone_apply_state.pack(side='left', padx=(8, 2))
 
         self.lbl_power_legend = ttk.Label(zf, text="", style='Muted.TLabel', justify='left')
         self.lbl_power_legend.pack(anchor='w', padx=8, pady=(0, 2))
@@ -4957,6 +5264,9 @@ class CCRTempControlGUI:
         self._set_state(self.ls350_cb, is350 and idle and not connected, readonly_when_on=True)
         self._set_state(self.ls340_cb, idle and not connected and self.use_ls340_var.get(), readonly_when_on=True)
         self._set_state(self.use_ls340_cb, is350 and idle and not connected and not self._idn_busy)
+        ls340_labels_on = idle and self.use_ls340_var.get()
+        for w in (self.ls340_label_a, self.ls340_label_b, self.swap_ab_btn):
+            self._set_state(w, ls340_labels_on)
         self._set_state(self.input_cb, idle, readonly_when_on=True)
         for b in (self.scan_btn, self.identify_btn):
             self._set_state(b, idle and not connected and not self._idn_busy)
@@ -5005,11 +5315,14 @@ class CCRTempControlGUI:
         self._set_state(self.apply_fixed_btn, fixed and running)
 
         for b in (self.zone_seg_spin, self.zone_tmin, self.zone_tmax, self.zone_gen_btn,
-                  self.zone_add_btn, self.zone_del_btn, self.zone_reset_btn):
+                  self.zone_reset_btn):
             self._set_state(b, not fixed and idle)
+        self._set_state(self.zone_add_btn, not fixed)
+        self._set_state(self.zone_del_btn, not fixed and len(self.zone_rows) > 1)
         self._set_state(self.zone_apply_btn, not fixed and running)
         for row in self.zone_rows:
             self._refresh_zone_row(row, enabled=not fixed)
+        self._refresh_zone_dirty()
 
         edit_htr = self.htr_edit_var.get() and idle and is350
         self._set_state(self.htr_cur_cb, edit_htr, readonly_when_on=True)
@@ -5222,12 +5535,14 @@ class CCRTempControlGUI:
             self.log("A zone needs at least one heater output ticked.")
         row['own_heater'] = self._zone_heater_code(row)
         self._refresh_states()
+        self._refresh_zone_dirty()
 
     def _refresh_zone_row(self, row, enabled):
         heater = self._zone_heater_code(row)
         self._set_state(row['ub'], enabled)
-        for cb in row['heater'].values():
-            self._set_state(cb, enabled and not self.is_running and not self.heater_only)
+        for n, cb in row['heater'].items():     # in a run: only the outputs set up at Start
+            self._set_state(cb, enabled and not self.heater_only
+                            and (not self.is_running or n in self.run_outputs))
         for n in (1, 2):
             on = enabled and n in HEATER_OUTPUTS[heater]
             for key in ('p', 'i', 'd', 'mout'):
@@ -5240,8 +5555,10 @@ class CCRTempControlGUI:
         r = len(self.zone_rows) + 2
         widgets = []
         ub = ttk.Entry(self.zone_table, width=5, font=self.FONT_TABLE, justify='center')
-        ub.insert(0, f"{upper:g}")
+        ub.insert(0, "" if upper == "" or upper is None else (upper if isinstance(upper, str) else f"{upper:g}"))
         ub.grid(row=r, column=0, padx=2, pady=1)
+        ub.bind('<KeyRelease>', lambda _e: self._refresh_zone_dirty(), add='+')
+        ub.bind('<FocusOut>', lambda _e: self._refresh_zone_dirty(), add='+')
         widgets.append(ub)
 
         hf = ttk.Frame(self.zone_table, style='Card.TFrame')
@@ -5267,12 +5584,19 @@ class CCRTempControlGUI:
                 e = ttk.Entry(self.zone_table, width=width, font=self.FONT_TABLE, justify='center')
                 e.insert(0, val if isinstance(val, str) else f"{val:g}")
                 e.grid(row=r, column=col0 + k, padx=1, pady=1)
+                e.bind('<KeyRelease>', lambda _e: self._refresh_zone_dirty(), add='+')
+                e.bind('<FocusOut>', lambda _e: self._refresh_zone_dirty(), add='+')
                 widgets.append(e)
                 cells[key] = e
-            rv = tk.StringVar(value=str(int(vals[4])))
+            rv = tk.StringVar(value=vals[4] if isinstance(vals[4], str) else str(int(vals[4])))
             rcb = ttk.Combobox(self.zone_table, textvariable=rv, state='readonly', width=2,
                                font=self.FONT_TABLE, values=['5', '4', '3', '2', '1', '0'])
             rcb.grid(row=r, column=col0 + 4, padx=(1, 4), pady=1)
+            rcb.bind('<<ComboboxSelected>>', lambda _e: self._refresh_zone_dirty(), add='+')
+            try:
+                rv.trace_add('write', lambda *_a: self._refresh_zone_dirty())
+            except Exception:
+                pass
             widgets.append(rcb)
             cells['range_var'] = rv
             cells['range'] = rcb
@@ -5300,6 +5624,15 @@ class CCRTempControlGUI:
         self._refresh_states()
 
     def _add_default_zone_row(self):
+        if self.is_running and self.zone_rows:
+            last = self.zone_rows[-1]
+            heater = self._zone_heater_code(last)
+            o1 = (last[1]['p'].get(), last[1]['i'].get(), last[1]['d'].get(),
+                  last[1]['mout'].get(), last[1]['range_var'].get())
+            o2 = (last[2]['p'].get(), last[2]['i'].get(), last[2]['d'].get(),
+                  last[2]['mout'].get(), last[2]['range_var'].get())
+            self._add_zone_row("", heater, o1, o2)
+            return
         preset = CCR_ZONE_PRESETS[self.preset_var.get()]
         self._add_zone_row(*preset["zones"][-1])
 
@@ -5309,6 +5642,8 @@ class CCRTempControlGUI:
             return
         for w in self.zone_rows.pop()['widgets']:
             w.destroy()
+        if self._ui_ready:
+            self._refresh_states()
 
     def _clear_zone_rows(self):
         while self.zone_rows:
@@ -5317,6 +5652,9 @@ class CCRTempControlGUI:
 
     def _on_preset_selected(self):
         preset = CCR_ZONE_PRESETS[self.preset_var.get()]
+        old_max = self.entries['max_temp'].get()
+        old_rc = bool(self.rate_cap_var.get())
+        old_rt = self.rate_table_entry.get()
         self._clear_zone_rows()
         for z in preset["zones"]:
             self._add_zone_row(*z)
@@ -5325,40 +5663,154 @@ class CCRTempControlGUI:
         self.zone_tmin.insert(0, f"{preset['t_min']:g}")
         self.zone_tmax.delete(0, 'end')
         self.zone_tmax.insert(0, f"{preset['t_max']:g}")
-        self.rate_cap_var.set(bool(preset["rate_cap_on"]))
+        new_rc = bool(preset["rate_cap_on"])
+        new_rt = preset["rate_table"]
+        new_max = f"{preset['max_temp']:g}"
+        self.rate_cap_var.set(new_rc)
         self.rate_table_entry.config(state='normal')
         self.rate_table_entry.delete(0, 'end')
-        self.rate_table_entry.insert(0, preset["rate_table"])
+        self.rate_table_entry.insert(0, new_rt)
         self.entries['max_temp'].delete(0, 'end')
-        self.entries['max_temp'].insert(0, f"{preset['max_temp']:g}")
+        self.entries['max_temp'].insert(0, new_max)
         self.lbl_preset_desc.config(text=preset["desc"])
         self.log(f"Preset loaded: {self.preset_var.get()} - {preset['desc']}")
+        for note in preset_change_messages(
+            old_max, new_max, cutoff_label="Safety max",
+            old_rate_cap=old_rc, new_rate_cap=new_rc, rate_cap_label="Cap rate by T",
+            old_rate_table=old_rt, new_rate_table=new_rt, rate_table_label="Rate table",
+        ):
+            self.log(note)
         self._refresh_states()
 
+    def _live_target_k(self):
+        params = getattr(self, 'params', None) or {}
+        if 'target' in params:
+            return params['target']
+        return None
+
+    def _zone_table_is_dirty(self):
+        if not self.is_running or getattr(self, '_applied_zones', None) is None:
+            return False
+        try:
+            cur = self._collect_zones()
+        except Exception:
+            return True
+        return cur != self._applied_zones
+
+    def _zone_raw(self):
+        """The zone table as typed, to see whether a refused one was edited."""
+        return tuple(
+            (row['ub'].get(), self._zone_heater_code(row),
+             *(row[n][k].get() for n in (1, 2) for k in ('p', 'i', 'd', 'mout', 'range_var')))
+            for row in self.zone_rows
+        )
+
+    def _refresh_zone_dirty(self):
+        lbl = getattr(self, 'lbl_zone_apply_state', None)
+        btn = getattr(self, 'zone_apply_btn', None)
+        if lbl is None or btn is None:
+            return
+        if not self.is_running:
+            self._zone_refused = None
+            lbl.config(text="", foreground=self.CLR_MUTED)
+            btn.config(style='TButton')
+            return
+        # A refusal is shown here, never in the status banner: that one may
+        # hold an alarm such as "NOT ANSWERING, HEATER MAY BE ON".
+        refused = self._zone_refused
+        if refused and refused[0] == self._zone_raw():
+            lbl.config(text=f"Not applied: {refused[1]}", foreground=self.CLR_ACCENT_RED)
+            btn.config(style='ApplyAccent.TButton')
+            return
+        self._zone_refused = None
+        if self._zone_table_is_dirty():
+            lbl.config(text="Changed, not applied yet", foreground=self.CLR_ACCENT_GOLD)
+            btn.config(style='ApplyAccent.TButton')
+        else:
+            lbl.config(text=getattr(self, '_zone_applied_text', ""), foreground=self.CLR_MUTED)
+            btn.config(style='TButton')
+
     def _collect_zones(self):
-        zones = []
-        for row in self.zone_rows:
-            ub = float(row['ub'].get())
+        if not self.zone_rows:
+            raise ValueError("Zone table has no rows (at least one row is required).")
+        parsed = []
+        seen_bounds = {}
+        max_rng = 5
+        if getattr(self, 'heat_dev', 'LS350') == "LS340" and getattr(self, 'ls350', None) is not None:
+            mr = getattr(self.ls350, 'max_range', None)
+            if mr:
+                max_rng = int(mr)
+        for row_num, row in enumerate(self.zone_rows, start=1):
+            ub_s = row['ub'].get().strip()
+            if not ub_s:
+                raise ValueError(f"Row {row_num}: 'Up to K' is empty.")
+            try:
+                ub = float(ub_s)
+            except ValueError:
+                raise ValueError(f"Row {row_num}: 'Up to K' ('{ub_s}') is not a number.") from None
             if not math.isfinite(ub) or ub <= 0:
-                raise ValueError("Zone 'Up to K' bound must be a finite number > 0.")
+                raise ValueError(f"Row {row_num}: 'Up to K' must be a finite number above 0.")
+            if ub in seen_bounds:
+                raise ValueError(
+                    f"Row {seen_bounds[ub]} and Row {row_num}: duplicate 'Up to K' ({ub:g} K)."
+                )
+            seen_bounds[ub] = row_num
             heater = self._zone_heater_code(row)
+            if heater not in HEATER_OUTPUTS:
+                raise ValueError(f"Row {row_num}: invalid heater selection.")
             outs = {}
             for n in (1, 2):
                 c = row[n]
-                mout_val = validate_mout(c['mout'].get())
-                vals = (
-                    float(c['p'].get()), float(c['i'].get()), float(c['d'].get()),
-                    mout_val, int(c['range_var'].get()),
-                )
-                if n in HEATER_OUTPUTS[heater]:
-                    validate_pid(*vals[:3])
-                outs[n] = vals
-            zones.append((ub, heater, outs[1], outs[2]))
-        zones.sort(key=lambda z: z[0])
-        bounds = [z[0] for z in zones]
-        if len(set(bounds)) != len(bounds):
-            raise ValueError("two zones share the same 'Up to K' temperature")
-        return zones
+                active = n in HEATER_OUTPUTS[heater]
+                if active:
+                    nums = {}
+                    for key, label in (('p', 'P'), ('i', 'I'), ('d', 'D')):
+                        s = c[key].get().strip()
+                        if not s:
+                            raise ValueError(f"Row {row_num}: Out {n} '{label}' is empty.")
+                        try:
+                            nums[key] = float(s)
+                        except ValueError:
+                            raise ValueError(
+                                f"Row {row_num}: Out {n} '{label}' ('{s}') is not a number."
+                            ) from None
+                    try:
+                        validate_pid(nums['p'], nums['i'], nums['d'])
+                    except ValueError as e:
+                        raise ValueError(f"Row {row_num}: Out {n} {e}") from None
+                    mout_s = c['mout'].get().strip()
+                    if not mout_s:
+                        raise ValueError(f"Row {row_num}: Out {n} 'MOUT' is empty.")
+                    try:
+                        mout_val = validate_mout(mout_s)
+                    except ValueError as e:
+                        raise ValueError(f"Row {row_num}: Out {n} {e}") from None
+                    rng_s = c['range_var'].get().strip()
+                    if not rng_s:
+                        raise ValueError(f"Row {row_num}: Out {n} 'Rng' is empty.")
+                    try:
+                        rng = int(rng_s)
+                    except ValueError:
+                        raise ValueError(f"Row {row_num}: Out {n} invalid range '{rng_s}'.") from None
+                    if not (0 <= rng <= max_rng):
+                        raise ValueError(
+                            f"Row {row_num}: Out {n} range must be 0 to {max_rng}"
+                            + (", the maximum range set in the LS340 (CLIMIT)." if max_rng < 5 else "."))
+                    outs[n] = (nums['p'], nums['i'], nums['d'], mout_val, rng)
+                else:
+                    try:
+                        mout_val = validate_mout(c['mout'].get())
+                        outs[n] = (
+                            float(c['p'].get()), float(c['i'].get()), float(c['d'].get()),
+                            mout_val, int(c['range_var'].get()),
+                        )
+                    except Exception:
+                        outs[n] = (PID_CCR1_LOW + (0.0, 4)) if n == 1 else (PID_CCR_OUT2_STAGE + (0.0, 5))
+            parsed.append((ub, row_num, (ub, heater, outs[1], outs[2])))
+        _, max_row_num, _ = max(parsed, key=lambda item: item[0])
+        self._last_zone_max_row = max_row_num
+        parsed.sort(key=lambda item: item[0])
+        return [item[2] for item in parsed]
 
     @staticmethod
     def _zone_text(zone):
@@ -5373,17 +5825,27 @@ class CCRTempControlGUI:
     def _apply_zone_table(self):
         try:
             zones = self._collect_zones()
+            if self.is_running:
+                target_k = self._live_target_k()
+                if target_k is not None and zones and zones[-1][0] < float(target_k):
+                    rnum = getattr(self, '_last_zone_max_row', len(zones))
+                    raise ValueError(
+                        f"Row {rnum}: last 'Up to K' ({zones[-1][0]:g} K) is below target ({float(target_k):g} K)."
+                    )
         except Exception as e:
-            self.log(f"ERROR in zone table: {e}")
+            self.log(f"ERROR in zone table: {e} Nothing sent; current zone table stays active.")
+            self._zone_refused = (self._zone_raw(), str(e))
+            self._refresh_zone_dirty()
             return False
         if self.is_running:
-            if (self.heat_dev == "LS350" and any(z[1] == 3 for z in zones)
+            if (getattr(self, 'heat_dev', 'LS350') == "LS350" and any(z[1] == 3 for z in zones)
                     and not getattr(self, "_both_allowed", False)):
                 self.log(
                     "WARN: Live zone table refused: both outputs on one input "
                     "were not verified at Start. Keeping the current zone table."
                 )
-                self._set_status("LIVE ZONE TABLE REFUSED (BOTH OUTPUTS)", self.CLR_STABLE_WAIT)
+                self._zone_refused = (self._zone_raw(), "both outputs on one input were not verified at Start.")
+                self._refresh_zone_dirty()
                 return False
             needed = {n for z in zones for n in HEATER_OUTPUTS[z[1]]}
             extra = sorted(needed - set(self.run_outputs))
@@ -5392,14 +5854,22 @@ class CCRTempControlGUI:
                     f"WARN: Output(s) {extra} were not configured at Start "
                     f"(run uses {list(self.run_outputs)}). Stop and Start to use them."
                 )
+                self._zone_refused = (self._zone_raw(), f"Out {extra} was not set up at Start.")
+                self._refresh_zone_dirty()
                 return False
+        old_zones = list(getattr(self, 'zones', ()))
         self.zones = zones
-        self.handover_state.active_zone = None
-        self.handover_state.forced_range_override.clear()
-        self._clear_refused_status()
-        self.log("Zone table applied: " + "; ".join(
-            f"<={z[0]:g}K: {self._zone_text(z)}" for z in zones
-        ))
+        if self.is_running:
+            begin_live_zone_reload(self.handover_state, old_zones)
+            self._applied_zones = list(zones)
+            self._zone_applied_text = ZONES_TAKEN_TEXT      # "applied at": see _switch_done
+        else:
+            self.handover_state.active_zone = None
+            self.handover_state.forced_range_override.clear()
+        if hasattr(self, 'lbl_status'):
+            self._clear_refused_status()
+        self.log("Zone table applied: " + format_zone_table_text(zones))
+        self._refresh_zone_dirty()
         return True
 
     # ------------------------------------------------------- fixed PID helpers
@@ -5551,6 +6021,7 @@ class CCRTempControlGUI:
                          "verified at Start. Keeping the current settings.")
                 self._set_status("LIVE SETTINGS REFUSED (BOTH OUTPUTS)", self.CLR_STABLE_WAIT)
                 return
+            forget_active_zone_spec(self.handover_state)    # a later zone table is sent in full
             # An output that comes on now ramps from the present temperature, and
             # one that goes off stops its ramp (30 Dec 2026). Before, the new one
             # stayed at an old setpoint and the old one ramped on while off.
@@ -6580,6 +7051,9 @@ class CCRTempControlGUI:
                 self.ls350.start_ramp(list(active_outs), target, rate, t_fresh)
                 self.handover_state.active_zone = idx
                 self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
+                record_active_zone_spec(self.handover_state, z)
+                self._applied_zones = list(self.zones)
+                self._zone_applied_text = ""
                 ztxt = self._zone_text(z)
                 self.lbl_zone_status.config(text=f"Active zone {idx + 1}: {ztxt}")
                 self.log(f"START ZONE {idx + 1} at T={t_fresh:.3f} K: {ztxt}")
@@ -6593,6 +7067,8 @@ class CCRTempControlGUI:
                 t_fresh = self.ls350.get_temperature(inp)
                 self.ls350.start_ramp(active_outs, target, rate, t_fresh)
                 self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
+                self._applied_zones = None
+                self._zone_applied_text = ""
                 self.lbl_zone_status.config(text="Active zone: -- (fixed setting)")
 
             self._update_pid_tile()
@@ -6643,6 +7119,8 @@ class CCRTempControlGUI:
     def stop_ramp(self, reason="Stopped by user", turn_off=True, banner_color=None):
         was_running = self.is_running
         self.is_running = False
+        self._applied_zones = None
+        self._zone_applied_text = ""
         self._cancel_poll()
         set_keep_awake(False)
         ok = True
@@ -6768,6 +7246,7 @@ class CCRTempControlGUI:
         elapsed = time.time() - self.start_time
         self.lbl_elapsed.config(text=format_elapsed(elapsed))
         note_parts = []
+        temp, rdgst350 = math.nan, ""
         try:
             temp = self.ls350.get_temperature(inp)
             rdgst350 = self.ls350.get_reading_status(inp)
@@ -6779,6 +7258,15 @@ class CCRTempControlGUI:
                 self._on_link_back()
             self.ls350_misses = 0
         except Exception as e:
+            max_t = self.params['max_temp']
+            if not rdgst350 and math.isfinite(temp) and temp >= max_t:
+                # The cutoff also works when a later reply is missing or wrong.
+                self.log(f"SAFETY CUTOFF: {self.heat_dev} T={temp:.3f} K >= {max_t:g} K "
+                         f"({self.heat_dev} replies incomplete: {e})")
+                self._beep()
+                self.stop_ramp(reason=f"Safety cutoff at {temp:.2f} K", turn_off=True,
+                               banner_color=self.CLR_ACCENT_RED)
+                return
             self.ls350_misses += 1
             self._retry_later(e)
             return
@@ -7088,6 +7576,8 @@ class CCRTempControlGUI:
         retry, self._switch = self._switch is not None, action     # kept until it is finished
         try:
             if kind == "handover":
+                if not retry:
+                    consume_live_reload_override(self.handover_state)
                 f_out, t_out = action["from_output"], action["to_output"]
                 # Ramp paused by the lag guard: the setpoint stays held where
                 # it is. The final target with the ramp off would be a jump.
@@ -7111,6 +7601,7 @@ class CCRTempControlGUI:
                 self.handover_state.active_range[t_out] = action["range"]
                 self.handover_state.active_mout[f_out] = 0.0
                 self.handover_state.active_mout[t_out] = action["mout"]
+                record_active_zone_spec(self.handover_state, action["zones"][action["zone_idx"]])
                 stop_mout_bleed(self.handover_state, f_out)
                 if action.get("mout_auto"):
                     start_mout_bleed(self.handover_state, t_out, action["mout"])
@@ -7160,6 +7651,17 @@ class CCRTempControlGUI:
                 idx = action["zone_idx"]
                 z = action["zones"][idx]
                 active_outs = HEATER_OUTPUTS[z[1]]
+                if not retry and zone_settings_unchanged(self.handover_state, z, old_zones=action["zones"]):
+                    self.handover_state.active_zone = idx
+                    self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
+                    record_active_zone_spec(self.handover_state, z)
+                    ztxt = self._zone_text(z)
+                    self.lbl_zone_status.config(text=f"Active zone {idx + 1}: {ztxt}")
+                    msg = f"ZONE {idx + 1} at T={temp:.3f} K: settings unchanged (no command sent)."
+                    self.log(msg)
+                    return self._switch_done(action, msg)
+                if not retry:
+                    consume_live_reload_override(self.handover_state)
                 kept = []                     # outputs on a higher range than the zone's
                 for n in (1, 2):
                     if n not in active_outs:
@@ -7202,6 +7704,7 @@ class CCRTempControlGUI:
                         stop_mout_bleed(self.handover_state, n)
                 self.handover_state.active_zone = idx
                 self.handover_state.active_output = active_outs[0] if len(active_outs) == 1 else None
+                record_active_zone_spec(self.handover_state, z)
                 self._add_event_marker(elapsed, f"Z{idx + 1}")
                 self._update_pid_tile()
                 ztxt = self._zone_text(z)
@@ -7225,7 +7728,10 @@ class CCRTempControlGUI:
     def _switch_done(self, action, msg):
         self._switch = None
         if action["zones"] is not self.zones:       # table changed meanwhile
-            self.handover_state.active_zone = None
+            begin_live_zone_reload(self.handover_state, action["zones"])
+        elif getattr(self, '_zone_applied_text', "") == ZONES_TAKEN_TEXT:
+            self._zone_applied_text = f"Zone table applied at {datetime.now().strftime('%H:%M:%S')}"
+            self._refresh_zone_dirty()
         return msg
 
     def _run_mout_bleed(self):

@@ -435,6 +435,7 @@ def test_apply_zone_table_rejects_unconfigured_outputs_when_running():
     g.is_running = True
     g.run_outputs = (1,)
     g.zones = [M.ZONES_CCR_DUAL[1]]
+    g.zone_rows = []
     g.handover_state = M.HandoverState()
     g.logged = []
     g.log = g.logged.append
@@ -2682,3 +2683,62 @@ if __name__ == "__main__":
                 failures += 1
                 print("FAIL", _name, "-", exc)
     sys.exit(1 if failures else 0)
+
+
+def test_a_reply_to_another_question_is_never_heater_off():
+    """RANGE? answers with one digit. A late HTR? ("+000.0"), RDGST? ("000") or
+    HTRST? of the LS340 ("00") reply must not pass as "range 0 = heater off"."""
+    import pytest
+    from unittest.mock import MagicMock
+    for ok in range(6):
+        assert M.parse_heater_range(f"{ok}\r\n") == ok
+    for bad in ("+000.0\r\n", "000\r\n", "00", "+0", "0.0", "", "6", "-1", "+0315", "1,2,+0.100,1", "LSCI,MODEL350"):
+        with pytest.raises(ValueError):
+            M.parse_heater_range(bad)
+
+    class Dev:
+        def __init__(self, replies):
+            self.replies, self.clears, self.asked = list(replies), 0, []
+
+        def query(self, cmd):
+            self.asked.append(cmd)
+            return self.replies.pop(0)
+
+        def write(self, cmd):
+            self.asked.append(cmd)
+
+        def clear(self):
+            self.clears += 1
+
+    def ctl(*replies):
+        x = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+        x.lakeshore = Dev(replies)
+        return x
+
+    # one late reply: the bus is cleared once and the range is asked again
+    x = ctl("+000.0\r\n", "5\r\n")
+    assert x.get_heater_range(1) == 5 and x.lakeshore.clears == 1
+    # still wrong: an error, never 0
+    with pytest.raises(ValueError):
+        ctl("+000.0\r\n", "+000.0\r\n").get_heater_range(1)
+    # heater status: "+000.0" is not "0 = no error"
+    x = ctl("+000.0\r\n", "1\r\n")
+    assert x.get_heater_status(1)[0] == 1
+    # switching off: a wrong reply is reported as not confirmed
+    x = ctl("+000.0\r\n")
+    problem, sent = x._range_off(1, True)
+    assert sent and "not a heater range" in problem
+    x = ctl("0\r\n")
+    assert x._range_off(1, True) == ("", True)
+
+
+def test_all_18_ccr_programs_read_the_range_strictly():
+    rels = [os.path.relpath(os.path.join(d, f), ROOT).replace(os.sep, "/")
+            for d, _dirs, fs in os.walk(os.path.join(ROOT, "pica")) for f in fs
+            if f.endswith(".py") and "CCR" in f]
+    rels = [r for r in rels if "# CCR COMMON BLOCK" in _read(r)]
+    assert len(rels) == 18
+    for rel in rels:
+        text = _read(rel)
+        assert 'int(float(self._query("RANGE?' not in text and 'RANGE?").strip()))' not in text, rel
+        assert 'RANGE? {output}").strip()))' not in text, rel

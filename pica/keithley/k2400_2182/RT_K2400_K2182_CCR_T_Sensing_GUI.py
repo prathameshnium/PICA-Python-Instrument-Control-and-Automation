@@ -1081,6 +1081,10 @@ def handover_decision(
     # single output, emit a safe cross-output 'handover' so the outgoing heater
     # turns OFF first and the incoming output starts its ramp cleanly.
     if state.active_zone is None:
+        if getattr(state, "_live_reload", False):
+            desired_idx = live_reload_zone_index(state, zones, temp, setpoint)
+            desired_zone = zones[desired_idx]
+            desired_outs = HEATER_OUTPUTS[desired_zone[1]]
         if state.active_output in (1, 2) and len(desired_outs) == 1 and desired_outs[0] != state.active_output:
             f_out = state.active_output
             t_out = desired_outs[0]
@@ -1244,6 +1248,25 @@ LS_COMMAND_GAP_S = 0.05
 # Once a write has failed at shutdown the next ones wait this long only: a live
 # instrument takes a command within milliseconds, a dead bus takes none.
 DEAD_BUS_TIMEOUT_MS = 1000
+
+
+def parse_heater_range(reply: Any) -> int:
+    """RANGE? reply -> 0 to 5. Both Lake Shores answer with one digit. Any other
+    text is a reply to another question: a late HTR? reply "+000.0" must not
+    be read as "heater off"."""
+    text = str(reply).strip()
+    if text not in ("0", "1", "2", "3", "4", "5"):
+        raise ValueError(f"'{text[:20]}' is not a heater range (0 to 5)")
+    return int(text)
+
+
+def parse_heater_status(reply: Any) -> int:
+    """HTRST? reply -> error code: one digit from an LS350, two from an LS340.
+    A late reply to another question must not stop a run as a heater fault."""
+    text = str(reply).strip()
+    if not (text.isascii() and text.isdigit() and len(text) <= 2):
+        raise ValueError(f"'{text[:20]}' is not a heater status")
+    return int(text)
 
 
 class LS350Control:
@@ -1552,7 +1575,7 @@ class LS350Control:
             )
 
     def get_heater_range(self, output: int) -> int:
-        return int(float(self._query(f"RANGE? {output}")))
+        return self._query_parsed(f"RANGE? {output}", parse_heater_range)
 
     def send_output_settings(self, output: int, p: float, i: float, d: float, mout: float, rng: int) -> None:
         """Lower-power-first sequencing for same-output range/PID changes."""
@@ -2126,7 +2149,8 @@ class LS350Control:
         return float(self._query(f"HTR? {output}"))
 
     def get_heater_status(self, output: int) -> Tuple[int, str]:
-        code = int(float(self._query(f"HTRST? {output}")))
+        cmd = f"HTRST? {output}"
+        code = self._query_parsed(cmd, parse_heater_status)
         return code, self.HEATER_ERRORS.get(code, f"unknown code {code}")
 
     def _analog_output_modes(self) -> Dict[int, int]:
@@ -2179,7 +2203,7 @@ class LS350Control:
             self._write(f"RANGE {output},0")
             sent = True
             if verify:
-                back = int(float(self._paced(self.lakeshore.query, f"RANGE? {output}").strip()))
+                back = parse_heater_range(self._paced(self.lakeshore.query, f"RANGE? {output}"))
                 if back != 0:
                     return f"RANGE? {output} read back {back} after RANGE {output},0", sent
         except Exception as e:
@@ -2443,7 +2467,11 @@ class LS340Reader:
     def get_heater_range(self) -> int:
         if not self.instrument:
             raise ConnectionError("Not connected to Lake Shore 340.")
-        return int(float(self._paced(self.instrument.query, "RANGE?").strip()))
+        try:
+            return parse_heater_range(self._paced(self.instrument.query, "RANGE?"))
+        except ValueError:                      # a late reply to another question: ask again
+            self._sleep(0.2)
+            return parse_heater_range(self._paced(self.instrument.query, "RANGE?"))
 
     def get_heater_output(self) -> float:
         if not self.instrument:
@@ -2694,6 +2722,11 @@ def reads_off(reply: Any) -> bool:
         return False
 
 
+def reads_range_off(reply: Any) -> bool:
+    """True only for the reply "0" to RANGE?: "+000.0" answers another question."""
+    return str(reply).strip() == "0"
+
+
 def gpib_board(address: Any) -> Optional[int]:
     """'GPIB0::12::INSTR' -> 0; None for anything that is not GPIB."""
     head = str(address or "").strip().upper().split("::", 1)[0]
@@ -2818,7 +2851,7 @@ def last_resort_ifc(
     heaters = PrimaryOff(
         "LS350", ls350.address, True,
         ("RANGE 1,0", "RANGE 2,0", "RAMP 1,0,0", "RAMP 2,0,0", "MOUT 1,0", "MOUT 2,0"),
-        (("RANGE? 1", reads_off), ("RANGE? 2", reads_off)), "\n")
+        (("RANGE? 1", reads_range_off), ("RANGE? 2", reads_range_off)), "\n")
     results = []
     for item, before in ((source, src), (heaters, lak)):      # current / HV first
         after = off_on_fresh_session(ls350.rm, item, sleep)
@@ -3397,6 +3430,250 @@ class CCRRunMetadata:
             return None
         except Exception as e:
             return f"metadata file not written: {e}"
+
+
+# --- Stage 3B helpers ---
+
+def zone_active_spec(zone: tuple) -> Tuple[int, Tuple[Tuple[int, float, float, float, Any, int], ...]]:
+    """Active heater outputs and their (P, I, D, MOUT, range) for a zone row."""
+    heater = int(zone[1])
+    items = []
+    for n in HEATER_OUTPUTS[heater]:
+        cfg = zone[2] if n == 1 else zone[3]
+        mout = MOUT_AUTO if cfg[3] == MOUT_AUTO else float(cfg[3])
+        items.append((n, float(cfg[0]), float(cfg[1]), float(cfg[2]), mout, int(cfg[4])))
+    return (heater, tuple(items))
+
+
+def record_active_zone_spec(state: "HandoverState", zone: tuple) -> None:
+    """Remember the settings of the zone currently active on the controller."""
+    state._active_spec = zone_active_spec(zone)
+    state._live_reload = False
+
+
+def forget_active_zone_spec(state: "HandoverState") -> None:
+    """The heater no longer has the settings of a zone row (a change has begun,
+    or a fixed setting was sent): the next zone is always sent in full."""
+    state._active_spec = ()
+
+
+def begin_live_zone_reload(
+    state: "HandoverState",
+    old_zones: Sequence[tuple],
+) -> None:
+    """Mark a live zone-table reload without clearing an active auto-upshift.
+    The override is only cleared if the active zone's own settings change."""
+    idx = state.active_zone
+    if idx is not None and 0 <= idx < len(old_zones):       # else: two reloads in a row, keep the first
+        if getattr(state, "_active_spec", None) is None:
+            state._active_spec = zone_active_spec(old_zones[idx])
+        state._reload_from = (tuple(old_zones), idx)
+    state._live_reload = True
+    state.active_zone = None
+
+
+def live_reload_zone_index(state: "HandoverState", zones: Sequence[tuple], temp: float,
+                           setpoint: Optional[float] = None) -> int:
+    """Row of a new live table that goes on with the heater in use, as if the
+    table had always been this one: the bounds keep their hysteresis, and a
+    finished Out 2 -> Out 1 handover is not undone. A row that the user moved
+    to the other heater still changes the heater."""
+    want = select_zone(zones, temp)
+    old_zones, old_idx = getattr(state, "_reload_from", None) or ((), None)
+    f = state.active_output
+    if old_idx is None or f not in (1, 2):
+        return want
+    bound = old_zones[old_idx][0]
+    same = next((i for i, z in enumerate(zones) if z[0] == bound), None)     # the row in use
+    low = old_zones[old_idx - 1][0] if old_idx else None
+    if low is not None and temp <= low:      # held a little below its lower bound: keep that bound
+        same = next((i + 1 for i, z in enumerate(zones[:-1]) if z[0] == low), same)
+    if f == 1 and HEATER_OUTPUTS[zones[want][1]] == (2,):
+        old_want = old_zones[select_zone(old_zones, temp)]
+        moved = HEATER_OUTPUTS[old_want[1]] != (2,)   # the user moved this temperature to Out 2
+        if moved and (setpoint is None or setpoint < zones[want][0] + HANDOVER_HYSTERESIS_K):
+            return want                     # else the next reading would go back to Out 1
+        if not moved and same is not None and HEATER_OUTPUTS[zones[same][1]] == (1,):
+            return same
+        nxt = _find_next_out1_zone(zones, want + 1)
+        return want if nxt is None or HEATER_OUTPUTS[zones[nxt][1]] != (1,) else nxt
+    if same is not None:
+        held = select_zone(zones, temp, cur_idx=same)
+        if HEATER_OUTPUTS[zones[held][1]] == (f,):
+            return held
+    return want
+
+
+def consume_live_reload_override(state: "HandoverState") -> None:
+    """Called just before the settings of a zone are sent: clear
+    forced_range_override if a live zone reload changed the settings."""
+    forget_active_zone_spec(state)          # until all of the new settings are sent
+    if getattr(state, "_live_reload", False):
+        state.forced_range_override.clear()
+        state._live_reload = False
+
+
+def zone_settings_unchanged(
+    state: "HandoverState",
+    new_zone: tuple,
+    old_zones: Optional[Sequence[tuple]] = None,
+) -> bool:
+    """True if switching to new_zone keeps the exact same active output(s),
+    range, P, I, D and MOUT already running on the controller."""
+    prev = getattr(state, "_active_spec", None)
+    if prev is None and old_zones and state.active_zone is not None and 0 <= state.active_zone < len(old_zones):
+        prev = zone_active_spec(old_zones[state.active_zone])
+    if prev is None:
+        return False
+    if prev != zone_active_spec(new_zone):
+        return False
+    active_outs = HEATER_OUTPUTS[int(new_zone[1])]
+    for n in (1, 2):
+        r_now = int(state.active_range.get(n, 0) or 0)
+        if n in active_outs:
+            cfg = new_zone[2] if n == 1 else new_zone[3]
+            want_r = int(cfg[4])
+            if want_r > 0 and r_now <= 0:
+                return False
+            if want_r == 0 and r_now != 0:
+                return False
+        elif r_now != 0:
+            return False
+    return True
+
+
+def format_zone_row_text(zone: tuple) -> str:
+    ub, heater, o1, o2 = zone
+    parts = []
+    for n, o in ((1, o1), (2, o2)):
+        if n in HEATER_OUTPUTS[heater]:
+            m_str = o[3] if isinstance(o[3], str) else f"{o[3]:g}%"
+            parts.append(f"O{n} P{o[0]:g}/I{o[1]:g}/D{o[2]:g} M={m_str} R{o[4]}")
+    return f"<={ub:g}K: " + " + ".join(parts)
+
+
+def format_zone_table_text(zones: Sequence[tuple]) -> str:
+    return "; ".join(format_zone_row_text(z) for z in zones)
+
+
+def _num_text_differs(old_s: str, new_s: str) -> bool:
+    os_, ns_ = str(old_s).strip(), str(new_s).strip()
+    if os_ == ns_:
+        return False
+    try:
+        return float(os_) != float(ns_)
+    except ValueError:
+        return True
+
+
+def preset_change_messages(
+    old_cutoff: str,
+    new_cutoff: str,
+    cutoff_label: str = "Safety Cutoff",
+    old_rate_cap: Optional[bool] = None,
+    new_rate_cap: Optional[bool] = None,
+    rate_cap_label: str = "Rate cap",
+    old_rate_table: Optional[str] = None,
+    new_rate_table: Optional[str] = None,
+    rate_table_label: str = "Rate table",
+) -> List[str]:
+    """Log lines for each non-zone setting changed by selecting a preset."""
+    msgs: List[str] = []
+    if _num_text_differs(old_cutoff, new_cutoff):
+        msgs.append(f"Preset changed {cutoff_label} from {old_cutoff.strip()} to {new_cutoff.strip()} K.")
+    if old_rate_cap is not None and new_rate_cap is not None and bool(old_rate_cap) != bool(new_rate_cap):
+        msgs.append(
+            f"Preset changed {rate_cap_label} from {'ON' if old_rate_cap else 'OFF'} "
+            f"to {'ON' if new_rate_cap else 'OFF'}."
+        )
+    if old_rate_table is not None and new_rate_table is not None:
+        ot, nt = str(old_rate_table).strip(), str(new_rate_table).strip()
+        if ot != nt:
+            msgs.append(f"Preset changed {rate_table_label} from '{ot}' to '{nt}'.")
+    return msgs
+
+
+def validate_compact_zone_rows(
+    raw_rows: Sequence[Dict[str, Any]],
+    target_k: Optional[float] = None,
+    min_range: int = 1,
+    max_range: int = 5,
+) -> Tuple[List[tuple], int]:
+    """Validate and sort compact (H9) zone table rows; errors always name the row.
+    Returns (sorted_zones, max_bound_row_number)."""
+    if not raw_rows:
+        raise ValueError("Zone table has no rows (at least one row is required).")
+    parsed = []
+    seen_bounds: Dict[float, int] = {}
+    for row_num, raw in enumerate(raw_rows, start=1):
+        ub_s = str(raw.get("ub", "")).strip()
+        if not ub_s:
+            raise ValueError(f"Row {row_num}: 'Up to K' is empty.")
+        try:
+            ub = float(ub_s)
+        except ValueError:
+            raise ValueError(f"Row {row_num}: 'Up to K' ('{ub_s}') is not a number.") from None
+        if not math.isfinite(ub) or ub <= 0:
+            raise ValueError(f"Row {row_num}: 'Up to K' must be a finite number above 0.")
+        if ub in seen_bounds:
+            raise ValueError(
+                f"Row {seen_bounds[ub]} and Row {row_num}: duplicate 'Up to K' ({ub:g} K)."
+            )
+        seen_bounds[ub] = row_num
+
+        htr_s = str(raw.get("htr", "")).strip()
+        if htr_s == "Out 1":
+            heater = 1
+        elif htr_s == "Out 2":
+            heater = 2
+        else:
+            raise ValueError(f"Row {row_num}: invalid heater '{htr_s}'.")
+
+        nums = {}
+        for key, label in (("p", "P"), ("i", "I"), ("d", "D")):
+            s = str(raw.get(key, "")).strip()
+            if not s:
+                raise ValueError(f"Row {row_num}: '{label}' is empty.")
+            try:
+                v = float(s)
+            except ValueError:
+                raise ValueError(f"Row {row_num}: '{label}' ('{s}') is not a number.") from None
+            nums[key] = v
+        try:
+            validate_pid(nums["p"], nums["i"], nums["d"])
+        except ValueError as e:
+            raise ValueError(f"Row {row_num}: {e}") from None
+
+        mout_s = str(raw.get("mout", "")).strip()
+        if not mout_s:
+            raise ValueError(f"Row {row_num}: 'MOUT' is empty.")
+        try:
+            mout = validate_mout(mout_s)
+        except ValueError as e:
+            raise ValueError(f"Row {row_num}: {e}") from None
+
+        rng_s = str(raw.get("range", "")).strip()
+        if not rng_s:
+            raise ValueError(f"Row {row_num}: 'Rng' is empty.")
+        try:
+            rng = int(rng_s)
+        except ValueError:
+            raise ValueError(f"Row {row_num}: invalid range '{rng_s}'.") from None
+        if not (min_range <= rng <= max_range):
+            raise ValueError(f"Row {row_num}: range must be {min_range} to {max_range}.")
+
+        tup = (nums["p"], nums["i"], nums["d"], mout, rng)
+        o1 = tup if heater == 1 else (PID_CCR1_LOW + (0.0, 4))
+        o2 = tup if heater == 2 else (PID_CCR_OUT2_STAGE + (0.0, 5))
+        parsed.append((ub, row_num, (ub, heater, o1, o2)))
+
+    max_ub, max_row_num, _ = max(parsed, key=lambda item: item[0])
+    if target_k is not None and math.isfinite(float(target_k)) and max_ub < float(target_k):
+        raise ValueError(
+            f"Row {max_row_num}: last 'Up to K' ({max_ub:g} K) is below target ({float(target_k):g} K)."
+        )
+    parsed.sort(key=lambda item: item[0])
+    return [item[2] for item in parsed], max_row_num
 
 # END OF CCR COMMON BLOCK
 

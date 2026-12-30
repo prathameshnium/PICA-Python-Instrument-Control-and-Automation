@@ -1015,7 +1015,8 @@ def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
         live_refused_check["ok"] = (
             bool(live_sent)
             and any("Live zone table refused" in m for m in logs)
-            and any("LIVE ZONE TABLE REFUSED" in s for s in statuses)
+            and not any("REFUSED" in s for s in statuses)      # the banner may hold an alarm
+            and any(k == "zones_refused" and "not verified at Start" in p for k, p in r.msgs)
             and not errors
         )
         return {
@@ -1111,7 +1112,8 @@ def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
         "live_refused": (
             live_zones is not None
             and any("Live zone table refused" in m for m in logs)
-            and any("LIVE ZONE TABLE REFUSED" in s for s in statuses)
+            and not any("REFUSED" in s for s in statuses)      # the banner may hold an alarm
+            and any(k == "zones_refused" and "not verified at Start" in p for k, p in msgs)
             and not errors
         ),
         "meta_closed": os.path.exists(meta_path),
