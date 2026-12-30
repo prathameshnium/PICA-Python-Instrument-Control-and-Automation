@@ -362,7 +362,7 @@ def _heater_writes(writes):
 
 # ------------------------------------------------------- Helpers for H1 / H9 runs
 
-def _start_h1_sim(tmp_path, sim, *, preset=None, target=100.0, lag_guard=False):
+def _start_h1_sim(tmp_path, sim, *, preset=None, target=100.0, lag_guard=False, scale=False, smooth=False):
     mod, g, _root = api_sup.build_gui(H1_REL, H1_CLS)
     mod.LS_COMMAND_GAP_S = 0.0
     g.save_dir = str(tmp_path)
@@ -379,6 +379,8 @@ def _start_h1_sim(tmp_path, sim, *, preset=None, target=100.0, lag_guard=False):
     g.entries["delay"].delete(0, "end")
     g.entries["delay"].insert(0, "0.2")
     g.lag_guard_var.set(bool(lag_guard))
+    g.scale_pid_var.set(bool(scale))
+    g.smooth_zone_var.set(bool(smooth))
     if preset is not None:
         g.preset_var.set(preset)
         g._on_preset_selected()
@@ -478,9 +480,15 @@ def _run_h9_worker(rel, cls_name, tmp_path, sim, *, zones=None, target_t=100.0,
     sps = list(setpoints) if setpoints is not None else [float(target_t)]
     cfg = step_sup.step_cfg(
         mod, (1000.0,), sps, str(tmp_path),
-        soak=0.08, drift=100.0, poll=0.01, zones=z_use, tlimit=False,
+        soak=0.0, drift=100.0, poll=0.01, zones=z_use, tlimit=False,
     )
-    msgs, g, _fake = step_sup.run_step(mod, sim, RealisticLS340(), cfg, before=before)
+    # One reading at the target is enough here. A short real hold (it was 0.08 s with
+    # five readings) never ends on a slow PC: too few readings fit into it.
+    points, mod.WINDOW_MIN_POINTS = mod.WINDOW_MIN_POINTS, 1
+    try:
+        msgs, g, _fake = step_sup.run_step(mod, sim, RealisticLS340(), cfg, before=before)
+    finally:
+        mod.WINDOW_MIN_POINTS = points
     return mod, g, msgs
 
 
@@ -1380,3 +1388,33 @@ def test_h1_heater_boxes_in_a_run_follow_the_outputs_set_up_at_start(tmp_path):
     for row in g.zone_rows:
         assert str(row["heater"][1]["state"]) == "normal" and str(row["heater"][2]["state"]) == "disabled"
     g.stop_ramp()
+
+
+def test_live_table_with_matched_pid_and_kept_power(tmp_path):
+    """1.732 A, "Match P and MOUT" and "Keep heater power" both on. The table on the screen
+    stays the one for 1 A; equal settings send nothing; a new P and MOUT are scaled once and
+    the heater power does not jump."""
+    sim = RealisticLS350(temps=[10.0], htr1=40.0)
+    sim.htrset[1] = "1,4,+0.100,1\r\n"
+    mod, g = _start_h1_sim(tmp_path, sim, target=100.0, scale=True, smooth=True)
+    g._monitoring_tick()
+    assert sim.pid[1] == [17.3, 10.0, 0.0] and sim.mout[1] == 5.77 and sim.rng[1] == 5
+    old = list(g.zones)
+    # a row far above: nothing is sent
+    g._collect_zones = lambda: old[:-1] + [(200.0,) + old[-1][1:], old[-1]]
+    n0 = len(sim.writes)
+    assert g._apply_zone_table() is True
+    g._monitoring_tick()
+    assert [w for w in sim.writes[n0:] if w.startswith(("PID ", "MOUT ", "RANGE "))] == []
+    # P 30 -> 20 and MOUT 10 -> 4 (1 A values)
+    g._collect_zones = lambda: [(350.0, 1, (20.0, 10.0, 0.0, 4.0, 5), old[-1][3])]
+    n0 = len(sim.writes)
+    assert g._apply_zone_table() is True
+    g._monitoring_tick()
+    sent = [w for w in sim.writes[n0:] if w.startswith(("PID ", "MOUT ", "RANGE "))]
+    assert sim.pid[1] == [11.5, 10.0, 0.0] and not any(w.startswith("RANGE 1") for w in sent), sent
+    # the simulated output does not move, so MOUT keeps its old value and then ramps to 4 / 1.732
+    assert sim.mout[1] == pytest.approx(5.77, abs=0.05), sent
+    assert mod.mout_bleed_target(g.handover_state, 1) == pytest.approx(2.31, abs=0.01)
+    g.stop_ramp()
+    assert sim.rng == {1: 0, 2: 0}

@@ -10,7 +10,8 @@ Purpose: Temperature-STEPPED dielectric scan on the CCR (GitHub Issue #53 T):
 Status:  EXPERIMENTAL / UNTESTED, like every Alpha-AN
          port: not yet run on the hardware; the zone presets are the
          untested starting points of the other CCR modules.
-Version: 1.1.6 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
+Version: 1.1.7 (30 Dec 2026): options to keep the heater power at a zone change and to match P and MOUT to the current limit
+         1.1.6 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
          1.1.5 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
          1.1.4 (30 Dec 2026): Out 1 current limit shown and safely editable in the GUI.
          1.1.3 (30 Dec 2026): Safety Max 315 K and LS350 TLIMIT on by default.
@@ -1041,11 +1042,19 @@ class HandoverState:
             self.mout_bleed = {}
 
 
-def start_mout_bleed(state: "HandoverState", output: int, seed: float, now: Optional[float] = None) -> None:
-    """Start ramping a seeded MOUT on `output` back to 0 (no-op for 0)."""
+def start_mout_bleed(
+    state: "HandoverState",
+    output: int,
+    seed: float,
+    now: Optional[float] = None,
+    end: float = 0.0,
+) -> None:
+    """Start ramping MOUT on `output` linearly from `seed` to `end` (default 0).
+    No-op when seed and end are already equal (including seed == 0, end == 0)."""
     now = time.monotonic() if now is None else float(now)
-    if float(seed) > 0:
-        state.mout_bleed[int(output)] = (float(seed), now)
+    s_val, e_val = float(seed), float(end)
+    if abs(s_val - e_val) > 1e-9:
+        state.mout_bleed[int(output)] = (s_val, now) if e_val == 0.0 else (s_val, now, e_val)
     else:
         state.mout_bleed.pop(int(output), None)
 
@@ -1060,19 +1069,22 @@ def mout_bleed_due(
     duration_s: float = MOUT_BLEED_S,
     min_step: float = MOUT_BLEED_MIN_STEP,
 ) -> List[Tuple[int, float]]:
-    """MOUT writes due now as [(output, new %)].  Linear seed -> 0 over
-    duration_s; a write is due once it is min_step below the last value, and
-    the final 0 is always written.  The caller writes MOUT, then on success
-    sets state.active_mout[out] (and stop_mout_bleed when the value is 0)."""
+    """MOUT writes due now as [(output, new %)].  Linear seed -> end (default 0)
+    over duration_s; a write is due once it is at least min_step from the last
+    value, and the final end value is always written.  The caller writes MOUT,
+    then on success sets state.active_mout[out] (and stop_mout_bleed when done)."""
     now = time.monotonic() if now is None else float(now)
     due = []
-    for n, (seed, t0) in sorted(state.mout_bleed.items()):
+    for n, entry in sorted(state.mout_bleed.items()):
+        seed, t0 = entry[0], entry[1]
+        end = float(entry[2]) if len(entry) >= 3 else 0.0
         frac = max(0.0, 1.0 - (now - t0) / max(1e-6, float(duration_s)))
-        target = round(seed * frac, 2)
+        target = round(end + (seed - end) * frac, 2)
         cur = float(state.active_mout.get(n, seed))
-        if target <= 0.0:
-            due.append((n, 0.0))
-        elif cur - target >= min_step:
+        done = (target <= end) if seed >= end else (target >= end)
+        if frac <= 0.0 or done:
+            due.append((n, round(end, 2)))
+        elif abs(cur - target) >= min_step:
             due.append((n, target))
     return due
 
@@ -3879,6 +3891,275 @@ def format_ls350_range_tooltip(
         for k in (5, 4, 3, 2, 1):
             lines.append("  " + format_range_current_power(k, a2, w2))
     return "\n".join(lines)
+
+
+# --- Keep the heater power at a zone change ---
+
+SMOOTH_ZONE_WAIT_S = 0.3
+SMOOTH_ZONE_MAX_AGE_S = 10.0
+
+
+def mout_bleed_target(state: "HandoverState", output: int) -> float:
+    """End MOUT (%) of an active MOUT ramp on `output` (0.0 if none or default)."""
+    entry = state.mout_bleed.get(int(output))
+    if entry is None or len(entry) < 3:
+        return 0.0
+    return round(float(entry[2]), 2)
+
+
+def mout_bleed_reached(state: "HandoverState", output: int, value: float) -> bool:
+    """True once `value` has reached the end target of the MOUT ramp on `output`."""
+    entry = state.mout_bleed.get(int(output))
+    if entry is None:
+        return True
+    seed = float(entry[0])
+    end = round(float(entry[2]), 2) if len(entry) >= 3 else 0.0
+    val = float(value)
+    return (val <= end + 1e-6) if seed >= end else (val >= end - 1e-6)
+
+
+def _decimals(reply: Any) -> int:
+    """Digits after the point. The LS350 answers HTR? with one ("+072.0") and MOUT?
+    with two ("+010.00"), so a late reply to the other question is seen."""
+    return len(str(reply or "").strip().partition(".")[2])
+
+
+def read_mout_checked(ls350: Any, output: int) -> float:
+    """Read MOUT? and verify one number in 0-100 %; clear + 1 retry on a bad reply.
+    The LS340 has to give the same number twice."""
+    is_340 = type(ls350).__name__ == "LS340HeaterControl"
+    cmd = f"MOUT? {int(output)}"
+
+    def _parse_mout(raw: str) -> float:
+        val = ls350._parse_single_float(raw, cmd, min_val=0.0)
+        if val > 100.0 or not (is_340 or _decimals(raw) == 2):
+            raise ValueError(f"'{str(raw or '').strip()[:20]}' is not a reply to {cmd}")
+        return val
+
+    val = float(ls350._query_parsed(cmd, _parse_mout))
+    if is_340:
+        again = float(ls350._query_parsed(cmd, _parse_mout))
+        if abs(again - val) > 0.05:
+            raise ValueError(f"{cmd} gave {val:g}, then {again:g}")
+    return val
+
+
+def read_heater_output_checked(ls350: Any, output: int) -> float:
+    """Read HTR? and verify one finite number in 0-100 %; clear + 1 retry on bad reply."""
+    out = int(output)
+    is_340 = type(ls350).__name__ == "LS340HeaterControl"
+    cmd = "HTR?" if is_340 else f"HTR? {out}"
+    if is_340 and out != 1:
+        return 0.0
+
+    def _parse_htr(raw: str) -> float:
+        val = ls350._parse_single_float(raw, cmd, min_val=0.0)
+        if val > 100.0 or not (is_340 or _decimals(raw) == 1):       # LS350: "+072.0"
+            raise ValueError(f"out-of-range reply to {cmd}: '{str(raw or '').strip()}'")
+        return val
+
+    if hasattr(ls350, "_query_parsed"):
+        return float(ls350._query_parsed(cmd, _parse_htr))
+    val = float(ls350.get_heater_output(out))
+    if not math.isfinite(val) or not (0.0 <= val <= 100.0):
+        raise ValueError(f"out-of-range reply to {cmd}: {val!r}")
+    return val
+
+
+def apply_zone_output_smooth(
+    ls350: Any,
+    state: "HandoverState",
+    action: Dict[str, Any],
+    output: int,
+    p_new: float,
+    i_new: float,
+    d_new: float,
+    m_zone: float,
+    r_new: int,
+    mout_is_auto: bool,
+    log_fn: Callable[[str], None],
+) -> Tuple[float, float]:
+    """Smooth same-output, same-range zone change (Stage 5).
+
+    Reads u0 = HTR? n, sends new PID (leaving MOUT unchanged), waits 0.3 s,
+    reads u1 = HTR? n, shifts MOUT by (u0 - u1) clamped to 0-100, and returns
+    (m_sent, target_mout) for linear ramp over MOUT_BLEED_S.
+
+    Retry safety (Stage 5 S1):
+      - Keeps the first u0 and its monotonic timestamp for the whole zone change
+        so a retry after a PID write error never re-reads u0 with the new P.
+      - After a lost MOUT write, never reuses the old shift: reads u1 fresh and
+        recomputes the shift; if u0 is older than 10 s, falls back to the zone's
+        own MOUT and logs 'heater power could not be carried over'.
+      - On any failed HTR? reading, keeps/sends new PID and zone's own MOUT.
+    """
+    out = int(output)
+    target_mout = 0.0 if mout_is_auto else float(m_zone)
+    fallback_set = action.setdefault("smooth_fallback", set())
+    u0_map = action.setdefault("smooth_u0", {})
+    pid_sent = action.setdefault("smooth_pid_sent", set())
+
+    if out in fallback_set:
+        ls350.send_output_settings(out, p_new, i_new, d_new, m_zone, r_new)
+        return float(m_zone), target_mout
+
+    if out not in u0_map:
+        try:
+            u0 = read_heater_output_checked(ls350, out)
+        except Exception as exc:
+            fallback_set.add(out)
+            log_fn(
+                f"WARN: smooth zone change HTR? {out} failed before PID change ({exc}); "
+                f"sending new PID and zone MOUT ({m_zone:g} %)."
+            )
+            ls350.send_output_settings(out, p_new, i_new, d_new, m_zone, r_new)
+            return float(m_zone), target_mout
+        u0_map[out] = (u0, time.monotonic())
+    else:
+        u0, t_u0 = u0_map[out]
+        if (time.monotonic() - t_u0) > SMOOTH_ZONE_MAX_AGE_S:
+            fallback_set.add(out)
+            log_fn(
+                f"WARN: heater power could not be carried over "
+                f"(HTR? {out} is older than {SMOOTH_ZONE_MAX_AGE_S:g} s); "
+                f"using zone MOUT ({m_zone:g} %)."
+            )
+            if out in pid_sent:
+                ls350.set_mout(out, m_zone)
+            else:
+                ls350.send_output_settings(out, p_new, i_new, d_new, m_zone, r_new)
+            return float(m_zone), target_mout
+
+    if out not in pid_sent:
+        ls350.set_pid(out, p_new, i_new, d_new)
+        pid_sent.add(out)
+        sleep_fn = getattr(ls350, "_sleep", time.sleep)
+        sleep_fn(SMOOTH_ZONE_WAIT_S)
+
+    try:
+        u1 = read_heater_output_checked(ls350, out)
+        # Asked, not remembered: a MOUT that arrived but reported an error is
+        # already part of u1. The remembered value would shift it a second time.
+        present_mout = read_mout_checked(ls350, out)
+    except Exception as exc:
+        fallback_set.add(out)
+        log_fn(
+            f"WARN: smooth zone change HTR? {out} or MOUT? {out} failed after PID change ({exc}); "
+            f"keeping new PID and sending zone MOUT ({m_zone:g} %)."
+        )
+        ls350.set_mout(out, m_zone)
+        return float(m_zone), target_mout
+
+    m_raw = present_mout + (u0 - u1)
+    limited = m_raw < 0.0 or m_raw > 100.0
+    m_send = round(max(0.0, min(100.0, m_raw)), 2)
+    ls350.set_mout(out, m_send)
+    if u0 >= 99.5 or u1 >= 99.5 or limited:
+        log_fn(
+            f"WARN: heater power could not be carried over fully "
+            f"(before {u0:.1f} %, after {u1:.1f} %)."
+        )
+    return m_send, target_mout
+
+
+# --- Match P and MOUT of Out 1 to its current limit ---
+
+def out1_limit_scale_factor(htr_cfg: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Scale factor for Out 1 P and MOUT relative to the 1 A zone table.
+
+    Current display (display == 1): 1 / L.
+    Power display   (display == 2): 1 / L^2.
+    Returns None if htr_cfg is missing, not known, or yields L <= 0.
+    """
+    if not htr_cfg or not isinstance(htr_cfg, dict):
+        return None
+    if htr_cfg.get("known") is False:
+        return None
+    try:
+        res = int(htr_cfg["resistance"])
+        code = int(htr_cfg["max_current"])
+        user = float(htr_cfg.get("user_current", 0.0))
+        disp = int(htr_cfg.get("display", 1))
+        amps = out1_limit_current(code, user, res)
+    except Exception:
+        return None
+    if not math.isfinite(amps) or amps <= 0.0:
+        return None
+    return (1.0 / (amps * amps)) if disp == 2 else (1.0 / amps)
+
+
+def scale_out1_pid_mout(
+    output: int,
+    p: float,
+    mout: float,
+    htr_cfg: Optional[Dict[str, Any]],
+    enabled: bool = True,
+    scale_mout: bool = True,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Tuple[float, float]:
+    """Scale Out 1 P (and optionally MOUT) for the read-back LS350 current limit.
+
+    Out 2 is never scaled; I and D are unchanged. Current display: x 1/L;
+    power display: x 1/L^2. P is rounded to 0.1 and clamped to [0.1, 1000.0];
+    MOUT is rounded to 0.01 and clamped to [0.0, 100.0].
+    """
+    p_val, m_val = float(p), float(mout)
+    if not enabled or int(output) != 1:
+        return p_val, m_val
+    factor = out1_limit_scale_factor(htr_cfg)
+    if factor is None:
+        if log_fn is not None:
+            log_fn("WARN: Out 1 current limit could not be read from LS350; P and MOUT not scaled.")
+        return p_val, m_val
+    if abs(factor - 1.0) <= 1e-9:
+        return p_val, m_val
+    p_out = max(0.1, min(1000.0, round(p_val * factor, 1)))
+    m_out = (
+        max(0.0, min(100.0, round(m_val * factor, 2)))
+        if scale_mout else m_val
+    )
+    return p_out, m_out
+
+
+def unscale_out1_pid_mout(
+    p: float,
+    mout: float,
+    htr_cfg: Optional[Dict[str, Any]],
+) -> Tuple[float, float]:
+    """Convert live LS350 Out 1 P and MOUT back to 1 A table values
+    (x L for current display, x L^2 for power display), rounded to 0.1 and 0.01."""
+    p_val, m_val = float(p), float(mout)
+    factor = out1_limit_scale_factor(htr_cfg)
+    if factor is None or abs(factor - 1.0) <= 1e-9:
+        return p_val, m_val
+    inv = 1.0 / factor
+    p_out = max(0.1, min(1000.0, round(p_val * inv, 1)))
+    m_out = max(0.0, min(100.0, round(m_val * inv, 2)))
+    return p_out, m_out
+
+
+def format_out1_scale_note(htr_cfg: Optional[Dict[str, Any]]) -> str:
+    """Start log note describing active Out 1 current-limit scaling (Stage 6a)."""
+    factor = out1_limit_scale_factor(htr_cfg)
+    if factor is None:
+        return "WARN: Out 1 current limit could not be read from LS350; P and MOUT not scaled."
+    amps = out1_limit_current(
+        int(htr_cfg["max_current"]),
+        float(htr_cfg.get("user_current", 0.0)),
+        int(htr_cfg["resistance"]),
+    )
+    disp = int(htr_cfg.get("display", 1))
+    mode = "power (1/L^2)" if disp == 2 else "current (1/L)"
+    return f"Matching Out 1 P and MOUT to {amps:g} A ({mode}, factor x{factor:.4g})."
+
+
+def out1_scale_start_notes(htr_cfg: Optional[Dict[str, Any]]) -> List[str]:
+    """Start log lines when 'Match P and MOUT to the current limit' is ON (Stage 6a)."""
+    return [
+        format_out1_scale_note(htr_cfg),
+        "Match P and MOUT: the table is taken as made for 1 A. "
+        "Leave the box off for a table made at another limit.",
+    ]
 
 # END OF CCR COMMON BLOCK
 
@@ -8105,7 +8386,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
     matched-power handover presets) ramps and stabilises the sample, then one
     full frequency sweep runs on the analyzer."""
 
-    PROGRAM_VERSION = "1.1.6"
+    PROGRAM_VERSION = "1.1.7"
     _zones_told = False           # a live zone table waits for the LS350
     FILE_TAG = "CCR_Step"
     DEFAULT_SAMPLE = "CCR_Sample"
@@ -8416,7 +8697,37 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         _ToolTip(self.htr_rated_entry, "Optional Out 1 heater rating in watts. Checked before connecting when changing the limit, and also checked against the LS350 read-back at Start even with the box off.")
 
         self.lbl_htr_limit_preview = ttk.Label(frame, text="", style='Muted.TLabel', justify='left')
-        self.lbl_htr_limit_preview.grid(row=9, column=0, sticky='w', padx=8, pady=(0, 4))
+        self.lbl_htr_limit_preview.grid(row=9, column=0, sticky='w', padx=8, pady=(0, 2))
+
+        opt_r1 = ttk.Frame(frame, style='Card.TFrame')
+        opt_r1.grid(row=10, column=0, sticky='ew', padx=6, pady=(1, 1))
+        self.smooth_zone_var = tk.BooleanVar(value=False)
+        self.smooth_zone_cb = ttk.Checkbutton(
+            opt_r1, text="Keep heater power at a zone change",
+            variable=self.smooth_zone_var,
+        )
+        self.smooth_zone_cb.pack(side='left')
+        _ToolTip(
+            self.smooth_zone_cb,
+            "At a zone change on the same output and same range, measure HTR? before and "
+            "0.3 s after sending the new PID, shift MOUT to keep the heater power steady, "
+            "then ramp MOUT linearly to the new zone's MOUT.",
+        )
+
+        opt_r2 = ttk.Frame(frame, style='Card.TFrame')
+        opt_r2.grid(row=11, column=0, sticky='ew', padx=6, pady=(1, 4))
+        self.scale_pid_var = tk.BooleanVar(value=False)
+        self.scale_pid_cb = ttk.Checkbutton(
+            opt_r2, text="Match P and MOUT to the current limit",
+            variable=self.scale_pid_var,
+        )
+        self.scale_pid_cb.pack(side='left')
+        _ToolTip(
+            self.scale_pid_cb,
+            "Scale Out 1 P and MOUT from the 1 A table to the current limit L read back "
+            "from LS350 HTRSET? 1 (x 1/L for current display, x 1/L^2 for power display). "
+            "I, D, and Out 2 are unchanged; the table on screen does not change.",
+        )
 
     # zone table (same as the CCR heating T-scan)
     def _add_compact_zone_row(self, z):
@@ -8675,6 +8986,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
         self._set_state(self.htr_cur_cb, edit_htr, readonly_when_on=True)
         self._set_state(self.htr_user_entry, edit_htr and self.htr_cur_var.get() == "User")
         self._set_state(self.htr_rated_entry, idle)
+        self._set_state(self.smooth_zone_cb, idle)
+        self._set_state(self.scale_pid_cb, idle)
         self._refresh_htr_limit_preview()
         self._set_state(self.pause_button, self.is_running)
         self._set_state(self.skip_button, self.is_running)
@@ -8740,6 +9053,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             'ls340_off_start': bool(self.ls340_off_start_var.get()),
             'tlimit': bool(self.tlimit_var.get()),
             'zones': self._collect_zones(), 'preset_name': self.preset_var.get(),
+            'smooth_zone': bool(getattr(self, 'smooth_zone_var', None) and self.smooth_zone_var.get()),
+            'scale_pid_to_limit': bool(getattr(self, 'scale_pid_var', None) and self.scale_pid_var.get()),
         }
         validate_step_config(step)
         return step
@@ -8901,11 +9216,17 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 disp2 = False
             disp1 = htr_cfg['display'] == 2
             out1_full_w = out1_full_power(htr_cfg['resistance'], htr_cfg['max_current'], htr_cfg['user_current'])
+            scale_on = bool(cfg.get('scale_pid_to_limit'))
+            if scale_on:
+                for note in out1_scale_start_notes(htr_cfg):
+                    self._put("log", note)
             if htr_cfg['resistance'] != 1:
                 self._put("log", "WARNING: LS350 Output 1 HTRSET is 50 ohm, but the CCR heaters are 25 ohm. "
                                  "Set HTRSET 1 to 25 ohm on the front panel.")
+            scaled_ok = scale_on and out1_limit_scale_factor(htr_cfg) is not None
             for note in out1_start_notes(htr_cfg):
-                self._put("log", note)
+                if not (scaled_ok and note.startswith("The preset PID is meant for 1 A.")):
+                    self._put("log", note)
             out2_full_w = out2_full_power(OUT2_DEFAULT_RESISTANCE)
             zones = list(cfg['zones'])
             run_outputs = tuple(sorted({n for z in zones for n in HEATER_OUTPUTS[z[1]]}))
@@ -8944,6 +9265,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 cfg=cfg, ls350=ls350, ls340=ls340, analyzer=analyzer, inp=inp,
                 zones=zones, run_outputs=run_outputs, hstate=HandoverState(),
                 out1_full_w=out1_full_w, out2_full_w=out2_full_w, disp1=disp1, disp2=disp2,
+                htr_cfg=htr_cfg,
                 main=main_f, diag=diag, meta=meta, summary=summ_f, t_start=time.time(),
                 ls350_misses=0, ls350_invalid=0, state340={}, last_htr_err={1: 0, 2: 0}, events=[],
                 step_idx=0, target=t0, ramp_goal=t0, ramp_rate=1.0, ramping=False, held_sp=None,
@@ -8983,17 +9305,24 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             for n in (1, 2):
                 if n not in active_outs:
                     ls350.pin_idle(n, t0, stop_ramp_first=True)
+            sent_notes = []
             for n in active_outs:
                 zcfg = init_z[2] if n == 1 else init_z[3]
                 mval = 0.0 if zcfg[3] == MOUT_AUTO else float(zcfg[3])
-                ls350.send_output_settings(n, zcfg[0], zcfg[1], zcfg[2], mval, zcfg[4])
+                p_send, m_send = scale_out1_pid_mout(
+                    n, zcfg[0], mval, htr_cfg, enabled=scale_on,
+                )
+                ls350.send_output_settings(n, p_send, zcfg[1], zcfg[2], m_send, zcfg[4])
                 hs.active_range[n] = int(zcfg[4])
-                hs.active_mout[n] = mval
+                hs.active_mout[n] = m_send
+                if scale_on and n == 1 and (p_send, m_send) != (float(zcfg[0]), mval):
+                    sent_notes.append(f"Out 1 sent P{p_send:g}/I{zcfg[1]:g}/D{zcfg[2]:g} MOUT={m_send:g}% R{zcfg[4]}")
             hs.active_zone = init_idx
             hs.active_output = active_outs[0] if len(active_outs) == 1 else None
             record_active_zone_spec(hs, init_z)
             self._put("zone", f"Active zone {init_idx + 1} (<= {init_z[0]:g} K)")
-            self._put("log", f"START ZONE {init_idx + 1} at T={t0:.3f} K (setpoint pinned at T).")
+            extra_s = ("; " + "; ".join(sent_notes)) if sent_notes else ""
+            self._put("log", f"START ZONE {init_idx + 1} at T={t0:.3f} K (setpoint pinned at T).{extra_s}")
 
             sps = cfg['setpoints']
             for i, target in enumerate(sps):
@@ -9393,10 +9722,15 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 self._put("log", f"WARN: MOUT {n_b} ramp-down write failed ({e}); retrying next reading.")
                 continue
             hs.active_mout[n_b] = m_b
-            if m_b <= 0.0:
+            if mout_bleed_reached(hs, n_b, m_b):
+                end_b = mout_bleed_target(hs, n_b)
                 stop_mout_bleed(hs, n_b)
-                event_parts.append(f"mout{n_b}_ramped_to_0")
-                self._put("log", f"MOUT {n_b} ramped to 0 %: the PID loop now holds the heater on its own.")
+                if end_b <= 0.0:
+                    event_parts.append(f"mout{n_b}_ramped_to_0")
+                    self._put("log", f"MOUT {n_b} ramped to 0 %: the PID loop now holds the heater on its own.")
+                else:
+                    event_parts.append(f"mout{n_b}_ramped_to_{end_b:g}")
+                    self._put("log", f"MOUT {n_b} ramped to {end_b:g} %.")
         action = self._switch or handover_decision(
             hs, run.zones, t_after, sp, htr,
             out1_full_w=run.out1_full_w, out2_full_w=run.out2_full_w,
@@ -9408,10 +9742,20 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             try:
                 kind = action["action"]
                 changed = True
+                scale_on = bool(run.cfg.get('scale_pid_to_limit'))
+                htr_cfg = getattr(run, 'htr_cfg', None)
                 if kind == "handover":
                     if not self._switch:
                         consume_live_reload_override(hs)
                     f_out, t_out = action["from_output"], action["to_output"]
+                    if not action.get("limit_scaled"):
+                        p_h, m_h = scale_out1_pid_mout(
+                            t_out, action["pid"][0], action["mout"], htr_cfg,
+                            enabled=scale_on, scale_mout=(not action.get("mout_auto")),
+                        )
+                        action["pid"] = (p_h, action["pid"][1], action["pid"][2])
+                        action["mout"] = m_h
+                        action["limit_scaled"] = True
                     ramping = run.ramping and not run.paused
                     # Paused or in a sweep: the setpoint stays where it is.
                     held = run.held_sp if run.paused and run.held_sp is not None else sp
@@ -9439,7 +9783,9 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                     tag = f"handover_O{f_out}_to_O{t_out}"
                     event_parts.append(tag)
                     self._put("zone", f"Active zone {action['zone_idx'] + 1} (Out {t_out} R{action['range']})")
-                    self._put("log", f"HANDOVER {tag} @ {t_after:.3f} K ({action['reason']}), MOUT={action['mout']:g}%"
+                    self._put("log", f"HANDOVER {tag} @ {t_after:.3f} K ({action['reason']}), "
+                              f"P{action['pid'][0]:g}/I{action['pid'][1]:g}/D{action['pid'][2]:g}, "
+                              f"MOUT={action['mout']:g}%"
                               + (f" ramps to 0 over {MOUT_BLEED_S:g} s" if t_out in hs.mout_bleed else ""))
                 elif kind == "upshift":
                     r_old, r_new = action["from_range"], action["to_range"]
@@ -9457,7 +9803,14 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                     hs.active_range[1] = r_new
                     hs.active_mout[1] = m_new
                     if 1 in hs.mout_bleed:
-                        start_mout_bleed(hs, 1, m_new)
+                        end_old = mout_bleed_target(hs, 1)
+                        end_new = rescale_mout(
+                            end_old,
+                            range_power(r_old, run.out1_full_w),
+                            range_power(r_new, run.out1_full_w),
+                            display_is_power=run.disp1,
+                        )
+                        start_mout_bleed(hs, 1, m_new, end=end_new)
                     hs.post_switch_remaining = 2
                     tag = f"upshift_R{r_old}_to_R{r_new}"
                     event_parts.append(tag)
@@ -9483,6 +9836,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                 hs.active_range[n] = 0
                                 hs.active_mout[n] = 0.0
                                 stop_mout_bleed(hs, n)
+                        sent_z = []
                         for n in a_outs:
                             zcfg = z[2] if n == 1 else z[3]
                             r_old = action["rng"].get(n, hs.active_range.get(n, zcfg[4]))
@@ -9491,6 +9845,10 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                 n, max(int(zcfg[4]), hs.forced_range_override.get(n, 0)))
                             fw = run.out1_full_w if n == 1 else run.out2_full_w
                             p_new, m_fixed = self._zone_settings(zcfg, r_new, fw, run.disp1 if n == 1 else run.disp2)
+                            p_raw, m_raw_fixed = p_new, m_fixed
+                            p_new, m_fixed = scale_out1_pid_mout(
+                                n, p_new, m_fixed, htr_cfg, enabled=scale_on,
+                            )
                             if zcfg[3] == MOUT_AUTO:
                                 m_new = rescale_mout(hs.active_mout.get(n, 0.0),
                                                      range_power(r_old, fw), range_power(r_new, fw),
@@ -9500,25 +9858,40 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                             # scaled once per change, not again when it is finished later
                             m_new = action.setdefault("zone_mout", {}).setdefault(n, m_new)
                             ls350.prepare_output(n, inp)
-                            ls350.send_output_settings(n, p_new, zcfg[1], zcfg[2], m_new, r_new)
                             if r_old == 0:
                                 if run.ramping and not run.paused:
                                     ls350.start_ramp_single(n, run.ramp_goal, run.ramp_rate, sp)
                                 else:
                                     ls350.pin_idle(n, sp, stop_ramp_first=True)
-                            hs.active_range[n] = r_new
-                            hs.active_mout[n] = m_new
-                            if zcfg[3] == MOUT_AUTO:
-                                start_mout_bleed(hs, n, m_new)
+                            if run.cfg.get('smooth_zone') and r_old > 0 and r_old == r_new:
+                                m_sent, m_end = apply_zone_output_smooth(
+                                    ls350, hs, action, n,
+                                    p_new, zcfg[1], zcfg[2], m_new, r_new,
+                                    zcfg[3] == MOUT_AUTO,
+                                    lambda msg: self._put("log", msg),
+                                )
+                                hs.active_range[n] = r_new
+                                hs.active_mout[n] = m_sent
+                                start_mout_bleed(hs, n, m_sent, end=m_end)
                             else:
-                                stop_mout_bleed(hs, n)
+                                ls350.send_output_settings(n, p_new, zcfg[1], zcfg[2], m_new, r_new)
+                                hs.active_range[n] = r_new
+                                hs.active_mout[n] = m_new
+                                m_sent = m_new
+                                if zcfg[3] == MOUT_AUTO:
+                                    start_mout_bleed(hs, n, m_new)
+                                else:
+                                    stop_mout_bleed(hs, n)
+                            if scale_on and n == 1 and (p_new, m_fixed) != (p_raw, m_raw_fixed):
+                                sent_z.append(f"Out 1 sent P{p_new:g}/I{zcfg[1]:g}/D{zcfg[2]:g} MOUT={m_sent:g}% R{r_new}")
                         hs.active_zone = idx
                         hs.active_output = a_outs[0] if len(a_outs) == 1 else None
                         record_active_zone_spec(hs, z)
                         hs.post_switch_remaining = 2
                         event_parts.append(f"zone_{idx + 1}")
                         self._put("zone", f"Active zone {idx + 1} (<= {z[0]:g} K)")
-                        self._put("log", f"ZONE {idx + 1} @ {t_after:.3f} K")
+                        extra_z = ("; " + "; ".join(sent_z)) if sent_z else ""
+                        self._put("log", f"ZONE {idx + 1} @ {t_after:.3f} K{extra_z}")
                 if changed:
                     run.window_reset = True
                 if action["zones"] is not run.zones:      # table changed meanwhile
