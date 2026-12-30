@@ -1,5 +1,5 @@
 """
-Tests for Track A: Stage 3B (live zone editing, applied/dirty marks, clearer
+Tests of zone tables changed during a run (live zone editing, applied/dirty marks, clearer
 locking, Start/Stop always in view) and the Stage 5 "equal rows" rule across
 all 10 CCR heating programs.
 

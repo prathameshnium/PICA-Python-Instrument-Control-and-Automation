@@ -3908,13 +3908,13 @@ def apply_zone_output_smooth(
     mout_is_auto: bool,
     log_fn: Callable[[str], None],
 ) -> Tuple[float, float]:
-    """Smooth same-output, same-range zone change (Stage 5).
+    """Smooth same-output, same-range zone change.
 
     Reads u0 = HTR? n, sends new PID (leaving MOUT unchanged), waits 0.3 s,
     reads u1 = HTR? n, shifts MOUT by (u0 - u1) clamped to 0-100, and returns
     (m_sent, target_mout) for linear ramp over MOUT_BLEED_S.
 
-    Retry safety (Stage 5 S1):
+    Retry safety:
       - Keeps the first u0 and its monotonic timestamp for the whole zone change
         so a retry after a PID write error never re-reads u0 with the new P.
       - After a lost MOUT write, never reuses the old shift: reads u1 fresh and
@@ -4068,7 +4068,7 @@ def unscale_out1_pid_mout(
 
 
 def format_out1_scale_note(htr_cfg: Optional[Dict[str, Any]]) -> str:
-    """Start log note describing active Out 1 current-limit scaling (Stage 6a)."""
+    """Start log note describing active Out 1 current-limit scaling."""
     factor = out1_limit_scale_factor(htr_cfg)
     if factor is None:
         return "WARN: Out 1 current limit could not be read from LS350; P and MOUT not scaled."
@@ -4083,12 +4083,121 @@ def format_out1_scale_note(htr_cfg: Optional[Dict[str, Any]]) -> str:
 
 
 def out1_scale_start_notes(htr_cfg: Optional[Dict[str, Any]]) -> List[str]:
-    """Start log lines when 'Match P and MOUT to the current limit' is ON (Stage 6a)."""
+    """Start log lines when 'Match P and MOUT to the current limit' is ON."""
     return [
         format_out1_scale_note(htr_cfg),
         "Match P and MOUT: the table is taken as made for 1 A. "
         "Leave the box off for a table made at another limit.",
     ]
+
+
+# --- Power needed for a ramp, and ramp rate that depends on the temperature ---
+# Power (W) needed on Out 1 for a 1 K/min ramp with the compressor on:
+# cautious estimate from lab data of 18, 21 and 29 Dec 2026.
+CCR_POWER_FOR_1K_MIN_W = (
+    (50.0, 23.0),
+    (70.0, 29.0),
+    (100.0, 37.0),
+    (150.0, 48.0),
+    (200.0, 53.0),
+    (300.0, 59.0),
+)
+CCR_POWER_WARN_MIN_TARGET_K = CCR_POWER_FOR_1K_MIN_W[0][0]
+RATE_HYSTERESIS_K = 0.5
+
+
+def ccr_estimated_power_need_w(temp_k: float) -> float:
+    """Estimated Out 1 power (W) for 1 K/min with compressor on (linear between
+    table points; 300 K value above 300 K; 0.0 below 50 K)."""
+    t = float(temp_k)
+    if not math.isfinite(t) or t < CCR_POWER_FOR_1K_MIN_W[0][0]:
+        return 0.0
+    if t >= CCR_POWER_FOR_1K_MIN_W[-1][0]:
+        return CCR_POWER_FOR_1K_MIN_W[-1][1]
+    for (t0, w0), (t1, w1) in zip(CCR_POWER_FOR_1K_MIN_W, CCR_POWER_FOR_1K_MIN_W[1:]):
+        if t <= t1:
+            return w0 + (w1 - w0) * (t - t0) / (t1 - t0)
+    return CCR_POWER_FOR_1K_MIN_W[-1][1]
+
+
+def ccr_estimated_stall_temp_k(full_power_w: float) -> int:
+    """Temperature (K, rounded to 10 K) where CCR_POWER_FOR_1K_MIN_W crosses full_power_w."""
+    w = float(full_power_w)
+    if not math.isfinite(w) or w <= CCR_POWER_FOR_1K_MIN_W[0][1]:
+        return int(CCR_POWER_FOR_1K_MIN_W[0][0])
+    if w >= CCR_POWER_FOR_1K_MIN_W[-1][1]:
+        return int(CCR_POWER_FOR_1K_MIN_W[-1][0])
+    for (t0, w0), (t1, w1) in zip(CCR_POWER_FOR_1K_MIN_W, CCR_POWER_FOR_1K_MIN_W[1:]):
+        if w <= w1:
+            t_cross = t0 + (t1 - t0) * (w - w0) / (w1 - w0)
+            return int(math.floor(t_cross / 10.0 + 0.5)) * 10
+    return int(CCR_POWER_FOR_1K_MIN_W[-1][0])
+
+
+def out1_low_power_warning(full_power_w: float, target_k: float) -> Optional[str]:
+    """Start-time low-power text warning for Out 1. Never raises or writes."""
+    try:
+        w = float(full_power_w)
+        tgt = float(target_k)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(w) and math.isfinite(tgt)) or w < 0.0:
+        return None
+    if tgt < CCR_POWER_WARN_MIN_TARGET_K:
+        return None
+    need = ccr_estimated_power_need_w(tgt)
+    if w >= need:
+        return None
+    w_txt = format_power(w)
+    if w < CCR_POWER_FOR_1K_MIN_W[0][1]:
+        return (
+            f"Out 1 gives at most {w_txt}. With the compressor on, "
+            f"this ramp may stop below {int(CCR_POWER_WARN_MIN_TARGET_K)} K (estimate)."
+        )
+    stall_k = ccr_estimated_stall_temp_k(w)
+    return (
+        f"Out 1 gives at most {w_txt}. With the compressor on, "
+        f"this ramp may stop near {stall_k} K (estimate)."
+    )
+
+
+def select_rate_band(
+    temp_k: float,
+    caps: Sequence[Tuple[float, float]],
+    cur_idx: Optional[int] = None,
+    hyst_k: float = RATE_HYSTERESIS_K,
+) -> int:
+    """Rate-table band index for temp_k with hyst_k hysteresis at each bound."""
+    t = float(temp_k)
+    if not math.isfinite(t):
+        if cur_idx is not None and 0 <= cur_idx <= len(caps):
+            return cur_idx
+        raise ValueError(f"non-finite temperature: {temp_k!r}")
+    if cur_idx is None or not (0 <= cur_idx <= len(caps)):
+        for idx, (bound, _cap) in enumerate(caps):
+            if t < bound:
+                return idx
+        return len(caps)
+    idx = cur_idx
+    while idx < len(caps) and t >= caps[idx][0] + hyst_k:
+        idx += 1
+    while idx > 0 and t <= caps[idx - 1][0] - hyst_k:
+        idx -= 1
+    return idx
+
+
+def dynamic_rate_for(
+    asked_rate: float,
+    temp_k: float,
+    caps: Sequence[Tuple[float, float]],
+    default: float,
+    cur_idx: Optional[int] = None,
+    hyst_k: float = RATE_HYSTERESIS_K,
+) -> Tuple[float, int]:
+    """(new_rate, band_idx) = (min(asked_rate, table_rate), band_idx) with hysteresis."""
+    idx = select_rate_band(temp_k, caps, cur_idx=cur_idx, hyst_k=hyst_k)
+    table_rate = caps[idx][1] if idx < len(caps) else default
+    return min(float(asked_rate), float(table_rate)), idx
 
 # END OF CCR COMMON BLOCK
 

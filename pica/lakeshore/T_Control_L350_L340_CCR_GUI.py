@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.8 (30 Dec 2026): options to keep the heater power at a zone change and to match P and MOUT to the current limit
+Version: 2.4.9 (30 Dec 2026): warning when Out 1 is too weak for the target; option to change the ramp rate with temperature
+         2.4.8 (30 Dec 2026): options to keep the heater power at a zone change and to match P and MOUT to the current limit
          2.4.7 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
          2.4.6 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
          2.4.5 (30 Dec 2026): Out 1 current limit shown and safely editable in the GUI.
@@ -3902,13 +3903,13 @@ def apply_zone_output_smooth(
     mout_is_auto: bool,
     log_fn: Callable[[str], None],
 ) -> Tuple[float, float]:
-    """Smooth same-output, same-range zone change (Stage 5).
+    """Smooth same-output, same-range zone change.
 
     Reads u0 = HTR? n, sends new PID (leaving MOUT unchanged), waits 0.3 s,
     reads u1 = HTR? n, shifts MOUT by (u0 - u1) clamped to 0-100, and returns
     (m_sent, target_mout) for linear ramp over MOUT_BLEED_S.
 
-    Retry safety (Stage 5 S1):
+    Retry safety:
       - Keeps the first u0 and its monotonic timestamp for the whole zone change
         so a retry after a PID write error never re-reads u0 with the new P.
       - After a lost MOUT write, never reuses the old shift: reads u1 fresh and
@@ -4062,7 +4063,7 @@ def unscale_out1_pid_mout(
 
 
 def format_out1_scale_note(htr_cfg: Optional[Dict[str, Any]]) -> str:
-    """Start log note describing active Out 1 current-limit scaling (Stage 6a)."""
+    """Start log note describing active Out 1 current-limit scaling."""
     factor = out1_limit_scale_factor(htr_cfg)
     if factor is None:
         return "WARN: Out 1 current limit could not be read from LS350; P and MOUT not scaled."
@@ -4077,12 +4078,121 @@ def format_out1_scale_note(htr_cfg: Optional[Dict[str, Any]]) -> str:
 
 
 def out1_scale_start_notes(htr_cfg: Optional[Dict[str, Any]]) -> List[str]:
-    """Start log lines when 'Match P and MOUT to the current limit' is ON (Stage 6a)."""
+    """Start log lines when 'Match P and MOUT to the current limit' is ON."""
     return [
         format_out1_scale_note(htr_cfg),
         "Match P and MOUT: the table is taken as made for 1 A. "
         "Leave the box off for a table made at another limit.",
     ]
+
+
+# --- Power needed for a ramp, and ramp rate that depends on the temperature ---
+# Power (W) needed on Out 1 for a 1 K/min ramp with the compressor on:
+# cautious estimate from lab data of 18, 21 and 29 Dec 2026.
+CCR_POWER_FOR_1K_MIN_W = (
+    (50.0, 23.0),
+    (70.0, 29.0),
+    (100.0, 37.0),
+    (150.0, 48.0),
+    (200.0, 53.0),
+    (300.0, 59.0),
+)
+CCR_POWER_WARN_MIN_TARGET_K = CCR_POWER_FOR_1K_MIN_W[0][0]
+RATE_HYSTERESIS_K = 0.5
+
+
+def ccr_estimated_power_need_w(temp_k: float) -> float:
+    """Estimated Out 1 power (W) for 1 K/min with compressor on (linear between
+    table points; 300 K value above 300 K; 0.0 below 50 K)."""
+    t = float(temp_k)
+    if not math.isfinite(t) or t < CCR_POWER_FOR_1K_MIN_W[0][0]:
+        return 0.0
+    if t >= CCR_POWER_FOR_1K_MIN_W[-1][0]:
+        return CCR_POWER_FOR_1K_MIN_W[-1][1]
+    for (t0, w0), (t1, w1) in zip(CCR_POWER_FOR_1K_MIN_W, CCR_POWER_FOR_1K_MIN_W[1:]):
+        if t <= t1:
+            return w0 + (w1 - w0) * (t - t0) / (t1 - t0)
+    return CCR_POWER_FOR_1K_MIN_W[-1][1]
+
+
+def ccr_estimated_stall_temp_k(full_power_w: float) -> int:
+    """Temperature (K, rounded to 10 K) where CCR_POWER_FOR_1K_MIN_W crosses full_power_w."""
+    w = float(full_power_w)
+    if not math.isfinite(w) or w <= CCR_POWER_FOR_1K_MIN_W[0][1]:
+        return int(CCR_POWER_FOR_1K_MIN_W[0][0])
+    if w >= CCR_POWER_FOR_1K_MIN_W[-1][1]:
+        return int(CCR_POWER_FOR_1K_MIN_W[-1][0])
+    for (t0, w0), (t1, w1) in zip(CCR_POWER_FOR_1K_MIN_W, CCR_POWER_FOR_1K_MIN_W[1:]):
+        if w <= w1:
+            t_cross = t0 + (t1 - t0) * (w - w0) / (w1 - w0)
+            return int(math.floor(t_cross / 10.0 + 0.5)) * 10
+    return int(CCR_POWER_FOR_1K_MIN_W[-1][0])
+
+
+def out1_low_power_warning(full_power_w: float, target_k: float) -> Optional[str]:
+    """Start-time low-power text warning for Out 1. Never raises or writes."""
+    try:
+        w = float(full_power_w)
+        tgt = float(target_k)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(w) and math.isfinite(tgt)) or w < 0.0:
+        return None
+    if tgt < CCR_POWER_WARN_MIN_TARGET_K:
+        return None
+    need = ccr_estimated_power_need_w(tgt)
+    if w >= need:
+        return None
+    w_txt = format_power(w)
+    if w < CCR_POWER_FOR_1K_MIN_W[0][1]:
+        return (
+            f"Out 1 gives at most {w_txt}. With the compressor on, "
+            f"this ramp may stop below {int(CCR_POWER_WARN_MIN_TARGET_K)} K (estimate)."
+        )
+    stall_k = ccr_estimated_stall_temp_k(w)
+    return (
+        f"Out 1 gives at most {w_txt}. With the compressor on, "
+        f"this ramp may stop near {stall_k} K (estimate)."
+    )
+
+
+def select_rate_band(
+    temp_k: float,
+    caps: Sequence[Tuple[float, float]],
+    cur_idx: Optional[int] = None,
+    hyst_k: float = RATE_HYSTERESIS_K,
+) -> int:
+    """Rate-table band index for temp_k with hyst_k hysteresis at each bound."""
+    t = float(temp_k)
+    if not math.isfinite(t):
+        if cur_idx is not None and 0 <= cur_idx <= len(caps):
+            return cur_idx
+        raise ValueError(f"non-finite temperature: {temp_k!r}")
+    if cur_idx is None or not (0 <= cur_idx <= len(caps)):
+        for idx, (bound, _cap) in enumerate(caps):
+            if t < bound:
+                return idx
+        return len(caps)
+    idx = cur_idx
+    while idx < len(caps) and t >= caps[idx][0] + hyst_k:
+        idx += 1
+    while idx > 0 and t <= caps[idx - 1][0] - hyst_k:
+        idx -= 1
+    return idx
+
+
+def dynamic_rate_for(
+    asked_rate: float,
+    temp_k: float,
+    caps: Sequence[Tuple[float, float]],
+    default: float,
+    cur_idx: Optional[int] = None,
+    hyst_k: float = RATE_HYSTERESIS_K,
+) -> Tuple[float, int]:
+    """(new_rate, band_idx) = (min(asked_rate, table_rate), band_idx) with hysteresis."""
+    idx = select_rate_band(temp_k, caps, cur_idx=cur_idx, hyst_k=hyst_k)
+    table_rate = caps[idx][1] if idx < len(caps) else default
+    return min(float(asked_rate), float(table_rate)), idx
 
 # END OF CCR COMMON BLOCK
 
@@ -4563,7 +4673,7 @@ ZONES_TAKEN_TEXT = "Taken over, sent at the next good reading"
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.8"
+    PROGRAM_VERSION = "2.4.9"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -4629,6 +4739,7 @@ class CCRTempControlGUI:
         self.ls350_invalid = 0
         self.handover_state = HandoverState()
         self.lag_watchdog = LagWatchdog(enabled=False)
+        self._dyn_rate = {'enabled': False}
         self.lag_retry = None        # a pause or resume that was not fully sent
 
         self.data_storage = {
@@ -5100,8 +5211,10 @@ class CCRTempControlGUI:
         self.lag_guard_cb.pack(side='left', padx=(10, 0))
         _ToolTip(self.lag_guard_cb, "Optional lag watchdog: pauses ramp if |SP - T| > max(5 K, rate x 10 min) and resumes when caught up.")
 
-        r3 = ttk.Frame(frame, style='Card.TFrame')
-        r3.grid(row=4, column=0, columnspan=4, sticky='ew', padx=8, pady=2)
+        r3_box = ttk.Frame(frame, style='Card.TFrame')
+        r3_box.grid(row=4, column=0, columnspan=4, sticky='ew', padx=8, pady=2)
+        r3 = ttk.Frame(r3_box, style='Card.TFrame')
+        r3.pack(fill='x')
         self.rate_cap_var = tk.BooleanVar(value=False)
         self.rate_cap_cb = ttk.Checkbutton(
             r3, variable=self.rate_cap_var, command=self._refresh_states,
@@ -5115,6 +5228,20 @@ class CCRTempControlGUI:
         for key in ('target', 'rate'):
             self.entries[key].bind('<KeyRelease>', lambda e: self._refresh_rate_hint())
         self.rate_table_entry.bind('<KeyRelease>', lambda e: self._refresh_rate_hint())
+        r3b = ttk.Frame(r3_box, style='Card.TFrame')
+        r3b.pack(fill='x', pady=(2, 0))
+        self.dynamic_rate_var = tk.BooleanVar(value=False)
+        self.dynamic_rate_cb = ttk.Checkbutton(
+            r3b, text="Change the ramp rate with temperature",
+            variable=self.dynamic_rate_var, command=self._refresh_states,
+        )
+        self.dynamic_rate_cb.pack(side='left')
+        _ToolTip(
+            self.dynamic_rate_cb,
+            "Uses the rate table above as temperature changes (min of asked rate and table rate, "
+            "0.5 K hysteresis). Starts the new ramp from the present setpoint so it does not jump. "
+            "LS350 only.",
+        )
 
         self.lbl_rate_hint = ttk.Label(frame, text="", style='Muted.TLabel')
         self.lbl_rate_hint.grid(row=5, column=0, columnspan=4, sticky='w', padx=8)
@@ -5768,7 +5895,8 @@ class CCRTempControlGUI:
         for e in self.entries.values():
             self._set_state(e, idle)
         self._set_state(self.rate_cap_cb, idle)
-        self._set_state(self.rate_table_entry, idle and self.rate_cap_var.get())
+        self._set_state(self.dynamic_rate_cb, is350 and idle)
+        self._set_state(self.rate_table_entry, idle and (self.rate_cap_var.get() or (is350 and self.dynamic_rate_var.get())))
         self._set_state(self.tlimit_cb, is350 and idle)
         self._set_state(self.lag_guard_cb, idle)
         self._set_state(self.ls340_off_cb, is350 and idle and self.use_ls340_var.get())
@@ -5911,6 +6039,7 @@ class CCRTempControlGUI:
             return
         parts = []
         eff_rate = rate
+        by_table = self.dynamic_rate_var.get() and self.heat_dev == "LS350"
         try:
             caps, default = parse_rate_table(self.rate_table_entry.get())
             coldest = target
@@ -5924,16 +6053,26 @@ class CCRTempControlGUI:
             except (ValueError, IndexError, KeyError, TypeError):
                 pass
             cap = rate_cap_for(coldest, caps, default)
-            if rate > cap and self.rate_cap_var.get():
+            if by_table:
+                parts.append("Rate follows T table.")
+            elif rate > cap and self.rate_cap_var.get():
                 eff_rate = cap
                 parts.append(f"Rate capped to {cap:g} K/min (coldest {coldest:.1f} K).")
             if cur_t is not None and eff_rate > 0:
                 mins = abs(target - cur_t) / eff_rate
+                if by_table:                      # add up the time in each row of the table
+                    mins, (low, high) = 0.0, sorted((cur_t, target))
+                    for bound, cap_k in (*caps, (math.inf, default)):
+                        top = min(high, bound)
+                        if top > low:
+                            mins += (top - low) / min(rate, cap_k)
+                            low = top
                 hrs, rem = divmod(int(round(mins)), 60)
                 dur = f"{hrs}h {rem:02d}m" if hrs else f"{rem} min"
-                parts.append(f"Est. ramp: ~{dur} ({cur_t:.1f} -> {target:g} K @ {eff_rate:g} K/min)")
+                parts.append(f"Est. ramp: ~{dur} ({cur_t:.1f} -> {target:g} K @ "
+                             + ("rate table)" if by_table else f"{eff_rate:g} K/min)"))
         except ValueError as e:
-            if self.rate_cap_var.get():
+            if self.rate_cap_var.get() or (self.dynamic_rate_var.get() and self.heat_dev == "LS350"):
                 parts.append(f"Rate table error: {e}")
         self.lbl_rate_hint.config(text="  ".join(parts))
 
@@ -7482,12 +7621,30 @@ class CCRTempControlGUI:
                     self._schedule_poll(300)
                     return
 
-            if self.rate_cap_var.get():
-                caps, default_cap = parse_rate_table(self.rate_table_entry.get())
-                cap = rate_cap_for(min(current_t, target), caps, default_cap)
-                if rate > cap:
-                    self.log(f"Rate capped from {rate:g} to {cap:g} K/min by rate table.")
-                    rate = cap
+            asked_rate = rate
+            dyn_rate_on = self.dynamic_rate_var.get()
+            if dyn_rate_on and self.heat_dev == "LS340":
+                self.log("Note: 'Change the ramp rate with temperature' applies to LS350 only; ignored in LS340 mode.")
+                dyn_rate_on = False
+            if dyn_rate_on:
+                dyn_caps, dyn_default = parse_rate_table(self.rate_table_entry.get())
+                if any(min(asked_rate, r) < 0.001 for _, r in dyn_caps) or min(asked_rate, dyn_default) < 0.001:
+                    raise ValueError("Ramp rate in rate table must be at least 0.001 K/min on a Model 350.")
+                rate, dyn_band = dynamic_rate_for(asked_rate, current_t, dyn_caps, dyn_default)
+                if abs(rate - asked_rate) > 1e-9:
+                    self.log(f"Dynamic rate by T: starting at {rate:g} K/min (asked {asked_rate:g} K/min, T={current_t:.2f} K).")
+                self._dyn_rate = {
+                    'enabled': True, 'asked_rate': asked_rate,
+                    'caps': dyn_caps, 'default': dyn_default, 'band': dyn_band,
+                }
+            else:
+                self._dyn_rate = {'enabled': False}
+                if self.rate_cap_var.get():
+                    caps, default_cap = parse_rate_table(self.rate_table_entry.get())
+                    cap = rate_cap_for(min(current_t, target), caps, default_cap)
+                    if rate > cap:
+                        self.log(f"Rate capped from {rate:g} to {cap:g} K/min by rate table.")
+                        rate = cap
             if self.heat_dev == "LS340" and rate < LS340HeaterControl.MIN_RATE:
                 raise ValueError(f"The LS340 cannot ramp slower than 0.1 K/min (asked: {rate:g}).")
 
@@ -7505,6 +7662,9 @@ class CCRTempControlGUI:
                     and self.scale_pid_var.get()
                 ),
             }
+            if dyn_rate_on:                       # for the metadata file
+                self.params.update(dynamic_rate=True, rate_asked=asked_rate,
+                                   rate_table=self.rate_table_entry.get().strip())
 
             # Reset plots, state, and open CSV BEFORE writing to LS350
             for lst in self.data_storage.values():
@@ -7560,6 +7720,13 @@ class CCRTempControlGUI:
                     self.log(f"WARN: {w}")
                     if w.startswith(self.ls350.START_STATUS_WARNING_PREFIXES):
                         start_status_warnings.append(w)
+                pw_warn = out1_low_power_warning(
+                    out1_full_power(htr_cfg['resistance'], htr_cfg['max_current'], htr_cfg['user_current']),
+                    target,
+                ) if 1 in self.run_outputs and target > current_t else None
+                if pw_warn:
+                    self.log(f"WARN: {pw_warn}")
+                    start_status_warnings.append(pw_warn)
 
             # Safe Start sequence (matches v9.1):
             # 1) Heaters OFF, 2) OUTMODE, 3) Pin setpoints to T_now,
@@ -7689,6 +7856,7 @@ class CCRTempControlGUI:
         self.is_running = False
         self._applied_zones = None
         self._zone_applied_text = ""
+        self._dyn_rate = {'enabled': False}
         self._cancel_poll()
         set_keep_awake(False)
         ok = True
@@ -8024,6 +8192,10 @@ class CCRTempControlGUI:
                     )
                 self.stable_since = None
 
+            rate_ev = self._maybe_update_dynamic_rate(temp)
+            if rate_ev:
+                note_parts.append(rate_ev)
+
         # Update UI cards, CSV, and plot
         disp1, disp2 = self._display_flags()
         w1 = watts_from_output(htr[1], range_power(rng[1], self._out_full_power(1)), display_is_power=disp1)
@@ -8336,6 +8508,64 @@ class CCRTempControlGUI:
             self._refresh_zone_dirty()
         return msg
 
+    def _apply_ramp_rate_change(self, new_rate):
+        """Change the active LS350 ramp rate without jumping the setpoint."""
+        new_rate = float(new_rate)
+        if not math.isfinite(new_rate) or not (0.001 <= new_rate <= 100.0):
+            self.log(f"WARN: invalid dynamic ramp rate {new_rate!r}; keeping {self.params['rate']:g} K/min.")
+            return False
+        outputs = [n for n in (1, 2) if self.handover_state.active_range.get(n, 0) > 0]
+        if not outputs:
+            if self.handover_state.active_output in (1, 2):
+                outputs = [self.handover_state.active_output]
+            else:
+                return False
+        try:
+            cur_sps = {}
+            for n in outputs:
+                sp_now = self.ls350.get_setpoint(n)
+                sp_again = self.ls350.get_setpoint(n)    # a reply can belong to another program
+                if not (math.isfinite(sp_now) and sp_now > 0.0 and abs(sp_again - sp_now) <= 0.2):
+                    raise ValueError(f"SETP? {n} gave {sp_now!r}, then {sp_again!r}")
+                cur_sps[n] = sp_now
+            target = self.params['target']
+            self._dyn_rate['unfinished'] = True       # from here a ramp may be off
+            for n in outputs:
+                self.ls350.start_ramp_single(n, target, new_rate, cur_sps[n])
+            self._dyn_rate['unfinished'] = False
+        except Exception as e:
+            self.log(
+                f"WARN: ramp rate change to {new_rate:g} K/min not sent ({e}); "
+                "the ramp may stand still; trying again at the next reading."
+            )
+            return False
+        old_rate = self.params['rate']
+        self.params['rate'] = new_rate
+        sp_txt = ", ".join(f"Out{n} SP={cur_sps[n]:.3f} K" for n in outputs)
+        self.log(f"Ramp rate changed: {old_rate:g} -> {new_rate:g} K/min ({sp_txt}).")
+        return True
+
+    def _maybe_update_dynamic_rate(self, temp):
+        """Evaluate temperature-dependent ramp rate when safe to change."""
+        dr = getattr(self, "_dyn_rate", None)
+        if not dr or not dr.get("enabled"):
+            return ""
+        unfinished = dr.get("unfinished", False)
+        if (self.reached and not unfinished) or self.lag_watchdog.paused or self.lag_retry is not None or self._switch is not None:
+            return ""
+        if not math.isfinite(temp):
+            return ""
+        want_rate, want_band = dynamic_rate_for(
+            dr["asked_rate"], temp, dr["caps"], dr["default"], cur_idx=dr["band"]
+        )
+        if unfinished or abs(want_rate - self.params['rate']) > 1e-9:
+            if self._apply_ramp_rate_change(want_rate):
+                dr["band"] = want_band
+                return f"rate_{want_rate:g}"
+            return ""
+        dr["band"] = want_band
+        return ""
+
     def _run_mout_bleed(self):
         """Write the MOUT ramp-down steps that are due (one short write each)."""
         st = self.handover_state
@@ -8542,7 +8772,7 @@ class CCRTempControlGUI:
         self.csv_writer.writerow([ascii_label(f"# LS350: {id350}")])
         self.csv_writer.writerow([ascii_label(f"# {ls340_header_text(self.ls340)}")])
         self.csv_writer.writerow([ascii_label(
-            f"# target {p['target']} K, rate {p['rate']} K/min, input {p['input']}, "
+            f"# target {p['target']} K, rate {p['rate']} K/min{' at Start, then by the rate table' if p.get('dynamic_rate') else ''}, input {p['input']}, "
             f"preset '{self.preset_var.get()}' (untested starting point), max {p['max_temp']} K"
         )])
         self.csv_writer.writerow([ccr_header_line(__file__, self.PROGRAM_VERSION, self.data_filepath)])

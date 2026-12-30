@@ -1,4 +1,4 @@
-"""Tests for Track C: Stage 5 (smooth zone change + ramp-before-range on off
+"""Tests of two heater options (smooth zone change + ramp-before-range on off
 output) and Stage 6a (match Out 1 P and MOUT to the read-back LS350 current
 limit), across all 10 CCR heating programs.
 
