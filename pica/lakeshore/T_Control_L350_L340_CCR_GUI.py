@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.9 (30 Dec 2026): warning when Out 1 is too weak for the target; option to change the ramp rate with temperature
+Version: 2.4.10 (30 Dec 2026): heater settings and every heater change recorded in the metadata file; active PID in the diagnostics file
+         2.4.9 (30 Dec 2026): warning when Out 1 is too weak for the target; option to change the ramp rate with temperature
          2.4.8 (30 Dec 2026): options to keep the heater power at a zone change and to match P and MOUT to the current limit
          2.4.7 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
          2.4.6 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
@@ -1335,6 +1336,12 @@ class LS350Control:
         self._sleep = sleep_fn
         self._last_io = 0.0               # time.monotonic() when the last I/O ended
         self.bus_dead = False             # set by safe_off(), read by last_resort_ifc()
+        self.last_pid: Dict[int, Tuple[float, float, float]] = {}
+        self.last_mout: Dict[int, float] = {}
+        self.last_range: Dict[int, int] = {}
+        self._tlimit_op: Optional[Tuple[str, float, Optional[float]]] = None
+        self.start_record: Dict[str, Any] = {}
+        self.last_out1_limit_changed: bool = False
         if resource_manager is not None:
             self.rm = resource_manager
         else:
@@ -1556,6 +1563,7 @@ class LS350Control:
     def set_pid(self, output: int, p: float, i: float, d: float) -> None:
         validate_pid(p, i, d)
         self._write(f"PID {output},{p:g},{i:g},{d:g}")
+        self.__dict__.setdefault("last_pid", {})[int(output)] = (float(p), float(i), float(d))
 
     def get_pid(self, output: int) -> Tuple[float, float, float]:
         parts = self._fields(f"PID? {output}", 3)
@@ -1566,6 +1574,7 @@ class LS350Control:
         if not 0.0 <= val <= 100.0:
             raise ValueError(f"MOUT must be 0-100 %, got {val:g}")
         self._write(f"MOUT {output},{val:.2f}")
+        self.__dict__.setdefault("last_mout", {})[int(output)] = val
 
     def get_mout(self, output: int) -> float:
         return float(self._query(f"MOUT? {output}"))
@@ -1575,6 +1584,8 @@ class LS350Control:
         if not (0 <= range_code <= 5):
             raise ValueError(f"Heater range must be 0-5, got {range_code}")
         self._write(f"RANGE {output},{range_code}")
+        if range_code == 0:
+            self.__dict__.setdefault("last_range", {})[int(output)] = 0
         self._sleep(0.05)
         back = self.get_heater_range(output)
         if back != range_code:
@@ -1583,7 +1594,9 @@ class LS350Control:
             )
 
     def get_heater_range(self, output: int) -> int:
-        return self._query_parsed(f"RANGE? {output}", parse_heater_range)
+        val = self._query_parsed(f"RANGE? {output}", parse_heater_range)
+        self.__dict__.setdefault("last_range", {})[int(output)] = val
+        return val
 
     def send_output_settings(self, output: int, p: float, i: float, d: float, mout: float, rng: int) -> None:
         """Lower-power-first sequencing for same-output range/PID changes."""
@@ -1728,6 +1741,7 @@ class LS350Control:
         Returns (read_back_setup, log_message).
         """
         code = int(max_current)
+        self.last_out1_limit_changed = False
         if code not in (0, 1, 2, 3, 4):
             raise ValueError("max current code must be 0 (User) or 1-4")
         lo, hi = OUT1_USER_CURRENT_RANGE
@@ -1797,6 +1811,7 @@ class LS350Control:
                 "Check it before heating."
             )
 
+        self.last_out1_limit_changed = True
         amps = out1_limit_current(back["max_current"], back["user_current"], back["resistance"])
         full_w = out1_full_power(back["resistance"], back["max_current"], back["user_current"])
         return (
@@ -1997,6 +2012,7 @@ class LS350Control:
                 "TLIMIT must be at least 1 K (0 disables hardware protection)."
             )
         old = self.get_tlimit(inp)
+        self._tlimit_op = None
         if old == 0.0 or old > want:
             self._write(f"TLIMIT {inp},{want}")
             back = self.get_tlimit(inp)
@@ -2005,8 +2021,10 @@ class LS350Control:
                     f"LS350 TLIMIT {inp},{want} did not stick: "
                     f"TLIMIT? {inp} read back {back:g} K (expected {want} K)."
                 )
+            self._tlimit_op = (inp, float(old), float(want))
             msg = f"LS350 TLIMIT {inp} set to {want} K (was {old:g} K)."
             return float(want), True, msg
+        self._tlimit_op = (inp, float(old), None)
         msg = (
             f"LS350 TLIMIT {inp} stays at {old:g} K (Safety Max is {smax:g} K). "
             "To raise it, use the front panel or LS350 Direct Control."
@@ -2034,6 +2052,15 @@ class LS350Control:
         inp = str(control_input).strip().upper()
         tgt = float(target_k)
         smax = float(safety_max_k)
+        rec: Dict[str, Any] = {
+            "tlimit": {"read": {"A": None, "B": None, "C": None, "D": None}, "written": None},
+            "curve_upper_limit_K": None,
+            "out3_mode": None,
+            "out4_mode": None,
+        }
+        self.start_record = rec
+        op = getattr(self, "_tlimit_op", None)
+        self._tlimit_op = None
 
         def failed(what: str, e: Exception) -> bool:
             """Note a failed check; True when the LS350 did not answer."""
@@ -2054,6 +2081,11 @@ class LS350Control:
                     return warnings
         elif not math.isfinite(lim):
             lim = None
+        if op is not None and op[0] == inp:
+            rec["tlimit"]["read"][inp] = op[1]
+            rec["tlimit"]["written"] = {inp: op[2]} if op[2] is not None else None
+        elif lim is not None:
+            rec["tlimit"]["read"][inp] = float(lim)
         if lim is not None and lim > 0.0 and lim <= tgt:
             warnings.append(
                 f"The LS350 will switch the heaters off at {lim:g} K, before the target."
@@ -2088,6 +2120,8 @@ class LS350Control:
                     return self._parse_single_float(parts[3], hdr_cmd, min_val=0.0)
 
                 crv_limit = self._query_parsed(hdr_cmd, _parse_crvhdr)
+                if crv_limit is not None and crv_limit > 0.0:
+                    rec["curve_upper_limit_K"] = float(crv_limit)
                 if crv_limit is not None and crv_limit > 0.0 and (smax > crv_limit or tgt > crv_limit):
                     warnings.append(f"The sensor curve ends at {crv_limit:g} K.")
         except Exception as e:
@@ -2100,6 +2134,7 @@ class LS350Control:
                 continue
             try:
                 other_lim = self.get_tlimit(ch)
+                rec["tlimit"]["read"][ch] = float(other_lim)
             except Exception as e:
                 if failed(f"temperature limit on input {ch}", e):
                     return warnings
@@ -2128,6 +2163,7 @@ class LS350Control:
 
             try:
                 mode = self._query_parsed(om_cmd, _parse_om)
+                rec[f"out{out}_mode"] = int(mode)
                 if mode not in (0, 4):
                     active_analog.append(out)
             except Exception as e:
@@ -2148,7 +2184,7 @@ class LS350Control:
 
     def get_reading_status(self, control_input: str = "A") -> str:
         code = self.get_reading_status_code(control_input)
-        return ", ".join(n for bit, n in self.RDGST_BITS if code & bit)
+        return "; ".join(n for bit, n in self.RDGST_BITS if code & bit)      # no comma: it goes into CSV files
 
     def get_setpoint(self, output: int) -> float:
         return float(self._query(f"SETP? {output}"))
@@ -2284,6 +2320,9 @@ class LS350Control:
                 pass
             finally:
                 self.lakeshore = None
+        self.__dict__.setdefault("last_pid", {}).clear()
+        self.__dict__.setdefault("last_mout", {}).clear()
+        self.__dict__.setdefault("last_range", {}).clear()
 
 
 # -----------------------------------------------------------------------------
@@ -2308,7 +2347,7 @@ def describe_ls340_status(code: Any) -> str:
     if val == 0:
         return "OK"
     names = [name for bit, name in LS340_RDGST_BITS if val & bit]
-    return ", ".join(names) if names else f"RDGST {val}"
+    return "; ".join(names) if names else f"RDGST {val}"
 
 
 class LS340Reader:
@@ -3437,10 +3476,14 @@ class CCRRunMetadata:
             os.replace(tmp, self.path)
             return None
         except Exception as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             return f"metadata file not written: {e}"
 
 
-# --- Stage 3B helpers ---
+# --- Zone table changed during a run ---
 
 def zone_active_spec(zone: tuple) -> Tuple[int, Tuple[Tuple[int, float, float, float, Any, int], ...]]:
     """Active heater outputs and their (P, I, D, MOUT, range) for a zone row."""
@@ -4194,6 +4237,211 @@ def dynamic_rate_for(
     table_rate = caps[idx][1] if idx < len(caps) else default
     return min(float(asked_rate), float(table_rate)), idx
 
+
+# --- Records of the run: heater_settings, heater_changes, active PID ---
+
+CCR_DIAG_ACTIVE_PID_COLUMNS = (
+    ("Active_P", "{:.6g}"),
+    ("Active_I", "{:.6g}"),
+    ("Active_D", "{:.6g}"),
+    ("Active_MOUT_pct", "{:.2f}"),
+)
+HEATER_CHANGES_LIMIT = 500
+HEATER_DISPLAY_NAMES = {1: "current", 2: "power"}
+
+
+def _display_name(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        low = val.strip().lower()
+        return low if low in ("current", "power") else None
+    try:
+        return HEATER_DISPLAY_NAMES.get(int(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def format_zone_rows(zones: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Zone tuples -> list of JSON-friendly dicts with up_to_K, heater, out1, out2."""
+    rows: List[Dict[str, Any]] = []
+    for z in zones or ():
+        ub, heater, o1, o2 = z
+        rows.append({
+            "up_to_K": float(ub),
+            "heater": int(heater),
+            "out1": {
+                "P": float(o1[0]), "I": float(o1[1]), "D": float(o1[2]),
+                "MOUT": o1[3] if isinstance(o1[3], str) else float(o1[3]),
+                "range": int(o1[4]),
+            },
+            "out2": {
+                "P": float(o2[0]), "I": float(o2[1]), "D": float(o2[2]),
+                "MOUT": o2[3] if isinstance(o2[3], str) else float(o2[3]),
+                "range": int(o2[4]),
+            },
+        })
+    return rows
+
+
+def build_heater_settings(
+    *,
+    preset: Any = None,
+    zones: Sequence[Any] = (),
+    mode: str = "zones",
+    htr_cfg: Optional[Dict[str, Any]] = None,
+    out1_limit_changed: bool = False,
+    rate_asked: Optional[float] = None,
+    rate_applied: Optional[float] = None,
+    rate_cap_on: bool = False,
+    rate_table: Optional[str] = None,
+    lag_guard: bool = False,
+    start_record: Optional[Dict[str, Any]] = None,
+    out2_display: Any = None,
+    fixed_settings: Optional[Dict[Any, Any]] = None,
+    match_pid_to_limit: bool = False,
+    keep_power_at_zone_change: bool = False,
+    rate_by_temperature: bool = False,
+) -> Dict[str, Any]:
+    """Build the metadata heater_settings block (plain JSON types)."""
+    limit_a = full_w = ohm = out1_disp = None
+    if isinstance(htr_cfg, dict):
+        out1_disp = _display_name(htr_cfg.get("display"))
+        if "resistance" in htr_cfg and "max_current" in htr_cfg:
+            try:
+                res = int(htr_cfg["resistance"])
+                mc = int(htr_cfg["max_current"])
+                uc = float(htr_cfg.get("user_current", 0.0))
+                ohm = OUT1_RESISTANCE.get(res)
+                limit_a = out1_limit_current(mc, uc, res)
+                full_w = out1_full_power(res, mc, uc)
+            except Exception:
+                pass
+        else:
+            limit_a = htr_cfg.get("amps")
+            full_w = htr_cfg.get("full_w")
+            ohm = htr_cfg.get("ohm")
+    rec = start_record if isinstance(start_record, dict) else {}
+    tl_src = rec.get("tlimit") if isinstance(rec.get("tlimit"), dict) else {}
+    tl_read_src = tl_src.get("read") if isinstance(tl_src.get("read"), dict) else {}
+    tlimit = {
+        "read": {ch: tl_read_src.get(ch) for ch in ("A", "B", "C", "D")},
+        "written": dict(tl_src["written"]) if isinstance(tl_src.get("written"), dict) else None,
+    }
+    out: Dict[str, Any] = {
+        "preset": str(preset) if preset is not None else None,
+        "zones": format_zone_rows(zones),
+        "mode": str(mode),
+        "out1_limit_A": float(limit_a) if limit_a is not None else None,
+        "out1_full_W": float(full_w) if full_w is not None else None,
+        "out1_resistance_ohm": float(ohm) if ohm is not None else None,
+        "out1_display": out1_disp,
+        "out1_limit_changed_by_program": bool(out1_limit_changed),
+        "rate_asked": float(rate_asked) if rate_asked is not None else None,
+        "rate_applied": float(rate_applied) if rate_applied is not None else None,
+        "rate_cap_on": bool(rate_cap_on),
+        "rate_table": str(rate_table) if rate_table is not None else None,
+        "lag_guard": bool(lag_guard),
+        "match_pid_to_limit": bool(match_pid_to_limit),
+        "keep_power_at_zone_change": bool(keep_power_at_zone_change),
+        "rate_by_temperature": bool(rate_by_temperature),
+        "tlimit": tlimit,
+        "curve_upper_limit_K": rec.get("curve_upper_limit_K"),
+        "out2_display": _display_name(out2_display),
+        "out3_mode": rec.get("out3_mode"),
+        "out4_mode": rec.get("out4_mode"),
+    }
+    if fixed_settings is not None:
+        out["fixed"] = {
+            f"out{int(n)}": {
+                "P": float(v[0]), "I": float(v[1]), "D": float(v[2]),
+                "MOUT": float(v[3]), "range": int(v[4]),
+            }
+            for n, v in sorted(fixed_settings.items())
+        }
+    return out
+
+
+def record_heater_change(
+    meta: Optional[CCRRunMetadata],
+    elapsed_s: float,
+    what: str,
+    **values: Any,
+) -> Optional[str]:
+    """Append one entry to meta.data['heater_changes'] (capped at 500) and
+    write via meta.update(). Never raises; after a failed write, logs one
+    warning, keeps all entries in memory, skips further mid-run writes, and
+    finish() tries again with everything."""
+    if meta is None or not meta.path:
+        return None
+    changes = meta.data.setdefault("heater_changes", [])
+    if len(changes) < HEATER_CHANGES_LIMIT:
+        el = float(elapsed_s)
+        entry: Dict[str, Any] = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "elapsed_s": round(el, 2) if math.isfinite(el) else None,
+            "what": str(what),
+        }
+        for k, v in values.items():
+            entry[str(k)] = _jsonable(v)
+        changes.append(entry)
+    else:
+        meta.data["heater_changes_not_listed"] = int(meta.data.get("heater_changes_not_listed", 0)) + 1
+    if getattr(meta, "_midrun_write_failed", False):
+        return None
+    t0 = time.monotonic()
+    try:
+        warn = meta.update()
+    except Exception as e:
+        warn = f"metadata file not written: {e}"
+    took = time.monotonic() - t0
+    if not warn and took > 1.0:
+        warn = f"metadata file took {took:.1f} s to write; later heater changes are written at the end of the run"
+    if warn:
+        meta._midrun_write_failed = True
+    return warn
+
+
+def active_pid_diag_values(
+    ls350: Any,
+    hstate: Any,
+    rng: Optional[Dict[int, int]] = None,
+) -> Dict[str, float]:
+    """Last PID and MOUT sent to the active output (NaN when no heater is on)."""
+    nan = math.nan
+    ar = getattr(hstate, "active_range", None) or {}
+    lr = getattr(ls350, "last_range", None) or {}
+
+    def _is_on(n: int) -> bool:
+        if n in lr:
+            return int(lr[n] or 0) > 0
+        if rng is not None and n in rng:
+            return int(rng[n] or 0) > 0
+        return int(ar.get(n, 0) or 0) > 0
+
+    out = getattr(hstate, "active_output", None) if hstate is not None else None
+    if out in (1, 2):
+        if not _is_on(out):
+            out = None
+    else:
+        if _is_on(1):
+            out = 1
+        elif _is_on(2):
+            out = 2
+        else:
+            out = None
+    if out is None:
+        return {"Active_P": nan, "Active_I": nan, "Active_D": nan, "Active_MOUT_pct": nan}
+    pid = getattr(ls350, "last_pid", {}).get(out)
+    mout = getattr(ls350, "last_mout", {}).get(out)
+    return {
+        "Active_P": float(pid[0]) if pid is not None else nan,
+        "Active_I": float(pid[1]) if pid is not None else nan,
+        "Active_D": float(pid[2]) if pid is not None else nan,
+        "Active_MOUT_pct": float(mout) if mout is not None else nan,
+    }
+
+
 # END OF CCR COMMON BLOCK
 
 
@@ -4440,6 +4688,8 @@ class LS340HeaterControl(TripSafeLS350):
         refused = False
         try:
             self._write(f"RANGE {range_code}")
+            if range_code == 0:
+                self.__dict__.setdefault("last_range", {})[1] = 0
             self._sleep(0.1)
             back = self.get_heater_range(1)
             refused = back != range_code and not self._after_refusal(1, range_code)
@@ -4452,7 +4702,9 @@ class LS340HeaterControl(TripSafeLS350):
                 self._after_off(1, range_code)
 
     def get_heater_range(self, output: int) -> int:
-        return self._seen_range(1, self._query_parsed("RANGE?", parse_heater_range)) if output == 1 else 0
+        val = self._seen_range(1, self._query_parsed("RANGE?", parse_heater_range)) if output == 1 else 0
+        self.__dict__.setdefault("last_range", {})[int(output)] = val
+        return val
 
     def get_heater_output(self, output: int) -> float:
         return float(self._query("HTR?")) if output == 1 else 0.0
@@ -4540,7 +4792,7 @@ class LS340SameSessionReader:
 # Heater output power appended to the diagnostics file (COMMON BLOCK
 # extra_columns hook, 20 Dec 2026): computed from the heater % and range
 # this module already reads each cycle, so no extra bus traffic.
-CCR_DIAG_HEATER_W_COLUMNS = (("Heater1_W", "{:.5g}"), ("Heater2_W", "{:.5g}"))
+CCR_DIAG_HEATER_W_COLUMNS = (("Heater1_W", "{:.5g}"), ("Heater2_W", "{:.5g}"), *CCR_DIAG_ACTIVE_PID_COLUMNS)
 
 
 def _is_gpib_address(resource, hint):
@@ -4673,7 +4925,7 @@ ZONES_TAKEN_TEXT = "Taken over, sent at the next good reading"
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.9"
+    PROGRAM_VERSION = "2.4.10"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -6510,8 +6762,20 @@ class CCRTempControlGUI:
         if hasattr(self, 'lbl_status'):
             self._clear_refused_status()
         self.log("Zone table applied: " + format_zone_table_text(zones))
+        if self.is_running:
+            self._note_heater_change("live_zones", zones=format_zone_rows(zones))
+            self._csv_note("zone_table_applied: " + format_zone_table_text(zones))
         self._refresh_zone_dirty()
         return True
+
+    def _note_heater_change(self, what, **values):
+        meta = getattr(self, "meta", None)
+        if meta is None:
+            return
+        elapsed = max(0.0, time.time() - self.start_time) if getattr(self, "start_time", None) else 0.0
+        warn = record_heater_change(meta, elapsed, what, **values)
+        if warn:
+            self.log(f"WARN: {warn}")
 
     # ------------------------------------------------------- fixed PID helpers
 
@@ -6727,6 +6991,7 @@ class CCRTempControlGUI:
                     self.handover_state.active_range[n] = 0
                     self.handover_state.active_mout[n] = 0.0
                     stop_mout_bleed(self.handover_state, n)
+            sent = {}
             for n, vals in settings.items():
                 if self.heat_dev == "LS350":
                     # A heater change may have taken the input from this output
@@ -6746,8 +7011,19 @@ class CCRTempControlGUI:
                 self.handover_state.active_mout[n] = m_send
                 self.ls350.send_output_settings(n, p_send, vals[1], vals[2], m_send, vals[4])
                 stop_mout_bleed(self.handover_state, n)
+                sent[n] = (p_send, vals[1], vals[2], m_send, vals[4])
                 self.log(f"Applied Out {n}: P{p_send:g}/I{vals[1]:g}/D{vals[2]:g} MOUT={m_send:g}% R{vals[4]}")
                 self._csv_note(f"manual out{n} P{p_send:g}/I{vals[1]:g}/D{vals[2]:g} M{m_send:g} R{vals[4]}")
+            self._note_heater_change(
+                "fixed_settings",
+                outputs={
+                    f"out{int(n)}": {
+                        "P": float(v[0]), "I": float(v[1]), "D": float(v[2]),
+                        "MOUT": float(v[3]), "range": int(v[4]),
+                    }
+                    for n, v in sorted(sent.items())
+                },
+            )
             self._switch = None      # an unfinished zone change is replaced by these settings
             self._clear_refused_status()
             active_outs = sorted(settings.keys())
@@ -7672,6 +7948,9 @@ class CCRTempControlGUI:
             self._clear_event_markers()
             self._clear_plot_for_new_run()
             self.handover_state = HandoverState()
+            self.ls350.__dict__.setdefault("last_pid", {}).clear()
+            self.ls350.__dict__.setdefault("last_mout", {}).clear()
+            self.ls350.__dict__.setdefault("last_range", {}).clear()
             self.lag_watchdog = LagWatchdog(enabled=self.lag_guard_var.get())
             self.lag_retry = None        # a pause or resume that was not fully sent
             self.stable_since = None
@@ -7688,9 +7967,11 @@ class CCRTempControlGUI:
 
             # Hardware TLIMIT backstop (never raises a lower limit), Out 1 limit, and read-only Start checks
             start_status_warnings = []
+            out1_changed = False
             if self.heat_dev == "LS350":
                 touched = (1, 2)
                 self.ls350.on_range = {1: 0, 2: 0}      # what was on before Start is no trip
+                self.ls350._tlimit_op = None           # not the one of a Start that failed
                 eff_tl = None
                 if self.tlimit_var.get():
                     eff_tl, _, tl_msg = self.ls350.apply_tlimit(inp, max_temp)
@@ -7698,6 +7979,7 @@ class CCRTempControlGUI:
                 self._clear_heater_known()
                 if self.htr_edit_var.get():
                     htr_cfg, lim_msg = self.ls350.apply_out1_limit(htr_limit_code, htr_limit_user)
+                    out1_changed = bool(getattr(self.ls350, "last_out1_limit_changed", False))
                     self.log(lim_msg)
                 else:
                     htr_cfg = self.ls350.get_heater_setup(1)
@@ -7727,6 +8009,30 @@ class CCRTempControlGUI:
                 if pw_warn:
                     self.log(f"WARN: {pw_warn}")
                     start_status_warnings.append(pw_warn)
+
+            warn = self.meta.update(
+                heater_settings=build_heater_settings(
+                    preset=self.preset_var.get() if mode == 'zones' else None,
+                    zones=self.zones if mode == 'zones' else (),
+                    mode=mode,
+                    htr_cfg=self.heater_cfg if self.heater_cfg.get('known') else None,
+                    out1_limit_changed=out1_changed,
+                    rate_asked=asked_rate,
+                    rate_applied=rate,
+                    rate_cap_on=bool(self.rate_cap_var.get()),
+                    rate_table=self.rate_table_entry.get().strip() or RATE_TABLE_CCR_SLOW,
+                    lag_guard=bool(self.lag_guard_var.get()),
+                    match_pid_to_limit=bool(self.params.get('scale_pid_to_limit')),
+                    keep_power_at_zone_change=bool(self.params.get('smooth_zone')),
+                    rate_by_temperature=bool(self.params.get('dynamic_rate')),
+                    start_record=getattr(self.ls350, "start_record", None) if self.heat_dev == "LS350" else None,
+                    out2_display=self.heater_cfg.get('display2') if self.heat_dev == "LS350" else None,
+                    fixed_settings=fixed_cfg if mode == 'fixed' else None,
+                ),
+                heater_changes=[],
+            )
+            if warn:
+                self.log(f"WARN: {warn}")
 
             # Safe Start sequence (matches v9.1):
             # 1) Heaters OFF, 2) OUTMODE, 3) Pin setpoints to T_now,
@@ -8139,6 +8445,7 @@ class CCRTempControlGUI:
                         ev = self._execute_handover_action(action, temp, sp, rng, elapsed)
                     except HeaterTripped as e:
                         rng[e.output] = 0
+                        self.ls350.__dict__.setdefault("last_range", {})[e.output] = 0
                         trip = self._trip_text(e.output, 0, rdgst350, detail=str(e))
                         self._csv_row(elapsed, sp, temp, ta, tb, rdgst350, sa, sb, htr, rng, "; ".join(note_parts + [trip]))
                         self._stop_for_trip(trip)
@@ -8372,6 +8679,11 @@ class CCRTempControlGUI:
                 self.lbl_zone_status.config(
                     text=f"Active zone {action['zone_idx'] + 1}: {self._zone_text(action['zones'][action['zone_idx']])}"
                 )
+                self._note_heater_change(
+                    "handover", from_output=f_out, to_output=t_out, zone=action["zone_idx"] + 1,
+                    range=action["range"], P=action["pid"][0], I=action["pid"][1], D=action["pid"][2],
+                    MOUT=action["mout"], reason=action["reason"],
+                )
                 return self._switch_done(action, msg)
 
             if kind == "upshift":
@@ -8402,6 +8714,10 @@ class CCRTempControlGUI:
                 self._update_pid_tile()
                 msg = f"AUTO-UPSHIFT Out1 R{r_old}->R{r_new} ({action['reason']}): P={p_new:g}, MOUT={m_new:g}%"
                 self.log(msg)
+                self._note_heater_change(
+                    "upshift", output=1, from_range=r_old, to_range=r_new,
+                    P=p_new, I=i_old, D=d_old, MOUT=m_new, reason=action["reason"],
+                )
                 return self._switch_done(action, msg)
 
             if kind == "zone":
@@ -8420,6 +8736,7 @@ class CCRTempControlGUI:
                 if not retry:
                     consume_live_reload_override(self.handover_state)
                 kept = []                     # outputs on a higher range than the zone's
+                sent_outs = {}
                 for n in (1, 2):
                     if n not in active_outs:
                         self.ls350.set_heater_range(n, 0)
@@ -8474,6 +8791,7 @@ class CCRTempControlGUI:
                             start_mout_bleed(self.handover_state, n, m_new)
                         else:
                             stop_mout_bleed(self.handover_state, n)
+                    sent_outs[str(n)] = {"P": p_new, "I": cfg[1], "D": cfg[2], "MOUT": m_sent, "range": r_new}
                     if scale_on and n == 1 and (p_new, m_fixed) != (p_raw, m_raw_fixed):
                         kept.append(f"Out 1 sent P{p_new:g}/I{cfg[1]:g}/D{cfg[2]:g} MOUT={m_sent:g}% R{r_new}")
                 self.handover_state.active_zone = idx
@@ -8485,6 +8803,10 @@ class CCRTempControlGUI:
                 self.lbl_zone_status.config(text=f"Active zone {idx + 1}: {ztxt}")
                 msg = "; ".join([f"ZONE {idx + 1} at T={temp:.3f} K: {ztxt}"] + kept)
                 self.log(msg)
+                self._note_heater_change(
+                    "zone", zone=idx + 1, up_to_K=float(z[0]), heater=int(z[1]),
+                    outputs=sent_outs, reason=action["reason"],
+                )
                 return self._switch_done(action, msg)
         except HeaterTripped:
             raise                             # never retried: the run ends
@@ -8543,6 +8865,7 @@ class CCRTempControlGUI:
         self.params['rate'] = new_rate
         sp_txt = ", ".join(f"Out{n} SP={cur_sps[n]:.3f} K" for n in outputs)
         self.log(f"Ramp rate changed: {old_rate:g} -> {new_rate:g} K/min ({sp_txt}).")
+        self._note_heater_change("ramp_rate", from_K_min=old_rate, to_K_min=new_rate)
         return True
 
     def _maybe_update_dynamic_rate(self, temp):
@@ -8809,14 +9132,18 @@ class CCRTempControlGUI:
         z = "" if self.handover_state.active_zone is None else str(self.handover_state.active_zone + 1)
         stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         is340 = self.heat_dev == "LS340"       # then the LS350 columns stay empty
+        watts = self._heater_watts(htr, rng)
+        diag_extra = {'Heater1_W': watts[0], 'Heater2_W': watts[1]} if watts is not None else {}
+        diag_extra.update(active_pid_diag_values(self.ls350, self.handover_state, rng=rng))
+        clean_note = ascii_label(note).replace(",", ";")
         warn = self.diag.write({
             'stamp': stamp, 'elapsed': elapsed, 't350': math.nan if is340 else temp,
             'st350': "not used" if is340 else (st350 or "OK"), 'sp': sp,
             'out': self.handover_state.active_output or 1,
             'h1': htr[1], 'r1': rng[1], 'h2': htr[2], 'r2': rng[2],
             'ta': ta, 'tb': tb, 'sa': sa, 'sb': sb,
-            'zone': z, 'dropout': self.ls340.dropout, 'event': note,
-        }, extra=self._heater_watts(htr, rng))
+            'zone': z, 'dropout': self.ls340.dropout, 'event': clean_note,
+        }, extra=diag_extra)
         if warn:
             self.log(f"WARN: {warn}")
         self.csv_writer.writerow([
@@ -8824,7 +9151,7 @@ class CCRTempControlGUI:
             f"{elapsed:.2f}", f"{sp:.4f}", f"{temp:.4f}",
             ascii_label(st350 or "OK"),
             f"{htr[1]:.2f}", rng[1], f"{htr[2]:.2f}", rng[2],
-            z, ascii_label(note),
+            z, clean_note,
             *ccr_main_values(ta, tb, self.ls340.dropout),
         ])
         self._flush_csv_rows()
@@ -8835,7 +9162,7 @@ class CCRTempControlGUI:
                 datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 f"{time.time() - self.start_time:.2f}",
                 "", "", "", "", "", "", "", "",
-                ascii_label(note), "", "", "",
+                ascii_label(note).replace(",", ";"), "", "", "",
             ])
             self._flush_csv_rows()
 

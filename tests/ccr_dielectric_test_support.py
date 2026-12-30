@@ -371,9 +371,10 @@ def check_ccr_files(mod, rel, cls_name, cfg, idn_key, passive_mode=None):
     drows = diag[diag.index(dh) + 1:]
     assert len(drows) == len(data)
     assert all(float(r[dh.index("Measured Cp_F")]) > 0 for r in drows)
-    if getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", None):    # heating: watts appended
-        assert dh[-2:] == ["Heater1_W", "Heater2_W"]
-        assert all(len(r) == len(dh) and float(r[-1]) >= 0 and float(r[-2]) >= 0
+    if getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", None):    # heating: watts + active PID appended
+        assert dh[-6:] == ["Heater1_W", "Heater2_W", "Active_P", "Active_I", "Active_D", "Active_MOUT_pct"]
+        w1_i, w2_i = dh.index("Heater1_W"), dh.index("Heater2_W")
+        assert all(len(r) == len(dh) and float(r[w2_i]) >= 0 and float(r[w1_i]) >= 0
                    for r in drows)
     else:
         assert dh[-1] == "Event"

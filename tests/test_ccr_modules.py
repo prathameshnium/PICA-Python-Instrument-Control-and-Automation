@@ -890,21 +890,24 @@ def test_diagnostics_extra_columns_hook(tmp_path=None):
 
 def test_diagnostics_extra_columns_wired():
     # Step scans keep their wide pre-port diagnostics; heating modules add the
-    # heater watts they already compute for the plot (no extra queries).
+    # heater watts they already compute for the plot, plus Stage 4 active PID/MOUT
+    # (all from cached/last-sent values: no extra queries).
+    pid_cols = ["Active_P", "Active_I", "Active_D", "Active_MOUT_pct"]
     step_cols = ["Step", "Target_K", "Phase", "Ramp_Goal_K", "Ramp_Rate_K_min",
-                 "Heater1_W", "Heater2_W", "Freq_Hz", "D", "Analyzer_Status"]
+                 "Heater1_W", "Heater2_W", "Freq_Hz", "D", "Analyzer_Status"] + pid_cols
     for rel in STEP_SCAN_FILES:
         gui_part = _read(rel).split(END, 1)[1]
         assert "CCRDiagnosticsFile(extra_columns=STEP_DIAG_EXTRA_COLUMNS)" in gui_part, rel
-        assert "}, extra={" in gui_part, rel
+        assert "active_pid_diag_values(" in gui_part, rel
         mod = _load(rel)
         assert [c for c, _f in mod.STEP_DIAG_EXTRA_COLUMNS] == step_cols, rel
     for rel in ALL_CCR_FILES:
         gui_part = _read(rel).split(END, 1)[1]
         if rel in HEATING_FILES:
             assert "CCRDiagnosticsFile(extra_columns=CCR_DIAG_HEATER_W_COLUMNS)" in gui_part, rel
-            assert ("extra={'Heater1_W': w1, 'Heater2_W': w2}" in gui_part
-                    or "extra=self._heater_watts(htr, rng)" in gui_part), rel
+            assert "active_pid_diag_values(" in gui_part, rel
+            mod = _load(rel)
+            assert [c for c, _f in mod.CCR_DIAG_HEATER_W_COLUMNS] == ["Heater1_W", "Heater2_W"] + pid_cols, rel
         elif rel in PASSIVE_FILES:
             assert "extra_columns" not in gui_part, rel
 

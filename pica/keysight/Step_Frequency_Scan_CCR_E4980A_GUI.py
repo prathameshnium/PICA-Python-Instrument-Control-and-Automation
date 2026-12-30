@@ -11,7 +11,8 @@ Purpose: Temperature-STEPPED dielectric scan on the CCR (GitHub Issue #53 T):
 Status:  EXPERIMENTAL / UNTESTED: not yet run on the
          hardware; the zone presets are the untested starting points of
          the other CCR modules.
-Version: 1.0.8 (30 Dec 2026): warning when Out 1 is too weak for the target
+Version: 1.0.9 (30 Dec 2026): heater settings and every heater change recorded in the metadata file; active PID in the diagnostics file
+         1.0.8 (30 Dec 2026): warning when Out 1 is too weak for the target
          1.0.7 (30 Dec 2026): options to keep the heater power at a zone change and to match P and MOUT to the current limit
          1.0.6 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
          1.0.5 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
@@ -1394,6 +1395,12 @@ class LS350Control:
         self._sleep = sleep_fn
         self._last_io = 0.0               # time.monotonic() when the last I/O ended
         self.bus_dead = False             # set by safe_off(), read by last_resort_ifc()
+        self.last_pid: Dict[int, Tuple[float, float, float]] = {}
+        self.last_mout: Dict[int, float] = {}
+        self.last_range: Dict[int, int] = {}
+        self._tlimit_op: Optional[Tuple[str, float, Optional[float]]] = None
+        self.start_record: Dict[str, Any] = {}
+        self.last_out1_limit_changed: bool = False
         if resource_manager is not None:
             self.rm = resource_manager
         else:
@@ -1615,6 +1622,7 @@ class LS350Control:
     def set_pid(self, output: int, p: float, i: float, d: float) -> None:
         validate_pid(p, i, d)
         self._write(f"PID {output},{p:g},{i:g},{d:g}")
+        self.__dict__.setdefault("last_pid", {})[int(output)] = (float(p), float(i), float(d))
 
     def get_pid(self, output: int) -> Tuple[float, float, float]:
         parts = self._fields(f"PID? {output}", 3)
@@ -1625,6 +1633,7 @@ class LS350Control:
         if not 0.0 <= val <= 100.0:
             raise ValueError(f"MOUT must be 0-100 %, got {val:g}")
         self._write(f"MOUT {output},{val:.2f}")
+        self.__dict__.setdefault("last_mout", {})[int(output)] = val
 
     def get_mout(self, output: int) -> float:
         return float(self._query(f"MOUT? {output}"))
@@ -1634,6 +1643,8 @@ class LS350Control:
         if not (0 <= range_code <= 5):
             raise ValueError(f"Heater range must be 0-5, got {range_code}")
         self._write(f"RANGE {output},{range_code}")
+        if range_code == 0:
+            self.__dict__.setdefault("last_range", {})[int(output)] = 0
         self._sleep(0.05)
         back = self.get_heater_range(output)
         if back != range_code:
@@ -1642,7 +1653,9 @@ class LS350Control:
             )
 
     def get_heater_range(self, output: int) -> int:
-        return self._query_parsed(f"RANGE? {output}", parse_heater_range)
+        val = self._query_parsed(f"RANGE? {output}", parse_heater_range)
+        self.__dict__.setdefault("last_range", {})[int(output)] = val
+        return val
 
     def send_output_settings(self, output: int, p: float, i: float, d: float, mout: float, rng: int) -> None:
         """Lower-power-first sequencing for same-output range/PID changes."""
@@ -1787,6 +1800,7 @@ class LS350Control:
         Returns (read_back_setup, log_message).
         """
         code = int(max_current)
+        self.last_out1_limit_changed = False
         if code not in (0, 1, 2, 3, 4):
             raise ValueError("max current code must be 0 (User) or 1-4")
         lo, hi = OUT1_USER_CURRENT_RANGE
@@ -1856,6 +1870,7 @@ class LS350Control:
                 "Check it before heating."
             )
 
+        self.last_out1_limit_changed = True
         amps = out1_limit_current(back["max_current"], back["user_current"], back["resistance"])
         full_w = out1_full_power(back["resistance"], back["max_current"], back["user_current"])
         return (
@@ -2056,6 +2071,7 @@ class LS350Control:
                 "TLIMIT must be at least 1 K (0 disables hardware protection)."
             )
         old = self.get_tlimit(inp)
+        self._tlimit_op = None
         if old == 0.0 or old > want:
             self._write(f"TLIMIT {inp},{want}")
             back = self.get_tlimit(inp)
@@ -2064,8 +2080,10 @@ class LS350Control:
                     f"LS350 TLIMIT {inp},{want} did not stick: "
                     f"TLIMIT? {inp} read back {back:g} K (expected {want} K)."
                 )
+            self._tlimit_op = (inp, float(old), float(want))
             msg = f"LS350 TLIMIT {inp} set to {want} K (was {old:g} K)."
             return float(want), True, msg
+        self._tlimit_op = (inp, float(old), None)
         msg = (
             f"LS350 TLIMIT {inp} stays at {old:g} K (Safety Max is {smax:g} K). "
             "To raise it, use the front panel or LS350 Direct Control."
@@ -2093,6 +2111,15 @@ class LS350Control:
         inp = str(control_input).strip().upper()
         tgt = float(target_k)
         smax = float(safety_max_k)
+        rec: Dict[str, Any] = {
+            "tlimit": {"read": {"A": None, "B": None, "C": None, "D": None}, "written": None},
+            "curve_upper_limit_K": None,
+            "out3_mode": None,
+            "out4_mode": None,
+        }
+        self.start_record = rec
+        op = getattr(self, "_tlimit_op", None)
+        self._tlimit_op = None
 
         def failed(what: str, e: Exception) -> bool:
             """Note a failed check; True when the LS350 did not answer."""
@@ -2113,6 +2140,11 @@ class LS350Control:
                     return warnings
         elif not math.isfinite(lim):
             lim = None
+        if op is not None and op[0] == inp:
+            rec["tlimit"]["read"][inp] = op[1]
+            rec["tlimit"]["written"] = {inp: op[2]} if op[2] is not None else None
+        elif lim is not None:
+            rec["tlimit"]["read"][inp] = float(lim)
         if lim is not None and lim > 0.0 and lim <= tgt:
             warnings.append(
                 f"The LS350 will switch the heaters off at {lim:g} K, before the target."
@@ -2147,6 +2179,8 @@ class LS350Control:
                     return self._parse_single_float(parts[3], hdr_cmd, min_val=0.0)
 
                 crv_limit = self._query_parsed(hdr_cmd, _parse_crvhdr)
+                if crv_limit is not None and crv_limit > 0.0:
+                    rec["curve_upper_limit_K"] = float(crv_limit)
                 if crv_limit is not None and crv_limit > 0.0 and (smax > crv_limit or tgt > crv_limit):
                     warnings.append(f"The sensor curve ends at {crv_limit:g} K.")
         except Exception as e:
@@ -2159,6 +2193,7 @@ class LS350Control:
                 continue
             try:
                 other_lim = self.get_tlimit(ch)
+                rec["tlimit"]["read"][ch] = float(other_lim)
             except Exception as e:
                 if failed(f"temperature limit on input {ch}", e):
                     return warnings
@@ -2187,6 +2222,7 @@ class LS350Control:
 
             try:
                 mode = self._query_parsed(om_cmd, _parse_om)
+                rec[f"out{out}_mode"] = int(mode)
                 if mode not in (0, 4):
                     active_analog.append(out)
             except Exception as e:
@@ -2207,7 +2243,7 @@ class LS350Control:
 
     def get_reading_status(self, control_input: str = "A") -> str:
         code = self.get_reading_status_code(control_input)
-        return ", ".join(n for bit, n in self.RDGST_BITS if code & bit)
+        return "; ".join(n for bit, n in self.RDGST_BITS if code & bit)      # no comma: it goes into CSV files
 
     def get_setpoint(self, output: int) -> float:
         return float(self._query(f"SETP? {output}"))
@@ -2343,6 +2379,9 @@ class LS350Control:
                 pass
             finally:
                 self.lakeshore = None
+        self.__dict__.setdefault("last_pid", {}).clear()
+        self.__dict__.setdefault("last_mout", {}).clear()
+        self.__dict__.setdefault("last_range", {}).clear()
 
 
 # -----------------------------------------------------------------------------
@@ -2367,7 +2406,7 @@ def describe_ls340_status(code: Any) -> str:
     if val == 0:
         return "OK"
     names = [name for bit, name in LS340_RDGST_BITS if val & bit]
-    return ", ".join(names) if names else f"RDGST {val}"
+    return "; ".join(names) if names else f"RDGST {val}"
 
 
 class LS340Reader:
@@ -3496,10 +3535,14 @@ class CCRRunMetadata:
             os.replace(tmp, self.path)
             return None
         except Exception as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             return f"metadata file not written: {e}"
 
 
-# --- Stage 3B helpers ---
+# --- Zone table changed during a run ---
 
 def zone_active_spec(zone: tuple) -> Tuple[int, Tuple[Tuple[int, float, float, float, Any, int], ...]]:
     """Active heater outputs and their (P, I, D, MOUT, range) for a zone row."""
@@ -4252,6 +4295,211 @@ def dynamic_rate_for(
     idx = select_rate_band(temp_k, caps, cur_idx=cur_idx, hyst_k=hyst_k)
     table_rate = caps[idx][1] if idx < len(caps) else default
     return min(float(asked_rate), float(table_rate)), idx
+
+
+# --- Records of the run: heater_settings, heater_changes, active PID ---
+
+CCR_DIAG_ACTIVE_PID_COLUMNS = (
+    ("Active_P", "{:.6g}"),
+    ("Active_I", "{:.6g}"),
+    ("Active_D", "{:.6g}"),
+    ("Active_MOUT_pct", "{:.2f}"),
+)
+HEATER_CHANGES_LIMIT = 500
+HEATER_DISPLAY_NAMES = {1: "current", 2: "power"}
+
+
+def _display_name(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        low = val.strip().lower()
+        return low if low in ("current", "power") else None
+    try:
+        return HEATER_DISPLAY_NAMES.get(int(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def format_zone_rows(zones: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Zone tuples -> list of JSON-friendly dicts with up_to_K, heater, out1, out2."""
+    rows: List[Dict[str, Any]] = []
+    for z in zones or ():
+        ub, heater, o1, o2 = z
+        rows.append({
+            "up_to_K": float(ub),
+            "heater": int(heater),
+            "out1": {
+                "P": float(o1[0]), "I": float(o1[1]), "D": float(o1[2]),
+                "MOUT": o1[3] if isinstance(o1[3], str) else float(o1[3]),
+                "range": int(o1[4]),
+            },
+            "out2": {
+                "P": float(o2[0]), "I": float(o2[1]), "D": float(o2[2]),
+                "MOUT": o2[3] if isinstance(o2[3], str) else float(o2[3]),
+                "range": int(o2[4]),
+            },
+        })
+    return rows
+
+
+def build_heater_settings(
+    *,
+    preset: Any = None,
+    zones: Sequence[Any] = (),
+    mode: str = "zones",
+    htr_cfg: Optional[Dict[str, Any]] = None,
+    out1_limit_changed: bool = False,
+    rate_asked: Optional[float] = None,
+    rate_applied: Optional[float] = None,
+    rate_cap_on: bool = False,
+    rate_table: Optional[str] = None,
+    lag_guard: bool = False,
+    start_record: Optional[Dict[str, Any]] = None,
+    out2_display: Any = None,
+    fixed_settings: Optional[Dict[Any, Any]] = None,
+    match_pid_to_limit: bool = False,
+    keep_power_at_zone_change: bool = False,
+    rate_by_temperature: bool = False,
+) -> Dict[str, Any]:
+    """Build the metadata heater_settings block (plain JSON types)."""
+    limit_a = full_w = ohm = out1_disp = None
+    if isinstance(htr_cfg, dict):
+        out1_disp = _display_name(htr_cfg.get("display"))
+        if "resistance" in htr_cfg and "max_current" in htr_cfg:
+            try:
+                res = int(htr_cfg["resistance"])
+                mc = int(htr_cfg["max_current"])
+                uc = float(htr_cfg.get("user_current", 0.0))
+                ohm = OUT1_RESISTANCE.get(res)
+                limit_a = out1_limit_current(mc, uc, res)
+                full_w = out1_full_power(res, mc, uc)
+            except Exception:
+                pass
+        else:
+            limit_a = htr_cfg.get("amps")
+            full_w = htr_cfg.get("full_w")
+            ohm = htr_cfg.get("ohm")
+    rec = start_record if isinstance(start_record, dict) else {}
+    tl_src = rec.get("tlimit") if isinstance(rec.get("tlimit"), dict) else {}
+    tl_read_src = tl_src.get("read") if isinstance(tl_src.get("read"), dict) else {}
+    tlimit = {
+        "read": {ch: tl_read_src.get(ch) for ch in ("A", "B", "C", "D")},
+        "written": dict(tl_src["written"]) if isinstance(tl_src.get("written"), dict) else None,
+    }
+    out: Dict[str, Any] = {
+        "preset": str(preset) if preset is not None else None,
+        "zones": format_zone_rows(zones),
+        "mode": str(mode),
+        "out1_limit_A": float(limit_a) if limit_a is not None else None,
+        "out1_full_W": float(full_w) if full_w is not None else None,
+        "out1_resistance_ohm": float(ohm) if ohm is not None else None,
+        "out1_display": out1_disp,
+        "out1_limit_changed_by_program": bool(out1_limit_changed),
+        "rate_asked": float(rate_asked) if rate_asked is not None else None,
+        "rate_applied": float(rate_applied) if rate_applied is not None else None,
+        "rate_cap_on": bool(rate_cap_on),
+        "rate_table": str(rate_table) if rate_table is not None else None,
+        "lag_guard": bool(lag_guard),
+        "match_pid_to_limit": bool(match_pid_to_limit),
+        "keep_power_at_zone_change": bool(keep_power_at_zone_change),
+        "rate_by_temperature": bool(rate_by_temperature),
+        "tlimit": tlimit,
+        "curve_upper_limit_K": rec.get("curve_upper_limit_K"),
+        "out2_display": _display_name(out2_display),
+        "out3_mode": rec.get("out3_mode"),
+        "out4_mode": rec.get("out4_mode"),
+    }
+    if fixed_settings is not None:
+        out["fixed"] = {
+            f"out{int(n)}": {
+                "P": float(v[0]), "I": float(v[1]), "D": float(v[2]),
+                "MOUT": float(v[3]), "range": int(v[4]),
+            }
+            for n, v in sorted(fixed_settings.items())
+        }
+    return out
+
+
+def record_heater_change(
+    meta: Optional[CCRRunMetadata],
+    elapsed_s: float,
+    what: str,
+    **values: Any,
+) -> Optional[str]:
+    """Append one entry to meta.data['heater_changes'] (capped at 500) and
+    write via meta.update(). Never raises; after a failed write, logs one
+    warning, keeps all entries in memory, skips further mid-run writes, and
+    finish() tries again with everything."""
+    if meta is None or not meta.path:
+        return None
+    changes = meta.data.setdefault("heater_changes", [])
+    if len(changes) < HEATER_CHANGES_LIMIT:
+        el = float(elapsed_s)
+        entry: Dict[str, Any] = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "elapsed_s": round(el, 2) if math.isfinite(el) else None,
+            "what": str(what),
+        }
+        for k, v in values.items():
+            entry[str(k)] = _jsonable(v)
+        changes.append(entry)
+    else:
+        meta.data["heater_changes_not_listed"] = int(meta.data.get("heater_changes_not_listed", 0)) + 1
+    if getattr(meta, "_midrun_write_failed", False):
+        return None
+    t0 = time.monotonic()
+    try:
+        warn = meta.update()
+    except Exception as e:
+        warn = f"metadata file not written: {e}"
+    took = time.monotonic() - t0
+    if not warn and took > 1.0:
+        warn = f"metadata file took {took:.1f} s to write; later heater changes are written at the end of the run"
+    if warn:
+        meta._midrun_write_failed = True
+    return warn
+
+
+def active_pid_diag_values(
+    ls350: Any,
+    hstate: Any,
+    rng: Optional[Dict[int, int]] = None,
+) -> Dict[str, float]:
+    """Last PID and MOUT sent to the active output (NaN when no heater is on)."""
+    nan = math.nan
+    ar = getattr(hstate, "active_range", None) or {}
+    lr = getattr(ls350, "last_range", None) or {}
+
+    def _is_on(n: int) -> bool:
+        if n in lr:
+            return int(lr[n] or 0) > 0
+        if rng is not None and n in rng:
+            return int(rng[n] or 0) > 0
+        return int(ar.get(n, 0) or 0) > 0
+
+    out = getattr(hstate, "active_output", None) if hstate is not None else None
+    if out in (1, 2):
+        if not _is_on(out):
+            out = None
+    else:
+        if _is_on(1):
+            out = 1
+        elif _is_on(2):
+            out = 2
+        else:
+            out = None
+    if out is None:
+        return {"Active_P": nan, "Active_I": nan, "Active_D": nan, "Active_MOUT_pct": nan}
+    pid = getattr(ls350, "last_pid", {}).get(out)
+    mout = getattr(ls350, "last_mout", {}).get(out)
+    return {
+        "Active_P": float(pid[0]) if pid is not None else nan,
+        "Active_I": float(pid[1]) if pid is not None else nan,
+        "Active_D": float(pid[2]) if pid is not None else nan,
+        "Active_MOUT_pct": float(mout) if mout is not None else nan,
+    }
+
 
 # END OF CCR COMMON BLOCK
 
@@ -6664,10 +6912,7 @@ class DielectricCCRBase(AnalyzerPanel):
         if lim <= 0:
             self._put("log", f"WARN: LS350 TLIMIT {inp} is 0 (off): no hardware temperature limit. "
                              "Only the software safety cutoff protects this run.")
-        elif lim <= target_k:
-            self._put("log", f"WARN: LS350 TLIMIT {inp} = {lim:g} K is not above this run's highest "
-                             f"target {target_k:g} K: the LS350 will turn the heaters off on the way.")
-        else:
+        elif lim > target_k:
             self._put("log", f"LS350 TLIMIT {inp} = {lim:g} K (hardware limit, not changed)"
                       + (f"; it trips before the {cutoff:g} K safety cutoff." if lim < cutoff else "."))
         return lim
@@ -6983,6 +7228,7 @@ STEP_DIAG_EXTRA_COLUMNS = (
     ("Ramp_Goal_K", "{:.4f}"), ("Ramp_Rate_K_min", "{:.4f}"),
     ("Heater1_W", "{:.5g}"), ("Heater2_W", "{:.5g}"),
     ("Freq_Hz", None), ("D", "{:.6e}"), ("Analyzer_Status", None),
+    *CCR_DIAG_ACTIVE_PID_COLUMNS,
 )
 
 
@@ -7039,7 +7285,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
     matched-power handover presets) ramps and stabilises the sample, then one
     full frequency sweep runs on the analyzer."""
 
-    PROGRAM_VERSION = "1.0.8"
+    PROGRAM_VERSION = "1.0.9"
     _zones_told = False           # a live zone table waits for the LS350
     FILE_TAG = "CCR_Step"
     DEFAULT_SAMPLE = "CCR_Sample"
@@ -7779,6 +8025,16 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
 
     # ------------------------------------------------------- I/O worker thread
 
+    def _note_heater_change(self, what, **values):
+        meta = getattr(self, "_run_meta", None)
+        if meta is None:
+            return
+        t0 = getattr(self, "_run_t_start", None)
+        elapsed = max(0.0, time.time() - t0) if t0 else 0.0
+        warn = record_heater_change(meta, elapsed, what, **values)
+        if warn:
+            self._put("log", f"WARN: {warn}")
+
     def _run_worker(self, cfg):
         """Owns the analyzer, LS350 and LS340 sessions for the whole run."""
         ls350 = LS350Control()
@@ -7848,10 +8104,12 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 return
 
             self._put("out1_limit", None)
+            out1_changed = False
             if cfg.get('change_out1_limit'):
                 htr_cfg, lim_msg = ls350.apply_out1_limit(
                     cfg['out1_limit_code'], cfg.get('out1_user_current', 0.0)
                 )
+                out1_changed = bool(getattr(ls350, "last_out1_limit_changed", False))
                 self._put("log", lim_msg)
                 self._put("out1_limit", dict(htr_cfg, read_at=datetime.now().strftime("%H:%M")))
                 if self._stopped_early():
@@ -7862,9 +8120,10 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 self._put("out1_limit", dict(htr_cfg, read_at=datetime.now().strftime("%H:%M")))
             check_out1_rated_power(htr_cfg, cfg.get('out1_rated_w'))
             try:
-                disp2 = ls350.get_heater_setup(2)['display'] == 2
+                htr2_disp = ls350.get_heater_setup(2)['display']
             except Exception:
-                disp2 = False
+                htr2_disp = None
+            disp2 = htr2_disp == 2
             disp1 = htr_cfg['display'] == 2
             out1_full_w = out1_full_power(htr_cfg['resistance'], htr_cfg['max_current'], htr_cfg['user_current'])
             scale_on = bool(cfg.get('scale_pid_to_limit'))
@@ -7891,11 +8150,6 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             # The E4980A adapter waits after :FREQ itself (pre_point_wait_s = 0).
             analyzer.delay_wait = lambda s: self._wait_watching_cutoff(s, ls350, inp, cfg['cutoff'])
             max_target = max(cfg['setpoints'])
-            if cfg['tlimit']:
-                eff_tl, _, tl_msg = ls350.apply_tlimit(inp, cfg['cutoff'])
-                self._put("log", tl_msg)
-            else:
-                eff_tl = self._log_hardware_tlimit(ls350, inp, max_target, cfg['cutoff'])
             # "From above" goes past the setpoint first: check the highest
             # temperature the run really ramps to.
             highest, t_prev = max_target, t0
@@ -7904,6 +8158,11 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                 if pre is not None and pre < cfg['cutoff']:
                     highest = max(highest, pre)
                 t_prev = sp
+            if cfg['tlimit']:
+                eff_tl, _, tl_msg = ls350.apply_tlimit(inp, cfg['cutoff'])
+                self._put("log", tl_msg)
+            else:
+                eff_tl = self._log_hardware_tlimit(ls350, inp, highest, cfg['cutoff'])
             status_warns = []
             for w in ls350.start_warnings(inp, highest, cfg['cutoff'], tlimit_k=eff_tl):
                 self._put("log", f"WARN: {w}")
@@ -7932,6 +8191,29 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             )
             run.start_warning = " | ".join(status_warns)
             self._open_step_files(run, idns)
+            self._run_meta = meta
+            self._run_t_start = run.t_start
+            hs_warn = meta.update(
+                heater_settings=build_heater_settings(
+                    preset=cfg['preset_name'],
+                    zones=zones,
+                    mode="zones",
+                    htr_cfg=htr_cfg,
+                    out1_limit_changed=out1_changed,
+                    rate_asked=cfg['max_rate'] if cfg['adaptive'] else cfg['fixed_rate'],
+                    rate_applied=None if cfg['adaptive'] else cfg['fixed_rate'],
+                    rate_cap_on=bool(cfg['adaptive']),
+                    rate_table=cfg['rate_table'],
+                    lag_guard=False,
+                    match_pid_to_limit=bool(cfg.get('scale_pid_to_limit')),
+                    keep_power_at_zone_change=bool(cfg.get('smooth_zone')),
+                    start_record=getattr(ls350, "start_record", None),
+                    out2_display=htr2_disp,
+                ),
+                heater_changes=[],
+            )
+            if hs_warn:
+                self._put("log", f"WARN: {hs_warn}")
 
             if self._stopped_early():
                 outcome = "stopped before the first setpoint"
@@ -8052,6 +8334,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                shutdown_warnings=probs)
             if warn:
                 self._put("log", f"WARN: {warn}")
+            self._run_meta = None
+            self._run_t_start = None
             self.worker_done.set()
             self._put("done", None)
 
@@ -8151,6 +8435,8 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                     self._put("log", "Zone table taken over: " + format_zone_table_text(run.zones))
                     self._put("zones_taken", list(run.zones))
                     self._zones_told = True
+                    self._note_heater_change("live_zones", zones=format_zone_rows(run.zones))
+                    run.events.append("zone_table_applied")
             elif ctype == "pause" and not run.paused:
                 run.paused = True
                 self._hold_setpoint(run, True)
@@ -8338,6 +8624,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
             'Ramp_Rate_K_min': run.ramp_rate if run.ramping else 0.0,
             'Heater1_W': w1, 'Heater2_W': w2, 'Freq_Hz': f_txt,
             'D': p.get('d'), 'Analyzer_Status': st_txt,
+            **active_pid_diag_values(ls350, hs, rng=rng),
         })
         if warn:
             self._put("log", f"WARN: {warn}")
@@ -8444,6 +8731,11 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                               f"P{action['pid'][0]:g}/I{action['pid'][1]:g}/D{action['pid'][2]:g}, "
                               f"MOUT={action['mout']:g}%"
                               + (f" ramps to 0 over {MOUT_BLEED_S:g} s" if t_out in hs.mout_bleed else ""))
+                    self._note_heater_change(
+                        "handover", from_output=f_out, to_output=t_out, zone=action["zone_idx"] + 1,
+                        range=action["range"], P=action["pid"][0], I=action["pid"][1], D=action["pid"][2],
+                        MOUT=action["mout"], reason=action["reason"],
+                    )
                 elif kind == "upshift":
                     r_old, r_new = action["from_range"], action["to_range"]
                     if "settings" not in action:      # P is scaled once, not again at a retry
@@ -8472,6 +8764,10 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                     tag = f"upshift_R{r_old}_to_R{r_new}"
                     event_parts.append(tag)
                     self._put("log", f"AUTO-UPSHIFT {tag} @ {t_after:.3f} K")
+                    self._note_heater_change(
+                        "upshift", output=1, from_range=r_old, to_range=r_new,
+                        P=p_new, I=i_old, D=d_old, MOUT=m_new, reason=action["reason"],
+                    )
                 elif kind == "zone":
                     idx = action["zone_idx"]
                     z = action["zones"][idx]
@@ -8494,6 +8790,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                 hs.active_mout[n] = 0.0
                                 stop_mout_bleed(hs, n)
                         sent_z = []
+                        sent_outs = {}
                         for n in a_outs:
                             zcfg = z[2] if n == 1 else z[3]
                             r_old = action["rng"].get(n, hs.active_range.get(n, zcfg[4]))
@@ -8539,6 +8836,7 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                                     start_mout_bleed(hs, n, m_new)
                                 else:
                                     stop_mout_bleed(hs, n)
+                            sent_outs[str(n)] = {"P": p_new, "I": zcfg[1], "D": zcfg[2], "MOUT": m_sent, "range": r_new}
                             if scale_on and n == 1 and (p_new, m_fixed) != (p_raw, m_raw_fixed):
                                 sent_z.append(f"Out 1 sent P{p_new:g}/I{zcfg[1]:g}/D{zcfg[2]:g} MOUT={m_sent:g}% R{r_new}")
                         hs.active_zone = idx
@@ -8549,6 +8847,10 @@ class StepFreqScanCCRGUI(DielectricCCRBase):
                         self._put("zone", f"Active zone {idx + 1} (<= {z[0]:g} K)")
                         extra_z = ("; " + "; ".join(sent_z)) if sent_z else ""
                         self._put("log", f"ZONE {idx + 1} @ {t_after:.3f} K{extra_z}")
+                        self._note_heater_change(
+                            "zone", zone=idx + 1, up_to_K=float(z[0]), heater=int(z[1]),
+                            outputs=sent_outs, reason=action["reason"],
+                        )
                 if changed:
                     run.window_reset = True
                 if action["zones"] is not run.zones:      # table changed meanwhile

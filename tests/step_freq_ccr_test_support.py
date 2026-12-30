@@ -273,12 +273,13 @@ def check_full_run(mod, sweep_suffixes):
     assert any("handover_O2_to_O1" in r[dh.index("Event")] for r in ddata)
     cps = [r[dh.index("Measured Cp_F")] for r in ddata]
     assert sum(1 for c in cps if c != "NaN" and float(c) > 0) == 4
-    # extra columns (wide pre-port diagnostics kept, 20 Dec 2026)
-    assert dh[-10:] == ["Step", "Target_K", "Phase", "Ramp_Goal_K", "Ramp_Rate_K_min",
-                        "Heater1_W", "Heater2_W", "Freq_Hz", "D", "Analyzer_Status"]
+    # extra columns (wide pre-port diagnostics kept, 20 Dec 2026; Stage 4 active PID last)
+    assert dh[-14:] == ["Step", "Target_K", "Phase", "Ramp_Goal_K", "Ramp_Rate_K_min",
+                        "Heater1_W", "Heater2_W", "Freq_Hz", "D", "Analyzer_Status",
+                        "Active_P", "Active_I", "Active_D", "Active_MOUT_pct"]
     assert all(len(r) == len(dh) for r in ddata)
     assert all("".join(r).isascii() for r in drows)
-    col = {c: dh.index(c) for c in dh[-10:]}
+    col = {c: dh.index(c) for c in dh[-14:]}
     for r, m in zip(ddata, data):              # same values as the main file row
         assert r[col["Step"]] == m[header.index("Step")]
         assert r[col["Target_K"]] == m[header.index("Target_K")]

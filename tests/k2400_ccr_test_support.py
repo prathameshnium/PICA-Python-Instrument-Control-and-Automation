@@ -484,9 +484,10 @@ def check_companions(mod, gui_cls_name, rel, cfg, n_rows, idn_keys, passive_mode
     assert len(diag) - h - 1 == n_rows
     for r in diag[h + 1:]:
         assert len(r) == len(hdr) and r[hdr.index("LS340_Dropout")] in ("0", "1")
-    if getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", None):    # heating: watts appended
-        assert hdr[-2:] == ["Heater1_W", "Heater2_W"]
-        assert all(r[-1] != "NaN" and float(r[-1]) >= 0 and float(r[-2]) >= 0
+    if getattr(mod, "CCR_DIAG_HEATER_W_COLUMNS", None):    # heating: watts + active PID appended
+        assert hdr[-6:] == ["Heater1_W", "Heater2_W", "Active_P", "Active_I", "Active_D", "Active_MOUT_pct"]
+        w1_i, w2_i = hdr.index("Heater1_W"), hdr.index("Heater2_W")
+        assert all(r[w2_i] != "NaN" and float(r[w2_i]) >= 0 and float(r[w1_i]) >= 0
                    for r in diag[h + 1:])
     else:
         assert hdr[-1] == "Event"

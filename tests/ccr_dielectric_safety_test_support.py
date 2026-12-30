@@ -782,9 +782,9 @@ def check_heater_unknown_banner(mod, cls_name):
 
 
 def check_tlimit_read_only(mod, cls_name):
-    """Box off: TLIMIT? is read and logged, TLIMIT is never written."""
+    """Box off: TLIMIT? is read and logged once (no duplicate warning), TLIMIT is never written."""
     top = 12.0 if cls_name == HEATING else 5.0
-    for reply, warn, part in (("+0000", True, "is 0 (off)"), (f"+{int(top - 1):04d}", True, "highest target"),
+    for reply, warn, part in (("+0000", True, "is 0 (off)"), (f"+{int(top - 1):04d}", True, "switch the heaters off at"),
                               ("+0350", False, "350 K (hardware limit, not changed); it trips before the 355 K"),
                               ("+0400", False, "400 K (hardware limit, not changed)."),
                               (RuntimeError("TMO"), False, "could not be read")):
@@ -792,7 +792,8 @@ def check_tlimit_read_only(mod, cls_name):
                               goal=12.0 if cls_name == HEATING else None, step=1.0)
         msgs, _ = run(mod, cls_name, ls350, make_cfg(mod, cls_name))
         assert not [p for k, p in msgs if k == "error"], text_of(msgs)
-        lines = [p for p in sup.logs(msgs) if "TLIMIT" in p]
+        lines = [p for p in sup.logs(msgs)
+                 if ("TLIMIT" in p or "switch the heaters off at" in p)]
         assert len(lines) == 1 and part in lines[0], lines
         assert lines[0].startswith("WARN") is warn, lines
         assert not [w for w in ls350.writes if w.startswith("TLIMIT")]
