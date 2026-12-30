@@ -2091,3 +2091,1038 @@ def test_stage2b_ls340_mode_sends_nothing_to_ls350(tmp_path, monkeypatch):
     assert popups == []
     assert not any(c.startswith(("TLIMIT", "INCRV", "CRVHDR", "OUTMODE")) for c in sim340.sent), sim340.sent
     g.stop_ramp()
+
+
+# ------------------------------------------------ Stage 3: Out 1 current limit
+
+def _read_diag_heater1_w(folder):
+    """Return list of finite Heater1_W floats from *_diagnostics.csv in folder."""
+    paths = sorted(glob.glob(os.path.join(str(folder), "**", "*_diagnostics.csv"), recursive=True))
+    vals = []
+    for p in paths:
+        with open(p, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        hdr = next((r for r in rows if "Heater1_W" in r), None)
+        if not hdr:
+            continue
+        col = hdr.index("Heater1_W")
+        for r in rows[rows.index(hdr) + 1:]:
+            if len(r) > col and r[col]:
+                try:
+                    v = float(r[col])
+                except ValueError:
+                    continue
+                if math.isfinite(v) and v > 0:
+                    vals.append(v)
+    return vals
+
+
+def _run_stage3_program(
+    rel,
+    tmp_path,
+    monkeypatch,
+    *,
+    change_on=False,
+    choice="1 A",
+    user_current=1.0,
+    rated_w=None,
+    init_htrset="1,2,+0.100,1",
+    init_r1=0,
+    htrset_sticky=True,
+    stuck_range1=False,
+    htrset_fail_mode=None,
+    fail_after_htrset_write=False,
+    stop_on_htrset=False,
+    preseed_h1_known=False,
+):
+    """Run one of the 10 CCR heating programs through Stage 3 Out 1 limit logic
+    against a lab-formatted simulated LS350.
+    Returns dict with writes, logs, statuses, errors, popups, end_ranges,
+    out1_limit_msgs, out1_limit_text, diag_w1, (source_off for H9)."""
+    code_map = {"0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0}
+    code = code_map[choice]
+    popups = []
+    htrset_state = [init_htrset]
+    foreign_sent = [0]
+    wrote_htrset = [False]
+
+    def _next_htrset_reply():
+        if fail_after_htrset_write and wrote_htrset[0]:
+            raise RuntimeError("VI_ERROR_TMO")
+        if htrset_fail_mode == "silent":
+            raise RuntimeError("VI_ERROR_TMO")
+        if htrset_fail_mode == "foreign_always":
+            return "LSCI,MODEL350,LSA2503,1.7\r\n"
+        if htrset_fail_mode == "foreign_once" and foreign_sent[0] == 0:
+            foreign_sent[0] += 1
+            return "LSCI,MODEL350,LSA2503,1.7\r\n"
+        return htrset_state[0] + "\r\n"
+
+    def _apply_htrset_write(cmd):
+        head, _, args = cmd.partition(" ")
+        parts = [p.strip() for p in args.split(",")]
+        if head == "HTRSET" and len(parts) == 5 and parts[0] == "1":
+            wrote_htrset[0] = True
+            if htrset_sticky:
+                htrset_state[0] = f"{parts[1]},{parts[2]},+{float(parts[3]):.3f},{parts[4]}"
+
+    if rel == _T_CONTROL:
+        mod_rel, cls = sup.CCR_MODULES[0]
+        mod, g, _root = sup.build_gui(mod_rel, cls)
+        monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+
+        class Stage3Sim(_LabFormattedLS350):
+            def __init__(self):
+                super().__init__(t0=10.0)
+                self.r[1] = init_r1
+
+            def write(self, cmd):
+                head, _, args = cmd.partition(" ")
+                parts = [p.strip() for p in args.split(",")]
+                if head == "RANGE" and len(parts) == 2 and int(parts[0]) == 1 and stuck_range1:
+                    self.sent.append(cmd)
+                    return
+                if head == "HTRSET":
+                    self.sent.append(cmd)
+                    _apply_htrset_write(cmd)
+                    return
+                super().write(cmd)
+
+            def query(self, cmd):
+                if cmd == "HTRSET? 1":
+                    self.sent.append(cmd)
+                    return _next_htrset_reply()
+                if cmd == "HTR? 1":
+                    self.sent.append(cmd)
+                    return "+050.0\r\n" if self.r[1] > 0 else "+000.0\r\n"
+                return super().query(cmd)
+
+        sim = Stage3Sim()
+        g.save_dir = str(tmp_path)
+        g.ctrl_mode_var.set(mod.CTRL_350)
+        g._on_ctrl_mode_changed()
+        g.entries["target"].delete(0, "end")
+        g.entries["target"].insert(0, "25")
+        g.htr_edit_var.set(change_on)
+        g.htr_cur_var.set(choice)
+        g.htr_user_entry.config(state="normal")
+        g.htr_user_entry.delete(0, "end")
+        g.htr_user_entry.insert(0, f"{user_current:g}")
+        g.htr_rated_entry.config(state="normal")
+        g.htr_rated_entry.delete(0, "end")
+        if rated_w is not None:
+            g.htr_rated_entry.insert(0, f"{rated_w:g}")
+        if preseed_h1_known:
+            g.heater_cfg.update(
+                {"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1, "known": True, "read_at": "10:00"}
+            )
+            g._refresh_out1_limit_label()
+        g._refresh_states()
+        g.ls350.rm = g.ls340.rm = RM(s350=sim)
+        g.ls350._sleep = lambda s: None
+        g.logs, g.status = [], []
+        g.log = g.logs.append
+        g._set_status = lambda text, color=None: g.status.append(text)
+        g._schedule_poll = lambda ms: None
+        g.ls350.connect("GPIB0::12::INSTR")
+        g.start_ramp()
+        if g.is_running:
+            g._monitoring_tick()
+            g.stop_ramp()
+        errors = [m for m in g.logs if m.startswith("ERROR starting ramp:")]
+        assert getattr(g, "data_file", None) is None
+        return {
+            "writes": list(sim.sent),
+            "logs": list(g.logs),
+            "statuses": list(g.status),
+            "errors": errors,
+            "popups": popups,
+            "end_ranges": dict(sim.r),
+            "out1_limit_msgs": [],
+            "out1_limit_text": g.lbl_out1_limit.cget("text"),
+            "diag_w1": _read_diag_heater1_w(tmp_path),
+            "gui": g,
+            "sim": sim,
+        }
+
+    if rel in _KEITHLEY_HEATING:
+        mod = _dead_bus.S.load(rel)
+        monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+        real_write = _dead_bus.Session.write
+        real_query = _dead_bus.Session.query
+        real_ls350 = _dead_bus.ls350_device
+        real_ls340 = _dead_bus.ls340_device
+        outmodes = {1: "0,0,0", 2: "0,0,0", 3: "0,0,0", 4: "0,0,0"}
+        ranges = {1: init_r1, 2: 0}
+        stop_ev_ref = []
+
+        def ls350_dev():
+            dev = real_ls350()
+            dev.replies.update({
+                "*IDN?": "LSCI,MODEL350,LSA2503,1.7\r\n",
+                "HTRSET? 1": htrset_state[0] + "\r\n",
+                "HTRSET? 2": "1,0,+1.732,1\r\n",
+                "OUTMODE? 1": "0,0,0\r\n",
+                "OUTMODE? 2": "0,0,0\r\n",
+                "OUTMODE? 3": "0,0,0\r\n",
+                "OUTMODE? 4": "0,0,0\r\n",
+                "RANGE? 1": f"{init_r1}\r\n",
+                "RANGE? 2": "0\r\n",
+                "HTR? 1": "+050.0\r\n",
+                "HTR? 2": "+000.0\r\n",
+                "MOUT? 1": "+010.00\r\n",
+                "MOUT? 2": "+000.00\r\n",
+                "PID? 1": "+0030.0,+0010.0,+000.0\r\n",
+                "PID? 2": "+0010.0,+0002.0,+000.0\r\n",
+                "SETP? 1": "+010.000\r\n",
+                "SETP? 2": "+010.000\r\n",
+                "RAMP? 1": "0,+0.000\r\n",
+                "RAMP? 2": "0,+0.000\r\n",
+                "HTRST? 1": "0\r\n",
+                "HTRST? 2": "0\r\n",
+                "RDGST? A": "000\r\n",
+                "INCRV? A": "21\r\n",
+                "CRVHDR? 21": "CX-1050-CU     ,X12345    ,4,+325.000,1\r\n",
+                "TLIMIT? A": "+0315\r\n",
+                "TLIMIT? B": "+0000\r\n",
+                "TLIMIT? C": "+0000\r\n",
+                "TLIMIT? D": "+0000\r\n",
+            })
+            return dev
+
+        def ls340_dev():
+            dev = real_ls340()
+            dev.replies.update({
+                "KRDG? A": "+297.223E+0\r\n",
+                "KRDG? B": "+296.500E+0\r\n",
+                "HTRST?": "00\r\n",
+                "RANGE?": "0\r\n",
+            })
+            return dev
+
+        def write(self, cmd):
+            if self.addr == _dead_bus.LS350:
+                head, _, args = cmd.partition(" ")
+                parts = [p.strip() for p in args.split(",")]
+                if head == "RANGE" and len(parts) == 2 and int(parts[0]) == 1 and stuck_range1:
+                    self._io(cmd)
+                    return
+                if head == "HTRSET":
+                    self._io(cmd)
+                    _apply_htrset_write(cmd)
+                    self.dev.replies["HTRSET? 1"] = htrset_state[0] + "\r\n"
+                    if stop_on_htrset and stop_ev_ref:
+                        stop_ev_ref[0].set()
+                    return
+            real_write(self, cmd)
+            if self.addr == _dead_bus.LS350:
+                head, _, args = cmd.partition(" ")
+                parts = [p.strip() for p in args.split(",")]
+                if head == "OUTMODE" and len(parts) >= 4:
+                    outmodes[int(parts[0])] = ",".join(parts[1:])
+                    _apply_lab_outmode_rule(outmodes, ranges, cmd)
+                    for n in (1, 2):
+                        self.dev.replies[f"OUTMODE? {n}"] = f"{outmodes[n]}\r\n"
+                        self.dev.replies[f"RANGE? {n}"] = f"{ranges[n]}\r\n"
+                elif head == "RANGE" and len(parts) == 2:
+                    ranges[int(parts[0])] = int(parts[1])
+                    self.dev.replies[f"RANGE? {parts[0]}"] = f"{parts[1]}\r\n"
+                elif head == "SETP" and len(parts) == 2:
+                    self.dev.replies[f"SETP? {parts[0]}"] = f"{float(parts[1]):+08.3f}\r\n"
+
+        def query(self, cmd):
+            if self.addr == _dead_bus.LS350 and cmd == "HTRSET? 1":
+                self._io(cmd)
+                return _next_htrset_reply()
+            return real_query(self, cmd)
+
+        real_ev_init = _dead_bus.StopOnFakeClock.__init__
+
+        def _capture_ev(self_ev, *a, **k):
+            real_ev_init(self_ev, *a, **k)
+            stop_ev_ref.append(self_ev)
+
+        expect_early = (
+            (change_on and not htrset_sticky)
+            or (change_on and stuck_range1)
+            or (change_on and fail_after_htrset_write)
+            or htrset_fail_mode in ("silent", "foreign_always")
+            or (change_on and not init_htrset.startswith("1,"))
+            or stop_on_htrset
+            or (rated_w is not None and not change_on and init_htrset.startswith("1,3,"))
+        )
+        extra_cfg = {}
+        if change_on:
+            extra_cfg["change_out1_limit"] = True
+            extra_cfg["out1_limit_code"] = code
+            extra_cfg["out1_user_current"] = user_current if code == 0 else 0.0
+        if rated_w is not None:
+            extra_cfg["out1_rated_w"] = rated_w
+        with monkeypatch.context() as mp:
+            mp.setattr(_dead_bus, "ls350_device", ls350_dev)
+            mp.setattr(_dead_bus, "ls340_device", ls340_dev)
+            mp.setattr(_dead_bus.Session, "write", write)
+            mp.setattr(_dead_bus.Session, "query", query)
+            mp.setattr(_dead_bus.StopOnFakeClock, "__init__", _capture_ev)
+            r = _dead_bus.run_worker(
+                rel, mp, tmp_path, (), after=0 if expect_early else 2,
+                tlimit=True, cutoff=315.0, target_t=25.0,
+                temps=lambda n: 10.0 + 0.5 * n,
+                **extra_cfg,
+            )
+        logs = [str(p) for k, p in r.msgs if k == "log"]
+        statuses = [str(p[0]) for k, p in r.msgs if k == "status"]
+        errors = [str(p) for k, p in r.msgs if k == "error"]
+        out1_msgs = [p for k, p in r.msgs if k == "out1_limit"]
+        end_ranges = {
+            1: int(r.ls350.replies["RANGE? 1"].strip()),
+            2: int(r.ls350.replies["RANGE? 2"].strip()),
+        }
+        src_log = r.bus.devices[_dead_bus.SRC].log
+        src_off = (
+            not src_log
+            or any(c.upper().startswith(("OUTP OFF", ":OUTP OFF", "SOUR:WAVE:ABOR", "SOUR:CLE")) for c in src_log)
+            or any("OFF" in c.upper() or "ABOR" in c.upper() for c in src_log)
+        )
+        return {
+            "writes": list(r.ls350.log),
+            "logs": logs,
+            "statuses": statuses,
+            "errors": errors,
+            "popups": popups,
+            "end_ranges": end_ranges,
+            "out1_limit_msgs": out1_msgs,
+            "out1_limit_text": mod.format_out1_limit_line(out1_msgs[-1]) if out1_msgs and out1_msgs[-1] is not None else mod.OUT1_LIMIT_NOT_READ,
+            "diag_w1": _read_diag_heater1_w(tmp_path),
+            "source_off": src_off,
+        }
+
+    # Dielectric T-Scan or Step Frequency Scan
+    mod = _diel_sup.load(rel)
+    monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+    is_step = rel in _STEP_HEATING
+    gui_ref = []
+
+    class LabStage3DielLS350(_step_sup.FollowLS350 if is_step else _diel_sup.FakeLS350):
+        def __init__(self):
+            if is_step:
+                super().__init__(t0=10.0, step=5.0)
+            else:
+                super().__init__(t0=10.0, goal=25.0, step=5.0)
+            self.state.update({
+                "*IDN?": "LSCI,MODEL350,LSA2503,1.7\r\n",
+                "HTRSET? 1": htrset_state[0] + "\r\n",
+                "HTRSET? 2": "1,0,+1.732,1\r\n",
+                "OUTMODE? 1": "0,0,0\r\n",
+                "OUTMODE? 2": "0,0,0\r\n",
+                "OUTMODE? 3": "0,0,0\r\n",
+                "OUTMODE? 4": "0,0,0\r\n",
+                "RANGE? 1": f"{init_r1}\r\n",
+                "RANGE? 2": "0\r\n",
+                "HTR? 1": "+050.0\r\n",
+                "HTR? 2": "+000.0\r\n",
+                "MOUT? 1": "+010.00\r\n",
+                "MOUT? 2": "+000.00\r\n",
+                "PID? 1": "+0030.0,+0010.0,+000.0\r\n",
+                "PID? 2": "+0010.0,+0002.0,+000.0\r\n",
+                "HTRST? 1": "0\r\n",
+                "HTRST? 2": "0\r\n",
+                "RDGST? A": "000\r\n",
+                "INCRV? A": "21\r\n",
+                "CRVHDR? 21": "CX-1050-CU     ,X12345    ,4,+325.000,1\r\n",
+                "TLIMIT? A": "+0315\r\n",
+                "TLIMIT? B": "+0000\r\n",
+                "TLIMIT? C": "+0000\r\n",
+                "TLIMIT? D": "+0000\r\n",
+            })
+
+        def write(self, cmd):
+            head, _, args = cmd.partition(" ")
+            parts = [p.strip() for p in args.split(",")]
+            if head == "RANGE" and len(parts) == 2 and int(parts[0]) == 1 and stuck_range1:
+                self.writes.append(cmd)
+                return
+            if head == "HTRSET":
+                self.writes.append(cmd)
+                _apply_htrset_write(cmd)
+                self.state["HTRSET? 1"] = htrset_state[0] + "\r\n"
+                if stop_on_htrset and gui_ref:
+                    gui_ref[0].stop_event.set()
+                return
+            super().write(cmd)
+            if head == "OUTMODE" and len(parts) >= 4:
+                om = {1: self.state["OUTMODE? 1"].strip(), 2: self.state["OUTMODE? 2"].strip()}
+                rm = {1: int(self.state["RANGE? 1"].strip()), 2: int(self.state["RANGE? 2"].strip())}
+                _apply_lab_outmode_rule(om, rm, cmd)
+                for n in (1, 2):
+                    self.state[f"OUTMODE? {n}"] = f"{om[n]}\r\n"
+                    self.state[f"RANGE? {n}"] = f"{rm[n]}\r\n"
+            elif head == "TLIMIT" and len(parts) == 2:
+                self.state[f"TLIMIT? {parts[0].upper()}"] = f"+{int(float(parts[1])):04d}\r\n"
+
+        def query(self, cmd):
+            if cmd == "HTRSET? 1":
+                return _next_htrset_reply()
+            return super().query(cmd)
+
+    ls350 = LabStage3DielLS350()
+    ls340 = _diel_sup.FakeLS340()
+    extra_lim = {}
+    if change_on:
+        extra_lim["change_out1_limit"] = True
+        extra_lim["out1_limit_code"] = code
+        extra_lim["out1_user_current"] = user_current if code == 0 else 0.0
+    if rated_w is not None:
+        extra_lim["out1_rated_w"] = rated_w
+    if is_step:
+        cfg = _step_sup.step_cfg(
+            mod, (1000.0,), [25.0], str(tmp_path), soak=0.5, poll=0.01,
+            cutoff=315.0, tlimit=True,
+        )
+        cfg.update(extra_lim)
+        before = (lambda g: gui_ref.append(g))
+        msgs, _g, fake = _step_sup.run_step(mod, ls350, ls340, cfg, before=before)
+    else:
+        cfg = _diel_sup.heating_cfg(
+            mod, (1000.0,), target=25.0, folder=str(tmp_path), rate=5.0,
+            dwell=0.05, delay=0.01, cutoff=315.0, tlimit=True,
+        )
+        cfg.update(extra_lim)
+        fake = _diel_sup.fake_adapter_class(mod)
+        g = _diel_sup.make_gui(mod, "DielectricCCRHeatingGUI", ls350, ls340, fake)
+        gui_ref.append(g)
+        try:
+            msgs = _diel_sup.run_worker(g, cfg, timeout=60.0)
+        finally:
+            g._restore()
+    logs = [str(p) for k, p in msgs if k == "log"]
+    statuses = [str(p[0]) for k, p in msgs if k == "status"]
+    errors = [str(p) for k, p in msgs if k == "error"]
+    out1_msgs = [p for k, p in msgs if k == "out1_limit"]
+    end_ranges = {
+        1: int(ls350.state["RANGE? 1"].strip()),
+        2: int(ls350.state["RANGE? 2"].strip()),
+    }
+    return {
+        "writes": list(ls350.writes),
+        "logs": logs,
+        "statuses": statuses,
+        "errors": errors,
+        "popups": popups,
+        "end_ranges": end_ranges,
+        "out1_limit_msgs": out1_msgs,
+        "out1_limit_text": mod.format_out1_limit_line(out1_msgs[-1]) if out1_msgs and out1_msgs[-1] is not None else mod.OUT1_LIMIT_NOT_READ,
+        "diag_w1": _read_diag_heater1_w(tmp_path),
+        "source_off": fake.CALLS["close"] >= fake.CALLS["open"] and fake.CALLS["open"] >= 1,
+    }
+
+
+def test_stage3_all_10_windows_defaults_preview_locking_and_rated_w_check(monkeypatch):
+    """Stage 3 GUI checks across all 10 CCR heating programs:
+    - Out 1 limit line starts 'not read yet', Out 2 text shown, box OFF by default
+    - Live power preview updates while typing
+    - Rated-W and User current checked at Start before connecting (no pop-up)
+    - All new fields locked during a run and unlocked after it."""
+    heating = [
+        (rel, cls) for rel, cls in sup.CCR_MODULES
+        if "Sensing" not in rel and "Passive" not in rel
+    ]
+    assert len(heating) == 10
+    for rel, cls in heating:
+        mod, g, _root = sup.build_gui(rel, cls)
+        popups = []
+        monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+        logs, statuses = [], []
+        g.log = logs.append
+        if rel == _T_CONTROL:
+            g._set_status = lambda text, color=None: statuses.append(text)
+        else:
+            orig_cfg = g.lbl_status.config
+            g.lbl_status.config = lambda **kw: (statuses.append(kw.get("text", "")), orig_cfg(**kw))
+
+        # 1. Defaults (Heater rated for (W) is editable whenever idle on LS350)
+        assert g.lbl_out1_limit.cget("text") == "Out 1 limit: not read yet", rel
+        assert g.htr_edit_var.get() is False, rel
+        assert g.htr_user_entry.get() == "1.0", rel
+        assert g.htr_rated_entry.get() == "", rel
+        assert mod.api_is_disabled(g.htr_cur_cb), rel
+        assert mod.api_is_disabled(g.htr_user_entry), rel
+        assert not mod.api_is_disabled(g.htr_rated_entry), rel
+        if rel == _T_CONTROL:
+            assert g.lbl_out2_limit.cget("text") == "Out 2: fixed at 0.1 A (0.25 W)"
+            # Point 8a: before first read, legend shows no assumed 75 W and preview has no "Selected Out 1"
+            assert "not read yet" in g.lbl_power_legend.cget("text") and "75 W" not in g.lbl_power_legend.cget("text")
+            assert "Selected Out 1" not in g.lbl_htr_preview.cget("text")
+            # Point 8b: LS340-only mode hides "Out 2: fixed at 0.1 A"
+            g.ctrl_mode_var.set(mod.CTRL_340)
+            g._on_ctrl_mode_changed()
+            assert g.lbl_out2_limit.cget("text") == "" and g.lbl_htr_out2_note.cget("text") == ""
+            assert mod.api_is_disabled(g.htr_rated_entry)
+            g.ctrl_mode_var.set(mod.CTRL_350)
+            g._on_ctrl_mode_changed()
+            assert g.lbl_out2_limit.cget("text") == "Out 2: fixed at 0.1 A (0.25 W)"
+        else:
+            assert "Out 2: fixed at 0.1 A (0.25 W)" in g.lbl_power_legend.cget("text"), rel
+
+        # Point 5: invalid Heater rated for (W) with box OFF is still refused before connecting
+        start_fn = g.start_ramp if rel == _T_CONTROL else g.start_measurement
+        g.htr_rated_entry.delete(0, "end")
+        g.htr_rated_entry.insert(0, "-5")
+        with monkeypatch.context() as mp:
+            if rel == _T_CONTROL:
+                mp.setattr(g, "_connect", lambda: (_ for _ in ()).throw(AssertionError("connected")))
+            else:
+                mp.setattr(mod.threading, "Thread", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started")))
+            start_fn()
+        assert not g.is_running and popups == [], (rel, popups)
+        assert any("Heater rated for (W)" in m for m in logs), (rel, logs)
+        logs.clear()
+        statuses.clear()
+        g.htr_rated_entry.delete(0, "end")
+
+        # 2. Live power preview while typing User 1.2 A and rated W
+        g.htr_edit_var.set(True)
+        g.htr_cur_var.set("User")
+        g._refresh_states()
+        assert not mod.api_is_disabled(g.htr_cur_cb), rel
+        assert not mod.api_is_disabled(g.htr_user_entry), rel
+        assert not mod.api_is_disabled(g.htr_rated_entry), rel
+        g.htr_user_entry.delete(0, "end")
+        g.htr_user_entry.insert(0, "1.2")
+        mod.api_fire_binding(g.htr_user_entry, "<KeyRelease>")
+        prev_lbl = g.lbl_htr_preview if rel == _T_CONTROL else g.lbl_htr_limit_preview
+        assert "36 W" in prev_lbl.cget("text"), (rel, prev_lbl.cget("text"))
+
+        # 3. Rated-W exceeded at Start -> refused BEFORE connecting, no pop-up
+        g.htr_cur_var.set("1.414 A")
+        g.htr_rated_entry.delete(0, "end")
+        g.htr_rated_entry.insert(0, "25")
+        g._refresh_states()
+        start_fn = g.start_ramp if rel == _T_CONTROL else g.start_measurement
+        with monkeypatch.context() as mp:
+            if rel == _T_CONTROL:
+                mp.setattr(g, "_connect", lambda: (_ for _ in ()).throw(AssertionError("connected")))
+            else:
+                mp.setattr(mod.threading, "Thread", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started")))
+            start_fn()
+        assert not g.is_running and popups == [], (rel, popups)
+        assert any("Heater rated for" in m and "Nothing was written" in m for m in logs), (rel, logs)
+        assert statuses and "ERROR:" in statuses[-1], (rel, statuses)
+
+        # Invalid User current -> refused before connecting, no pop-up
+        logs.clear()
+        statuses.clear()
+        g.htr_cur_var.set("User")
+        g.htr_user_entry.delete(0, "end")
+        g.htr_user_entry.insert(0, "0.05")
+        g.htr_rated_entry.delete(0, "end")
+        start_fn()
+        assert not g.is_running and popups == [], (rel, popups)
+        assert any("User current (A)" in m for m in logs), (rel, logs)
+
+        # 4. Locked during a run and unlocked after it
+        g.htr_edit_var.set(True)
+        g.htr_cur_var.set("User")
+        g.is_running = True
+        g._refresh_states()
+        for w in (g.htr_edit_cb, g.htr_cur_cb, g.htr_user_entry, g.htr_rated_entry):
+            assert mod.api_is_disabled(w), (rel, w)
+        g.is_running = False
+        g._refresh_states()
+        for w in (g.htr_edit_cb, g.htr_cur_cb, g.htr_user_entry, g.htr_rated_entry):
+            assert not mod.api_is_disabled(w), (rel, w)
+
+
+def test_stage3_h1_read_htrset_user_box_and_send_rated_w_check(monkeypatch):
+    """H1: Read HTRSET never drops the lab unit's stale 0.100 A into the User box
+    when a preset code is active; copies it when User is active; Send HTRSET 1
+    obeys the rated-W check before asking confirmation."""
+    rel, cls = sup.CCR_MODULES[0]
+    mod, g, _root = sup.build_gui(rel, cls)
+    popups = []
+    monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+    sim = _LabFormattedLS350(t0=10.0)
+    htr_reply = ["1,2,+0.100,1\r\n"]
+    sent_htr = []
+    orig_q, orig_w = sim.query, sim.write
+
+    def q(cmd):
+        if cmd == "HTRSET? 1":
+            sim.sent.append(cmd)
+            return htr_reply[0]
+        return orig_q(cmd)
+
+    def w(cmd):
+        if cmd.startswith("HTRSET "):
+            sim.sent.append(cmd)
+            sent_htr.append(cmd)
+            parts = cmd.split(" ", 1)[1].split(",")
+            htr_reply[0] = f"{parts[1]},{parts[2]},+{float(parts[3]):.3f},{parts[4]}\r\n"
+            return
+        orig_w(cmd)
+
+    sim.query, sim.write = q, w
+    g.ls350.rm = g.ls340.rm = RM(s350=sim)
+    g.ls350._sleep = lambda s: None
+    g.logs, g.status = [], []
+    g.log = g.logs.append
+    g._set_status = lambda text, color=None: g.status.append(text)
+    g.ls350.connect("GPIB0::12::INSTR")
+
+    # 1. Read HTRSET on 1,2,+0.100,1 -> User box stays 1.0 (NOT 0.1), line has time
+    g._read_heater_setup()
+    assert g.htr_cur_var.get() == "1 A"
+    assert g.htr_user_entry.get() == "1.0"
+    assert g.lbl_out1_limit.cget("text").startswith("Out 1 limit: 1 A = 25 W on R5 (read from the LS350 at ")
+
+    # 2. Read HTRSET on 1,0,+1.200,1 -> User box gets 1.2
+    htr_reply[0] = "1,0,+1.200,1\r\n"
+    g._read_heater_setup()
+    assert g.htr_cur_var.get() == "User"
+    assert g.htr_user_entry.get() == "1.2"
+    assert g.lbl_out1_limit.cget("text").startswith("Out 1 limit: 1.2 A = 36 W on R5 (read from the LS350 at ")
+
+    # 3. Send HTRSET 1 obeys rated-W check before calling _ask
+    asks = []
+    g._ask = lambda title, msg: (asks.append((title, msg)), True)[1]
+    g.htr_edit_var.set(True)
+    g.htr_cur_var.set("1.414 A")
+    g.htr_rated_entry.config(state="normal")
+    g.htr_rated_entry.delete(0, "end")
+    g.htr_rated_entry.insert(0, "25")
+    g._send_heater_setup()
+    assert asks == [] and sent_htr == [] and popups == []
+    assert any("Heater rated for" in m for m in g.logs)
+
+    # Point 7: Send HTRSET 1 checks RANGE? 1 and RANGE? 2 before _ask
+    g.htr_rated_entry.delete(0, "end")
+    g.htr_rated_entry.insert(0, "50")
+    for bad_r in ({1: 5, 2: 0}, {1: 0, 2: 4}):
+        sim.r = dict(bad_r)
+        g.logs.clear()
+        g.status.clear()
+        g._send_heater_setup()
+        assert asks == [] and sent_htr == [] and popups == []
+        assert g.status[-1] == "Switch both heaters off first: the limit is never changed with a heater on."
+        assert any("Switch both heaters off first: the limit is never changed with a heater on." in m for m in g.logs)
+
+    # RANGE? unreadable -> also refused before _ask
+    sim.r = {1: 0, 2: 0}
+    orig_get_rng = g.ls350.get_heater_range
+    g.ls350.get_heater_range = lambda n: (_ for _ in ()).throw(RuntimeError("VI_ERROR_TMO"))
+    g.logs.clear()
+    g.status.clear()
+    g._send_heater_setup()
+    g.ls350.get_heater_range = orig_get_rng
+    assert asks == [] and sent_htr == [] and popups == []
+    assert g.status[-1] == "Switch both heaters off first: the limit is never changed with a heater on."
+
+    # Both ranges 0 and rated W 50 W -> asks, writes, logs "This limit stays..."
+    g._send_heater_setup()
+    assert len(asks) == 1 and sent_htr == ["HTRSET 1,1,3,0.000,1"]
+    assert any("This limit stays in the LS350 after the run, also for other programs." in m for m in g.logs)
+    assert g.lbl_out1_limit.cget("text").startswith("Out 1 limit: 1.414 A = 50 W on R5 (read from the LS350 at ")
+
+    # Point 3: line resets to "not read yet" and known=False on disconnect, failed read, idle poll close, new connect
+    # 3a. Failed _read_heater_setup
+    real_q2 = sim.query
+    sim.query = lambda cmd: (_ for _ in ()).throw(RuntimeError("VI_ERROR_TMO")) if cmd == "HTRSET? 1" else real_q2(cmd)
+    g._read_heater_setup()
+    sim.query = real_q2
+    assert not g.heater_cfg["known"]
+    assert g.lbl_out1_limit.cget("text") == "Out 1 limit: not read yet"
+    assert mod.api_is_disabled(g.htr_send_btn)
+
+    # 3a2. The write of Send HTRSET 1 itself fails: the old limit is not shown any more
+    g._read_heater_setup()
+    assert g.heater_cfg["known"]
+    real_w2 = sim.write
+
+    def failing_write(cmd):
+        if cmd.startswith("HTRSET "):
+            raise RuntimeError("VI_ERROR_TMO")
+        return real_w2(cmd)
+
+    sim.write = failing_write
+    g._send_heater_setup()
+    sim.write = real_w2
+    assert not g.heater_cfg["known"]
+    assert g.lbl_out1_limit.cget("text") == "Out 1 limit: not read yet"
+    assert any("The Out 1 limit may have changed" in m for m in g.logs)
+
+    # Restore known, then 3b. Disconnect via _toggle_connect
+    g._read_heater_setup()
+    assert g.heater_cfg["known"]
+    g._toggle_connect()
+    assert not g.ls350.is_connected and not g.heater_cfg["known"]
+    assert g.lbl_out1_limit.cget("text") == "Out 1 limit: not read yet"
+    assert "not read yet" in g.lbl_power_legend.cget("text")
+
+    # 3c. Idle poll closes link -> clears known and line
+    g.ls350.connect("GPIB0::12::INSTR")
+    g._read_heater_setup()
+    assert g.heater_cfg["known"]
+    sim.query = lambda cmd: (_ for _ in ()).throw(RuntimeError("VI_ERROR_TMO"))
+    g._idle_tick()
+    sim.query = real_q2
+    assert not g.ls350.is_connected and not g.heater_cfg["known"]
+    assert g.lbl_out1_limit.cget("text") == "Out 1 limit: not read yet"
+
+    # 3d. New connect clears prior known before first read
+    g.heater_cfg["known"] = True
+    g.ls350_cb["values"] = ["GPIB0::12::INSTR"]
+    g.ls350_cb.set("GPIB0::12::INSTR")
+    g.use_ls340_var.set(False)
+    seen_before_read = []
+    orig_rps = g._read_present_state
+
+    def spy_rps():
+        seen_before_read.append((g.heater_cfg["known"], g.lbl_out1_limit.cget("text")))
+        orig_rps()
+
+    g._read_present_state = spy_rps
+    g._schedule_poll = lambda ms: None
+    g._connect()
+    assert seen_before_read == [(False, "Out 1 limit: not read yet")]
+    assert g.heater_cfg["known"] and g.lbl_out1_limit.cget("text").startswith("Out 1 limit: 1.414 A")
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage3_all_10_box_off_no_htrset_write_power_display_note_and_readback_watts(
+    rel, tmp_path, monkeypatch
+):
+    """Box off: never writes HTRSET 1, updates visible line, uses read-back watts
+    in diagnostics CSV, and logs power-display note when HTRSET? 1 display == 2."""
+    d1 = tmp_path / "curr"
+    d1.mkdir()
+    r = _run_stage3_program(
+        rel, d1, monkeypatch, change_on=False, choice="1.732 A",
+        init_htrset="1,2,+0.100,1",
+    )
+    assert not r["errors"], (rel, r["errors"], r["logs"])
+    assert not any(w.startswith("HTRSET 1,") for w in r["writes"]), (rel, r["writes"])
+    assert r["out1_limit_text"].startswith("Out 1 limit: 1 A = 25 W on R5 (read from the LS350 at "), (rel, r["out1_limit_text"])
+    assert r["diag_w1"] and all(math.isclose(w, 6.25, rel_tol=1e-2) for w in r["diag_w1"]), (rel, r["diag_w1"])
+    assert not any("The preset PID is meant for 1 A" in m for m in r["logs"]), (rel, r["logs"])
+
+    # Power display (last field == 2): logs plain note and writes nothing
+    d2 = tmp_path / "pwr"
+    d2.mkdir()
+    r2 = _run_stage3_program(
+        rel, d2, monkeypatch, change_on=False,
+        init_htrset="1,2,+0.100,2",
+    )
+    assert not r2["errors"], (rel, r2["errors"])
+    assert not any(w.startswith("HTRSET 1,") for w in r2["writes"]), rel
+    assert any(
+        "This LS350 shows heater output as power: the default P and MOUT were made for current display" in m
+        for m in r2["logs"]
+    ), (rel, r2["logs"])
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+@pytest.mark.parametrize("choice,user_a,expect_cmd,expect_w5,expect_pid_note", [
+    ("0.707 A", 1.0, "HTRSET 1,1,1,0.000,1", 12.496225, False),
+    ("1 A", 1.0, None, 25.0, False),                       # already at 1 A -> writes nothing
+    ("1.414 A", 1.0, "HTRSET 1,1,3,0.000,1", 49.9849, True),
+    ("1.732 A", 1.0, "HTRSET 1,1,4,0.000,1", 74.9956, True),
+    ("User", 1.2, "HTRSET 1,1,0,1.200,1", 36.0, True),
+], ids=["0.707A", "1A_noop", "1.414A", "1.732A", "User_1.2A"])
+def test_stage3_all_10_each_choice_and_user_writes_after_range0_and_file_watts(
+    rel, choice, user_a, expect_cmd, expect_w5, expect_pid_note, tmp_path, monkeypatch
+):
+    """All 10 heating programs: every list choice and User 1.2 A send the right
+    HTRSET 1 command AFTER RANGE 1,0 and RANGE 2,0 (or write nothing when already
+    at 1 A), compute file watts from the read-back, and log the > 1 A PID note."""
+    r = _run_stage3_program(
+        rel, tmp_path, monkeypatch, change_on=True, choice=choice, user_current=user_a,
+        init_htrset="1,2,+0.100,1", init_r1=4,
+    )
+    assert not r["errors"], (rel, choice, r["errors"], r["logs"])
+    assert r["popups"] == [], (rel, r["popups"])
+    assert r["end_ranges"] == {1: 0, 2: 0}, (rel, r["end_ranges"])
+    htr_writes = [w for w in r["writes"] if w.startswith("HTRSET 1,")]
+    if expect_cmd is None:
+        assert htr_writes == [], (rel, choice, htr_writes)
+    else:
+        assert htr_writes == [expect_cmd], (rel, choice, htr_writes)
+        idx = r["writes"].index(expect_cmd)
+        assert r["writes"].index("RANGE 1,0") < idx and r["writes"].index("RANGE 2,0") < idx, (rel, r["writes"])
+        first_on = next(i for i, w in enumerate(r["writes"]) if w.startswith("RANGE ") and not w.endswith(",0"))
+        assert idx < first_on, (rel, idx, first_on, r["writes"])
+
+    # Diagnostics Heater1_W (50 % current display -> 0.25 * expect_w5) follows read-back
+    want_w = 0.25 * expect_w5
+    assert r["diag_w1"] and all(math.isclose(w, want_w, rel_tol=2e-2) for w in r["diag_w1"]), (
+        rel, choice, want_w, r["diag_w1"]
+    )
+    has_note = any("The preset PID is meant for 1 A." in m for m in r["logs"])
+    assert has_note is expect_pid_note, (rel, choice, r["logs"])
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage3_all_10_wrong_readback_fails_safely_and_second_start_works(
+    rel, tmp_path, monkeypatch
+):
+    """Wrong HTRSET read-back stops Start cleanly with both heaters off, source off,
+    no pop-up, error with both values in log; a second Start afterwards succeeds."""
+    d1 = tmp_path / "fail"
+    d1.mkdir()
+    r = _run_stage3_program(
+        rel, d1, monkeypatch, change_on=True, choice="1.414 A",
+        init_htrset="1,2,+0.100,1", htrset_sticky=False,
+    )
+    assert r["errors"] and any(
+        "did not stick" in e and "1.414 A" in e and "1 A" in e and "Check it before heating." in e
+        for e in r["errors"]
+    ), (rel, r["errors"], r["logs"])
+    assert r["popups"] == [], (rel, r["popups"])
+    assert r["end_ranges"] == {1: 0, 2: 0}, (rel, r["end_ranges"])
+    if rel != _T_CONTROL:
+        assert r["source_off"], rel
+    assert not any(w.startswith("RANGE ") and not w.endswith(",0") for w in r["writes"]), (rel, r["writes"])
+
+    # Second start (now sticky) succeeds cleanly
+    d2 = tmp_path / "retry_ok"
+    d2.mkdir()
+    r2 = _run_stage3_program(
+        rel, d2, monkeypatch, change_on=True, choice="1.414 A",
+        init_htrset="1,2,+0.100,1", htrset_sticky=True,
+    )
+    assert not r2["errors"] and r2["popups"] == [] and r2["end_ranges"] == {1: 0, 2: 0}, (rel, r2["errors"])
+    assert "HTRSET 1,1,3,0.000,1" in r2["writes"], (rel, r2["writes"])
+
+
+@pytest.mark.parametrize("rel", [
+    _T_CONTROL,
+    "pica/keithley/k2400/RT_K2400_CCR_T_Control_GUI.py",
+    "pica/keysight/Temprature_Scan_CCR_E4980A_GUI.py",
+    "pica/novocontrol/Step_Frequency_Scan_CCR_AlphaAN_GUI.py",
+], ids=["H1", "K2400", "E4980A_TScan", "AlphaAN_Step"])
+def test_stage3_edge_cases_silent_foreign_stuck_range_50ohm_and_stop(rel, tmp_path, monkeypatch):
+    """Edge cases across all 4 program families: HTRSET? silent, foreign reply
+    once (recovers) & always (fails), RANGE stuck != 0, 50 ohm refusal, and Stop
+    pressed right at the HTRSET write."""
+    # 1. HTRSET? silent -> fails safely
+    d1 = tmp_path / "silent"
+    d1.mkdir()
+    r1 = _run_stage3_program(rel, d1, monkeypatch, change_on=True, choice="1.414 A", htrset_fail_mode="silent")
+    assert r1["errors"] and r1["popups"] == [] and r1["end_ranges"] == {1: 0, 2: 0}
+    assert not any(w.startswith("HTRSET 1,") for w in r1["writes"])
+
+    # 2. Foreign reply once -> cleared & retried -> succeeds
+    d2 = tmp_path / "foreign_once"
+    d2.mkdir()
+    r2 = _run_stage3_program(rel, d2, monkeypatch, change_on=True, choice="1.414 A", htrset_fail_mode="foreign_once")
+    assert not r2["errors"] and "HTRSET 1,1,3,0.000,1" in r2["writes"], (rel, r2["errors"])
+
+    # 3. Foreign reply always -> fails safely
+    d3 = tmp_path / "foreign_always"
+    d3.mkdir()
+    r3 = _run_stage3_program(rel, d3, monkeypatch, change_on=True, choice="1.414 A", htrset_fail_mode="foreign_always")
+    assert r3["errors"] and r3["popups"] == [] and r3["end_ranges"] == {1: 0, 2: 0}
+    assert not any(w.startswith("HTRSET 1,") for w in r3["writes"])
+
+    # 4. RANGE 1 stuck at 5 -> never writes HTRSET 1, fails safely
+    d4 = tmp_path / "stuck_rng"
+    d4.mkdir()
+    r4 = _run_stage3_program(rel, d4, monkeypatch, change_on=True, choice="1.414 A", init_r1=5, stuck_range1=True)
+    assert r4["errors"] and r4["popups"] == []
+    assert not any(w.startswith("HTRSET 1,") for w in r4["writes"]), (rel, r4["writes"])
+
+    # 5. Resistance is 50 ohm -> refuses without writing HTRSET 1
+    d5 = tmp_path / "50ohm"
+    d5.mkdir()
+    r5 = _run_stage3_program(rel, d5, monkeypatch, change_on=True, choice="1.414 A", init_htrset="2,2,+0.100,1")
+    assert r5["errors"] and any("50 ohm" in e for e in r5["errors"]) and r5["popups"] == []
+    assert not any(w.startswith("HTRSET 1,") for w in r5["writes"])
+
+    # 6. Stop pressed right at HTRSET write (workers) -> exits cleanly, no heater turned on
+    if rel != _T_CONTROL:
+        d6 = tmp_path / "stop_at_htrset"
+        d6.mkdir()
+        r6 = _run_stage3_program(rel, d6, monkeypatch, change_on=True, choice="1.414 A", stop_on_htrset=True)
+        assert not r6["errors"] and r6["popups"] == [] and r6["end_ranges"] == {1: 0, 2: 0}
+        assert not any(w.startswith("RANGE ") and not w.endswith(",0") for w in r6["writes"]), (rel, r6["writes"])
+        assert any("Stopped during the start-up" in m for m in r6["logs"]), (rel, r6["logs"])
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage3_point1_lost_readback_after_write_all_10(rel, tmp_path, monkeypatch):
+    """Point 1 (MUST): HTRSET 1 write arrives, read-back times out -> clear
+    unconfirmed-limit warning naming the wanted current/watts, heaters off,
+    no pop-up, and visible line cleared to 'not read yet' (never stale)."""
+    r = _run_stage3_program(
+        rel, tmp_path, monkeypatch, change_on=True, choice="1.414 A",
+        init_htrset="1,2,+0.100,1", fail_after_htrset_write=True, preseed_h1_known=True,
+    )
+    assert r["errors"] and any(
+        "Out 1 limit not confirmed, may now be 1.414 A (50 W). Check it before heating." in e
+        for e in r["errors"]
+    ), (rel, r["errors"], r["logs"])
+    assert r["popups"] == [], (rel, r["popups"])
+    assert r["end_ranges"] == {1: 0, 2: 0}, (rel, r["end_ranges"])
+    assert not any(w.startswith("RANGE ") and not w.endswith(",0") for w in r["writes"]), (rel, r["writes"])
+    if rel == _T_CONTROL:
+        assert r["out1_limit_text"] == "Out 1 limit: not read yet"
+        assert not r["gui"].heater_cfg["known"]
+        # nothing on the screen still gives the watts of the old limit
+        g = r["gui"]
+        assert g.out_widgets[1]["range_var"].get() == "5 - High"
+        assert g._heater_text(1, 50.0, 5) == "50.0% R5\nW not known"
+        assert "W" in g._heater_text(2, 50.0, 5) and "not known" not in g._heater_text(2, 50.0, 5)
+        g.heater_cfg["known"] = True
+        g._refresh_range_labels()
+        assert g.out_widgets[1]["range_var"].get() == "5 - High (25 W)"
+    else:
+        assert r["source_off"], rel
+        assert r["out1_limit_msgs"] == [None], (rel, r["out1_limit_msgs"])
+        assert r["out1_limit_text"] == "Out 1 limit: not read yet"
+
+
+@pytest.mark.parametrize("rel", [r for r in _ALL_10_HEATING if r != _T_CONTROL],
+                         ids=lambda r: os.path.basename(r)[:-7])
+def test_stage3_point2_stop_after_write_updates_visible_line_h9(rel, tmp_path, monkeypatch):
+    """Point 2: all 9 H9 workers send ('out1_limit', dict(htr_cfg)) BEFORE
+    checking _stopped_early() so a Stop right after apply_out1_limit still
+    updates the visible line to the new limit."""
+    r = _run_stage3_program(
+        rel, tmp_path, monkeypatch, change_on=True, choice="1.414 A",
+        init_htrset="1,2,+0.100,1", stop_on_htrset=True,
+    )
+    assert not r["errors"] and r["popups"] == [] and r["end_ranges"] == {1: 0, 2: 0}
+    assert r["source_off"], rel
+    assert not any(w.startswith("RANGE ") and not w.endswith(",0") for w in r["writes"])
+    assert len(r["out1_limit_msgs"]) == 2 and r["out1_limit_msgs"][0] is None, (rel, r["out1_limit_msgs"])
+    assert r["out1_limit_msgs"][1]["max_current"] == 3, (rel, r["out1_limit_msgs"])
+    assert r["out1_limit_text"].startswith("Out 1 limit: 1.414 A = 50 W on R5 (read from the LS350 at ")
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage3_point5_rated_w_protects_with_box_off_all_10(rel, tmp_path, monkeypatch):
+    """Point 5: Heater rated for (W) also protects with Change Out 1 current limit OFF:
+    above rating -> fails before any RANGE > 0 (heaters off, source off, no pop-up);
+    equal to rating -> Start proceeds."""
+    d_high = tmp_path / "above"
+    d_high.mkdir()
+    r_bad = _run_stage3_program(
+        rel, d_high, monkeypatch, change_on=False, rated_w=25.0,
+        init_htrset="1,3,+0.000,1",
+    )
+    assert r_bad["errors"] and any(
+        "The LS350 limit 1.414 A gives 50 W, above Heater rated for (25 W). Lower the limit first." in e
+        for e in r_bad["errors"]
+    ), (rel, r_bad["errors"], r_bad["logs"])
+    assert r_bad["popups"] == [], (rel, r_bad["popups"])
+    assert r_bad["end_ranges"] == {1: 0, 2: 0}, (rel, r_bad["end_ranges"])
+    assert not any(w.startswith("HTRSET 1,") for w in r_bad["writes"]), (rel, r_bad["writes"])
+    assert not any(w.startswith("RANGE ") and not w.endswith(",0") for w in r_bad["writes"]), (rel, r_bad["writes"])
+    if rel != _T_CONTROL:
+        assert r_bad["source_off"], rel
+
+    d_eq = tmp_path / "equal"
+    d_eq.mkdir()
+    r_ok = _run_stage3_program(
+        rel, d_eq, monkeypatch, change_on=False, rated_w=25.0,
+        init_htrset="1,2,+0.100,1",
+    )
+    assert not r_ok["errors"] and r_ok["popups"] == [] and r_ok["end_ranges"] == {1: 0, 2: 0}, (rel, r_ok["errors"])
+    assert not any(w.startswith("HTRSET 1,") for w in r_ok["writes"]), (rel, r_ok["writes"])
+    assert any(w.startswith("RANGE ") and not w.endswith(",0") for w in r_ok["writes"]), (rel, r_ok["writes"])
+
+
+@pytest.mark.parametrize(
+    "rel,cls_name",
+    [(r, c) for r, c in sup.CCR_MODULES if r != _T_CONTROL and "Sensing" not in r and "Passive" not in r],
+    ids=lambda x: os.path.basename(x)[:-7] if isinstance(x, str) and x.endswith(".py") else str(x),
+)
+def test_stage3_point6_h9_window_to_worker_cfg_and_queue_label(rel, cls_name, tmp_path, monkeypatch):
+    """Point 6 & 8d: all 9 H9 programs: press Start with a fake Thread class and
+    check cfg for box off, each list value, and User 1.2 A; put ('out1_limit', ...)
+    and ('out1_limit', None) into data_queue, run the real _process_data_queue(),
+    and check the real label text."""
+    mod, g, _root = sup.build_gui(rel, cls_name)
+    popups = []
+    monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+    g.save_dir = str(tmp_path)
+    g.use_ls340_var.set(False)
+
+    # Set distinct VISA addresses on whichever comboboxes this H9 program uses
+    addr_cbs = [
+        getattr(g, attr)
+        for attr in ("keithley_cb", "k2182_cb", "lcr_cb", "ls350_cb")
+        if hasattr(g, attr) and getattr(g, attr) is not None
+    ]
+    for i, cb in enumerate(addr_cbs, start=10):
+        addr = f"GPIB0::{i}::INSTR"
+        cb["values"] = [addr]
+        cb.set(addr)
+
+    captured = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+            captured.append((target, args))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(mod.threading, "Thread", FakeThread)
+
+    def press_start():
+        captured.clear()
+        g.is_running = False
+        g.worker_done.set()
+        g.start_measurement()
+        assert popups == [], (rel, popups)
+        assert len(captured) == 1, (rel, captured)
+        g.is_running = False
+        g.worker_done.set()
+        return captured[0][1][0]
+
+    # 1. Box OFF, rating empty -> no new limit keys in cfg (Point 8d)
+    g.htr_edit_var.set(False)
+    g.htr_rated_entry.delete(0, "end")
+    cfg_off = press_start()
+    for k in ("change_out1_limit", "out1_limit_code", "out1_user_current", "out1_rated_w"):
+        assert k not in cfg_off, (rel, k, cfg_off)
+
+    # 2. Each of the 4 list values
+    for choice, want_code in (("0.707 A", 1), ("1 A", 2), ("1.414 A", 3), ("1.732 A", 4)):
+        g.htr_edit_var.set(True)
+        g.htr_cur_var.set(choice)
+        g._refresh_states()
+        cfg_i = press_start()
+        assert cfg_i["change_out1_limit"] is True, (rel, choice)
+        assert cfg_i["out1_limit_code"] == want_code, (rel, choice, cfg_i)
+        assert cfg_i["out1_user_current"] == 0.0, (rel, choice, cfg_i)
+
+    # 3. User 1.2 A + rated W 50
+    g.htr_edit_var.set(True)
+    g.htr_cur_var.set("User")
+    g._refresh_states()
+    g.htr_user_entry.delete(0, "end")
+    g.htr_user_entry.insert(0, "1.2")
+    g.htr_rated_entry.delete(0, "end")
+    g.htr_rated_entry.insert(0, "50")
+    cfg_u = press_start()
+    assert cfg_u["change_out1_limit"] is True
+    assert cfg_u["out1_limit_code"] == 0
+    assert math.isclose(cfg_u["out1_user_current"], 1.2)
+    assert math.isclose(cfg_u["out1_rated_w"], 50.0)
+
+    # 4. Real _process_data_queue() updates real lbl_out1_limit for both dict and None
+    while not g.data_queue.empty():
+        g.data_queue.get_nowait()
+    g.data_queue.put(("out1_limit", {
+        "resistance": 1, "max_current": 3, "user_current": 0.0, "display": 1, "read_at": "14:05",
+    }))
+    g._process_data_queue()
+    assert g.lbl_out1_limit.cget("text") == "Out 1 limit: 1.414 A = 50 W on R5 (read from the LS350 at 14:05)", (
+        rel, g.lbl_out1_limit.cget("text")
+    )
+    g.data_queue.put(("out1_limit", None))
+    g._process_data_queue()
+    assert g.lbl_out1_limit.cget("text") == "Out 1 limit: not read yet", (
+        rel, g.lbl_out1_limit.cget("text")
+    )

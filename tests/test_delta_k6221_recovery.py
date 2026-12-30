@@ -554,7 +554,8 @@ def _worker_gui(rel, m, monkeypatch, sim, ls350, use_ls350=True, points=3):
 def _pump(g, m):
     """Let the GUI side handle the worker's messages: (log text, status texts)."""
     logs = []
-    for name in ("root", "lbl_status", "lbl_heater_pill", "lbl_zone_status", "start_button",
+    for name in ("root", "lbl_status", "lbl_heater_pill", "lbl_zone_status", "lbl_power_legend",
+                 "lbl_out1_limit", "start_button",
                  "stop_button", "_redraw_plots", "_refresh_states", "_handle_point",
                  "_update_heater_indicator", "_beep"):
         setattr(g, name, MagicMock())

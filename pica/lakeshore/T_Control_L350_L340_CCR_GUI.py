@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.4 (30 Dec 2026): Safety Max 315 K and LS350 TLIMIT on by default.
+Version: 2.4.5 (30 Dec 2026): Out 1 current limit shown and safely editable in the GUI.
+         2.4.4 (30 Dec 2026): Safety Max 315 K and LS350 TLIMIT on by default.
          2.4.3 (30 Dec 2026): default CCR preset is Out 1 only for
          compressor-on heating (R5, P 30, I 10, MOUT 10 %), default ramp
          rate 1 K/min, and Fixed mode defaults to the same Out 1 setting;
@@ -190,6 +191,16 @@ OUT1_MAX_CURRENT = {1: 0.707, 2: 1.0, 3: 1.414, 4: 1.732}   # 0 = user
 OUT1_CURRENT_LIMIT = {1: 1.732, 2: 1.0}
 OUT1_COMPLIANCE_V = 50.0
 OUT1_USER_CURRENT_RANGE = (0.1, 1.732)
+OUT1_CURRENT_CHOICES = ("0.707 A", "1 A", "1.414 A", "1.732 A", "User")
+OUT1_CURRENT_LABEL_TO_CODE = {
+    "0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0,
+}
+OUT1_CODE_TO_CURRENT_LABEL = {
+    1: "0.707 A", 2: "1 A", 3: "1.414 A", 4: "1.732 A", 0: "User",
+}
+OUT1_LIMIT_NOT_READ = "Out 1 limit: not read yet"
+OUT2_FIXED_LIMIT_TEXT = "Out 2: fixed at 0.1 A (0.25 W)"
+OUT1_RATED_W_TOL = 1e-6
 OUT2_MAX_CURRENT = 0.1
 OUT2_COMPLIANCE_V = 10.0
 OUT2_DEFAULT_RESISTANCE = 25.0      # 0.1^2 * 25 = 0.25 W on range 5
@@ -352,6 +363,153 @@ def format_power(watts: float) -> str:
     if watts >= 1e-3:
         return f"{watts * 1e3:.3g} mW"
     return f"{watts * 1e6:.3g} uW"
+
+
+def out1_limit_current(max_current_code: int, user_current: float = 0.0, resistance_code: int = 1) -> float:
+    """Effective Output 1 current limit (A) for an HTRSET setting."""
+    code = int(max_current_code)
+    res = int(resistance_code)
+    i = float(user_current) if code == 0 else OUT1_MAX_CURRENT[code]
+    return min(i, OUT1_CURRENT_LIMIT[res])
+
+
+def format_out1_limit_line(
+    htr_cfg: Optional[Dict[str, Any]], read_at: Optional[str] = None
+) -> str:
+    """Always-visible Out 1 limit line from a read-back HTRSET dict."""
+    if not htr_cfg:
+        return OUT1_LIMIT_NOT_READ
+    res = int(htr_cfg["resistance"])
+    code = int(htr_cfg["max_current"])
+    user = float(htr_cfg.get("user_current", 0.0))
+    amps = out1_limit_current(code, user, res)
+    watts = out1_full_power(res, code, user)
+    t_str = read_at if read_at is not None else htr_cfg.get("read_at")
+    at_part = f" at {t_str}" if t_str else ""
+    return f"Out 1 limit: {amps:g} A = {format_power(watts)} on R5 (read from the LS350{at_part})"
+
+
+def validate_out1_limit_inputs(
+    change_on: bool,
+    choice: str,
+    user_text: str,
+    rated_text: str = "",
+) -> Tuple[Optional[int], float, Optional[float]]:
+    """Validate typed Out 1 current limit and heater rating fields before connecting.
+
+    Heater rated for (W) is always validated even when change_on is False so it
+    also protects against an already-high LS350 limit at Start.
+    Returns (max_current_code_or_None, user_current_a, rated_w_or_None).
+    """
+    rated_w: Optional[float] = None
+    raw_r = str(rated_text or "").strip()
+    if raw_r:
+        try:
+            rated_w = float(raw_r)
+        except ValueError:
+            raise ValueError(
+                "Heater rated for (W) must be a number above 0, or left empty."
+            ) from None
+        if not math.isfinite(rated_w) or rated_w <= 0.0:
+            raise ValueError(
+                "Heater rated for (W) must be above 0, or left empty."
+            )
+
+    if not change_on:
+        return None, 0.0, rated_w
+    key = str(choice or "").strip()
+    if key not in OUT1_CURRENT_LABEL_TO_CODE:
+        raise ValueError(
+            f"Max current must be one of: {', '.join(OUT1_CURRENT_CHOICES)}."
+        )
+    code = OUT1_CURRENT_LABEL_TO_CODE[key]
+    lo, hi = OUT1_USER_CURRENT_RANGE
+    if code == 0:
+        raw_u = str(user_text or "").strip()
+        try:
+            user = float(raw_u)
+        except ValueError:
+            raise ValueError(
+                f"User current (A) must be a number between {lo:g} and {hi:g} A."
+            ) from None
+        if not math.isfinite(user) or not (lo <= user <= hi):
+            raise ValueError(
+                f"User current (A) must be between {lo:g} and {hi:g} A (got {raw_u})."
+            )
+        amps = user
+    else:
+        user = 0.0
+        amps = OUT1_MAX_CURRENT[code]
+
+    if rated_w is not None:
+        power_w = amps ** 2 * OUT1_RESISTANCE[1]
+        if power_w > rated_w + OUT1_RATED_W_TOL:
+            raise ValueError(
+                f"Out 1 limit {amps:g} A gives {power_w:.3g} W into 25 ohm, "
+                f"above Heater rated for ({rated_w:g} W). Nothing was written."
+            )
+    return code, user, rated_w
+
+
+def check_out1_rated_power(htr_cfg: Dict[str, Any], rated_w: Optional[float]) -> None:
+    """Refuse Start when the read-back Out 1 limit exceeds Heater rated for (W)."""
+    if rated_w is None:
+        return
+    amps = out1_limit_current(
+        htr_cfg["max_current"], htr_cfg["user_current"], htr_cfg["resistance"]
+    )
+    power_w = amps ** 2 * OUT1_RESISTANCE[1]
+    if power_w > float(rated_w) + OUT1_RATED_W_TOL:
+        raise RuntimeError(
+            f"The LS350 limit {amps:g} A gives {format_power(power_w)}, "
+            f"above Heater rated for ({float(rated_w):g} W). Lower the limit first."
+        )
+
+
+def format_out1_limit_preview(
+    change_on: bool, choice: str, user_text: str, rated_text: str = ""
+) -> str:
+    """Live power preview text as the user selects or types an Out 1 limit."""
+    if not change_on:
+        try:
+            _, _, rated_w = validate_out1_limit_inputs(False, choice, user_text, rated_text)
+        except ValueError as e:
+            return str(e)
+        if rated_w is not None:
+            return f"Heater rating guard: <= {rated_w:g} W (checked at Start)"
+        return ""
+    try:
+        code, user, rated_w = validate_out1_limit_inputs(True, choice, user_text, rated_text)
+    except ValueError as e:
+        return str(e)
+    amps = out1_limit_current(code, user, 1)
+    p5 = out1_full_power(1, code, user)
+    p4 = range_power(4, p5)
+    base = f"Selected Out 1: {amps:g} A = {format_power(p5)} on R5 (R4 = {format_power(p4)})"
+    if rated_w is not None:
+        base += f" (<= {rated_w:g} W rating)"
+    return base
+
+
+def out1_start_notes(htr_cfg: Dict[str, Any]) -> List[str]:
+    """Plain log notes at Start for the read-back Out 1 HTRSET (never writes)."""
+    notes: List[str] = []
+    amps = out1_limit_current(
+        htr_cfg["max_current"], htr_cfg["user_current"], htr_cfg["resistance"]
+    )
+    if amps > 1.0 + 1e-6:
+        p_est = round(30.0 / amps, 1)
+        m_est = round(10.0 / amps, 1)
+        notes.append(
+            f"The preset PID is meant for 1 A. At {amps:g} A use about "
+            f"P = {p_est:g}, MOUT = {m_est:g} %."
+        )
+    if int(htr_cfg.get("display", 1)) == 2:
+        notes.append(
+            "This LS350 shows heater output as power: "
+            "the default P and MOUT were made for current display."
+        )
+    return notes
 
 
 def range_label(code: int, full_power_w: float) -> str:
@@ -1480,13 +1638,132 @@ class LS350Control:
     # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
-        parts = self._fields(f"HTRSET? {output}", 4)
-        return {
-            "resistance": int(float(parts[0])),
-            "max_current": int(float(parts[1])),
-            "user_current": float(parts[2]),
-            "display": int(float(parts[3])),
-        }
+        cmd = f"HTRSET? {int(output)}"
+
+        def _parse_htrset(raw: str) -> Dict[str, Any]:
+            parts = [p.strip() for p in str(raw or "").split(",")]
+            if len(parts) != 4:
+                raise ValueError(f"unexpected reply to {cmd}: '{str(raw or '').strip()}'")
+            res = self._parse_int_token(parts[0], cmd)
+            max_cur = self._parse_int_token(parts[1], cmd)
+            user_cur = float(parts[2])
+            disp = self._parse_int_token(parts[3], cmd)
+            if not math.isfinite(user_cur) or user_cur < 0.0:
+                raise ValueError(
+                    f"invalid user current in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            if res not in OUT1_RESISTANCE:
+                raise ValueError(
+                    f"unexpected resistance code {res} in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            if max_cur not in (0, 1, 2, 3, 4):
+                raise ValueError(
+                    f"unexpected max current code {max_cur} in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            if disp not in (1, 2):
+                raise ValueError(
+                    f"unexpected display code {disp} in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            return {
+                "resistance": res,
+                "max_current": max_cur,
+                "user_current": user_cur,
+                "display": disp,
+            }
+
+        return self._query_parsed(cmd, _parse_htrset)
+
+    def apply_out1_limit(
+        self, max_current: int, user_current: float = 0.0
+    ) -> Tuple[Dict[str, Any], str]:
+        """Safely change LS350 Output 1 current limit (HTRSET 1) with read-back.
+
+        Steps:
+          1. Read HTRSET? 1 (strict parse, keeping resistance and display).
+          2. Refuse without writing if resistance is not 1 (25 ohm).
+          3. If the setting already matches the wanted limit, write nothing.
+          4. Turn both outputs OFF (RANGE 1,0 and RANGE 2,0, each read back).
+          5. Write HTRSET 1, wait 0.15 s, read HTRSET? 1 back and compare.
+             Raises RuntimeError naming wanted and read-back values on mismatch.
+        Returns (read_back_setup, log_message).
+        """
+        code = int(max_current)
+        if code not in (0, 1, 2, 3, 4):
+            raise ValueError("max current code must be 0 (User) or 1-4")
+        lo, hi = OUT1_USER_CURRENT_RANGE
+        if code == 0:
+            user = float(user_current)
+            if not math.isfinite(user) or not (lo <= user <= hi):
+                raise ValueError(
+                    f"User current (A) must be between {lo:g} and {hi:g} A."
+                )
+        else:
+            user = 0.0
+
+        cur = self.get_heater_setup(1)
+        if cur["resistance"] != 1:
+            ohm = OUT1_RESISTANCE.get(cur["resistance"], cur["resistance"])
+            raise RuntimeError(
+                f"Out 1 current limit not changed: LS350 HTRSET? 1 reports "
+                f"{ohm:g} ohm (code {cur['resistance']}), not 25 ohm (code 1). "
+                "Set HTRSET 1 to 25 ohm on the front panel first."
+            )
+
+        same_code = cur["max_current"] == code
+        same_user = (code != 0) or (abs(cur["user_current"] - user) <= 0.001)
+        if same_code and same_user:
+            amps = out1_limit_current(cur["max_current"], cur["user_current"], cur["resistance"])
+            full_w = out1_full_power(cur["resistance"], cur["max_current"], cur["user_current"])
+            return (
+                cur,
+                f"LS350 Out 1 limit already at {amps:g} A "
+                f"({format_power(full_w)} on R5); HTRSET 1 not written.",
+            )
+
+        # Never change the current limit while either heater output is on.
+        for n in (1, 2):
+            self.set_heater_range(n, 0)
+
+        want_amps = out1_limit_current(code, user, cur["resistance"])
+        want_w = out1_full_power(cur["resistance"], code, user)
+        try:
+            cmd = self.set_heater_setup(cur["resistance"], code, user, cur["display"])
+            self._sleep(0.15)
+            back = self.get_heater_setup(1)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Out 1 limit not confirmed, may now be {want_amps:g} A ({format_power(want_w)}). "
+                f"Check it before heating. HTRSET 1 was sent, but not read back. ({exc})"
+            ) from exc
+
+        def _desc(res_c: int, cur_c: int, usr_a: float, disp_c: int) -> str:
+            lbl = OUT1_CODE_TO_CURRENT_LABEL.get(cur_c, f"code {cur_c}")
+            extra = f" ({usr_a:.3f} A)" if cur_c == 0 else ""
+            return f"res={res_c}, max_current={cur_c} [{lbl}{extra}], display={disp_c}"
+
+        ok = (
+            back["resistance"] == cur["resistance"]
+            and back["max_current"] == code
+            and back["display"] == cur["display"]
+            and (code != 0 or abs(back["user_current"] - user) <= 0.001)
+        )
+        if not ok:
+            want_txt = _desc(cur["resistance"], code, user, cur["display"])
+            back_txt = _desc(
+                back["resistance"], back["max_current"], back["user_current"], back["display"]
+            )
+            raise RuntimeError(
+                f"LS350 {cmd} did not stick: wanted ({want_txt}), read back ({back_txt}). "
+                "Check it before heating."
+            )
+
+        amps = out1_limit_current(back["max_current"], back["user_current"], back["resistance"])
+        full_w = out1_full_power(back["resistance"], back["max_current"], back["user_current"])
+        return (
+            back,
+            f"LS350 Out 1 limit set to {amps:g} A ({format_power(full_w)} on R5) via {cmd}. "
+            "This limit stays in the LS350 after the run, also for other programs.",
+        )
 
     def set_heater_setup(self, resistance: int, max_current: int, user_current: float, display: int) -> str:
         resistance, max_current, display = int(resistance), int(max_current), int(display)
@@ -3550,7 +3827,7 @@ class _ToolTip:
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.4"
+    PROGRAM_VERSION = "2.4.5"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -3655,6 +3932,7 @@ class CCRTempControlGUI:
         self.ls340_high_warned = False
         self.poll_job = None
         self.start_time = time.time()
+        self._limit_lost = False             # the Out 1 limit was read once and is not known now
         self.heater_cfg = {
             'resistance': 1, 'max_current': 4, 'user_current': 0.0,
             'display': 1, 'display2': 1, 'known': False,
@@ -4211,6 +4489,13 @@ class CCRTempControlGUI:
                                          foreground=self.CLR_ACCENT_GOLD)
         self.lbl_zone_status.pack(anchor='w', padx=8, pady=(0, 4))
 
+        lim_bar = ttk.Frame(frame, style='Card.TFrame')
+        lim_bar.grid(row=5, column=0, columnspan=4, sticky='ew', padx=8, pady=(0, 4))
+        self.lbl_out1_limit = ttk.Label(lim_bar, text=OUT1_LIMIT_NOT_READ, style='Bold.TLabel')
+        self.lbl_out1_limit.pack(side='left')
+        self.lbl_out2_limit = ttk.Label(lim_bar, text=OUT2_FIXED_LIMIT_TEXT, style='Muted.TLabel')
+        self.lbl_out2_limit.pack(side='right')
+
     def _create_output_block(self, parent, n):
         w = {}
         box = ttk.Frame(parent, style='Card.TFrame')
@@ -4273,28 +4558,30 @@ class CCRTempControlGUI:
             command=self._toggle_heater_panel,
         )
         self.htr_toggle_btn.grid(row=0, column=0, sticky='ew')
-        _ToolTip(self.htr_toggle_btn, "Optional advanced settings for LS350 Output 1 HTRSET. Both CCR heaters are fixed 25 ohm loads.")
+        _ToolTip(self.htr_toggle_btn, "Optional LS350 Output 1 current limit (HTRSET 1) and display settings. Both CCR heaters are fixed 25 ohm loads.")
         frame = ttk.LabelFrame(outer, text='Heater Setup (25 ohm CCR default)')
         frame.grid_columnconfigure(3, weight=1)
         self.htr_panel_frame = frame
         r0 = ttk.Frame(frame, style='Card.TFrame')
         r0.grid(row=0, column=0, columnspan=4, sticky='w', padx=8, pady=3)
         self.htr_edit_var = tk.BooleanVar(value=False)
-        self.htr_edit_cb = ttk.Checkbutton(r0, text="Allow editing Out 1 HTRSET",
+        self.htr_edit_cb = ttk.Checkbutton(r0, text="Change Out 1 current limit",
                                            variable=self.htr_edit_var, command=self._refresh_states)
         self.htr_edit_cb.pack(side='left')
+        _ToolTip(self.htr_edit_cb, "When ticked, writes the chosen Out 1 current limit (HTRSET 1) with both heaters off and checks the read-back before heating. When unticked, HTRSET 1 is never written. This limit stays in the LS350 after the run, also for other programs.")
         ttk.Label(r0, text="Heaters: Out 1 and Out 2 fixed at 25 ohm",
                   style='Muted.TLabel').pack(side='left', padx=(14, 2))
 
         r1 = ttk.Frame(frame, style='Card.TFrame')
         r1.grid(row=1, column=0, columnspan=4, sticky='w', padx=8, pady=3)
-        ttk.Label(r1, text="Max I:").pack(side='left')
-        self.htr_cur_var = tk.StringVar(value="1.732 A")
+        ttk.Label(r1, text="Max current:").pack(side='left')
+        self.htr_cur_var = tk.StringVar(value="1 A")
         self.htr_cur_cb = ttk.Combobox(
             r1, textvariable=self.htr_cur_var, state='readonly', font=self.FONT_SMALL,
-            values=["0.707 A", "1 A", "1.414 A", "1.732 A", "User"], width=8,
+            values=list(OUT1_CURRENT_CHOICES), width=8,
         )
         self.htr_cur_cb.pack(side='left', padx=4)
+        ttk.Label(r1, text="User current (A):").pack(side='left', padx=(4, 0))
         self.htr_user_entry = self._inline_entry(r1, "1.0", 5)
         self.htr_user_entry.bind('<KeyRelease>', lambda e: self._refresh_heater_preview())
         ttk.Label(r1, text="Disp:").pack(side='left', padx=(6, 0))
@@ -4305,11 +4592,20 @@ class CCRTempControlGUI:
         for wdg in (self.htr_cur_cb, self.htr_disp_cb):
             wdg.bind('<<ComboboxSelected>>', lambda e: self._refresh_states())
 
+        r1b = ttk.Frame(frame, style='Card.TFrame')
+        r1b.grid(row=2, column=0, columnspan=4, sticky='w', padx=8, pady=2)
+        ttk.Label(r1b, text="Heater rated for (W):").pack(side='left')
+        self.htr_rated_entry = self._inline_entry(r1b, "", 7)
+        self.htr_rated_entry.bind('<KeyRelease>', lambda e: self._refresh_heater_preview())
+        _ToolTip(self.htr_rated_entry, "Optional Out 1 heater rating in watts. Checked before connecting when changing the limit, and also checked against the LS350 read-back at Start even with the box off (and before Send HTRSET 1).")
+        self.lbl_htr_out2_note = ttk.Label(r1b, text=OUT2_FIXED_LIMIT_TEXT, style='Muted.TLabel')
+        self.lbl_htr_out2_note.pack(side='left', padx=(12, 2))
+
         self.lbl_htr_preview = ttk.Label(frame, text="", style='Muted.TLabel')
-        self.lbl_htr_preview.grid(row=2, column=0, columnspan=4, sticky='w', padx=8, pady=2)
+        self.lbl_htr_preview.grid(row=3, column=0, columnspan=4, sticky='w', padx=8, pady=2)
 
         hb = ttk.Frame(frame, style='Card.TFrame')
-        hb.grid(row=3, column=0, columnspan=4, sticky='ew', padx=6, pady=(2, 6))
+        hb.grid(row=4, column=0, columnspan=4, sticky='ew', padx=6, pady=(2, 6))
         hb.grid_columnconfigure((0, 1), weight=1)
         self.htr_read_btn = ttk.Button(hb, text="Read HTRSET", command=self._read_heater_setup)
         self._mode_text(self.htr_read_btn, "Read heater setup")
@@ -4718,9 +5014,20 @@ class CCRTempControlGUI:
         edit_htr = self.htr_edit_var.get() and idle and is350
         self._set_state(self.htr_cur_cb, edit_htr, readonly_when_on=True)
         self._set_state(self.htr_user_entry, edit_htr and self.htr_cur_var.get() == "User")
+        self._set_state(self.htr_rated_entry, idle and is350)
         self._set_state(self.htr_disp_cb, edit_htr, readonly_when_on=True)
         self._set_state(self.htr_read_btn, connected and idle)
         self._set_state(self.htr_send_btn, connected and edit_htr and self.heater_cfg['known'])
+        if is350:
+            self.lbl_out2_limit.config(text=OUT2_FIXED_LIMIT_TEXT)
+            self.lbl_out2_limit.pack(side='right')
+            self.lbl_htr_out2_note.config(text=OUT2_FIXED_LIMIT_TEXT)
+            self.lbl_htr_out2_note.pack(side='left', padx=(12, 2))
+        else:
+            self.lbl_out2_limit.config(text="")
+            self.lbl_out2_limit.pack_forget()
+            self.lbl_htr_out2_note.config(text="")
+            self.lbl_htr_out2_note.pack_forget()
 
         # Section 5: sensor & front display (locked during run)
         edit_s = self.sensor_edit_var.get() and idle and is350
@@ -4743,6 +5050,7 @@ class CCRTempControlGUI:
         self._set_state(self.disp_read_btn, connected and idle and is350)
         self._set_state(self.disp_send_btn, connected and edit_s and self.display_read_ok)
 
+        self._refresh_out1_limit_label()
         self._refresh_heater_preview()
         self._refresh_rate_hint()
         self._refresh_channel_titles()
@@ -4826,18 +5134,31 @@ class CCRTempControlGUI:
                 parts.append(f"Rate table error: {e}")
         self.lbl_rate_hint.config(text="  ".join(parts))
 
+    def _watts_known(self, n):
+        """False when the limit of this heater was read once and is no longer known."""
+        return n == 2 or bool(self.heater_cfg.get('known')) or not self._limit_lost
+
+    def _range_text(self, n, code):
+        label = range_label(code, self._out_full_power(n))
+        return label if self._watts_known(n) else label.split(" (")[0]
+
     def _refresh_range_labels(self):
         if not self._ui_ready:
             return
-        values = {n: [range_label(k, self._out_full_power(n)) for k in (5, 4, 3, 2, 1)]
-                  for n in (1, 2)}
+        values = {n: [self._range_text(n, k) for k in (5, 4, 3, 2, 1)] for n in (1, 2)}
         for n, w in self.out_widgets.items():
             try:
                 code = parse_range(w['range_var'].get())
             except Exception:
                 code = 5
             w['range']['values'] = values[n]
-            w['range_var'].set(range_label(max(1, code), self._out_full_power(n)))
+            w['range_var'].set(self._range_text(n, max(1, code)))
+        if not self.heater_cfg.get('known'):
+            if self.heat_dev == "LS340":
+                self.lbl_power_legend.config(text="Loop 1: not read yet")
+            else:
+                self.lbl_power_legend.config(text=f"Out 1: not read yet | {OUT2_FIXED_LIMIT_TEXT}")
+            return
         legend = []
         for n in self._run_outs():
             full = self._out_full_power(n)
@@ -4846,26 +5167,44 @@ class CCRTempControlGUI:
             ))
         self.lbl_power_legend.config(text="\n".join(legend))
 
+    def _refresh_out1_limit_label(self):
+        if not self._ui_ready:
+            return
+        if self.heat_dev == "LS340":
+            if self.heater_cfg.get('known'):
+                at_txt = f" at {self.heater_cfg['read_at']}" if self.heater_cfg.get('read_at') else ""
+                txt = (
+                    f"Out 1 limit: LS340 Loop 1 = {format_power(self._out_full_power(1))} "
+                    f"(read from the LS340{at_txt})"
+                )
+            else:
+                txt = OUT1_LIMIT_NOT_READ
+        elif self.heater_cfg.get('known'):
+            txt = format_out1_limit_line(self.heater_cfg, self.heater_cfg.get('read_at'))
+        else:
+            txt = OUT1_LIMIT_NOT_READ
+        self.lbl_out1_limit.config(text=txt)
+
     def _refresh_heater_preview(self):
         if self.heat_dev == "LS340":
-            self.lbl_htr_preview.config(
-                text=f"LS340 Loop 1 full-scale R5 = {format_power(self._out_full_power(1))} "
-                     "(change it in the Lakeshore 340 window)")
+            if self.heater_cfg.get('known'):
+                self.lbl_htr_preview.config(
+                    text=f"LS340 Loop 1 full-scale R5 = {format_power(self._out_full_power(1))} "
+                         "(change it in the Lakeshore 340 window)")
+            else:
+                self.lbl_htr_preview.config(text="LS340 Loop 1: not read yet")
             return
-        try:
-            res, cur, user, _ = self._heater_form()
-            p1 = out1_full_power(res, cur, user)
-            p2 = out2_full_power(OUT2_DEFAULT_RESISTANCE)
-            self.lbl_htr_preview.config(
-                text=f"Full-scale R5: Out 1 = {format_power(p1)}, Out 2 = {format_power(p2)}"
-            )
-        except Exception:
-            self.lbl_htr_preview.config(text="Enter a valid user current (0.1 - 1.732 A).")
+        preview = format_out1_limit_preview(
+            self.htr_edit_var.get(),
+            self.htr_cur_var.get(),
+            self.htr_user_entry.get(),
+            self.htr_rated_entry.get(),
+        )
+        self.lbl_htr_preview.config(text=preview)
 
     def _heater_form(self):
         res = 1   # CCR heaters are fixed 25 ohm loads (HTRSET code 1)
-        cur_map = {"0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0}
-        cur = cur_map.get(self.htr_cur_var.get(), 4)
+        cur = OUT1_CURRENT_LABEL_TO_CODE.get(self.htr_cur_var.get(), 2)
         user = float(self.htr_user_entry.get()) if cur == 0 else 0.0
         disp = 2 if self.htr_disp_var.get() == "Power" else 1
         return res, cur, user, disp
@@ -5185,7 +5524,7 @@ class CCRTempControlGUI:
                     w[key].insert(0, f"{val:g}")
                 w['mout_from_program'], w['pid_typed'] = False, True
                 if rng > 0:
-                    w['range_var'].set(range_label(rng, self._out_full_power(n)))
+                    w['range_var'].set(self._range_text(n, rng))
                 self.log(f"{self.heat_dev} Out {n}: PID {p:g}/{i:g}/{d:g}, MOUT {mout:g}%, R{rng}")
         except Exception as e:
             self.log(f"ERROR reading PID: {e}")
@@ -5270,13 +5609,21 @@ class CCRTempControlGUI:
 
     # ------------------------------------------------------- heater & sensor setup
 
+    def _clear_heater_known(self):
+        """Forget the cached Out 1 limit when the link drops or before a fresh read."""
+        self.heater_cfg['known'] = False
+        self._limit_lost = True
+        self.heater_cfg.pop('read_at', None)
+        self._refresh_out1_limit_label()
+        self._refresh_range_labels()
+
     def _read_heater_setup(self, quiet=False):
         if not self.ls350.is_connected:
             return
         if self.heat_dev == "LS340":
             try:
                 cfg = self.ls350.get_heater_setup(1)
-                self.heater_cfg.update(cfg, known=True)
+                self.heater_cfg.update(cfg, known=True, read_at=datetime.now().strftime("%H:%M"))
                 self._refresh_range_labels()
                 self._refresh_states()
                 self.log(f"LS340 Loop 1: R5 = {format_power(cfg['full_w'])} ({cfg['amps']:g} A, "
@@ -5286,6 +5633,8 @@ class CCRTempControlGUI:
                     self.log(f"WARN: the LS340 heater resistance (CDISP) is {cfg['ohm']:g} ohm, but "
                              "the CCR heaters are 25 ohm: the watts shown here will be wrong.")
             except Exception as e:
+                self._clear_heater_known()
+                self._refresh_states()
                 self.log(f"ERROR reading the LS340 heater setup: {e}")
             return
         try:
@@ -5294,39 +5643,73 @@ class CCRTempControlGUI:
                 cfg['display2'] = self.ls350.get_heater_setup(2)['display']
             except Exception:
                 cfg['display2'] = 1
-            self.heater_cfg = dict(cfg, known=True)
+            self.heater_cfg = dict(cfg, known=True, read_at=datetime.now().strftime("%H:%M"))
             if cfg['resistance'] != 1:
                 self.log("WARNING: LS350 Output 1 HTRSET is 50 ohm, but the CCR heaters are "
                          "25 ohm. 'Send HTRSET 1' writes 25 ohm.")
-            names = {1: "0.707 A", 2: "1 A", 3: "1.414 A", 4: "1.732 A", 0: "User"}
-            self.htr_cur_var.set(names.get(cfg['max_current'], "1.732 A"))
-            self.htr_user_entry.config(state='normal')
-            self.htr_user_entry.delete(0, 'end')
-            self.htr_user_entry.insert(0, f"{cfg['user_current']:g}")
-            self.htr_disp_var.set("Power" if cfg['display'] == 2 else "Current")
+            if not quiet or not self.htr_edit_var.get():
+                self.htr_cur_var.set(OUT1_CODE_TO_CURRENT_LABEL.get(cfg['max_current'], "1 A"))
+                self.htr_user_entry.config(state='normal')
+                self.htr_user_entry.delete(0, 'end')
+                if cfg['max_current'] == 0:
+                    self.htr_user_entry.insert(0, f"{cfg['user_current']:g}")
+                else:
+                    self.htr_user_entry.insert(0, "1.0")
+                self.htr_disp_var.set("Power" if cfg['display'] == 2 else "Current")
+            self._refresh_out1_limit_label()
             self._refresh_range_labels()
             self._refresh_states()
             if not quiet:
                 self.log(f"HTRSET? 1 -> {cfg} (R5={format_power(self._out_full_power(1))})")
         except Exception as e:
+            self._clear_heater_known()
+            self._refresh_states()
             self.log(f"ERROR reading HTRSET: {e}")
 
     def _send_heater_setup(self):
         try:
-            res, cur, user, disp = self._heater_form()
+            cur, user, _ = validate_out1_limit_inputs(
+                True,
+                self.htr_cur_var.get(),
+                self.htr_user_entry.get(),
+                self.htr_rated_entry.get(),
+            )
+            res = 1
+            disp = 2 if self.htr_disp_var.get() == "Power" else 1
             p1 = format_power(out1_full_power(res, cur, user))
         except Exception as e:
             self.log(f"ERROR heater setup: {e}")
+            self._beep()
+            self._set_status(f"ERROR: {str(e)[:60]}", self.CLR_ACCENT_RED)
+            return
+        try:
+            r1 = self.ls350.get_heater_range(1)
+            r2 = self.ls350.get_heater_range(2)
+        except Exception as e:
+            msg = "Switch both heaters off first: the limit is never changed with a heater on."
+            self.log(f"ERROR heater setup: {msg} ({e})")
+            self._beep()
+            self._set_status(msg, self.CLR_ACCENT_RED)
+            return
+        if r1 != 0 or r2 != 0:
+            msg = "Switch both heaters off first: the limit is never changed with a heater on."
+            self.log(f"ERROR heater setup: {msg} (Out 1 R{r1}, Out 2 R{r2})")
+            self._beep()
+            self._set_status(msg, self.CLR_ACCENT_RED)
             return
         if not self._ask("Send HTRSET 1", f"Write HTRSET 1 ({OUT1_RESISTANCE[res]:g} ohm, R5={p1})?"):
             return
         try:
             cmd = self.ls350.set_heater_setup(res, cur, user, disp)
-            self.log(f"SENT: {cmd}")
-            time.sleep(0.15)
+            self.log(f"SENT: {cmd}. This limit stays in the LS350 after the run, also for other programs.")
+            self.ls350._sleep(0.15)
             self._read_heater_setup()
         except Exception as e:
-            self.log(f"ERROR sending HTRSET: {e}")
+            # The write may or may not have arrived: do not keep showing the old limit.
+            self._clear_heater_known()
+            self._refresh_states()
+            self.log(f"ERROR sending HTRSET: {e}. The Out 1 limit may have changed: "
+                     "press Read HTRSET and check it before heating.")
 
     def _sensor_type_code(self):
         label = self.sens_type_var.get()
@@ -5849,6 +6232,7 @@ class CCRTempControlGUI:
             self.ls340.close()
             self.sensor_read_input = None
             self.display_read_ok = False
+            self._clear_heater_known()
             self.lbl_conn.config(text="Disconnected (instrument states unchanged).")
             self.log("Disconnected from LS350 / LS340.")
             self._refresh_states()
@@ -5860,9 +6244,11 @@ class CCRTempControlGUI:
             self.log(f"ERROR connecting: {e}" + (f"\nHINT: {hint}" if hint else ""))
             self.ls350.close()
             self.ls340.close()
+            self._clear_heater_known()
             self._refresh_states()
 
     def _connect(self):
+        self._clear_heater_known()
         if self.heat_dev == "LS340":
             addr = self._selected_addr(self.ls340_cb)
             if not addr:
@@ -5968,6 +6354,20 @@ class CCRTempControlGUI:
     def start_ramp(self):
         if self.is_running:
             return
+        htr_limit_code, htr_limit_user, htr_rated_w = None, 0.0, None
+        if self.heat_dev == "LS350":
+            try:
+                htr_limit_code, htr_limit_user, htr_rated_w = validate_out1_limit_inputs(
+                    self.htr_edit_var.get(),
+                    self.htr_cur_var.get(),
+                    self.htr_user_entry.get(),
+                    self.htr_rated_entry.get(),
+                )
+            except ValueError as e:
+                self.log(f"ERROR starting ramp: {e}")
+                self._beep()
+                self._set_status(f"ERROR: {str(e)[:60]}", self.CLR_ACCENT_RED)
+                return
         touched = ()
         try:
             if not self.ls350.is_connected:
@@ -6106,14 +6506,30 @@ class CCRTempControlGUI:
             self.start_time = time.time()
             self._open_data_file()
 
-            # Hardware TLIMIT backstop (never raises a lower limit) and read-only Start checks
+            # Hardware TLIMIT backstop (never raises a lower limit), Out 1 limit, and read-only Start checks
             start_status_warnings = []
             if self.heat_dev == "LS350":
                 touched = (1, 2)
+                self.ls350.on_range = {1: 0, 2: 0}      # what was on before Start is no trip
                 eff_tl = None
                 if self.tlimit_var.get():
                     eff_tl, _, tl_msg = self.ls350.apply_tlimit(inp, max_temp)
                     self.log(tl_msg)
+                self._clear_heater_known()
+                if self.htr_edit_var.get():
+                    htr_cfg, lim_msg = self.ls350.apply_out1_limit(htr_limit_code, htr_limit_user)
+                    self.log(lim_msg)
+                else:
+                    htr_cfg = self.ls350.get_heater_setup(1)
+                    if htr_cfg['resistance'] != 1:
+                        self.log("WARNING: LS350 Output 1 HTRSET is 50 ohm, but the CCR heaters are "
+                                 "25 ohm. 'Send HTRSET 1' writes 25 ohm.")
+                self.heater_cfg.update(htr_cfg, known=True, read_at=datetime.now().strftime("%H:%M"))
+                self._refresh_out1_limit_label()
+                self._refresh_range_labels()
+                check_out1_rated_power(htr_cfg, htr_rated_w)
+                for note in out1_start_notes(htr_cfg):
+                    self.log(note)
                 for w in self.ls350.start_warnings(inp, target, max_temp, tlimit_k=eff_tl):
                     self.log(f"WARN: {w}")
                     if w.startswith(self.ls350.START_STATUS_WARNING_PREFIXES):
@@ -6216,6 +6632,8 @@ class CCRTempControlGUI:
                 self._set_status(f"HEATER OFF NOT CONFIRMED — CHECK {self.heat_dev} FRONT PANEL", self.CLR_ACCENT_RED)
             else:
                 self._set_status(f"ERROR: {str(e)[:60]}", self.CLR_ACCENT_RED)
+            self._refresh_out1_limit_label()
+            self._refresh_range_labels()
             self._refresh_states()
             if self.ls350.is_connected:
                 self._schedule_poll(500)
@@ -6297,6 +6715,7 @@ class CCRTempControlGUI:
             self.log(f"Idle read stopped: {e}")
             self.ls350.close()
             self.ls340.close()
+            self._clear_heater_known()
             self._refresh_states()
             return
         ta, tb, sa, sb = self.ls340.read_ab()
@@ -6846,6 +7265,8 @@ class CCRTempControlGUI:
             return "not used"
         if rng == 0:
             return f"off ({pct:.1f}%)"
+        if not self._watts_known(n):
+            return f"{pct:.1f}% R{rng}\nW not known"
         full = range_power(rng, self._out_full_power(n))
         disp_pow = self._display_flags()[n - 1]
         watts = watts_from_output(pct, full, display_is_power=disp_pow)

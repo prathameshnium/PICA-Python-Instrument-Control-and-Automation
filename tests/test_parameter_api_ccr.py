@@ -465,5 +465,46 @@ def test_stage2b_heating_dry_run_shows_315_and_tlimit_on_without_writing():
         assert by_name[smax_key] == "315", (rel, smax_key, by_name.get(smax_key))
 
 
+def test_stage3_heating_dry_run_lists_and_sets_out1_limit_without_writing():
+    """Stage 3: all 10 CCR heating programs expose the Out 1 current limit fields
+    via the Parameter API, allow setting them, and --check writes nothing."""
+    heating = [
+        (rel, cls_name) for rel, cls_name in sup.CCR_MODULES
+        if "Sensing" not in rel and "Passive" not in rel
+    ]
+    assert len(heating) == 10
+    for rel, cls_name in heating:
+        spy = []
+        mod, app, root = sup.build_gui(rel, cls_name, start_spy=spy)
+        fake_visa = mock.MagicMock(name="pyvisa")
+        patches = [mock.patch.dict(sys.modules, {"pyvisa": fake_visa})]
+        for attr in ("pyvisa", "pv"):
+            if hasattr(mod, attr):
+                patches.append(mock.patch.object(mod, attr, fake_visa))
+        sets = [
+            ("Change Out 1 current limit", "on"),
+            ("Max current", "User"),
+            ("User current (A)", "1.2"),
+            ("Heater rated for (W)", "50"),
+        ]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            report = mod.api_check(app, root, sets)
+        assert report["errors"] == [] and report["started"] is False and spy == [], (rel, report)
+        assert not fake_visa.ResourceManager.called, rel
+        before = {f["name"]: f for f in report["fields"]}
+        assert before["Change Out 1 current limit"]["value"] == "off", rel
+        assert before["Max current"]["disabled"] is True, rel
+        assert before["User current (A)"]["value"] == "1.0", rel
+        assert before["User current (A)"]["disabled"] is True, rel
+        assert before["Heater rated for (W)"]["value"] == "", rel
+        assert before["Heater rated for (W)"]["disabled"] is False, rel
+        assert app.htr_edit_var.get() is True, rel
+        assert app.htr_cur_var.get() == "User", rel
+        assert app.htr_user_entry.get() == "1.2", rel
+        assert app.htr_rated_entry.get() == "50", rel
+
+
 if __name__ == "__main__":
     sup.run_module_tests(dict(globals()))

@@ -37,7 +37,8 @@ def end_of_run(r, monkeypatch):
     """The window part of the end of a run. -> (banner, console, close warnings)"""
     g = r.g
     for name in ("root", "lbl_heater_pill", "lbl_status", "_beep", "_redraw_plots", "_refresh_states",
-                 "lbl_zone_status", "_handle_point", "_update_heater_indicator", "_passive_word"):
+                 "lbl_zone_status", "lbl_power_legend", "lbl_out1_limit",
+                 "_handle_point", "_update_heater_indicator", "_passive_word"):
         setattr(g, name, MagicMock())
     console, warned = [], []
     g.log = console.append

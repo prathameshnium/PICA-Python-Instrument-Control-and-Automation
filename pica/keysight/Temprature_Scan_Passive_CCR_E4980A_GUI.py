@@ -190,6 +190,16 @@ OUT1_MAX_CURRENT = {1: 0.707, 2: 1.0, 3: 1.414, 4: 1.732}   # 0 = user
 OUT1_CURRENT_LIMIT = {1: 1.732, 2: 1.0}
 OUT1_COMPLIANCE_V = 50.0
 OUT1_USER_CURRENT_RANGE = (0.1, 1.732)
+OUT1_CURRENT_CHOICES = ("0.707 A", "1 A", "1.414 A", "1.732 A", "User")
+OUT1_CURRENT_LABEL_TO_CODE = {
+    "0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0,
+}
+OUT1_CODE_TO_CURRENT_LABEL = {
+    1: "0.707 A", 2: "1 A", 3: "1.414 A", 4: "1.732 A", 0: "User",
+}
+OUT1_LIMIT_NOT_READ = "Out 1 limit: not read yet"
+OUT2_FIXED_LIMIT_TEXT = "Out 2: fixed at 0.1 A (0.25 W)"
+OUT1_RATED_W_TOL = 1e-6
 OUT2_MAX_CURRENT = 0.1
 OUT2_COMPLIANCE_V = 10.0
 OUT2_DEFAULT_RESISTANCE = 25.0      # 0.1^2 * 25 = 0.25 W on range 5
@@ -352,6 +362,153 @@ def format_power(watts: float) -> str:
     if watts >= 1e-3:
         return f"{watts * 1e3:.3g} mW"
     return f"{watts * 1e6:.3g} uW"
+
+
+def out1_limit_current(max_current_code: int, user_current: float = 0.0, resistance_code: int = 1) -> float:
+    """Effective Output 1 current limit (A) for an HTRSET setting."""
+    code = int(max_current_code)
+    res = int(resistance_code)
+    i = float(user_current) if code == 0 else OUT1_MAX_CURRENT[code]
+    return min(i, OUT1_CURRENT_LIMIT[res])
+
+
+def format_out1_limit_line(
+    htr_cfg: Optional[Dict[str, Any]], read_at: Optional[str] = None
+) -> str:
+    """Always-visible Out 1 limit line from a read-back HTRSET dict."""
+    if not htr_cfg:
+        return OUT1_LIMIT_NOT_READ
+    res = int(htr_cfg["resistance"])
+    code = int(htr_cfg["max_current"])
+    user = float(htr_cfg.get("user_current", 0.0))
+    amps = out1_limit_current(code, user, res)
+    watts = out1_full_power(res, code, user)
+    t_str = read_at if read_at is not None else htr_cfg.get("read_at")
+    at_part = f" at {t_str}" if t_str else ""
+    return f"Out 1 limit: {amps:g} A = {format_power(watts)} on R5 (read from the LS350{at_part})"
+
+
+def validate_out1_limit_inputs(
+    change_on: bool,
+    choice: str,
+    user_text: str,
+    rated_text: str = "",
+) -> Tuple[Optional[int], float, Optional[float]]:
+    """Validate typed Out 1 current limit and heater rating fields before connecting.
+
+    Heater rated for (W) is always validated even when change_on is False so it
+    also protects against an already-high LS350 limit at Start.
+    Returns (max_current_code_or_None, user_current_a, rated_w_or_None).
+    """
+    rated_w: Optional[float] = None
+    raw_r = str(rated_text or "").strip()
+    if raw_r:
+        try:
+            rated_w = float(raw_r)
+        except ValueError:
+            raise ValueError(
+                "Heater rated for (W) must be a number above 0, or left empty."
+            ) from None
+        if not math.isfinite(rated_w) or rated_w <= 0.0:
+            raise ValueError(
+                "Heater rated for (W) must be above 0, or left empty."
+            )
+
+    if not change_on:
+        return None, 0.0, rated_w
+    key = str(choice or "").strip()
+    if key not in OUT1_CURRENT_LABEL_TO_CODE:
+        raise ValueError(
+            f"Max current must be one of: {', '.join(OUT1_CURRENT_CHOICES)}."
+        )
+    code = OUT1_CURRENT_LABEL_TO_CODE[key]
+    lo, hi = OUT1_USER_CURRENT_RANGE
+    if code == 0:
+        raw_u = str(user_text or "").strip()
+        try:
+            user = float(raw_u)
+        except ValueError:
+            raise ValueError(
+                f"User current (A) must be a number between {lo:g} and {hi:g} A."
+            ) from None
+        if not math.isfinite(user) or not (lo <= user <= hi):
+            raise ValueError(
+                f"User current (A) must be between {lo:g} and {hi:g} A (got {raw_u})."
+            )
+        amps = user
+    else:
+        user = 0.0
+        amps = OUT1_MAX_CURRENT[code]
+
+    if rated_w is not None:
+        power_w = amps ** 2 * OUT1_RESISTANCE[1]
+        if power_w > rated_w + OUT1_RATED_W_TOL:
+            raise ValueError(
+                f"Out 1 limit {amps:g} A gives {power_w:.3g} W into 25 ohm, "
+                f"above Heater rated for ({rated_w:g} W). Nothing was written."
+            )
+    return code, user, rated_w
+
+
+def check_out1_rated_power(htr_cfg: Dict[str, Any], rated_w: Optional[float]) -> None:
+    """Refuse Start when the read-back Out 1 limit exceeds Heater rated for (W)."""
+    if rated_w is None:
+        return
+    amps = out1_limit_current(
+        htr_cfg["max_current"], htr_cfg["user_current"], htr_cfg["resistance"]
+    )
+    power_w = amps ** 2 * OUT1_RESISTANCE[1]
+    if power_w > float(rated_w) + OUT1_RATED_W_TOL:
+        raise RuntimeError(
+            f"The LS350 limit {amps:g} A gives {format_power(power_w)}, "
+            f"above Heater rated for ({float(rated_w):g} W). Lower the limit first."
+        )
+
+
+def format_out1_limit_preview(
+    change_on: bool, choice: str, user_text: str, rated_text: str = ""
+) -> str:
+    """Live power preview text as the user selects or types an Out 1 limit."""
+    if not change_on:
+        try:
+            _, _, rated_w = validate_out1_limit_inputs(False, choice, user_text, rated_text)
+        except ValueError as e:
+            return str(e)
+        if rated_w is not None:
+            return f"Heater rating guard: <= {rated_w:g} W (checked at Start)"
+        return ""
+    try:
+        code, user, rated_w = validate_out1_limit_inputs(True, choice, user_text, rated_text)
+    except ValueError as e:
+        return str(e)
+    amps = out1_limit_current(code, user, 1)
+    p5 = out1_full_power(1, code, user)
+    p4 = range_power(4, p5)
+    base = f"Selected Out 1: {amps:g} A = {format_power(p5)} on R5 (R4 = {format_power(p4)})"
+    if rated_w is not None:
+        base += f" (<= {rated_w:g} W rating)"
+    return base
+
+
+def out1_start_notes(htr_cfg: Dict[str, Any]) -> List[str]:
+    """Plain log notes at Start for the read-back Out 1 HTRSET (never writes)."""
+    notes: List[str] = []
+    amps = out1_limit_current(
+        htr_cfg["max_current"], htr_cfg["user_current"], htr_cfg["resistance"]
+    )
+    if amps > 1.0 + 1e-6:
+        p_est = round(30.0 / amps, 1)
+        m_est = round(10.0 / amps, 1)
+        notes.append(
+            f"The preset PID is meant for 1 A. At {amps:g} A use about "
+            f"P = {p_est:g}, MOUT = {m_est:g} %."
+        )
+    if int(htr_cfg.get("display", 1)) == 2:
+        notes.append(
+            "This LS350 shows heater output as power: "
+            "the default P and MOUT were made for current display."
+        )
+    return notes
 
 
 def range_label(code: int, full_power_w: float) -> str:
@@ -1480,13 +1637,132 @@ class LS350Control:
     # -- Heater setup, sensor, curves, display, TLIMIT --
 
     def get_heater_setup(self, output: int = 1) -> Dict[str, Any]:
-        parts = self._fields(f"HTRSET? {output}", 4)
-        return {
-            "resistance": int(float(parts[0])),
-            "max_current": int(float(parts[1])),
-            "user_current": float(parts[2]),
-            "display": int(float(parts[3])),
-        }
+        cmd = f"HTRSET? {int(output)}"
+
+        def _parse_htrset(raw: str) -> Dict[str, Any]:
+            parts = [p.strip() for p in str(raw or "").split(",")]
+            if len(parts) != 4:
+                raise ValueError(f"unexpected reply to {cmd}: '{str(raw or '').strip()}'")
+            res = self._parse_int_token(parts[0], cmd)
+            max_cur = self._parse_int_token(parts[1], cmd)
+            user_cur = float(parts[2])
+            disp = self._parse_int_token(parts[3], cmd)
+            if not math.isfinite(user_cur) or user_cur < 0.0:
+                raise ValueError(
+                    f"invalid user current in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            if res not in OUT1_RESISTANCE:
+                raise ValueError(
+                    f"unexpected resistance code {res} in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            if max_cur not in (0, 1, 2, 3, 4):
+                raise ValueError(
+                    f"unexpected max current code {max_cur} in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            if disp not in (1, 2):
+                raise ValueError(
+                    f"unexpected display code {disp} in reply to {cmd}: '{str(raw or '').strip()}'"
+                )
+            return {
+                "resistance": res,
+                "max_current": max_cur,
+                "user_current": user_cur,
+                "display": disp,
+            }
+
+        return self._query_parsed(cmd, _parse_htrset)
+
+    def apply_out1_limit(
+        self, max_current: int, user_current: float = 0.0
+    ) -> Tuple[Dict[str, Any], str]:
+        """Safely change LS350 Output 1 current limit (HTRSET 1) with read-back.
+
+        Steps:
+          1. Read HTRSET? 1 (strict parse, keeping resistance and display).
+          2. Refuse without writing if resistance is not 1 (25 ohm).
+          3. If the setting already matches the wanted limit, write nothing.
+          4. Turn both outputs OFF (RANGE 1,0 and RANGE 2,0, each read back).
+          5. Write HTRSET 1, wait 0.15 s, read HTRSET? 1 back and compare.
+             Raises RuntimeError naming wanted and read-back values on mismatch.
+        Returns (read_back_setup, log_message).
+        """
+        code = int(max_current)
+        if code not in (0, 1, 2, 3, 4):
+            raise ValueError("max current code must be 0 (User) or 1-4")
+        lo, hi = OUT1_USER_CURRENT_RANGE
+        if code == 0:
+            user = float(user_current)
+            if not math.isfinite(user) or not (lo <= user <= hi):
+                raise ValueError(
+                    f"User current (A) must be between {lo:g} and {hi:g} A."
+                )
+        else:
+            user = 0.0
+
+        cur = self.get_heater_setup(1)
+        if cur["resistance"] != 1:
+            ohm = OUT1_RESISTANCE.get(cur["resistance"], cur["resistance"])
+            raise RuntimeError(
+                f"Out 1 current limit not changed: LS350 HTRSET? 1 reports "
+                f"{ohm:g} ohm (code {cur['resistance']}), not 25 ohm (code 1). "
+                "Set HTRSET 1 to 25 ohm on the front panel first."
+            )
+
+        same_code = cur["max_current"] == code
+        same_user = (code != 0) or (abs(cur["user_current"] - user) <= 0.001)
+        if same_code and same_user:
+            amps = out1_limit_current(cur["max_current"], cur["user_current"], cur["resistance"])
+            full_w = out1_full_power(cur["resistance"], cur["max_current"], cur["user_current"])
+            return (
+                cur,
+                f"LS350 Out 1 limit already at {amps:g} A "
+                f"({format_power(full_w)} on R5); HTRSET 1 not written.",
+            )
+
+        # Never change the current limit while either heater output is on.
+        for n in (1, 2):
+            self.set_heater_range(n, 0)
+
+        want_amps = out1_limit_current(code, user, cur["resistance"])
+        want_w = out1_full_power(cur["resistance"], code, user)
+        try:
+            cmd = self.set_heater_setup(cur["resistance"], code, user, cur["display"])
+            self._sleep(0.15)
+            back = self.get_heater_setup(1)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Out 1 limit not confirmed, may now be {want_amps:g} A ({format_power(want_w)}). "
+                f"Check it before heating. HTRSET 1 was sent, but not read back. ({exc})"
+            ) from exc
+
+        def _desc(res_c: int, cur_c: int, usr_a: float, disp_c: int) -> str:
+            lbl = OUT1_CODE_TO_CURRENT_LABEL.get(cur_c, f"code {cur_c}")
+            extra = f" ({usr_a:.3f} A)" if cur_c == 0 else ""
+            return f"res={res_c}, max_current={cur_c} [{lbl}{extra}], display={disp_c}"
+
+        ok = (
+            back["resistance"] == cur["resistance"]
+            and back["max_current"] == code
+            and back["display"] == cur["display"]
+            and (code != 0 or abs(back["user_current"] - user) <= 0.001)
+        )
+        if not ok:
+            want_txt = _desc(cur["resistance"], code, user, cur["display"])
+            back_txt = _desc(
+                back["resistance"], back["max_current"], back["user_current"], back["display"]
+            )
+            raise RuntimeError(
+                f"LS350 {cmd} did not stick: wanted ({want_txt}), read back ({back_txt}). "
+                "Check it before heating."
+            )
+
+        amps = out1_limit_current(back["max_current"], back["user_current"], back["resistance"])
+        full_w = out1_full_power(back["resistance"], back["max_current"], back["user_current"])
+        return (
+            back,
+            f"LS350 Out 1 limit set to {amps:g} A ({format_power(full_w)} on R5) via {cmd}. "
+            "This limit stays in the LS350 after the run, also for other programs.",
+        )
 
     def set_heater_setup(self, resistance: int, max_current: int, user_current: float, display: int) -> str:
         resistance, max_current, display = int(resistance), int(max_current), int(display)

@@ -609,6 +609,10 @@ def test_h3_11_ccr_guis_reject_nan_params(rel_path, cls_name, bad_field, monkeyp
     gui.entries = entries
     gui.rate_table_entry = _Entry("")
     gui.rate_cap_var = MagicMock(get=lambda: False)
+    gui.htr_edit_var = MagicMock(get=lambda: False)
+    gui.htr_cur_var = MagicMock(get=lambda: "1 A")
+    gui.htr_user_entry = _Entry("1.0")
+    gui.htr_rated_entry = _Entry("")
 
     gui.start_measurement()
     assert gui.is_running is False

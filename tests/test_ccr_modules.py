@@ -2418,6 +2418,259 @@ def test_stage2b_start_warnings_all_checks_and_failed_reads():
         assert not any("could not read" in w for w in warns4), warns4
 
 
+def test_stage3_get_heater_setup_strict_parsing_and_retry():
+    """HTRSET? uses strict parsing (_query_parsed/_parse_int_token) with lab \\r\\n replies:
+    a foreign reply once is cleared and retried; always foreign or silent raises."""
+    class SeqInst:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.clears = 0
+            self.queries = []
+
+        def query(self, cmd):
+            self.queries.append(cmd)
+            val = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+            if isinstance(val, Exception):
+                raise val
+            return val
+
+        def write(self, cmd):
+            pass
+
+        def clear(self):
+            self.clears += 1
+
+    from unittest.mock import MagicMock
+
+    # 1. Lab-formatted reply with \r\n and leading sign
+    ctl = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl.lakeshore = SeqInst(["1,2,+0.100,1\r\n"])
+    cfg = ctl.get_heater_setup(1)
+    assert cfg == {"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1}
+    assert ctl.lakeshore.clears == 0
+
+    # 2. Foreign reply once (*IDN? or PID?) -> cleared and retried -> succeeds
+    for bad in ("LSCI,MODEL350,LSA2503,1.7\r\n", "+0030.0,+0010.0,+000.0\r\n", "1,2,3,4,5\r\n", "1.0,2,+0.100,1\r\n"):
+        ctl2 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+        ctl2.lakeshore = SeqInst([bad, "1,2,+0.100,1\r\n"])
+        cfg2 = ctl2.get_heater_setup(1)
+        assert cfg2["max_current"] == 2 and ctl2.lakeshore.clears == 1, (bad, cfg2)
+
+    # 3. Foreign reply always -> raises ValueError
+    ctl3 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl3.lakeshore = SeqInst(["LSCI,MODEL350,LSA2503,1.7\r\n"])
+    try:
+        ctl3.get_heater_setup(1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Always-foreign HTRSET? reply was accepted")
+
+    # 4. Silent HTRSET? -> raises timeout
+    ctl4 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl4.lakeshore = SeqInst([RuntimeError("VI_ERROR_TMO")])
+    try:
+        ctl4.get_heater_setup(1)
+    except RuntimeError as e:
+        assert "VI_ERROR_TMO" in str(e)
+    else:
+        raise AssertionError("Silent HTRSET? did not raise")
+
+
+def test_stage3_apply_out1_limit_all_cases():
+    """Unit tests for LS350Control.apply_out1_limit: normal write, already-set
+    no-op, 50 ohm refusal, stuck RANGE refusal, wrong read-back, display kept."""
+    from unittest.mock import MagicMock
+
+    class HtrSim:
+        def __init__(self, htrset="1,2,+0.100,1", r1=5, r2=0, sticky=True, stuck_r1=False):
+            self.htrset = htrset
+            self.r = {1: r1, 2: r2}
+            self.sticky = sticky
+            self.stuck_r1 = stuck_r1
+            self.log = []
+
+        def write(self, cmd):
+            self.log.append(cmd)
+            head, _, args = cmd.partition(" ")
+            parts = [p.strip() for p in args.split(",")]
+            if head == "RANGE":
+                out, val = int(parts[0]), int(parts[1])
+                if not (out == 1 and self.stuck_r1):
+                    self.r[out] = val
+            elif head == "HTRSET" and self.sticky:
+                self.htrset = f"{parts[1]},{parts[2]},+{float(parts[3]):.3f},{parts[4]}"
+
+        def query(self, cmd):
+            self.log.append(cmd)
+            if cmd == "HTRSET? 1":
+                return self.htrset + "\r\n"
+            if cmd.startswith("RANGE?"):
+                return f"{self.r[int(cmd.split()[1])]}\r\n"
+            raise AssertionError(cmd)
+
+        def clear(self):
+            pass
+
+    # 1. Change 1 A -> 1.414 A (keeping display=2 Power): RANGE 1,0 and 2,0 before HTRSET, sleeps 0.15 s
+    sleeps = []
+    sim = HtrSim(htrset="1,2,+0.100,2", r1=5, r2=4)
+    ctl = M.LS350Control(resource_manager=MagicMock(), sleep_fn=sleeps.append)
+    ctl.lakeshore = sim
+    back, msg = ctl.apply_out1_limit(3, 0.0)
+    assert back == {"resistance": 1, "max_current": 3, "user_current": 0.0, "display": 2}
+    assert "HTRSET 1,1,3,0.000,2" in msg
+    assert "This limit stays in the LS350 after the run, also for other programs." in msg
+    assert 0.15 in sleeps
+    w_idx = sim.log.index("HTRSET 1,1,3,0.000,2")
+    assert sim.log.index("RANGE 1,0") < w_idx and sim.log.index("RANGE 2,0") < w_idx
+    assert sim.r == {1: 0, 2: 0}
+
+    # 2. User 1.2 A
+    sim_u = HtrSim(htrset="1,2,+0.100,1", r1=0, r2=0)
+    ctl_u = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_u.lakeshore = sim_u
+    back_u, msg_u = ctl_u.apply_out1_limit(0, 1.2)
+    assert back_u["max_current"] == 0 and abs(back_u["user_current"] - 1.2) < 1e-6
+    assert "HTRSET 1,1,0,1.200,1" in sim_u.log and "36 W" in msg_u
+
+    # 3. Already at wanted limit (preset or User within 0.001 A) -> writes NOTHING
+    sim_same = HtrSim(htrset="1,2,+0.100,1", r1=0, r2=0)
+    ctl_same = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_same.lakeshore = sim_same
+    back_s, msg_s = ctl_same.apply_out1_limit(2, 0.0)
+    assert back_s["max_current"] == 2 and "not written" in msg_s
+    assert not any(c.startswith(("HTRSET 1,", "RANGE ")) for c in sim_same.log)
+
+    sim_same_u = HtrSim(htrset="1,0,+1.200,1", r1=0, r2=0)
+    ctl_same_u = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_same_u.lakeshore = sim_same_u
+    back_su, msg_su = ctl_same_u.apply_out1_limit(0, 1.2005)
+    assert back_su["max_current"] == 0 and "not written" in msg_su
+    assert not any(c.startswith("HTRSET 1,") for c in sim_same_u.log)
+
+    # 4. Resistance is 50 ohm (code 2) -> refuses without writing
+    sim_50 = HtrSim(htrset="2,2,+0.100,1")
+    ctl_50 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_50.lakeshore = sim_50
+    try:
+        ctl_50.apply_out1_limit(3, 0.0)
+    except RuntimeError as e:
+        assert "50 ohm" in str(e) and "25 ohm" in str(e)
+    else:
+        raise AssertionError("50 ohm HTRSET was overwritten")
+    assert not any(c.startswith("HTRSET 1,") for c in sim_50.log)
+
+    # 5. RANGE 1 does not go to 0 -> refuses without writing HTRSET 1
+    sim_stuck = HtrSim(htrset="1,2,+0.100,1", r1=5, stuck_r1=True)
+    ctl_stuck = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_stuck.lakeshore = sim_stuck
+    try:
+        ctl_stuck.apply_out1_limit(3, 0.0)
+    except RuntimeError as e:
+        assert "RANGE 1,0 did not stick" in str(e)
+    else:
+        raise AssertionError("HTRSET written while RANGE 1 != 0")
+    assert not any(c.startswith("HTRSET 1,") for c in sim_stuck.log)
+
+    # 6. Wrong read-back -> RuntimeError names both wanted and read-back values + check note
+    sim_nostick = HtrSim(htrset="1,2,+0.100,1", sticky=False)
+    ctl_ns = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_ns.lakeshore = sim_nostick
+    try:
+        ctl_ns.apply_out1_limit(3, 0.0)
+    except RuntimeError as e:
+        txt = str(e)
+        assert "did not stick" in txt and "1.414 A" in txt and "1 A" in txt and "Check it before heating." in txt, txt
+    else:
+        raise AssertionError("Non-sticky HTRSET did not raise")
+
+    # 7. Write arrives, read-back times out -> clear unconfirmed-limit RuntimeError
+    sim_lost_rb = HtrSim(htrset="1,2,+0.100,1")
+    orig_q = sim_lost_rb.query
+    htr_wrote = [False]
+    orig_w = sim_lost_rb.write
+
+    def w_mark(cmd):
+        orig_w(cmd)
+        if cmd.startswith("HTRSET "):
+            htr_wrote[0] = True
+
+    def q_fail_after(cmd):
+        if cmd == "HTRSET? 1" and htr_wrote[0]:
+            raise RuntimeError("VI_ERROR_TMO")
+        return orig_q(cmd)
+
+    sim_lost_rb.write = w_mark
+    sim_lost_rb.query = q_fail_after
+    ctl_lr = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl_lr.lakeshore = sim_lost_rb
+    try:
+        ctl_lr.apply_out1_limit(3, 0.0)
+    except RuntimeError as e:
+        txt = str(e)
+        assert (
+            txt.startswith("Out 1 limit not confirmed, may now be 1.414 A (50 W). ")   # fits the 60 character status line
+            and "HTRSET 1 was sent, but not read back." in txt
+            and "VI_ERROR_TMO" in txt
+        ), txt
+    else:
+        raise AssertionError("Lost read-back after HTRSET write did not raise")
+
+
+def test_stage3_validate_out1_limit_inputs_and_notes():
+    assert M.validate_out1_limit_inputs(False, "1.732 A", "bad", "") == (None, 0.0, None)
+    assert M.validate_out1_limit_inputs(False, "1.732 A", "bad", "25") == (None, 0.0, 25.0)
+    assert M.validate_out1_limit_inputs(True, "1 A", "", "25") == (2, 0.0, 25.0)
+    assert M.validate_out1_limit_inputs(True, "User", "1.2", "36") == (0, 1.2, 36.0)
+    for args in (
+        (False, "1 A", "", "0"),
+        (False, "1 A", "", "-5"),
+        (False, "1 A", "", "abc"),
+        (True, "User", "0.09", ""),
+        (True, "User", "1.733", ""),
+        (True, "User", "abc", ""),
+        (True, "User", "nan", ""),
+        (True, "1 A", "", "0"),
+        (True, "1 A", "", "-5"),
+        (True, "1 A", "", "abc"),
+        (True, "1.414 A", "", "25"),
+        (True, "User", "1.01", "25"),
+    ):
+        try:
+            M.validate_out1_limit_inputs(*args)
+        except ValueError:
+            continue
+        raise AssertionError(f"Accepted invalid args: {args}")
+
+    # check_out1_rated_power (protects even with box off)
+    M.check_out1_rated_power({"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1}, None)
+    M.check_out1_rated_power({"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1}, 25.0)
+    try:
+        M.check_out1_rated_power({"resistance": 1, "max_current": 3, "user_current": 0.0, "display": 1}, 25.0)
+    except RuntimeError as e:
+        assert str(e) == "The LS350 limit 1.414 A gives 50 W, above Heater rated for (25 W). Lower the limit first."
+    else:
+        raise AssertionError("check_out1_rated_power accepted 50 W > 25 W")
+
+    assert M.format_out1_limit_line(None) == "Out 1 limit: not read yet"
+    assert M.format_out1_limit_line(
+        {"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1}
+    ) == "Out 1 limit: 1 A = 25 W on R5 (read from the LS350)"
+    assert M.format_out1_limit_line(
+        {"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1}, "14:05"
+    ) == "Out 1 limit: 1 A = 25 W on R5 (read from the LS350 at 14:05)"
+    assert M.format_out1_limit_preview(False, "1.732 A", "1.0", "") == ""
+    assert "36 W" in M.format_out1_limit_preview(True, "User", "1.2", "")
+
+    n1 = M.out1_start_notes({"resistance": 1, "max_current": 2, "user_current": 0.1, "display": 1})
+    assert n1 == []
+    n2 = M.out1_start_notes({"resistance": 1, "max_current": 3, "user_current": 0.0, "display": 2})
+    assert len(n2) == 2
+    assert "The preset PID is meant for 1 A. At 1.414 A use about P = 21.2, MOUT = 7.1 %." in n2[0]
+    assert "This LS350 shows heater output as power: the default P and MOUT were made for current display" in n2[1]
+
+
 if __name__ == "__main__":
     failures = 0
     for _name, _fn in sorted(globals().items()):
