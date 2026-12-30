@@ -437,5 +437,33 @@ def test_api_main_returns_1_and_prints_outcome_on_error_or_rejected_start():
     ) in err.getvalue()
 
 
+def test_stage2b_heating_dry_run_shows_315_and_tlimit_on_without_writing():
+    """Stage 2B: --check dry run on all 10 CCR heating programs reports
+    Safety Max / Safety Cutoff = 315 and LS350 TLIMIT = True, and opens no VISA."""
+    heating = [
+        (rel, cls_name) for rel, cls_name in sup.CCR_MODULES
+        if "Sensing" not in rel and "Passive" not in rel
+    ]
+    assert len(heating) == 10
+    for rel, cls_name in heating:
+        spy = []
+        mod, app, root = sup.build_gui(rel, cls_name, start_spy=spy)
+        fake_visa = mock.MagicMock(name="pyvisa")
+        patches = [mock.patch.dict(sys.modules, {"pyvisa": fake_visa})]
+        for attr in ("pyvisa", "pv"):
+            if hasattr(mod, attr):
+                patches.append(mock.patch.object(mod, attr, fake_visa))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            report = mod.api_check(app, root, [])
+        assert report["errors"] == [] and report["started"] is False and spy == [], (rel, report)
+        assert not fake_visa.ResourceManager.called, rel
+        by_name = {f["name"]: f["value"] for f in report["fields"]}
+        assert by_name["LS350 TLIMIT"] == "on", (rel, by_name)
+        smax_key = next(k for k in by_name if k.lower() in ("safety max", "safety cutoff (k)", "max_temp"))
+        assert by_name[smax_key] == "315", (rel, smax_key, by_name.get(smax_key))
+
+
 if __name__ == "__main__":
     sup.run_module_tests(dict(globals()))

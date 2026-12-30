@@ -180,8 +180,8 @@ class FakeInst:
             self.state["RANGE?"] = parts[0]
         elif head == "OUTMODE":
             self.state[f"OUTMODE? {parts[0]}"] = ",".join(parts[1:])
-        elif head == "SETP" and len(parts) == 2:
-            self.state[f"SETP? {parts[0]}"] = parts[1]
+        elif head in ("SETP", "TLIMIT") and len(parts) == 2:
+            self.state[f"{head}? {parts[0]}"] = parts[1]
 
     def query(self, cmd):
         self.queries.append(cmd)

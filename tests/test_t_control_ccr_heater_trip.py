@@ -1449,7 +1449,15 @@ class _LabFormattedLS350(_LabOutmodeSim):
             return "0\r\n"
         if cmd.startswith("TLIMIT?"):
             self.sent.append(cmd)
-            return "+0315\r\n"
+            ch = cmd.split()[1].strip().upper()
+            return f"+{self.tlimit.get(ch, 0):04d}\r\n"
+        if cmd.startswith("INCRV?"):
+            self.sent.append(cmd)
+            return "21\r\n"
+        if cmd.startswith("CRVHDR?"):
+            self.sent.append(cmd)
+            n = int(cmd.split()[1])
+            return f"{self.crvhdr.get(n, '               ,          ,0,+000.000,1')}\r\n"
         return super().query(cmd)
 
 
@@ -1682,3 +1690,404 @@ def test_t_control_fixed_mode_defaults_start_on_lab_fake(tmp_path):
     assert g.is_running, g.logs
     _check_default_preset_writes(sim.sent, ("H1 fixed", 4.0))
     assert any(w == "RAMP 1,1,1" or w == "RAMP 1,1,1.0" or w.startswith("RAMP 1,1,1") for w in sim.sent), sim.sent
+
+
+# ------------------------------------------------ Stage 2B: safe TLIMIT defaults
+
+def _run_stage2b_program(
+    rel,
+    tmp_path,
+    monkeypatch,
+    *,
+    tlimit_on=True,
+    cutoff=315.0,
+    target=25.0,
+    init_tlimit=None,
+    tlimit_sticky=True,
+    crv_limit=325.0,
+    out3_mode="0,0,0",
+    fail_query=None,
+    step_extra=None,
+):
+    """Run Start of one of the 10 CCR heating programs against a lab-formatted,
+    single-input simulated LS350. Returns (writes, logs, statuses, errors, popups, end_ranges)."""
+    init_tl = dict({"A": 0, "B": 0, "C": 0, "D": 0}, **(init_tlimit or {}))
+    crvhdr_reply = f"CX-1050-CU     ,X12345    ,4,+{crv_limit:.3f},1\r\n"
+    popups = []
+
+    if rel == _T_CONTROL:
+        mod_rel, cls = sup.CCR_MODULES[0]
+        mod, g, _root = sup.build_gui(mod_rel, cls)
+        monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+
+        class Stage2BSim(_LabFormattedLS350):
+            def __init__(self):
+                super().__init__(t0=10.0)
+                self.tlimit = dict(init_tl)
+                self.outmode[3] = out3_mode
+                self.crvhdr[21] = crvhdr_reply.strip()
+
+            def write(self, cmd):
+                if cmd.startswith("TLIMIT ") and not tlimit_sticky:
+                    self.sent.append(cmd)
+                    return
+                super().write(cmd)
+
+            def query(self, cmd):
+                if fail_query and cmd.startswith(fail_query):
+                    self.sent.append(cmd)
+                    raise RuntimeError("VI_ERROR_TMO")
+                return super().query(cmd)
+
+        sim = Stage2BSim()
+        g.save_dir = str(tmp_path)
+        g.ctrl_mode_var.set(mod.CTRL_350)
+        g._on_ctrl_mode_changed()
+        g.tlimit_var.set(tlimit_on)
+        g.entries["max_temp"].delete(0, "end")
+        g.entries["max_temp"].insert(0, f"{cutoff:g}")
+        g.entries["target"].delete(0, "end")
+        g.entries["target"].insert(0, f"{target:g}")
+        g.ls350.rm = g.ls340.rm = RM(s350=sim)
+        g.ls350._sleep = lambda s: None
+        g.logs, g.status = [], []
+        g.log = g.logs.append
+        g._set_status = lambda text, color=None: g.status.append(text)
+        g._schedule_poll = lambda ms: None
+        g.ls350.connect("GPIB0::12::INSTR")
+        g.start_ramp()
+        if g.is_running:
+            g._monitoring_tick()
+            g.stop_ramp()
+        errors = [m for m in g.logs if m.startswith("ERROR starting ramp:")]
+        # Verify data files are closed
+        assert getattr(g, "csv_file", None) is None
+        return list(sim.sent), list(g.logs), list(g.status), errors, popups, dict(sim.r)
+
+    if rel in _KEITHLEY_HEATING:
+        mod = _dead_bus.S.load(rel)
+        monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+        real_write = _dead_bus.Session.write
+        real_query = _dead_bus.Session.query
+        real_ls350 = _dead_bus.ls350_device
+        real_ls340 = _dead_bus.ls340_device
+        outmodes = {1: "0,0,0", 2: "0,0,0", 3: out3_mode, 4: "0,0,0"}
+        ranges = {1: 0, 2: 0}
+
+        def ls350_dev():
+            dev = real_ls350()
+            dev.replies.update({
+                "*IDN?": "LSCI,MODEL350,LSA2503,1.7\r\n",
+                "HTRSET? 1": "1,2,+0.100,1\r\n",
+                "HTRSET? 2": "1,0,+1.732,1\r\n",
+                "OUTMODE? 1": "0,0,0\r\n",
+                "OUTMODE? 2": "0,0,0\r\n",
+                "OUTMODE? 3": f"{out3_mode}\r\n",
+                "OUTMODE? 4": "0,0,0\r\n",
+                "RANGE? 1": "0\r\n",
+                "RANGE? 2": "0\r\n",
+                "HTR? 1": "+010.0\r\n",
+                "HTR? 2": "+000.0\r\n",
+                "MOUT? 1": "+010.00\r\n",
+                "MOUT? 2": "+000.00\r\n",
+                "PID? 1": "+0030.0,+0010.0,+000.0\r\n",
+                "PID? 2": "+0010.0,+0002.0,+000.0\r\n",
+                "SETP? 1": "+010.000\r\n",
+                "SETP? 2": "+010.000\r\n",
+                "RAMP? 1": "0,+0.000\r\n",
+                "RAMP? 2": "0,+0.000\r\n",
+                "HTRST? 1": "0\r\n",
+                "HTRST? 2": "0\r\n",
+                "RDGST? A": "000\r\n",
+                "INCRV? A": "21\r\n",
+                "CRVHDR? 21": crvhdr_reply,
+                "TLIMIT? A": f"+{init_tl['A']:04d}\r\n",
+                "TLIMIT? B": f"+{init_tl['B']:04d}\r\n",
+                "TLIMIT? C": f"+{init_tl['C']:04d}\r\n",
+                "TLIMIT? D": f"+{init_tl['D']:04d}\r\n",
+            })
+            return dev
+
+        def ls340_dev():
+            dev = real_ls340()
+            dev.replies.update({
+                "KRDG? A": "+297.223E+0\r\n",
+                "KRDG? B": "+296.500E+0\r\n",
+                "HTRST?": "00\r\n",
+                "RANGE?": "0\r\n",
+            })
+            return dev
+
+        def write(self, cmd):
+            if self.addr == _dead_bus.LS350 and cmd.startswith("TLIMIT ") and not tlimit_sticky:
+                self._io(cmd)
+                return
+            real_write(self, cmd)
+            if self.addr == _dead_bus.LS350:
+                head, _, args = cmd.partition(" ")
+                parts = [p.strip() for p in args.split(",")]
+                if head == "OUTMODE" and len(parts) >= 4:
+                    outmodes[int(parts[0])] = ",".join(parts[1:])
+                    _apply_lab_outmode_rule(outmodes, ranges, cmd)
+                    for n in (1, 2):
+                        self.dev.replies[f"OUTMODE? {n}"] = f"{outmodes[n]}\r\n"
+                        self.dev.replies[f"RANGE? {n}"] = f"{ranges[n]}\r\n"
+                elif head == "RANGE" and len(parts) == 2:
+                    ranges[int(parts[0])] = int(parts[1])
+                    self.dev.replies[f"RANGE? {parts[0]}"] = f"{parts[1]}\r\n"
+                elif head == "SETP" and len(parts) == 2:
+                    self.dev.replies[f"SETP? {parts[0]}"] = f"{float(parts[1]):+08.3f}\r\n"
+
+        def query(self, cmd):
+            if self.addr == _dead_bus.LS350 and fail_query and cmd.startswith(fail_query):
+                self._io(cmd)
+                raise _dead_bus.Timeout(cmd)
+            return real_query(self, cmd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_dead_bus, "ls350_device", ls350_dev)
+            mp.setattr(_dead_bus, "ls340_device", ls340_dev)
+            mp.setattr(_dead_bus.Session, "write", write)
+            mp.setattr(_dead_bus.Session, "query", query)
+            r = _dead_bus.run_worker(
+                rel, mp, tmp_path, (), after=1,
+                tlimit=tlimit_on, cutoff=cutoff, target_t=target,
+                temps=lambda n: 10.0 + 0.5 * n,
+            )
+        logs = [str(p) for k, p in r.msgs if k == "log"]
+        statuses = [str(p[0]) for k, p in r.msgs if k == "status"]
+        errors = [str(p) for k, p in r.msgs if k == "error"]
+        end_ranges = {1: int(r.ls350.replies["RANGE? 1"].strip()), 2: int(r.ls350.replies["RANGE? 2"].strip())}
+        return list(r.ls350.log), logs, statuses, errors, popups, end_ranges
+
+    # Dielectric T-Scan or Step Frequency Scan
+    mod = _diel_sup.load(rel)
+    monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+    is_step = rel in _STEP_HEATING
+
+    class LabStage2BDielLS350(_step_sup.FollowLS350 if is_step else _diel_sup.FakeLS350):
+        def __init__(self):
+            if is_step:
+                super().__init__(t0=10.0, step=5.0)
+            else:
+                super().__init__(t0=10.0, goal=target, step=5.0)
+            self.state.update({
+                "*IDN?": "LSCI,MODEL350,LSA2503,1.7\r\n",
+                "HTRSET? 1": "1,2,+0.100,1\r\n",
+                "HTRSET? 2": "1,0,+1.732,1\r\n",
+                "OUTMODE? 1": "0,0,0\r\n",
+                "OUTMODE? 2": "0,0,0\r\n",
+                "OUTMODE? 3": f"{out3_mode}\r\n",
+                "OUTMODE? 4": "0,0,0\r\n",
+                "RANGE? 1": "0\r\n",
+                "RANGE? 2": "0\r\n",
+                "HTR? 1": "+010.0\r\n",
+                "HTR? 2": "+000.0\r\n",
+                "MOUT? 1": "+010.00\r\n",
+                "MOUT? 2": "+000.00\r\n",
+                "PID? 1": "+0030.0,+0010.0,+000.0\r\n",
+                "PID? 2": "+0010.0,+0002.0,+000.0\r\n",
+                "HTRST? 1": "0\r\n",
+                "HTRST? 2": "0\r\n",
+                "RDGST? A": "000\r\n",
+                "INCRV? A": "21\r\n",
+                "CRVHDR? 21": crvhdr_reply,
+                "TLIMIT? A": f"+{init_tl['A']:04d}\r\n",
+                "TLIMIT? B": f"+{init_tl['B']:04d}\r\n",
+                "TLIMIT? C": f"+{init_tl['C']:04d}\r\n",
+                "TLIMIT? D": f"+{init_tl['D']:04d}\r\n",
+            })
+
+        def write(self, cmd):
+            if cmd.startswith("TLIMIT ") and not tlimit_sticky:
+                self.writes.append(cmd)
+                return
+            super().write(cmd)
+            head, _, args = cmd.partition(" ")
+            parts = [p.strip() for p in args.split(",")]
+            if head == "OUTMODE" and len(parts) >= 4:
+                om = {1: self.state["OUTMODE? 1"].strip(), 2: self.state["OUTMODE? 2"].strip()}
+                rm = {1: int(self.state["RANGE? 1"].strip()), 2: int(self.state["RANGE? 2"].strip())}
+                _apply_lab_outmode_rule(om, rm, cmd)
+                for n in (1, 2):
+                    self.state[f"OUTMODE? {n}"] = f"{om[n]}\r\n"
+                    self.state[f"RANGE? {n}"] = f"{rm[n]}\r\n"
+            elif head == "TLIMIT" and len(parts) == 2:
+                self.state[f"TLIMIT? {parts[0].upper()}"] = f"+{int(float(parts[1])):04d}\r\n"
+
+        def query(self, cmd):
+            if fail_query and cmd.startswith(fail_query):
+                raise RuntimeError("VI_ERROR_TMO")
+            return super().query(cmd)
+
+    ls350 = LabStage2BDielLS350()
+    ls340 = _diel_sup.FakeLS340()
+    if is_step:
+        cfg = _step_sup.step_cfg(
+            mod, (1000.0,), [target], str(tmp_path), soak=0.5, poll=0.01,
+            cutoff=cutoff, tlimit=tlimit_on,
+        )
+        cfg.update(step_extra or {})
+        msgs, _g, _fake = _step_sup.run_step(mod, ls350, ls340, cfg)
+    else:
+        cfg = _diel_sup.heating_cfg(
+            mod, (1000.0,), str(tmp_path), target_t=target, rate=5.0,
+            dwell=0.05, delay=0.01, cutoff=cutoff, tlimit=tlimit_on,
+        )
+        fake = _diel_sup.fake_adapter_class(mod)
+        g = _diel_sup.make_gui(mod, "DielectricCCRHeatingGUI", ls350, ls340, fake)
+        try:
+            msgs = _diel_sup.run_worker(g, cfg, timeout=60.0)
+        finally:
+            g._restore()
+    logs = [str(p) for k, p in msgs if k == "log"]
+    statuses = [str(p[0]) for k, p in msgs if k == "status"]
+    errors = [str(p) for k, p in msgs if k == "error"]
+    end_ranges = {1: int(ls350.state["RANGE? 1"].strip()), 2: int(ls350.state["RANGE? 2"].strip())}
+    return list(ls350.writes), logs, statuses, errors, popups, end_ranges
+
+
+def test_stage2b_all_10_windows_defaults_and_presets():
+    """Stage 2B: every one of the 10 heating programs opens with LS350 TLIMIT ON
+    and Safety Max / Safety Cutoff = 315; choosing every CCR preset keeps 315 and
+    never brings 355 back; LN2 keeps 340."""
+    heating = [
+        (rel, cls) for rel, cls in sup.CCR_MODULES
+        if "Sensing" not in rel and "Passive" not in rel
+    ]
+    assert len(heating) == 10
+    for rel, cls in heating:
+        mod, g, _root = sup.build_gui(rel, cls)
+        assert g.tlimit_var.get() is True, rel
+        key = "max_temp" if rel == _T_CONTROL else "Safety Cutoff (K)"
+        assert g.entries[key].get() == "315", (rel, g.entries[key].get())
+        for name in mod.CCR_ZONE_PRESETS:
+            g.preset_var.set(name)
+            g._on_preset_selected()
+            want = "340" if name.startswith("LN2 ") else "315"
+            assert g.entries[key].get() == want, (rel, name, g.entries[key].get())
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+@pytest.mark.parametrize("present,expect_write", [
+    (0, True), (355, True), (315, False), (100, False),
+], ids=["tlimit_0", "tlimit_355", "tlimit_315", "tlimit_100"])
+def test_stage2b_all_10_start_tlimit_never_raises_upwards(
+    rel, present, expect_write, tmp_path, monkeypatch
+):
+    writes, logs, _statuses, errors, popups, end_ranges = _run_stage2b_program(
+        rel, tmp_path, monkeypatch, tlimit_on=True, cutoff=315.0, target=25.0,
+        init_tlimit={"A": present},
+    )
+    assert not errors, (rel, present, errors, logs)
+    assert popups == [], (rel, popups)
+    assert end_ranges == {1: 0, 2: 0}, (rel, end_ranges)
+    tl_writes = [w for w in writes if w.startswith("TLIMIT ")]
+    if expect_write:
+        assert tl_writes == ["TLIMIT A,315"], (rel, present, tl_writes)
+        first_tl = writes.index("TLIMIT A,315")
+        first_on = next(i for i, w in enumerate(writes) if w.startswith("RANGE ") and not w.endswith(",0"))
+        assert first_tl < first_on, (rel, first_tl, first_on, writes)
+    else:
+        assert tl_writes == [], (rel, present, tl_writes)
+        assert any(
+            f"LS350 TLIMIT A stays at {present} K (Safety Max is 315 K)." in m
+            and "To raise it, use the front panel or LS350 Direct Control." in m
+            for m in logs
+        ), (rel, present, logs)
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage2b_all_10_box_off_writes_no_tlimit(rel, tmp_path, monkeypatch):
+    writes, _logs, _statuses, errors, popups, end_ranges = _run_stage2b_program(
+        rel, tmp_path, monkeypatch, tlimit_on=False, cutoff=315.0, target=25.0,
+        init_tlimit={"A": 0},
+    )
+    assert not errors, (rel, errors)
+    assert popups == [], (rel, popups)
+    assert end_ranges == {1: 0, 2: 0}
+    assert not any(w.startswith("TLIMIT ") for w in writes), (rel, writes)
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage2b_all_10_wrong_tlimit_readback_aborts_cleanly_no_popup(rel, tmp_path, monkeypatch):
+    writes, logs, _statuses, errors, popups, end_ranges = _run_stage2b_program(
+        rel, tmp_path, monkeypatch, tlimit_on=True, cutoff=315.0, target=25.0,
+        init_tlimit={"A": 355}, tlimit_sticky=False,
+    )
+    assert errors and any("did not stick" in e for e in errors), (rel, errors, logs)
+    assert popups == [], (rel, popups)
+    assert end_ranges == {1: 0, 2: 0}, (rel, end_ranges)
+    assert not any(w.startswith("RANGE ") and not w.endswith(",0") for w in writes), (rel, writes)
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+def test_stage2b_all_10_start_warnings_and_failed_read_continues(rel, tmp_path, monkeypatch):
+    # All 4 warnings: TLIMIT A=20 <= target 25, curve ends at 325 < cutoff 330, Input B=1, Out 3 active
+    writes, logs, statuses, errors, popups, end_ranges = _run_stage2b_program(
+        rel, tmp_path, monkeypatch, tlimit_on=True, cutoff=330.0, target=25.0,
+        init_tlimit={"A": 20, "B": 1}, crv_limit=325.0, out3_mode="1,1,0",
+    )
+    assert not errors, (rel, errors, logs)
+    assert popups == [], (rel, popups)
+    assert end_ranges == {1: 0, 2: 0}
+    assert not any(w.startswith("TLIMIT ") for w in writes), (rel, writes)
+    assert any("The LS350 will switch the heaters off at 20 K, before the target." in m for m in logs), logs
+    assert any("The sensor curve ends at 325 K." in m for m in logs), logs
+    assert any("Input B has a limit of 1 K: above it the LS350 switches both heaters off." in m for m in logs), logs
+    assert any("LS350 analog out [3] active (not changed)." in m for m in logs), logs
+    assert any("The LS350 will switch the heaters off at 20 K, before the target." in s for s in statuses), statuses
+    assert any("The sensor curve ends at 325 K." in s for s in statuses), statuses
+    assert not any("Input B has a limit" in s for s in statuses), statuses
+    assert not any("analog out" in s for s in statuses), statuses
+    if rel in _STEP_HEATING:            # stays on the line while the first setpoint is reached
+        moving = [s for s in statuses if s.startswith(("RAMPING TO", "APPROACHING"))]
+        assert moving and all("The sensor curve ends at 325 K." in s for s in moving), statuses
+
+    # A failed read in warnings logs one line and the start goes on
+    fail_dir = tmp_path / "fail_read"
+    fail_dir.mkdir()
+    _w2, logs2, _st2, errors2, popups2, _r2 = _run_stage2b_program(
+        rel, fail_dir, monkeypatch, tlimit_on=True, cutoff=315.0, target=25.0,
+        init_tlimit={"A": 315}, fail_query="INCRV?",
+    )
+    assert not errors2, (rel, errors2, logs2)
+    assert popups2 == [], (rel, popups2)
+    assert any("could not read sensor curve" in m for m in logs2), (rel, logs2)
+
+
+@pytest.mark.parametrize("rel", _STEP_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+@pytest.mark.parametrize("side, warned", [("above", True), ("below", False)])
+def test_stage2b_step_scan_from_above_checks_the_highest_ramp_goal(rel, side, warned, tmp_path, monkeypatch):
+    """Setpoint 25 K from above ramps to 27 K first: a 26 K limit is in the way."""
+    writes, logs, _statuses, errors, _popups, _ranges = _run_stage2b_program(
+        rel, tmp_path, monkeypatch, init_tlimit={"A": 26},
+        step_extra={"approach_side": side, "app_band": 2.0},
+    )
+    assert not errors, (errors, logs)
+    assert any("switch the heaters off at 26 K" in m for m in logs) is warned, logs
+
+
+def test_stage2b_ls340_mode_sends_nothing_to_ls350(tmp_path, monkeypatch):
+    """H1 in LS340-only mode (even with TLIMIT box ON by default) sends nothing to an LS350."""
+    mod_rel, cls = sup.CCR_MODULES[0]
+    mod, g, _root = sup.build_gui(mod_rel, cls)
+    popups = []
+    monkeypatch.setattr(mod, "messagebox", _PopupRecorder(popups))
+    sim340 = Sim("340")
+    g.save_dir = str(tmp_path)
+    g.ctrl_mode_var.set(mod.CTRL_340)
+    g._on_ctrl_mode_changed()
+    assert g.tlimit_var.get() is True
+    g.ls350.rm = g.ls340.rm = RM(s340=sim340)
+    g.ls350._sleep = lambda s: None
+    g.logs, g.status = [], []
+    g.log = g.logs.append
+    g._set_status = lambda text, color=None: g.status.append(text)
+    g._schedule_poll = lambda ms: None
+    g.ls350.connect("GPIB0::19::INSTR")
+    g.start_ramp()
+    assert g.is_running, g.logs
+    assert popups == []
+    assert not any(c.startswith(("TLIMIT", "INCRV", "CRVHDR", "OUTMODE")) for c in sim340.sent), sim340.sent
+    g.stop_ramp()

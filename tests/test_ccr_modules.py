@@ -2153,7 +2153,7 @@ def test_stage2_new_default_preset_and_presets_contract():
     assert list(M.CCR_ZONE_PRESETS)[0] == want_name
     p = M.CCR_ZONE_PRESETS[want_name]
     assert p["zones"] == M.ZONES_CCR_OUT1_COMPRESSOR
-    assert (p["t_min"], p["t_max"], p["max_temp"]) == (4.0, 350.0, 355.0)
+    assert (p["t_min"], p["t_max"], p["max_temp"]) == (4.0, 350.0, 315.0)
     assert p["rate_cap_on"] is False and p["rate_table"] == M.RATE_TABLE_CCR_SLOW
     desc = p["desc"]
     assert "1 A" in desc and "25 W" in desc and "70" in desc and "90 K" in desc
@@ -2203,6 +2203,219 @@ def test_stage2_all_10_heating_guis_open_with_new_defaults():
             assert g.entries["Fixed rate (K/min)"].get() == "1.0", rel
         else:
             assert g.entries["Ramp Rate (K/min)"].get() == "1.0", rel
+
+
+def test_stage2b_hard_temp_default_presets_and_passive_unchanged():
+    assert M.HARD_TEMP_DEFAULT_K == 315.0
+    for name, p in M.CCR_ZONE_PRESETS.items():
+        if name.startswith("LN2 "):
+            assert p["max_temp"] == 340.0, (name, p["max_temp"])
+        else:
+            assert p["max_temp"] == 315.0, (name, p["max_temp"])
+    # Passive programs do not reference HARD_TEMP_DEFAULT_K or apply_tlimit outside the block
+    for rel in CCR_FILES:
+        if "Sensing" in rel or "Passive" in rel:
+            text = _read(rel)
+            after = text[text.index("# END OF CCR COMMON BLOCK"):]
+            assert "HARD_TEMP_DEFAULT_K" not in after, rel
+            assert "apply_tlimit" not in after, rel
+            assert "tlimit_var" not in after, rel
+
+
+def test_stage2b_apply_tlimit_rules_and_retry():
+    class LabTL:
+        def __init__(self, initial, sticky=True, glitches=None):
+            self.limit = dict(initial)
+            self.sticky = sticky
+            self.glitches = dict(glitches or {})
+            self.writes = []
+            self.clears = 0
+
+        def write(self, cmd):
+            self.writes.append(cmd)
+            if cmd.startswith("TLIMIT ") and self.sticky:
+                ch, _, val = cmd[7:].partition(",")
+                self.limit[ch.strip().upper()] = int(float(val))
+
+        def query(self, cmd):
+            if cmd in self.glitches and self.glitches[cmd]:
+                item = self.glitches[cmd].pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+            if cmd.startswith("TLIMIT?"):
+                ch = cmd.split()[1].strip().upper()
+                return f"+{self.limit.get(ch, 0):04d}\r\n"
+            raise AssertionError(f"unexpected query: {cmd}")
+
+        def clear(self):
+            self.clears += 1
+
+    def mk(inst):
+        from unittest.mock import MagicMock
+        ctl = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+        ctl.lakeshore = inst
+        return ctl
+
+    # 0 (off) -> writes floor(315.9) = 315 and reads back
+    dev = LabTL({"A": 0})
+    eff, written, msg = mk(dev).apply_tlimit("A", 315.9)
+    assert (eff, written) == (315.0, True) and dev.writes == ["TLIMIT A,315"]
+    assert "set to 315 K (was 0 K)" in msg
+
+    # 355 -> lowers to 315
+    dev = LabTL({"A": 355})
+    eff, written, msg = mk(dev).apply_tlimit("A", 315.0)
+    assert (eff, written) == (315.0, True) and dev.writes == ["TLIMIT A,315"]
+    assert "set to 315 K (was 355 K)" in msg
+
+    # 315 with Safety Max 315 or 350 -> writes nothing, never raises
+    for smax in (315.0, 350.0):
+        dev = LabTL({"A": 315})
+        eff, written, msg = mk(dev).apply_tlimit("A", smax)
+        assert (eff, written) == (315.0, False) and dev.writes == []
+        assert msg == (
+            f"LS350 TLIMIT A stays at 315 K (Safety Max is {smax:g} K). "
+            "To raise it, use the front panel or LS350 Direct Control."
+        )
+
+    # 100 with Safety Max 315 -> writes nothing
+    dev = LabTL({"A": 100})
+    eff, written, msg = mk(dev).apply_tlimit("A", 315.0)
+    assert (eff, written) == (100.0, False) and dev.writes == []
+
+    # Wrong read-back -> raises RuntimeError
+    dev = LabTL({"A": 355}, sticky=False)
+    try:
+        mk(dev).apply_tlimit("A", 315.0)
+    except RuntimeError as exc:
+        assert "did not stick" in str(exc) and "355" in str(exc) and "315" in str(exc)
+    else:
+        raise AssertionError("wrong read-back was accepted")
+
+    # Malformed foreign reply (*IDN?) and transient timeout both clear + retry cleanly
+    dev = LabTL(
+        {"A": 355},
+        glitches={
+            "TLIMIT? A": [
+                "LSCI,MODEL350,LSA2503,1.7\r\n",
+                RuntimeError("VI_ERROR_TMO"),
+            ],
+        },
+    )
+    eff, written, _msg = mk(dev).apply_tlimit("A", 315.0)
+    assert (eff, written) == (315.0, True) and dev.clears >= 2
+
+    # A late KRDG? reply is not a limit: 355 K must not pass as "297.223 K, lower"
+    dev = LabTL({"A": 355}, glitches={"TLIMIT? A": ["+297.223\r\n"]})
+    eff, written, _msg = mk(dev).apply_tlimit("A", 315.0)
+    assert (eff, written) == (315.0, True) and dev.writes == ["TLIMIT A,315"]
+    dev = LabTL({"A": 355}, glitches={"TLIMIT? A": ["+297.223\r\n"] * 2})
+    try:
+        mk(dev).apply_tlimit("A", 315.0)
+    except ValueError as exc:
+        assert "297.223" in str(exc) and dev.writes == []
+    else:
+        raise AssertionError("a temperature was taken as the TLIMIT")
+
+    # Late replies of other queries never pass as "off": 100 K is not raised.
+    # HTR?, KRDG? exactly 10 K, HTRST? / RANGE?, RDGST?
+    for text in ("+000.0", "+010.000", "0", "000"):
+        dev = LabTL({"A": 100}, glitches={"TLIMIT? A": [text + "\r\n"]})
+        eff, written, _msg = mk(dev).apply_tlimit("A", 315.0)
+        assert (eff, written) == (100.0, False) and dev.writes == [] and dev.clears == 1, text
+
+    # The lab form is taken at once; a short whole number when it comes twice
+    for replies, want in ((["+0315"], 315.0), (["+0000"], 0.0), (["315", "315"], 315.0), (["0", "0"], 0.0)):
+        dev = LabTL({}, glitches={"TLIMIT? A": [r + "\r\n" for r in replies]})
+        assert mk(dev).get_tlimit("A") == want, replies
+
+
+def test_stage2b_start_warnings_all_checks_and_failed_reads():
+    class LabWarn:
+        def __init__(self, replies):
+            self.replies = dict(replies)
+            self.writes = []
+            self.clears = 0
+
+        def write(self, cmd):
+            self.writes.append(cmd)
+
+        def query(self, cmd):
+            val = self.replies[cmd]
+            if isinstance(val, list):
+                val = val.pop(0)
+            if isinstance(val, Exception):
+                raise val
+            return val
+
+        def clear(self):
+            self.clears += 1
+
+    dev = LabWarn({
+        "TLIMIT? A": "+0250\r\n",
+        "INCRV? A": ["LSCI,MODEL350,LSA2503,1.7\r\n", "21\r\n"],
+        "CRVHDR? 21": ["3,1,7,1,1\r\n", "CX-1050-CU     ,X12345    ,4,+325.000,1\r\n"],
+        "TLIMIT? B": "+0001\r\n",
+        "TLIMIT? C": "+0000\r\n",
+        "TLIMIT? D": "+0000\r\n",
+        "OUTMODE? 3": "1,1,0\r\n",
+        "OUTMODE? 4": "4,2,0\r\n",
+    })
+    from unittest.mock import MagicMock
+    ctl = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl.lakeshore = dev
+    warns = ctl.start_warnings("A", target_k=300.0, safety_max_k=330.0)
+    assert dev.writes == []
+    assert dev.clears >= 2
+    assert any(w == "The LS350 will switch the heaters off at 250 K, before the target." for w in warns), warns
+    assert any(w == "The sensor curve ends at 325 K." for w in warns), warns
+    assert any(w == "Input B has a limit of 1 K: above it the LS350 switches both heaters off." for w in warns), warns
+    assert any("analog out [3] active" in w for w in warns), warns
+    status_warns = [w for w in warns if w.startswith(ctl.START_STATUS_WARNING_PREFIXES)]
+    assert len(status_warns) == 2, status_warns
+
+    # A malformed reply never raises and the remaining checks still run
+    dev2 = LabWarn({
+        "TLIMIT? A": "+0315\r\n",
+        "INCRV? A": "+297.223\r\n",
+        "TLIMIT? B": "+0001\r\n",
+        "TLIMIT? C": "+0000\r\n",
+        "TLIMIT? D": "+0000\r\n",
+        "OUTMODE? 3": "0,0,0\r\n",
+        "OUTMODE? 4": "0,0,0\r\n",
+    })
+    ctl2 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+    ctl2.lakeshore = dev2
+    warns2 = ctl2.start_warnings("A", target_k=300.0, safety_max_k=315.0, tlimit_k=315.0)
+    assert dev2.writes == []
+    assert any("could not read sensor curve" in w for w in warns2), warns2
+    assert any("Input B has a limit of 1 K" in w for w in warns2), warns2
+    assert not any("did not answer" in w for w in warns2), warns2
+
+    # No answer at all: one line, and no further query that would wait again
+    for tlimit_k in (315.0, None):
+        asked = []
+
+        class Silent(LabWarn):
+            def query(self, cmd):
+                asked.append(cmd)
+                raise RuntimeError("VI_ERROR_TMO")
+
+        ctl3 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+        ctl3.lakeshore = Silent({})
+        warns3 = ctl3.start_warnings("A", target_k=300.0, safety_max_k=315.0, tlimit_k=tlimit_k)
+        assert len(warns3) == 1 and "other Start checks skipped" in warns3[0], warns3
+        assert len(asked) == 2 and len(set(asked)) == 1, asked
+
+    # A curve without a name still has an upper end; an empty slot has none
+    for header, ends in (("               ,X12345    ,4,+325.000,1", True),
+                         ("               ,          ,0,+000.000,1", False)):
+        ctl4 = M.LS350Control(resource_manager=MagicMock(), sleep_fn=lambda s: None)
+        ctl4.lakeshore = LabWarn({**dev2.replies, "INCRV? A": "21\r\n", "CRVHDR? 21": header + "\r\n"})
+        warns4 = ctl4.start_warnings("A", target_k=300.0, safety_max_k=330.0, tlimit_k=315.0)
+        assert ("The sensor curve ends at 325 K." in warns4) is ends, warns4
+        assert not any("could not read" in w for w in warns4), warns4
 
 
 if __name__ == "__main__":

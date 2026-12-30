@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.3 (30 Dec 2026): default CCR preset is Out 1 only for
+Version: 2.4.4 (30 Dec 2026): Safety Max 315 K and LS350 TLIMIT on by default.
+         2.4.3 (30 Dec 2026): default CCR preset is Out 1 only for
          compressor-on heating (R5, P 30, I 10, MOUT 10 %), default ramp
          rate 1 K/min, and Fixed mode defaults to the same Out 1 setting;
          older dual-heater presets remain available. Tested with a simulated
@@ -55,7 +56,7 @@ Key features:
   * Full v9.1 control parity: preset & equal-zone generator, Fixed-mode PID
     presets, live HTRST? fault monitoring, invalid-RDGST? guard, optional
     HTRSET 1 setup, optional Sensor Input / Curve / Front Display setup,
-    optional TLIMIT hardware backstop, optional Lag Watchdog, Windows
+    TLIMIT hardware backstop (on by default), optional Lag Watchdog, Windows
     keep-awake during unattended runs, interactive matplotlib toolbar,
     Watts/% heater axis toggle, and handover event markers on the plot.
 """
@@ -546,7 +547,7 @@ CCR_ZONE_PRESETS = {
         "zones": ZONES_CCR_OUT1_COMPRESSOR,
         "t_min": 4.0,
         "t_max": 350.0,
-        "max_temp": 355.0,
+        "max_temp": 315.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
         "desc": (
@@ -560,7 +561,7 @@ CCR_ZONE_PRESETS = {
         "zones": ZONES_CCR_DUAL,
         "t_min": 4.0,
         "t_max": 350.0,
-        "max_temp": 355.0,
+        "max_temp": 315.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
         "desc": (
@@ -574,7 +575,7 @@ CCR_ZONE_PRESETS = {
         "zones": ZONES_CCR_DUAL_STAGE,
         "t_min": 4.0,
         "t_max": 350.0,
-        "max_temp": 355.0,
+        "max_temp": 315.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
         "desc": (
@@ -587,7 +588,7 @@ CCR_ZONE_PRESETS = {
         "zones": ZONES_CCR_DUAL,
         "t_min": 4.0,
         "t_max": 350.0,
-        "max_temp": 355.0,
+        "max_temp": 315.0,
         "rate_cap_on": True,
         "rate_table": RATE_TABLE_CCR_SLOW,
         "desc": (
@@ -600,7 +601,7 @@ CCR_ZONE_PRESETS = {
         "zones": ZONES_CCR1,
         "t_min": 4.0,
         "t_max": 350.0,
-        "max_temp": 355.0,
+        "max_temp": 315.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
         "desc": "Output 1 only (R4 below 8 K, R5 above): use when 0.25 W on Out 2 cannot heat past base T.",
@@ -617,7 +618,9 @@ CCR_ZONE_PRESETS = {
 }
 
 DEFAULT_CCR_PRESET = "CCR Out 1 only, compressor on (R5, P 30, I 10)"
-HARD_TEMP_DEFAULT_K = 355.0
+# 315 K default (30 Dec 2026): the Cernox curve on input A ends at 325 K,
+# and the lab LS350 held TLIMIT A = 315 K before a run raised it to 355 K.
+HARD_TEMP_DEFAULT_K = 315.0
 # A PT-100 (LS350 sensor type 2) is unusable as a control sensor below
 # about 30 K; the 14 Dec 2026 cooldown floored at ~47 K on one.
 PT100_MIN_USEFUL_K = 30.0
@@ -1590,13 +1593,233 @@ class LS350Control:
         self._write(cmd)
         return cmd
 
+    START_STATUS_WARNING_PREFIXES = (
+        "The LS350 will switch the heaters off at ",
+        "The sensor curve ends at ",
+    )
+
+    @staticmethod
+    def _parse_single_float(reply: str, cmd: str, min_val: Optional[float] = None) -> float:
+        text = str(reply or "").strip()
+        if not text or "," in text:
+            raise ValueError(f"unexpected reply to {cmd}: '{text}'")
+        val = float(text)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite reply to {cmd}: '{text}'")
+        if min_val is not None and val < min_val:
+            raise ValueError(f"out-of-range reply to {cmd}: '{text}'")
+        return val
+
+    @staticmethod
+    def _parse_int_token(token: str, cmd: str) -> int:
+        text = str(token or "").strip()
+        if not text:
+            raise ValueError(f"empty field in reply to {cmd}")
+        s = text[1:] if text[0] in "+-" else text
+        if not s.isdigit():
+            raise ValueError(f"non-integer field '{text}' in reply to {cmd}")
+        return int(text)
+
+    def _query_parsed(self, cmd: str, parser: Callable[[str], Any]) -> Any:
+        """Query and parse a reply; on a malformed reply, clear once and retry."""
+        try:
+            return parser(self._query(cmd))
+        except ValueError:
+            try:
+                if self.lakeshore is not None and hasattr(self.lakeshore, "clear"):
+                    self._paced(self.lakeshore.clear)
+            except Exception:
+                pass
+            return parser(self._query(cmd))
+
     def get_tlimit(self, control_input: str) -> float:
-        return float(self._query(f"TLIMIT? {control_input}"))
+        inp = str(control_input).strip().upper()
+        cmd = f"TLIMIT? {inp}"
+
+        asked = []
+
+        def _parse_tlimit(raw: str) -> float:
+            # TLIMIT? answers +nnnn. Anything with a decimal point is another
+            # query's late reply (KRDG?, HTR?) and must not pass as a limit.
+            val = self._parse_int_token(raw, cmd)
+            if val < 0:
+                raise ValueError(f"out-of-range reply to {cmd}: '{raw}'")
+            # A short number can be a late RANGE? or HTRST?: ask once more.
+            asked.append(raw)
+            if len(raw.strip()) < 5 and len(asked) == 1:
+                raise ValueError(f"unusual reply to {cmd}: '{raw}'")
+            return float(val)
+
+        return self._query_parsed(cmd, _parse_tlimit)
 
     def set_tlimit(self, control_input: str, limit_k: float) -> float:
         old = self.get_tlimit(control_input)
         self._write(f"TLIMIT {control_input},{float(limit_k):.2f}")
         return old
+
+    def apply_tlimit(self, control_input: str, safety_max_k: float) -> Tuple[float, bool, str]:
+        """Apply Safety Max to LS350 TLIMIT without ever raising a lower limit.
+
+        Reads TLIMIT? first:
+          * 0 (off) or above floor(safety_max_k): writes floor(safety_max_k) as
+            a whole kelvin (TLIMIT <in>,<n>) and reads TLIMIT? back; raises
+            RuntimeError if the read-back differs.
+          * at or below floor(safety_max_k): writes nothing.
+        Returns (effective_limit_k, written, log_message).
+        """
+        inp = str(control_input).strip().upper()
+        if inp not in self.INPUT_NUMBERS:
+            raise ValueError(f"LS350 control input must be A-D, got '{control_input}'")
+        smax = float(safety_max_k)
+        if not math.isfinite(smax):
+            raise ValueError(f"Safety Max must be finite, got {safety_max_k!r}")
+        want = math.floor(smax)
+        if want < 1:
+            raise ValueError(
+                f"Safety Max {smax:g} K rounds down to {want} K; "
+                "TLIMIT must be at least 1 K (0 disables hardware protection)."
+            )
+        old = self.get_tlimit(inp)
+        if old == 0.0 or old > want:
+            self._write(f"TLIMIT {inp},{want}")
+            back = self.get_tlimit(inp)
+            if abs(back - want) > 1e-6:
+                raise RuntimeError(
+                    f"LS350 TLIMIT {inp},{want} did not stick: "
+                    f"TLIMIT? {inp} read back {back:g} K (expected {want} K)."
+                )
+            msg = f"LS350 TLIMIT {inp} set to {want} K (was {old:g} K)."
+            return float(want), True, msg
+        msg = (
+            f"LS350 TLIMIT {inp} stays at {old:g} K (Safety Max is {smax:g} K). "
+            "To raise it, use the front panel or LS350 Direct Control."
+        )
+        return old, False, msg
+
+    def start_warnings(
+        self,
+        control_input: str,
+        target_k: float,
+        safety_max_k: float,
+        tlimit_k: Optional[float] = None,
+    ) -> List[str]:
+        """Read-only Start checks (never writes, never raises).
+
+        Returns a list of plain warning/note texts for:
+          1. Effective TLIMIT on control_input <= target_k.
+          2. Curve upper end on control_input (INCRV? then CRVHDR?) < Safety Max or target.
+          3. Any other input (A-D) having TLIMIT > 0.
+          4. Outputs 3 or 4 in an active mode (OUTMODE not 0 or 4).
+        A malformed reply appends one note line and the checks continue. No
+        answer at all ends the checks: each one would wait for two timeouts.
+        """
+        warnings: List[str] = []
+        inp = str(control_input).strip().upper()
+        tgt = float(target_k)
+        smax = float(safety_max_k)
+
+        def failed(what: str, e: Exception) -> bool:
+            """Note a failed check; True when the LS350 did not answer."""
+            silent = not isinstance(e, ValueError)
+            warnings.append(
+                f"Start check: could not read {what} ({e})."
+                + (" The LS350 did not answer; other Start checks skipped." if silent else "")
+            )
+            return silent
+
+        # 1. Control input TLIMIT vs target
+        lim = tlimit_k
+        if lim is None:
+            try:
+                lim = self.get_tlimit(inp)
+            except Exception as e:
+                if failed(f"temperature limit on input {inp}", e):
+                    return warnings
+        elif not math.isfinite(lim):
+            lim = None
+        if lim is not None and lim > 0.0 and lim <= tgt:
+            warnings.append(
+                f"The LS350 will switch the heaters off at {lim:g} K, before the target."
+            )
+
+        # 2. Curve upper end on control input (INCRV? then CRVHDR?, read-only)
+        try:
+            incrv_cmd = f"INCRV? {inp}"
+
+            def _parse_incrv(raw: str) -> int:
+                num = self._parse_int_token(raw, incrv_cmd)
+                if not 0 <= num <= 59:
+                    raise ValueError(f"curve number out of range: '{raw}'")
+                return num
+
+            crv_num = self._query_parsed(incrv_cmd, _parse_incrv)
+            if crv_num > 0:
+                hdr_cmd = f"CRVHDR? {crv_num}"
+
+                def _parse_crvhdr(raw: str) -> Optional[float]:
+                    parts = [p.strip() for p in str(raw or "").split(",")]
+                    if len(parts) != 5:
+                        raise ValueError(f"unexpected reply to {hdr_cmd}: '{raw}'")
+                    if parts[0].isdigit() and parts[1] in ("0", "1") and parts[3] in ("0", "1"):
+                        raise ValueError(f"unexpected reply to {hdr_cmd}: '{raw}'")
+                    fmt = self._parse_int_token(parts[2], hdr_cmd)
+                    coeff = self._parse_int_token(parts[4], hdr_cmd)
+                    if fmt not in (0, 1, 2, 3, 4) or coeff not in (0, 1, 2):
+                        raise ValueError(f"unexpected reply to {hdr_cmd}: '{raw}'")
+                    if fmt == 0:
+                        return None
+                    return self._parse_single_float(parts[3], hdr_cmd, min_val=0.0)
+
+                crv_limit = self._query_parsed(hdr_cmd, _parse_crvhdr)
+                if crv_limit is not None and crv_limit > 0.0 and (smax > crv_limit or tgt > crv_limit):
+                    warnings.append(f"The sensor curve ends at {crv_limit:g} K.")
+        except Exception as e:
+            if failed(f"sensor curve on input {inp}", e):
+                return warnings
+
+        # 3. Other inputs (A-D) with TLIMIT > 0
+        for ch in ("A", "B", "C", "D"):
+            if ch == inp:
+                continue
+            try:
+                other_lim = self.get_tlimit(ch)
+            except Exception as e:
+                if failed(f"temperature limit on input {ch}", e):
+                    return warnings
+                continue
+            if other_lim > 0.0:
+                warnings.append(
+                    f"Input {ch} has a limit of {other_lim:g} K: "
+                    "above it the LS350 switches both heaters off."
+                )
+
+        # 4. Outputs 3 and 4 in an active mode (OUTMODE not 0 or 4)
+        active_analog: List[int] = []
+        for out in (3, 4):
+            om_cmd = f"OUTMODE? {out}"
+
+            def _parse_om(raw: str, _cmd: str = om_cmd) -> int:
+                parts = [p.strip() for p in str(raw or "").split(",")]
+                if len(parts) != 3:
+                    raise ValueError(f"unexpected reply to {_cmd}: '{raw}'")
+                mode = self._parse_int_token(parts[0], _cmd)
+                in_num = self._parse_int_token(parts[1], _cmd)
+                pwrup = self._parse_int_token(parts[2], _cmd)
+                if not (0 <= mode <= 5 and 0 <= in_num <= 4 and 0 <= pwrup <= 1):
+                    raise ValueError(f"out-of-range reply to {_cmd}: '{raw}'")
+                return mode
+
+            try:
+                mode = self._query_parsed(om_cmd, _parse_om)
+                if mode not in (0, 4):
+                    active_analog.append(out)
+            except Exception as e:
+                if failed(f"output {out} mode", e):
+                    return warnings
+        if active_analog:
+            warnings.append(f"LS350 analog out {active_analog} active (not changed).")
+
+        return warnings
 
     # -- Readings --
 
@@ -3327,7 +3550,7 @@ class _ToolTip:
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.3"
+    PROGRAM_VERSION = "2.4.4"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -3817,12 +4040,16 @@ class CCRTempControlGUI:
         )
         self.ls340_off_cb.pack(side='left')
         _ToolTip(self.ls340_off_cb, "Checks LS340 heater range at Start and sends RANGE 0 if ON so both controllers never fight.")
-        self.tlimit_var = tk.BooleanVar(value=False)
+        self.tlimit_var = tk.BooleanVar(value=True)
         self.tlimit_cb = ttk.Checkbutton(
             r2b, text="LS350 TLIMIT", variable=self.tlimit_var,
         )
         self.tlimit_cb.pack(side='left', padx=(10, 0))
-        _ToolTip(self.tlimit_cb, "Also writes Safety Max as an internal hardware temperature cutoff (TLIMIT) in the LS350.")
+        _ToolTip(
+            self.tlimit_cb,
+            "Also writes Safety Max into the LS350 as its own cutoff. "
+            "It works without the PC. The program never raises a limit that is already lower.",
+        )
         self.lag_guard_var = tk.BooleanVar(value=False)
         self.lag_guard_cb = ttk.Checkbutton(
             r2b, text="Pause ramp on lag", variable=self.lag_guard_var,
@@ -5879,10 +6106,18 @@ class CCRTempControlGUI:
             self.start_time = time.time()
             self._open_data_file()
 
-            # Optional hardware TLIMIT backstop
-            if self.heat_dev == "LS350" and self.tlimit_var.get():
-                old_tl = self.ls350.set_tlimit(inp, max_temp)
-                self.log(f"LS350 TLIMIT {inp} set to {max_temp:g} K (was {old_tl:g} K).")
+            # Hardware TLIMIT backstop (never raises a lower limit) and read-only Start checks
+            start_status_warnings = []
+            if self.heat_dev == "LS350":
+                touched = (1, 2)
+                eff_tl = None
+                if self.tlimit_var.get():
+                    eff_tl, _, tl_msg = self.ls350.apply_tlimit(inp, max_temp)
+                    self.log(tl_msg)
+                for w in self.ls350.start_warnings(inp, target, max_temp, tlimit_k=eff_tl):
+                    self.log(f"WARN: {w}")
+                    if w.startswith(self.ls350.START_STATUS_WARNING_PREFIXES):
+                        start_status_warnings.append(w)
 
             # Safe Start sequence (matches v9.1):
             # 1) Heaters OFF, 2) OUTMODE, 3) Pin setpoints to T_now,
@@ -5949,9 +6184,12 @@ class CCRTempControlGUI:
             self.ls340_last_logged_err = 0
             self._heater_off_unconfirmed = False
             self.is_running = True
-            self._set_status(
-                f"RAMPING TO {target:g} K @ {rate:g} K/min", self.CLR_OK_GREEN
-            )
+            if start_status_warnings:
+                self._set_status(" | ".join(start_status_warnings), self.CLR_STABLE_WAIT)
+            else:
+                self._set_status(
+                    f"RAMPING TO {target:g} K @ {rate:g} K/min", self.CLR_OK_GREEN
+                )
             self._update_heater_pill(self.handover_state.active_range)
             self._refresh_states()
             self._schedule_poll(200)

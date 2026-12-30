@@ -31,7 +31,9 @@ class Sim:
         self.temp = {"A": 20.0, "B": 21.0}
         self.r = {1: 0, 2: 0}
         self.reg = {}
-        self.outmode = {1: "0,0,0", 2: "0,0,0"}
+        self.outmode = {1: "0,0,0", 2: "0,0,0", 3: "0,0,0", 4: "0,0,0"}
+        self.tlimit = {"A": 0, "B": 0, "C": 0, "D": 0}
+        self.crvhdr = {21: "CX-1050-CU     ,X12345    ,4,+325.000,1"}
         self.cset, self.cmode, self.climit = "A,1,0,0", "2", "330,0,0,4,5"
 
     def write(self, cmd):
@@ -53,6 +55,8 @@ class Sim:
             self.cmode = p[1]
         elif head == "OUTMODE" and self.model == "350":
             self.outmode[int(p[0])] = ",".join(p[1:])
+        elif head == "TLIMIT" and self.model == "350":
+            self.tlimit[p[0].strip().upper()] = int(float(p[1]))
         else:
             assert cmd == "*CLS", f"{cmd} is not {self.model} syntax"
 
@@ -81,6 +85,10 @@ class Sim:
             return str(self.r[int(a)])
         if head == "OUTMODE?":
             return self.outmode[int(a)]
+        if head == "TLIMIT?":
+            return f"+{self.tlimit.get(a.strip().upper(), 0):04d}"
+        if head == "CRVHDR?":
+            return self.crvhdr.get(int(a), "               ,          ,0,+000.000,1")
         return {"HTR?": "10", "HTRST?": "0", "INTYPE?": "3,1,0,0,1,1", "HTRSET?": "1,4,0,1"}[head]
 
     def clear(self):

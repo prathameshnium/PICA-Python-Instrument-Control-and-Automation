@@ -784,9 +784,9 @@ def check_heater_unknown_banner(mod, cls_name):
 def check_tlimit_read_only(mod, cls_name):
     """Box off: TLIMIT? is read and logged, TLIMIT is never written."""
     top = 12.0 if cls_name == HEATING else 5.0
-    for reply, warn, part in (("0.0000", True, "is 0 (off)"), (f"{top - 1:g}", True, "highest target"),
-                              ("350.00", False, "350 K (hardware limit, not changed); it trips before the 355 K"),
-                              ("400.00", False, "400 K (hardware limit, not changed)."),
+    for reply, warn, part in (("+0000", True, "is 0 (off)"), (f"+{int(top - 1):04d}", True, "highest target"),
+                              ("+0350", False, "350 K (hardware limit, not changed); it trips before the 355 K"),
+                              ("+0400", False, "400 K (hardware limit, not changed)."),
                               (RuntimeError("TMO"), False, "could not be read")):
         ls350 = ScriptedLS350(4.8, lambda ls, c, r=reply: r if c.startswith("TLIMIT?") else None,
                               goal=12.0 if cls_name == HEATING else None, step=1.0)
@@ -798,4 +798,4 @@ def check_tlimit_read_only(mod, cls_name):
         assert not [w for w in ls350.writes if w.startswith("TLIMIT")]
     ls350 = ScriptedLS350(4.8, lambda ls, c: None, goal=12.0 if cls_name == HEATING else None, step=1.0)
     msgs, _ = run(mod, cls_name, ls350, make_cfg(mod, cls_name, tlimit=True))
-    assert "TLIMIT A,355.00" in ls350.writes                # ticked: written as before
+    assert "TLIMIT A,355" in ls350.writes                   # ticked: whole K via apply_tlimit

@@ -107,6 +107,9 @@ class Session:
             r[f"RANGE? {n}"] = code
         elif up.startswith("OUTMODE "):
             r["OUTMODE? " + up[8]] = up[10:]
+        elif up.startswith("TLIMIT "):
+            ch, _, val = up[7:].partition(",")
+            r[f"TLIMIT? {ch.strip()}"] = f"+{int(float(val)):04d}\r\n"
 
     def query(self, cmd):
         self.bus.on_query(self.addr, cmd)

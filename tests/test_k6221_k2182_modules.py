@@ -755,6 +755,14 @@ def test_ccr_run_worker_mock_execution_and_setup_order(filename, is_sensing, tmp
         def send_output_settings(self, *_a, **_kw):
             pass
 
+        START_STATUS_WARNING_PREFIXES = mod.LS350Control.START_STATUS_WARNING_PREFIXES
+
+        def apply_tlimit(self, _inp, smax):
+            return float(smax), False, ""
+
+        def start_warnings(self, *_a, **_kw):
+            return []
+
         def safe_off(self, *_a, **_kw):
             return []
 

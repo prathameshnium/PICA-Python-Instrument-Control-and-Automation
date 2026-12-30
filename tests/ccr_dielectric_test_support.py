@@ -71,7 +71,7 @@ class FakeLS350:
         self.writes.append(cmd)
         head, _, args = cmd.partition(" ")
         parts = args.split(",")
-        if head in ("RANGE", "SETP", "MOUT") and len(parts) == 2:
+        if head in ("RANGE", "SETP", "MOUT", "TLIMIT") and len(parts) == 2:
             self.state[f"{head}? {parts[0]}"] = parts[1]
         elif head == "OUTMODE":
             self.state[f"OUTMODE? {parts[0]}"] = ",".join(parts[1:])
