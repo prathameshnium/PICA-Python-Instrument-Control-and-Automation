@@ -272,17 +272,25 @@ def test_window_ls340_limits_and_saturation(tmp_path):
     _finish(g)
 
 
+DUAL_HEATER_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+
+
 def test_window_ls350_modes_and_heater_choice(tmp_path):
     for mode, sims in ((M.CTRL_350, ("350",)), (M.CTRL_BOTH, ("350", "340"))):
-        for choice, only in M.HEATERS_350.items():
+        cases = [(c, o, None, (o,) if o else (1,)) for c, o in M.HEATERS_350.items()]   # default preset
+        cases.append((list(M.HEATERS_350)[0], 0, DUAL_HEATER_PRESET, (1, 2)))
+        for choice, only, preset, outputs in cases:
             made = {f"s{k}": Sim(k) for k in sims}
             g = _gui(tmp_path, mode, **made)
+            if preset:
+                g.preset_var.set(preset)
+                g._on_preset_selected()
             assert g.use_ls340_var.get() == (mode == M.CTRL_BOTH)
             g.heater_sel_var.set(choice)
             g._on_heater_selected()
             g.start_ramp()
             assert g.is_running and not g.errors, g.errors
-            assert g.run_outputs == ((only,) if only else (1, 2))
+            assert g.run_outputs == outputs
             _ticks(g, 2)
             r = made["s350"].r
             assert r[2 if only == 2 else 1] > 0 and r[1 if only == 2 else 2] == 0
