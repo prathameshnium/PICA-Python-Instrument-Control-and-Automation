@@ -2551,20 +2551,20 @@ def test_stage3_all_10_windows_defaults_preview_locking_and_rated_w_check(monkey
         assert mod.api_is_disabled(g.htr_user_entry), rel
         assert not mod.api_is_disabled(g.htr_rated_entry), rel
         if rel == _T_CONTROL:
-            assert g.lbl_out2_limit.cget("text") == "Out 2: fixed at 0.1 A (0.25 W)"
+            assert g.lbl_out2_limit.cget("text") == mod.OUT2_FIXED_LIMIT_TEXT
             # Point 8a: before first read, legend shows no assumed 75 W and preview has no "Selected Out 1"
             assert "not read yet" in g.lbl_power_legend.cget("text") and "75 W" not in g.lbl_power_legend.cget("text")
             assert "Selected Out 1" not in g.lbl_htr_preview.cget("text")
-            # Point 8b: LS340-only mode hides "Out 2: fixed at 0.1 A"
+            # Point 8b: LS340-only mode hides LS350 Out 2 text
             g.ctrl_mode_var.set(mod.CTRL_340)
             g._on_ctrl_mode_changed()
             assert g.lbl_out2_limit.cget("text") == "" and g.lbl_htr_out2_note.cget("text") == ""
             assert mod.api_is_disabled(g.htr_rated_entry)
             g.ctrl_mode_var.set(mod.CTRL_350)
             g._on_ctrl_mode_changed()
-            assert g.lbl_out2_limit.cget("text") == "Out 2: fixed at 0.1 A (0.25 W)"
+            assert g.lbl_out2_limit.cget("text") == mod.OUT2_FIXED_LIMIT_TEXT
         else:
-            assert "Out 2: fixed at 0.1 A (0.25 W)" in g.lbl_power_legend.cget("text"), rel
+            assert mod.OUT2_FIXED_LIMIT_TEXT in g.lbl_power_legend.cget("text"), rel
 
         # Point 5: invalid Heater rated for (W) with box OFF is still refused before connecting
         start_fn = g.start_ramp if rel == _T_CONTROL else g.start_measurement

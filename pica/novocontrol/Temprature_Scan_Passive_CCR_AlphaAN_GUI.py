@@ -204,7 +204,7 @@ OUT1_MAX_CURRENT = {1: 0.707, 2: 1.0, 3: 1.414, 4: 1.732}   # 0 = user
 OUT1_CURRENT_LIMIT = {1: 1.732, 2: 1.0}
 OUT1_COMPLIANCE_V = 50.0
 OUT1_USER_CURRENT_RANGE = (0.1, 1.732)
-OUT1_CURRENT_CHOICES = ("0.707 A", "1 A", "1.414 A", "1.732 A", "User")
+OUT1_CURRENT_CHOICES = ("0.707 A", "1 A", "1.414 A", "1.732 A", "User")  # see HEATER FACTS below
 OUT1_CURRENT_LABEL_TO_CODE = {
     "0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0,
 }
@@ -212,11 +212,13 @@ OUT1_CODE_TO_CURRENT_LABEL = {
     1: "0.707 A", 2: "1 A", 3: "1.414 A", 4: "1.732 A", 0: "User",
 }
 OUT1_LIMIT_NOT_READ = "Out 1 limit: not read yet"
-OUT2_FIXED_LIMIT_TEXT = "Out 2: fixed at 0.1 A (0.25 W)"
+OUT2_FIXED_LIMIT_TEXT = (
+    "Out 2: 0.1 A at most (0.25 W), fixed by the LS350; choose a lower range for less"
+)
 OUT1_RATED_W_TOL = 1e-6
-OUT2_MAX_CURRENT = 0.1
-OUT2_COMPLIANCE_V = 10.0
-OUT2_DEFAULT_RESISTANCE = 25.0      # 0.1^2 * 25 = 0.25 W on range 5
+OUT2_MAX_CURRENT = 0.1              # see HEATER FACTS below
+OUT2_COMPLIANCE_V = 10.0            # see HEATER FACTS below
+OUT2_DEFAULT_RESISTANCE = 25.0      # assumed 25 ohm load -> 0.1^2 * 25 = 0.25 W on R5; see HEATER FACTS below
 
 RANGE_STEP_CURRENT = 10 ** 0.5
 
@@ -3678,6 +3680,139 @@ def validate_compact_zone_rows(
         )
     parsed.sort(key=lambda item: item[0])
     return [item[2] for item in parsed], max_row_num
+
+
+# --- Heater currents and manual facts ---
+# HEATER FACTS (Lake Shore Model 350 Temperature Controller User's Manual,
+# Rev. 1.6, 25 July 2017, P/N 119-057):
+# - Output 1: variable DC current source, 25 or 50 ohm setting; 25 ohm: max
+#   1.732 A, 75 W; 50 ohm: max 1 A, 50 W; compliance >= 50 V (Table 1-5, p. 9;
+#   Table 2-3, p. 35; section 3.6.1.1, p. 53).
+# - Output 1 max current settings and HTRSET codes: 0 = User (0.1 to 1.732 A),
+#   1 = 0.707 A (12.5 W into 25 ohm), 2 = 1 A (25 W), 3 = 1.414 A (50 W),
+#   4 = 1.732 A (75 W) (section 4.5.1.1, p. 75; Table 4-14, p. 76; HTRSET,
+#   section 6.6.1, p. 146). Note: the manual prints "1.141 A" (p. 146) and
+#   "2 A" (pp. 36, 75, 146) for codes 3 and 4 in some places.
+# - Output 2: variable DC current source, max 100 mA (0.1 A), compliance
+#   >= 10 V, 1 W into 100 ohm, load 25 ohm to 2 kohm; into 25 ohm: 0.25 W
+#   (Table 1-6, p. 9; Table 2-4, p. 35; section 3.6.1.2 & Table 3-3, p. 53).
+#   Its max current cannot be set: resistance, max current and user
+#   current in HTRSET are "(output 1 only)" (p. 146); the default line
+#   "Output 2 -> Max Current -> 1.414 A" on p. 75 contradicts section 4.5.1.1
+#   "(Output 1 Only)", Tables 1-6/2-4/3-3 and p. 146.
+#   Section 4.5.1.1.1 (p. 75) says "50 V for both heater outputs" and
+#   "25 ohm, 100 W"; Tables 1-5, 1-6, 2-3, 2-4 and p. 53 say 10 V for
+#   Output 2 and 75 W for Output 1. This program uses the tables.
+# - Output 1 heater load range: 10 to 100 ohm (Table 1-5, p. 9).
+# - Ranges: five, one decade in power each, so current steps down by sqrt(10)
+#   per range (sections 3.6.1.1 and 3.6.1.2, p. 53). Output 2 range currents:
+#   R5 = 100 mA, R4 = 31.6 mA, R3 = 10 mA, R2 = 3.16 mA, R1 = 1 mA
+#   (Table 3-3, p. 53).
+# - Max power into load R is min(I^2 * R, V^2 / R) (section 2.11.1.3, p. 35).
+# - Output % is percent of full-scale current or full-scale power, set by
+#   Heater Out Display; Manual Output uses the same units (sec. 4.5.1.3, p. 77).
+# - HTRST? codes: 0 = no error, 1 = open load, 2 = heater short (Output 1)
+#   or heater compliance (Output 2) (section 6.6.1, p. 147).
+# Not from the manual:
+# - Lab unit, read on 28 and 29 Dec 2026: Output 1 at 25 ohm, 1 A, current
+#   display (HTRSET? 1 -> 1,2,+0.100,1; HTRSET? 2 -> 1,0,+1.732,1).
+# - 25 ohm for Output 2 (OUT2_DEFAULT_RESISTANCE) is this program's CCR
+#   assumption; no hardware spec in this repository states Out 2's resistance.
+
+
+def range_current(range_code: int, max_current_a: float) -> float:
+    """Max current (A) on a heater range: I_max * 10^(-(5 - r)/2)."""
+    code = int(range_code)
+    if code <= 0 or float(max_current_a) <= 0.0:
+        return 0.0
+    return float(max_current_a) * (10.0 ** (-(5 - code) / 2.0))
+
+
+def format_current(amps: float) -> str:
+    """ASCII-safe current formatting ('1 A', '1.732 A', '316 mA', '31.6 mA')."""
+    val = float(amps)
+    if val <= 0.0:
+        return "0 A"
+    if val >= 1.0 - 1e-9:
+        return f"{val:.4g} A"
+    if val >= 1e-3 - 1e-12:
+        return f"{val * 1e3:.3g} mA"
+    return f"{val * 1e6:.3g} uA"
+
+
+def format_range_current_power(
+    range_code: int, max_current_a: float, full_power_w: float
+) -> str:
+    """One range entry: 'R5 = 1 A (25 W)'."""
+    k = int(range_code)
+    cur = format_current(range_current(k, max_current_a))
+    pwr = format_power(range_power(k, full_power_w))
+    return f"R{k} = {cur} ({pwr})"
+
+
+def format_heater_ranges_line(
+    label: str,
+    max_current_a: Optional[float],
+    full_power_w: Optional[float],
+    ranges: Iterable[int] = (5, 4, 3, 2, 1),
+) -> str:
+    """Current and power list for one heater output (or 'not read yet')."""
+    if max_current_a is None or full_power_w is None:
+        return f"{label}: not read yet"
+    parts = [format_range_current_power(k, max_current_a, full_power_w) for k in ranges]
+    return f"{label}: " + ", ".join(parts)
+
+
+def format_ls350_range_legend(
+    out1_htr_cfg: Optional[Dict[str, Any]],
+    ranges: Iterable[int] = (5, 4),
+    multiline: bool = False,
+    include_out2_note: bool = False,
+) -> str:
+    """LS350 range legend with current and power for Out 1 (read-back) and Out 2 (0.1 A fixed)."""
+    if out1_htr_cfg:
+        res = int(out1_htr_cfg["resistance"])
+        code = int(out1_htr_cfg["max_current"])
+        user = float(out1_htr_cfg.get("user_current", 0.0))
+        a1: Optional[float] = out1_limit_current(code, user, res)
+        w1: Optional[float] = out1_full_power(res, code, user)
+    else:
+        a1, w1 = None, None
+    a2 = OUT2_MAX_CURRENT
+    w2 = out2_full_power(OUT2_DEFAULT_RESISTANCE)
+    s1 = format_heater_ranges_line("Out 1", a1, w1, ranges)
+    s2 = format_heater_ranges_line("Out 2", a2, w2, ranges)
+    sep = "\n" if multiline else " | "
+    text = f"{s1}{sep}{s2}"
+    if include_out2_note:
+        text = f"{text}\n{OUT2_FIXED_LIMIT_TEXT}"
+    return text
+
+
+def format_ls350_range_tooltip(
+    out1_htr_cfg: Optional[Dict[str, Any]], output: Optional[int] = None
+) -> str:
+    """Hover tooltip listing all five ranges (current and power) for LS350 outputs."""
+    lines: List[str] = []
+    if output in (None, 1):
+        if out1_htr_cfg:
+            res = int(out1_htr_cfg["resistance"])
+            code = int(out1_htr_cfg["max_current"])
+            user = float(out1_htr_cfg.get("user_current", 0.0))
+            a1 = out1_limit_current(code, user, res)
+            w1 = out1_full_power(res, code, user)
+            lines.append("Out 1 ranges (LS350 read-back):")
+            for k in (5, 4, 3, 2, 1):
+                lines.append("  " + format_range_current_power(k, a1, w1))
+        else:
+            lines.append("Out 1: not read yet")
+    if output in (None, 2):
+        a2 = OUT2_MAX_CURRENT
+        w2 = out2_full_power(OUT2_DEFAULT_RESISTANCE)
+        lines.append("Out 2 ranges (0.1 A fixed):")
+        for k in (5, 4, 3, 2, 1):
+            lines.append("  " + format_range_current_power(k, a2, w2))
+    return "\n".join(lines)
 
 # END OF CCR COMMON BLOCK
 

@@ -475,4 +475,4 @@ def check_gui_source(mod_rel):
     assert "_render_temp_display" in gui and "Big readout:" in gui
     worker = gui[gui.index("    def _run_worker(self, cfg):"):gui.index("    def _process_data_queue(self):")]
     assert "messagebox" not in worker
-    assert "EXPERIMENTAL / UNTESTED" in text[:1500] and "20 Dec 2026" in text[:1500]
+    assert "EXPERIMENTAL / UNTESTED" in text[:1500] and "20 Dec 2026" in text[:4000]

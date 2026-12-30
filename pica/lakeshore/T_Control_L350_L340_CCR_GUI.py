@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.6 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
+Version: 2.4.7 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
+         2.4.6 (30 Dec 2026): zones can be changed during a run; Start and Stop always in view.
          2.4.5 (30 Dec 2026): Out 1 current limit shown and safely editable in the GUI.
          2.4.4 (30 Dec 2026): Safety Max 315 K and LS350 TLIMIT on by default.
          2.4.3 (30 Dec 2026): default CCR preset is Out 1 only for
@@ -192,7 +193,7 @@ OUT1_MAX_CURRENT = {1: 0.707, 2: 1.0, 3: 1.414, 4: 1.732}   # 0 = user
 OUT1_CURRENT_LIMIT = {1: 1.732, 2: 1.0}
 OUT1_COMPLIANCE_V = 50.0
 OUT1_USER_CURRENT_RANGE = (0.1, 1.732)
-OUT1_CURRENT_CHOICES = ("0.707 A", "1 A", "1.414 A", "1.732 A", "User")
+OUT1_CURRENT_CHOICES = ("0.707 A", "1 A", "1.414 A", "1.732 A", "User")  # see HEATER FACTS below
 OUT1_CURRENT_LABEL_TO_CODE = {
     "0.707 A": 1, "1 A": 2, "1.414 A": 3, "1.732 A": 4, "User": 0,
 }
@@ -200,11 +201,13 @@ OUT1_CODE_TO_CURRENT_LABEL = {
     1: "0.707 A", 2: "1 A", 3: "1.414 A", 4: "1.732 A", 0: "User",
 }
 OUT1_LIMIT_NOT_READ = "Out 1 limit: not read yet"
-OUT2_FIXED_LIMIT_TEXT = "Out 2: fixed at 0.1 A (0.25 W)"
+OUT2_FIXED_LIMIT_TEXT = (
+    "Out 2: 0.1 A at most (0.25 W), fixed by the LS350; choose a lower range for less"
+)
 OUT1_RATED_W_TOL = 1e-6
-OUT2_MAX_CURRENT = 0.1
-OUT2_COMPLIANCE_V = 10.0
-OUT2_DEFAULT_RESISTANCE = 25.0      # 0.1^2 * 25 = 0.25 W on range 5
+OUT2_MAX_CURRENT = 0.1              # see HEATER FACTS below
+OUT2_COMPLIANCE_V = 10.0            # see HEATER FACTS below
+OUT2_DEFAULT_RESISTANCE = 25.0      # assumed 25 ohm load -> 0.1^2 * 25 = 0.25 W on R5; see HEATER FACTS below
 
 RANGE_STEP_CURRENT = 10 ** 0.5
 
@@ -3667,6 +3670,139 @@ def validate_compact_zone_rows(
     parsed.sort(key=lambda item: item[0])
     return [item[2] for item in parsed], max_row_num
 
+
+# --- Heater currents and manual facts ---
+# HEATER FACTS (Lake Shore Model 350 Temperature Controller User's Manual,
+# Rev. 1.6, 25 July 2017, P/N 119-057):
+# - Output 1: variable DC current source, 25 or 50 ohm setting; 25 ohm: max
+#   1.732 A, 75 W; 50 ohm: max 1 A, 50 W; compliance >= 50 V (Table 1-5, p. 9;
+#   Table 2-3, p. 35; section 3.6.1.1, p. 53).
+# - Output 1 max current settings and HTRSET codes: 0 = User (0.1 to 1.732 A),
+#   1 = 0.707 A (12.5 W into 25 ohm), 2 = 1 A (25 W), 3 = 1.414 A (50 W),
+#   4 = 1.732 A (75 W) (section 4.5.1.1, p. 75; Table 4-14, p. 76; HTRSET,
+#   section 6.6.1, p. 146). Note: the manual prints "1.141 A" (p. 146) and
+#   "2 A" (pp. 36, 75, 146) for codes 3 and 4 in some places.
+# - Output 2: variable DC current source, max 100 mA (0.1 A), compliance
+#   >= 10 V, 1 W into 100 ohm, load 25 ohm to 2 kohm; into 25 ohm: 0.25 W
+#   (Table 1-6, p. 9; Table 2-4, p. 35; section 3.6.1.2 & Table 3-3, p. 53).
+#   Its max current cannot be set: resistance, max current and user
+#   current in HTRSET are "(output 1 only)" (p. 146); the default line
+#   "Output 2 -> Max Current -> 1.414 A" on p. 75 contradicts section 4.5.1.1
+#   "(Output 1 Only)", Tables 1-6/2-4/3-3 and p. 146.
+#   Section 4.5.1.1.1 (p. 75) says "50 V for both heater outputs" and
+#   "25 ohm, 100 W"; Tables 1-5, 1-6, 2-3, 2-4 and p. 53 say 10 V for
+#   Output 2 and 75 W for Output 1. This program uses the tables.
+# - Output 1 heater load range: 10 to 100 ohm (Table 1-5, p. 9).
+# - Ranges: five, one decade in power each, so current steps down by sqrt(10)
+#   per range (sections 3.6.1.1 and 3.6.1.2, p. 53). Output 2 range currents:
+#   R5 = 100 mA, R4 = 31.6 mA, R3 = 10 mA, R2 = 3.16 mA, R1 = 1 mA
+#   (Table 3-3, p. 53).
+# - Max power into load R is min(I^2 * R, V^2 / R) (section 2.11.1.3, p. 35).
+# - Output % is percent of full-scale current or full-scale power, set by
+#   Heater Out Display; Manual Output uses the same units (sec. 4.5.1.3, p. 77).
+# - HTRST? codes: 0 = no error, 1 = open load, 2 = heater short (Output 1)
+#   or heater compliance (Output 2) (section 6.6.1, p. 147).
+# Not from the manual:
+# - Lab unit, read on 28 and 29 Dec 2026: Output 1 at 25 ohm, 1 A, current
+#   display (HTRSET? 1 -> 1,2,+0.100,1; HTRSET? 2 -> 1,0,+1.732,1).
+# - 25 ohm for Output 2 (OUT2_DEFAULT_RESISTANCE) is this program's CCR
+#   assumption; no hardware spec in this repository states Out 2's resistance.
+
+
+def range_current(range_code: int, max_current_a: float) -> float:
+    """Max current (A) on a heater range: I_max * 10^(-(5 - r)/2)."""
+    code = int(range_code)
+    if code <= 0 or float(max_current_a) <= 0.0:
+        return 0.0
+    return float(max_current_a) * (10.0 ** (-(5 - code) / 2.0))
+
+
+def format_current(amps: float) -> str:
+    """ASCII-safe current formatting ('1 A', '1.732 A', '316 mA', '31.6 mA')."""
+    val = float(amps)
+    if val <= 0.0:
+        return "0 A"
+    if val >= 1.0 - 1e-9:
+        return f"{val:.4g} A"
+    if val >= 1e-3 - 1e-12:
+        return f"{val * 1e3:.3g} mA"
+    return f"{val * 1e6:.3g} uA"
+
+
+def format_range_current_power(
+    range_code: int, max_current_a: float, full_power_w: float
+) -> str:
+    """One range entry: 'R5 = 1 A (25 W)'."""
+    k = int(range_code)
+    cur = format_current(range_current(k, max_current_a))
+    pwr = format_power(range_power(k, full_power_w))
+    return f"R{k} = {cur} ({pwr})"
+
+
+def format_heater_ranges_line(
+    label: str,
+    max_current_a: Optional[float],
+    full_power_w: Optional[float],
+    ranges: Iterable[int] = (5, 4, 3, 2, 1),
+) -> str:
+    """Current and power list for one heater output (or 'not read yet')."""
+    if max_current_a is None or full_power_w is None:
+        return f"{label}: not read yet"
+    parts = [format_range_current_power(k, max_current_a, full_power_w) for k in ranges]
+    return f"{label}: " + ", ".join(parts)
+
+
+def format_ls350_range_legend(
+    out1_htr_cfg: Optional[Dict[str, Any]],
+    ranges: Iterable[int] = (5, 4),
+    multiline: bool = False,
+    include_out2_note: bool = False,
+) -> str:
+    """LS350 range legend with current and power for Out 1 (read-back) and Out 2 (0.1 A fixed)."""
+    if out1_htr_cfg:
+        res = int(out1_htr_cfg["resistance"])
+        code = int(out1_htr_cfg["max_current"])
+        user = float(out1_htr_cfg.get("user_current", 0.0))
+        a1: Optional[float] = out1_limit_current(code, user, res)
+        w1: Optional[float] = out1_full_power(res, code, user)
+    else:
+        a1, w1 = None, None
+    a2 = OUT2_MAX_CURRENT
+    w2 = out2_full_power(OUT2_DEFAULT_RESISTANCE)
+    s1 = format_heater_ranges_line("Out 1", a1, w1, ranges)
+    s2 = format_heater_ranges_line("Out 2", a2, w2, ranges)
+    sep = "\n" if multiline else " | "
+    text = f"{s1}{sep}{s2}"
+    if include_out2_note:
+        text = f"{text}\n{OUT2_FIXED_LIMIT_TEXT}"
+    return text
+
+
+def format_ls350_range_tooltip(
+    out1_htr_cfg: Optional[Dict[str, Any]], output: Optional[int] = None
+) -> str:
+    """Hover tooltip listing all five ranges (current and power) for LS350 outputs."""
+    lines: List[str] = []
+    if output in (None, 1):
+        if out1_htr_cfg:
+            res = int(out1_htr_cfg["resistance"])
+            code = int(out1_htr_cfg["max_current"])
+            user = float(out1_htr_cfg.get("user_current", 0.0))
+            a1 = out1_limit_current(code, user, res)
+            w1 = out1_full_power(res, code, user)
+            lines.append("Out 1 ranges (LS350 read-back):")
+            for k in (5, 4, 3, 2, 1):
+                lines.append("  " + format_range_current_power(k, a1, w1))
+        else:
+            lines.append("Out 1: not read yet")
+    if output in (None, 2):
+        a2 = OUT2_MAX_CURRENT
+        w2 = out2_full_power(OUT2_DEFAULT_RESISTANCE)
+        lines.append("Out 2 ranges (0.1 A fixed):")
+        for k in (5, 4, 3, 2, 1):
+            lines.append("  " + format_range_current_power(k, a2, w2))
+    return "\n".join(lines)
+
 # END OF CCR COMMON BLOCK
 
 
@@ -3710,8 +3846,36 @@ def _key_changes_text(event):
     return key not in _NON_EDIT_KEYSYMS and not (ctrl and key in ('a', 'A', 'c', 'C'))
 
 
+# LS340 HEATER FACTS (Lake Shore Model 340 Temperature Controller User's Manual,
+# Rev. 3.3, 14 May 2009, P/N 119-011):
+# - Loop 1: variable DC current source, max 2 A, compliance 50 V, max 100 W into
+#   25 ohm (10 to 100 ohm recommended); power is min(I^2 * R, V^2 / R) (Table 1-5,
+#   p. 1-8; section 2.4.1, pp. 2-6 to 2-7; section 3.5.1, p. 3-8).
+# - Loop 1 max current choices: 0.25 A, 0.5 A, 1 A, 2 A, or User (0.1 to 2.0 A,
+#   firmware 01.03.08 and later) (section 6.12.1, p. 6-9).
+# - Loop 1 ranges: 5 ranges, spaced in approximate decades in power (current
+#   steps by sqrt(10) per range); e.g. at 1 A, 25 ohm: R5 = 1 A (25 W),
+#   R4 = 316 mA (2.5 W), R3 = 100 mA (250 mW), R2 = 31.6 mA (25 mW),
+#   R1 = 10 mA (2.5 mW) (Table 1-6, p. 1-9; sec. 6.12.1 & Table 6-2, p. 6-9;
+#   Table 6-3, p. 6-10).
+# - Commands (section 9.4): CLIMIT / CLIMIT? (p. 9-28): <max current> 1 = 0.25 A,
+#   2 = 0.5 A, 3 = 1.0 A, 4 = 2.0 A, 5 = User, <max range> 0-5; CLIMI / CLIMI?
+#   (p. 9-28): User max current 0.1 to 2.0 A; CDISP / CDISP? (p. 9-27):
+#   <resistance> 1-1000 ohm, <current/power> 1 = current, 2 = power.
+# - Loop 2: analog DC voltage source (+/-10 V, 100 mA, max 1 W at 100 ohm, load 100 ohm or more,
+#   1 range; Table 1-5, p. 1-8; section 6.12.2, p. 6-10).
 LS340_MAX_CURRENT_A = {1: 0.25, 2: 0.5, 3: 1.0, 4: 2.0}      # CLIMIT codes; 5 = CLIMI
 LS340_COMPLIANCE_V = 50.0
+
+
+def ls340_range_texts(amps, ohm):
+    """Current and power of the five Loop 1 ranges; the 50 V limit can lower the current."""
+    r = float(ohm) if float(ohm) > 0 else 25.0
+    out = []
+    for k in (5, 4, 3, 2, 1):
+        i = min(range_current(k, amps), LS340_COMPLIANCE_V / r)
+        out.append(f"R{k} = {format_current(i)} ({format_power(i * i * r)})")
+    return out
 
 
 class HeaterTripped(RuntimeError):
@@ -4057,9 +4221,13 @@ class _ToolTip:
         self.text = text
         self._tip = None
         self._after_id = None
+        widget._tooltip = self
         widget.bind('<Enter>', self._schedule, add='+')
         widget.bind('<Leave>', self._hide, add='+')
         widget.bind('<ButtonPress>', self._hide, add='+')
+
+    def get_text(self):
+        return self.text() if callable(self.text) else self.text
 
     def _schedule(self, _event=None):
         self._cancel()
@@ -4074,7 +4242,11 @@ class _ToolTip:
             self._after_id = None
 
     def _show(self):
-        if self._tip or not self.text:
+        try:
+            text = self.get_text()
+        except Exception:
+            return
+        if self._tip or not text:
             return
         try:
             x = self.widget.winfo_rootx() + 18
@@ -4083,7 +4255,7 @@ class _ToolTip:
             tw.wm_overrideredirect(True)
             tw.wm_geometry(f"+{x}+{y}")
             lbl = tk.Label(
-                tw, text=self.text, justify='left', wraplength=320,
+                tw, text=text, justify='left', wraplength=320,
                 background='#2C2825', foreground='#FAF7F3',
                 relief='solid', borderwidth=1, padx=8, pady=5,
                 font=('Segoe UI', 9),
@@ -4110,7 +4282,7 @@ ZONES_TAKEN_TEXT = "Taken over, sent at the next good reading"
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.6"
+    PROGRAM_VERSION = "2.4.7"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -4790,8 +4962,9 @@ class CCRTempControlGUI:
                                               wraplength=260, justify='left')
         self.lbl_zone_apply_state.pack(side='left', padx=(8, 2))
 
-        self.lbl_power_legend = ttk.Label(zf, text="", style='Muted.TLabel', justify='left')
+        self.lbl_power_legend = ttk.Label(zf, text="", style='Muted.TLabel', justify='left', wraplength=500)
         self.lbl_power_legend.pack(anchor='w', padx=8, pady=(0, 2))
+        _ToolTip(self.lbl_power_legend, lambda: self._range_tooltip_text(None))
         self.lbl_zone_status = ttk.Label(zf, text="Active zone: --", style='Bold.TLabel',
                                          foreground=self.CLR_ACCENT_GOLD)
         self.lbl_zone_status.pack(anchor='w', padx=8, pady=(0, 4))
@@ -4799,9 +4972,12 @@ class CCRTempControlGUI:
         lim_bar = ttk.Frame(frame, style='Card.TFrame')
         lim_bar.grid(row=5, column=0, columnspan=4, sticky='ew', padx=8, pady=(0, 4))
         self.lbl_out1_limit = ttk.Label(lim_bar, text=OUT1_LIMIT_NOT_READ, style='Bold.TLabel')
-        self.lbl_out1_limit.pack(side='left')
-        self.lbl_out2_limit = ttk.Label(lim_bar, text=OUT2_FIXED_LIMIT_TEXT, style='Muted.TLabel')
-        self.lbl_out2_limit.pack(side='right')
+        self.lbl_out1_limit.pack(anchor='w')
+        self.lbl_out2_limit = ttk.Label(
+            lim_bar, text=OUT2_FIXED_LIMIT_TEXT, style='Muted.TLabel',
+            wraplength=500, justify='left',
+        )
+        self.lbl_out2_limit.pack(anchor='w')
 
     def _create_output_block(self, parent, n):
         w = {}
@@ -4853,6 +5029,7 @@ class CCRTempControlGUI:
         w['range'] = ttk.Combobox(bot, textvariable=w['range_var'], state='readonly',
                                   font=self.FONT_SMALL, width=19)
         w['range'].pack(side='left')
+        _ToolTip(w['range'], lambda k=n: self._range_tooltip_text(k))
         return w
 
     def _create_heater_setup_panel(self, parent, grid_row):
@@ -4865,7 +5042,7 @@ class CCRTempControlGUI:
             command=self._toggle_heater_panel,
         )
         self.htr_toggle_btn.grid(row=0, column=0, sticky='ew')
-        _ToolTip(self.htr_toggle_btn, "Optional LS350 Output 1 current limit (HTRSET 1) and display settings. Both CCR heaters are fixed 25 ohm loads.")
+        _ToolTip(self.htr_toggle_btn, "Optional LS350 Output 1 current limit (HTRSET 1) and display settings. The program assumes a 25 ohm load on both CCR heaters.")
         frame = ttk.LabelFrame(outer, text='Heater Setup (25 ohm CCR default)')
         frame.grid_columnconfigure(3, weight=1)
         self.htr_panel_frame = frame
@@ -4905,7 +5082,10 @@ class CCRTempControlGUI:
         self.htr_rated_entry = self._inline_entry(r1b, "", 7)
         self.htr_rated_entry.bind('<KeyRelease>', lambda e: self._refresh_heater_preview())
         _ToolTip(self.htr_rated_entry, "Optional Out 1 heater rating in watts. Checked before connecting when changing the limit, and also checked against the LS350 read-back at Start even with the box off (and before Send HTRSET 1).")
-        self.lbl_htr_out2_note = ttk.Label(r1b, text=OUT2_FIXED_LIMIT_TEXT, style='Muted.TLabel')
+        self.lbl_htr_out2_note = ttk.Label(
+            r1b, text=OUT2_FIXED_LIMIT_TEXT, style='Muted.TLabel',
+            wraplength=300, justify='left',
+        )
         self.lbl_htr_out2_note.pack(side='left', padx=(12, 2))
 
         self.lbl_htr_preview = ttk.Label(frame, text="", style='Muted.TLabel')
@@ -5333,7 +5513,7 @@ class CCRTempControlGUI:
         self._set_state(self.htr_send_btn, connected and edit_htr and self.heater_cfg['known'])
         if is350:
             self.lbl_out2_limit.config(text=OUT2_FIXED_LIMIT_TEXT)
-            self.lbl_out2_limit.pack(side='right')
+            self.lbl_out2_limit.pack(anchor='w')
             self.lbl_htr_out2_note.config(text=OUT2_FIXED_LIMIT_TEXT)
             self.lbl_htr_out2_note.pack(side='left', padx=(12, 2))
         else:
@@ -5455,6 +5635,17 @@ class CCRTempControlGUI:
         label = range_label(code, self._out_full_power(n))
         return label if self._watts_known(n) else label.split(" (")[0]
 
+    def _range_tooltip_text(self, output=None):
+        if self.heat_dev == "LS340":
+            if output == 2:
+                return ""
+            if not self.heater_cfg.get('known'):
+                return "Loop 1: not read yet"
+            return "\n  ".join(["Loop 1 ranges (LS340 read-back):"]
+                                + ls340_range_texts(self.heater_cfg.get('amps', 0.0), self.heater_cfg.get('ohm', 25.0)))
+        cfg = self.heater_cfg if self.heater_cfg.get('known') else None
+        return format_ls350_range_tooltip(cfg, output=output)
+
     def _refresh_range_labels(self):
         if not self._ui_ready:
             return
@@ -5466,19 +5657,19 @@ class CCRTempControlGUI:
                 code = 5
             w['range']['values'] = values[n]
             w['range_var'].set(self._range_text(n, max(1, code)))
-        if not self.heater_cfg.get('known'):
-            if self.heat_dev == "LS340":
+        if self.heat_dev == "LS340":
+            if not self.heater_cfg.get('known'):
                 self.lbl_power_legend.config(text="Loop 1: not read yet")
             else:
-                self.lbl_power_legend.config(text=f"Out 1: not read yet | {OUT2_FIXED_LIMIT_TEXT}")
+                self.lbl_power_legend.config(
+                    text="Loop 1: " + ", ".join(
+                        ls340_range_texts(self.heater_cfg.get('amps', 0.0), self.heater_cfg.get('ohm', 25.0)))
+                )
             return
-        legend = []
-        for n in self._run_outs():
-            full = self._out_full_power(n)
-            legend.append(f"Out {n}: " + ", ".join(
-                f"R{k}={format_power(range_power(k, full))}" for k in (5, 4, 3, 2, 1)
-            ))
-        self.lbl_power_legend.config(text="\n".join(legend))
+        cfg = self.heater_cfg if self.heater_cfg.get('known') else None
+        self.lbl_power_legend.config(
+            text=format_ls350_range_legend(cfg, ranges=(5, 4, 3, 2, 1), multiline=True)
+        )
 
     def _refresh_out1_limit_label(self):
         if not self._ui_ready:
@@ -5597,6 +5788,7 @@ class CCRTempControlGUI:
                 rv.trace_add('write', lambda *_a: self._refresh_zone_dirty())
             except Exception:
                 pass
+            _ToolTip(rcb, lambda k=n: self._range_tooltip_text(k))
             widgets.append(rcb)
             cells['range_var'] = rv
             cells['range'] = rcb
