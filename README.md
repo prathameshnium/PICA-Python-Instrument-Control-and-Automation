@@ -161,7 +161,7 @@ These modules drive the following hardware. The ranges are those of the instrume
 
 | Module | Configuration / Instrument | Use Case | Range |
 | :--- | :--- | :--- | :--- |
-| **Ultra Low Resistance Measurements** | **Keithley 6221** + **K2182** + Lakeshore 350/340 | Superconductors & metallic films; cancels thermal EMFs by current reversal (RS-232 linked Delta mode) or separate-GPIB K6221 + 2182. CCR editions drive both Lakeshore 350 heaters and log the Lakeshore 340. | 10 nΩ - 100 MΩ |
+| **Ultra Low Resistance Measurements** | **Keithley 6221** + **K2182** + Lakeshore 350/340 | Superconductors & metallic films; cancels thermal EMFs by current reversal (RS-232 linked Delta mode) or separate-GPIB K6221 + 2182. CCR editions use Lakeshore 350 heater zones (Out 1 only by default, Out 2 -> Out 1 handover optional) and log the Lakeshore 340. | 10 nΩ - 100 MΩ |
 | **Mid-Resistance (Standard)** | **Keithley 2400** SourceMeter + Lakeshore 350/340 | Semiconductors, oxides, general transport. | 100 µΩ - 200 MΩ |
 | **Mid-Resistance (High-Precision)** | **Keithley 2400** + **K2182** + Lakeshore 350/340 | Detecting subtle phase transitions. | 1 µΩ - 100 MΩ |
 | **High-Resistance** | **Keithley 6517B** Electrometer + Lakeshore 350/340 | High bandgap materials, polymers, & ceramics. | 1 Ω - 10 PΩ |
@@ -173,7 +173,7 @@ These modules drive the following hardware. The ranges are those of the instrume
 
 *Each module drives specific instruments; adapting one to a similar model usually means editing its SCPI commands.*
 
-*CCR (closed-cycle refrigerator) editions, heating with both Lakeshore 350 heaters or passive (no heater: cooldown or natural warm-up), with Lakeshore 340 A/B columns in the main CSV plus `<data>_diagnostics.csv` and `<data>_metadata.json`, exist for Delta Mode, K2400, K2400 + 2182, K6517B, E4980A and Alpha-AN temperature runs. They have not yet run on the CCR; zone values are untested starting points.*
+*CCR (closed-cycle refrigerator) editions, heating with Lakeshore 350 heater zones (Out 1 only by default, Out 2 -> Out 1 handover optional) or passive (no heater: cooldown or natural warm-up), with Lakeshore 340 A/B columns in the main CSV plus `<data>_diagnostics.csv` and `<data>_metadata.json`, exist for Delta Mode, K2400, K2400 + 2182, K6517B, E4980A and Alpha-AN temperature runs. The default preset is simulated from lab data and not yet run on hardware.*
 
 > [!NOTE]
 > **Understanding "Delta Mode":** The term "Delta Mode" refers specifically to a technique used by Keithley Models 6220 and 6221 Current Sources in conjunction with the Model 2182/2182A Nanovoltmeter for very low resistance measurements. This method is described in detail in the [Keithley Low Level Measurements Handbook](https://www.tek.com/en/documents/product-article/keithley-low-level-measurements-handbook---7th-edition). In this documentation, "Ultra Low Resistance Measurements" is used as the general scientific term, while "Delta Mode" may appear when specifically referencing the Keithley-specific method or program files.

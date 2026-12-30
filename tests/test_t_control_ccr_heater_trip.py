@@ -36,6 +36,9 @@ class TripSim(Sim):
         return super().query(cmd)
 
 
+DUAL_HEATER_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+
+
 class _PopupRecorder:
     """Stands in for the messagebox of one program and lists every pop-up. The
     fake tkinter.messagebox is shared by all test files, so it is not changed."""
@@ -60,6 +63,9 @@ def _run(tmp_path, model="350", temp=12.0, mode="zones", target="100"):
     g.log = g.logs.append
     g._set_status = lambda text, color=None: g.status.append(text)
     g._schedule_poll = lambda ms: None
+    if model == "350":
+        g.preset_var.set(DUAL_HEATER_PRESET)
+        g._on_preset_selected()
     g.entries["target"].delete(0, "end")
     g.entries["target"].insert(0, target)
     g.pid_mode_var.set(mode)
@@ -647,6 +653,8 @@ def _run_with_sim(tmp_path, sim, temp=4.0, target="100"):
     g.log = g.logs.append
     g._set_status = lambda text, color=None: g.status.append(text)
     g._schedule_poll = lambda ms: None
+    g.preset_var.set(DUAL_HEATER_PRESET)
+    g._on_preset_selected()
     g.entries["target"].delete(0, "end")
     g.entries["target"].insert(0, target)
     g.pid_mode_var.set("zones")
@@ -706,7 +714,7 @@ def test_gui_handover_survives_lab_and_strict_fakes_both_directions(tmp_path, fa
     sent = [c for c in sim.sent[ho_start[0]:] if "?" not in c]
     first_to = next(i for i, c in enumerate(sent) if " " in c and c.split(" ", 1)[1].startswith(f"{t_out},"))
     assert sent.index(f"RANGE {f_out},0") < sent.index(f"MOUT {f_out},0.00") < first_to, sent
-    assert sent.index(f"SETP {t_out},{'6.800' if direction == '2->1' else '4.500'}") < sent.index(f"RAMP {t_out},1,1.5")
+    assert sent.index(f"SETP {t_out},{'6.800' if direction == '2->1' else '4.500'}") < sent.index(f"RAMP {t_out},1,1")
 
 
 @pytest.mark.parametrize("direction", ["2->1", "1->2"])
@@ -890,6 +898,8 @@ def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
         g.log = g.logs.append
         g._set_status = lambda text, color=None: g.status.append(text)
         g._schedule_poll = lambda ms: None
+        g.preset_var.set(DUAL_HEATER_PRESET)
+        g._on_preset_selected()
         t_start = 4.0 if start_side == "below_6K" else 10.0
         target = "100" if start_side == "below_6K" else "4"
         g.entries["target"].delete(0, "end")
@@ -974,7 +984,10 @@ def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
             mp.setattr(_dead_bus, "ls350_device", ls350_dev)
             mp.setattr(_dead_bus.Session, "write", write)
             mod = _dead_bus.S.load(rel)
-            extra = {}
+            extra = {
+                "zones": list(mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]),
+                "preset_name": DUAL_HEATER_PRESET,
+            }
             if zones_override is not None:
                 extra["zones"] = zones_override(mod)
             if start_side == "below_6K":
@@ -1055,14 +1068,22 @@ def _run_any_heating(rel, tmp_path, monkeypatch, start_side="below_6K",
     ls340 = _diel_sup.FakeLS340()
     if is_step:
         sps = [5.0, 8.0] if start_side == "below_6K" else [9.5, 4.2]
-        cfg = _step_sup.step_cfg(mod, (1000.0,), sps, str(tmp_path), soak=0.2, poll=0.02)
+        cfg = _step_sup.step_cfg(
+            mod, (1000.0,), sps, str(tmp_path), soak=0.2, poll=0.02,
+            zones=list(mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]),
+            preset_name=DUAL_HEATER_PRESET,
+        )
         if zones_override is not None:
             cfg["zones"] = zones_override(mod)
         before = (lambda g: g.cmd_queue.put(("apply_zones", live_zones(mod)))) if live_zones else None
         msgs, _g, _fake = _step_sup.run_step(mod, ls350, ls340, cfg, before=before)
         meta_path = _step_sup.companion_paths(cfg)["meta"]
     else:
-        cfg = _diel_sup.heating_cfg(mod, (1000.0,), str(tmp_path), target_t=goal, rate=2.0, dwell=0.05, delay=0.01)
+        cfg = _diel_sup.heating_cfg(
+            mod, (1000.0,), str(tmp_path), target_t=goal, rate=2.0, dwell=0.05, delay=0.01,
+            zones=list(mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]),
+            preset_name=DUAL_HEATER_PRESET,
+        )
         if zones_override is not None:
             cfg["zones"] = zones_override(mod)
         cls_name = "DielectricCCRHeatingGUI"
@@ -1356,3 +1377,308 @@ def test_old_start_order_fails_above_6k_on_lab_fake():
     for n in sorted(run_outputs, key=lambda n: n in first):
         ctl_new.prepare_output(n, "A")
     assert ctl_new.get_output_mode(1)["input"] == 1, sim_new.outmode
+
+
+class _LabFormattedLS350(_LabOutmodeSim):
+    """Lab-like LS350 using real wire reply strings (signs, leading zeros, \\r\\n)
+    and the single-input OUTMODE rule (likely, not proven on firmware 1.7)."""
+
+    def __init__(self, t0=4.0):
+        super().__init__()
+        self.temp = {c: float(t0) for c in "ABCD"}
+        self.pid = {1: (0.5, 4.0, 0.0), 2: (10.0, 2.0, 0.0)}
+        self.mout = {1: 0.0, 2: 0.0}
+        self.setp = {1: float(t0), 2: float(t0)}
+        self.ramp = {1: (0, 0.0), 2: (0, 0.0)}
+
+    def write(self, cmd):
+        super().write(cmd)
+        head, _, args = cmd.partition(" ")
+        parts = [p.strip() for p in args.split(",")]
+        if head == "PID" and len(parts) == 4:
+            self.pid[int(parts[0])] = (float(parts[1]), float(parts[2]), float(parts[3]))
+        elif head == "MOUT" and len(parts) == 2:
+            self.mout[int(parts[0])] = float(parts[1])
+        elif head == "SETP" and len(parts) == 2:
+            self.setp[int(parts[0])] = float(parts[1])
+        elif head == "RAMP" and len(parts) == 3:
+            self.ramp[int(parts[0])] = (int(parts[1]), float(parts[2]))
+
+    def query(self, cmd):
+        if cmd == "*IDN?":
+            return "LSCI,MODEL350,LSA2503,1.7\r\n"
+        if cmd.startswith("KRDG?"):
+            self.sent.append(cmd)
+            ch = cmd.split()[1]
+            return f"{self.temp[ch]:+08.3f}\r\n"
+        if cmd.startswith("RDGST?"):
+            self.sent.append(cmd)
+            return "000\r\n"
+        if cmd.startswith("HTRSET?"):
+            self.sent.append(cmd)
+            n = int(cmd.split()[1])
+            return ("1,2,+0.100,1\r\n" if n == 1 else "1,0,+1.732,1\r\n")
+        if cmd.startswith("OUTMODE?"):
+            self.sent.append(cmd)
+            return f"{self.outmode[int(cmd.split()[1])]}\r\n"
+        if cmd.startswith("RANGE?"):
+            self.sent.append(cmd)
+            return f"{self.r[int(cmd.split()[1])]}\r\n"
+        if cmd.startswith("HTR?"):
+            self.sent.append(cmd)
+            n = int(cmd.split()[1])
+            val = self.mout[n] if self.r[n] > 0 else 0.0
+            return f"{val:+06.1f}\r\n"
+        if cmd.startswith("MOUT?"):
+            self.sent.append(cmd)
+            n = int(cmd.split()[1])
+            return f"{self.mout[n]:+07.2f}\r\n"
+        if cmd.startswith("PID?"):
+            self.sent.append(cmd)
+            p, i, d = self.pid[int(cmd.split()[1])]
+            return f"{p:+07.1f},{i:+06.1f},{d:+05.1f}\r\n"
+        if cmd.startswith("SETP?"):
+            self.sent.append(cmd)
+            return f"{self.setp[int(cmd.split()[1])]:+08.3f}\r\n"
+        if cmd.startswith("RAMP?"):
+            self.sent.append(cmd)
+            on, rt = self.ramp[int(cmd.split()[1])]
+            return f"{on},{rt:+06.3f}\r\n"
+        if cmd.startswith("HTRST?"):
+            self.sent.append(cmd)
+            return "0\r\n"
+        if cmd.startswith("TLIMIT?"):
+            self.sent.append(cmd)
+            return "+0315\r\n"
+        return super().query(cmd)
+
+
+def _check_default_preset_writes(writes, label):
+    """Verify untouched default-preset Start/ramp writes:
+    OUTMODE 1, PID 1,30,10,0, MOUT 1,10.00, RANGE 1,5 only (never R1..R4),
+    never RANGE 2 > 0, and no change of PID or MOUT values across 6 K and 18 K
+    (including rejecting MOUT 'auto', which sends MOUT 1,0.00)."""
+    assert any(w == "OUTMODE 1,1,1,0" for w in writes), (label, writes)
+    pids = [w for w in writes if w.startswith("PID 1,")]
+    assert pids, (label, writes)
+    for w in pids:
+        vals = tuple(float(x) for x in w.split(",")[1:])
+        assert vals == (30.0, 10.0, 0.0), (label, w, writes)
+
+    r1_codes = [int(w.split(",")[1]) for w in writes if w.startswith("RANGE 1,")]
+    assert 5 in r1_codes and all(c in (0, 5) for c in r1_codes), (label, r1_codes, writes)
+    assert not any(
+        w.startswith("RANGE 2,") and int(w.split(",")[1]) > 0 for w in writes
+    ), (label, writes)
+
+    # Active heating window: from first PID 1 until final shutdown RANGE 1,0
+    # after the last RANGE 1,5. Every MOUT 1 in this window must be 10.0
+    # (an "auto" MOUT sends MOUT 1,0.00 and fails here).
+    first_pid = next(i for i, w in enumerate(writes) if w.startswith("PID 1,"))
+    last_on = max(i for i, w in enumerate(writes) if w == "RANGE 1,5")
+    shutdown_idx = next(
+        (i for i in range(last_on + 1, len(writes)) if writes[i] == "RANGE 1,0"),
+        len(writes),
+    )
+    active_mouts = [
+        float(w.split(",")[1])
+        for w in writes[first_pid:shutdown_idx]
+        if w.startswith("MOUT 1,")
+    ]
+    assert active_mouts and all(m == 10.0 for m in active_mouts), (label, active_mouts, writes)
+
+
+@pytest.mark.parametrize("rel", _ALL_10_HEATING, ids=lambda r: os.path.basename(r)[:-7])
+@pytest.mark.parametrize("start_t", [4.0, 30.0], ids=["from_4K", "from_30K"])
+def test_all_10_heating_programs_default_preset_start_and_ramp_through_6k_and_18k(
+    rel, start_t, tmp_path, monkeypatch
+):
+    """Stage 2: Start with untouched defaults on all 10 heating programs against
+    a lab-formatted, single-input simulated LS350 (from 4 K and from 30 K) sends
+    OUTMODE 1, PID 1,30,10,0, MOUT 1,10.00, RANGE 1,5, never RANGE 2 > 0, and
+    going through 6 K and 18 K causes no change of PID or MOUT values."""
+    if rel == _T_CONTROL:
+        sim = _LabFormattedLS350(t0=start_t)
+        mod_rel, cls = sup.CCR_MODULES[0]
+        mod, g, _root = sup.build_gui(mod_rel, cls)
+        g.save_dir = str(tmp_path)
+        g.ctrl_mode_var.set(mod.CTRL_350)
+        g._on_ctrl_mode_changed()
+        g.ls350.rm = g.ls340.rm = RM(s350=sim)
+        g.ls350._sleep = lambda s: None
+        g.logs, g.status = [], []
+        g.log = g.logs.append
+        g._set_status = lambda text, color=None: g.status.append(text)
+        g._schedule_poll = lambda ms: None
+        g.ls350.connect("GPIB0::12::INSTR")
+        g.start_ramp()
+        assert g.is_running, g.logs
+        if start_t == 4.0:
+            for t in (5.0, 7.0, 12.0, 20.0, 25.0):
+                _heat(sim, t)
+                g._monitoring_tick()
+                assert g.is_running, g.logs
+        else:
+            _heat(sim, 35.0)
+            g._monitoring_tick()
+            assert g.is_running, g.logs
+        _check_default_preset_writes(sim.sent, (rel, start_t))
+        return
+
+    if rel in _KEITHLEY_HEATING:
+        real_write = _dead_bus.Session.write
+        real_ls350 = _dead_bus.ls350_device
+        real_ls340 = _dead_bus.ls340_device
+        outmodes = {1: "0,0,0", 2: "0,0,0"}
+        ranges = {1: 0, 2: 0}
+
+        def ls350_dev():
+            dev = real_ls350()
+            dev.replies.update({
+                "*IDN?": "LSCI,MODEL350,LSA2503,1.7\r\n",
+                "HTRSET? 1": "1,2,+0.100,1\r\n",
+                "HTRSET? 2": "1,0,+1.732,1\r\n",
+                "OUTMODE? 1": "0,0,0\r\n",
+                "OUTMODE? 2": "0,0,0\r\n",
+                "RANGE? 1": "0\r\n",
+                "RANGE? 2": "0\r\n",
+                "HTR? 1": "+010.0\r\n",
+                "HTR? 2": "+000.0\r\n",
+                "MOUT? 1": "+010.00\r\n",
+                "MOUT? 2": "+000.00\r\n",
+                "PID? 1": "+0030.0,+0010.0,+000.0\r\n",
+                "PID? 2": "+0010.0,+0002.0,+000.0\r\n",
+                "SETP? 1": f"{start_t:+08.3f}\r\n",
+                "SETP? 2": f"{start_t:+08.3f}\r\n",
+                "RAMP? 1": "0,+0.000\r\n",
+                "RAMP? 2": "0,+0.000\r\n",
+                "HTRST? 1": "0\r\n",
+                "HTRST? 2": "0\r\n",
+                "RDGST? A": "000\r\n",
+                "TLIMIT? A": "+0315\r\n",
+            })
+            return dev
+
+        def ls340_dev():
+            dev = real_ls340()
+            dev.replies.update({
+                "KRDG? A": "+297.223E+0\r\n",
+                "KRDG? B": "+296.500E+0\r\n",
+                "HTRST?": "00\r\n",
+                "RANGE?": "0\r\n",
+            })
+            return dev
+
+        def write(self, cmd):
+            real_write(self, cmd)
+            if self.addr == _dead_bus.LS350:
+                head, _, args = cmd.partition(" ")
+                parts = [p.strip() for p in args.split(",")]
+                if head == "OUTMODE" and len(parts) >= 4:
+                    outmodes[int(parts[0])] = ",".join(parts[1:])
+                    _apply_lab_outmode_rule(outmodes, ranges, cmd)
+                    for n in (1, 2):
+                        self.dev.replies[f"OUTMODE? {n}"] = f"{outmodes[n]}\r\n"
+                        self.dev.replies[f"RANGE? {n}"] = f"{ranges[n]}\r\n"
+                elif head == "RANGE" and len(parts) == 2:
+                    ranges[int(parts[0])] = int(parts[1])
+                    self.dev.replies[f"RANGE? {parts[0]}"] = f"{parts[1]}\r\n"
+                elif head == "SETP" and len(parts) == 2:
+                    self.dev.replies[f"SETP? {parts[0]}"] = f"{float(parts[1]):+08.3f}\r\n"
+
+        seq = [4.0, 4.0, 5.5, 7.0, 12.0, 20.0, 25.0] if start_t == 4.0 else [30.0, 30.0, 32.0, 35.0]
+        with monkeypatch.context() as mp:
+            mp.setattr(_dead_bus, "ls350_device", ls350_dev)
+            mp.setattr(_dead_bus, "ls340_device", ls340_dev)
+            mp.setattr(_dead_bus.Session, "write", write)
+            r = _dead_bus.run_worker(
+                rel, mp, tmp_path, (), after=len(seq),
+                temps=lambda n, s=seq: s[min(n - 1, len(s) - 1)],
+            )
+        errors = [str(p) for k, p in r.msgs if k == "error"]
+        assert not errors, (rel, errors, r.log)
+        _check_default_preset_writes(r.ls350.log, (rel, start_t))
+        return
+
+    # Dielectric T-Scan or Step Frequency Scan
+    mod = _diel_sup.load(rel)
+    is_step = rel in _STEP_HEATING
+    goal = 25.0 if start_t == 4.0 else 35.0
+
+    class LabFmtDielLS350(_step_sup.FollowLS350 if is_step else _diel_sup.FakeLS350):
+        def __init__(self):
+            if is_step:
+                super().__init__(t0=start_t, step=2.5)
+            else:
+                super().__init__(t0=start_t, goal=goal, step=2.5)
+            self.state.update({
+                "*IDN?": "LSCI,MODEL350,LSA2503,1.7\r\n",
+                "HTRSET? 1": "1,2,+0.100,1\r\n",
+                "HTRSET? 2": "1,0,+1.732,1\r\n",
+                "OUTMODE? 1": "0,0,0\r\n",
+                "OUTMODE? 2": "0,0,0\r\n",
+                "RANGE? 1": "0\r\n",
+                "RANGE? 2": "0\r\n",
+                "HTR? 1": "+010.0\r\n",
+                "HTR? 2": "+000.0\r\n",
+                "MOUT? 1": "+010.00\r\n",
+                "MOUT? 2": "+000.00\r\n",
+                "PID? 1": "+0030.0,+0010.0,+000.0\r\n",
+                "PID? 2": "+0010.0,+0002.0,+000.0\r\n",
+                "HTRST? 1": "0\r\n",
+                "HTRST? 2": "0\r\n",
+                "RDGST? A": "000\r\n",
+                "TLIMIT? A": "+0315\r\n",
+            })
+
+        def write(self, cmd):
+            super().write(cmd)
+            head, _, args = cmd.partition(" ")
+            parts = [p.strip() for p in args.split(",")]
+            if head == "OUTMODE" and len(parts) >= 4:
+                om = {1: self.state["OUTMODE? 1"].strip(), 2: self.state["OUTMODE? 2"].strip()}
+                rm = {1: int(self.state["RANGE? 1"].strip()), 2: int(self.state["RANGE? 2"].strip())}
+                _apply_lab_outmode_rule(om, rm, cmd)
+                for n in (1, 2):
+                    self.state[f"OUTMODE? {n}"] = f"{om[n]}\r\n"
+                    self.state[f"RANGE? {n}"] = f"{rm[n]}\r\n"
+
+    ls350 = LabFmtDielLS350()
+    ls340 = _diel_sup.FakeLS340()
+    if is_step:
+        sps = [5.0, 10.0, 22.0] if start_t == 4.0 else [33.0]
+        cfg = _step_sup.step_cfg(mod, (1000.0,), sps, str(tmp_path), soak=0.8, poll=0.02)
+        msgs, _g, _fake = _step_sup.run_step(mod, ls350, ls340, cfg)
+    else:
+        cfg = _diel_sup.heating_cfg(mod, (1000.0,), str(tmp_path), target_t=goal, rate=2.0, dwell=0.05, delay=0.01)
+        fake = _diel_sup.fake_adapter_class(mod)
+        g = _diel_sup.make_gui(mod, "DielectricCCRHeatingGUI", ls350, ls340, fake)
+        try:
+            msgs = _diel_sup.run_worker(g, cfg, timeout=60.0)
+        finally:
+            g._restore()
+    errors = [str(p) for k, p in msgs if k == "error"]
+    assert not errors, (rel, start_t, errors)
+    _check_default_preset_writes(ls350.writes, (rel, start_t))
+
+
+def test_t_control_fixed_mode_defaults_start_on_lab_fake(tmp_path):
+    """H1 untouched Fixed mode defaults: Out 1 only, R5, P 30, I 10, D 0, MOUT 10, rate 1 K/min."""
+    sim = _LabFormattedLS350(t0=4.0)
+    mod_rel, cls = sup.CCR_MODULES[0]
+    mod, g, _root = sup.build_gui(mod_rel, cls)
+    g.save_dir = str(tmp_path)
+    g.ctrl_mode_var.set(mod.CTRL_350)
+    g._on_ctrl_mode_changed()
+    g.pid_mode_var.set("fixed")
+    g.ls350.rm = g.ls340.rm = RM(s350=sim)
+    g.ls350._sleep = lambda s: None
+    g.logs, g.status = [], []
+    g.log = g.logs.append
+    g._set_status = lambda text, color=None: g.status.append(text)
+    g._schedule_poll = lambda ms: None
+    g.ls350.connect("GPIB0::12::INSTR")
+    g.start_ramp()
+    assert g.is_running, g.logs
+    _check_default_preset_writes(sim.sent, ("H1 fixed", 4.0))
+    assert any(w == "RAMP 1,1,1" or w == "RAMP 1,1,1.0" or w.startswith("RAMP 1,1,1") for w in sim.sent), sim.sent

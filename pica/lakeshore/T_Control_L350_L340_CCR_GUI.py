@@ -5,7 +5,12 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.2 (30 Dec 2026): handover turns the old output off before any
+Version: 2.4.3 (30 Dec 2026): default CCR preset is Out 1 only for
+         compressor-on heating (R5, P 30, I 10, MOUT 10 %), default ramp
+         rate 1 K/min, and Fixed mode defaults to the same Out 1 setting;
+         older dual-heater presets remain available. Tested with a simulated
+         controller only.
+         2.4.2 (30 Dec 2026): handover turns the old output off before any
          command goes to the new one, Start prepares the first heating output
          last, and a both-outputs zone/setting is verified against the LS350
          (avoiding a false heater trip on LS350 firmware 1.7). Tested with a
@@ -33,10 +38,13 @@ Key features:
     optional LS340 (read-only Sensor A & B logged in the data file with
     editable role labels and quick Swap A <-> B).  *IDN? is verified before
     any write; *RST is never sent to either controller.
-  * Dual-heater 25 ohm configuration: Output 2 (0.25 W max into 25 ohm)
-    below crossover, bumpless handover to Output 1 (7.5 W R4 / 75 W R5)
-    above crossover.  Start always pins setpoints before applying PID/MOUT/
-    RANGE so stale gains never cause a spike; idle output's setpoint is
+  * CCR 25 ohm heater configuration: default preset uses Output 1 only
+    (R5, P 30, I 10, MOUT 10 %, up to 75 W, depends on the current limit)
+    for compressor-on heating; dual-heater presets keep Output 2 (0.25 W max
+    into 25 ohm) below crossover with bumpless handover to Output 1 (up to
+    7.5 W R4 / up to 75 W R5, depends on the current limit) above crossover.
+    Start always pins setpoints before applying PID/MOUT/RANGE so stale gains
+    never cause a spike; idle output's setpoint is
     pinned to T_meas each poll; handover turns the outgoing heater off
     (RANGE 0, MOUT 0) before enabling the incoming RANGE, with power-
     matched P scaling and MOUT seeding.
@@ -457,6 +465,9 @@ PID_CCR_OUT2_EQUAL = (round(cross_bumpless_p(6.3, 7.5, 0.25), 1), 2.0, 0.0)  # 3
 # rule used 1.5 on range 4).  Out 1 rows of the dual-heater zones use these.
 PID_CCR_LAB_R5 = (0.5, 4.0, 0.0)                                  # Out1 R5 (tested)
 PID_CCR_LAB_R4 = (round(bumpless_p(0.5, 5, 4), 1), 4.0, 0.0)      # Out1 R4: P 1.6
+# From the lab data of 29 Dec 2026 (compressor on, Out 1 at 1 A = 25 W on R5):
+# simulated, not yet run.
+PID_CCR_OUT1_COMPRESSOR = (30.0, 10.0, 0.0)                       # Out1 R5 (simulated)
 
 PID_ULTRA = (0.2, 1.0, 0.0)
 PID_SLOW = (0.5, 4.0, 0.0)
@@ -464,6 +475,7 @@ PID_MEDIUM = (20.0, 15.0, 0.0)
 PID_FAST = (50.0, 20.0, 0.0)
 
 PID_PRESETS = {
+    "CCR compressor on (P=30, I=10, D=0) - Out1 R5": PID_CCR_OUT1_COMPRESSOR,
     "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5": PID_CCR_LAB_R5,
     "CCR lab rule (P=1.6, I=4, D=0) - Out1 R4": PID_CCR_LAB_R4,
     "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5": PID_CCR1_HIGH,
@@ -520,7 +532,30 @@ ZONES_CCR_DUAL_STAGE = (
     (350.0, 1, PID_CCR_LAB_R5 + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
 )
 
+# Compressor-on Out 1 default (from 29 Dec 2026 lab data, simulated, not yet run).
+# The Out 1 tuples are identical on purpose so PID and MOUT do not change at 6 K
+# and 18 K. MOUT is fixed at 10.0 % (not "auto").
+ZONES_CCR_OUT1_COMPRESSOR = (
+    (6.0, 1, PID_CCR_OUT1_COMPRESSOR + (10.0, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (18.0, 1, PID_CCR_OUT1_COMPRESSOR + (10.0, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (350.0, 1, PID_CCR_OUT1_COMPRESSOR + (10.0, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+)
+
 CCR_ZONE_PRESETS = {
+    "CCR Out 1 only, compressor on (R5, P 30, I 10)": {
+        "zones": ZONES_CCR_OUT1_COMPRESSOR,
+        "t_min": 4.0,
+        "t_max": 350.0,
+        "max_temp": 355.0,
+        "rate_cap_on": False,
+        "rate_table": RATE_TABLE_CCR_SLOW,
+        "desc": (
+            "One setting at all temperatures (Out 1 R5, P 30, I 10, MOUT 10 %); "
+            "for Out 1 limited to 1 A (25 W). Simulated from lab data, not yet run. "
+            "With the compressor on, 25 W is expected to stop between about 70 and 90 K; "
+            "use MOUT 0 to hold below 3.5 K."
+        ),
+    },
     "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)": {
         "zones": ZONES_CCR_DUAL,
         "t_min": 4.0,
@@ -528,7 +563,12 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Out 2 R5 (0.25 W, P 10) below 6 K, bumpless handover to Out 1 R4 (7.5 W, P 1.6) up to 18 K, R5 (75 W, lab-tested P 0.5, I 4) above.",
+        "desc": (
+            "Out 2 R5 (0.25 W, P 10) below 6 K, bumpless handover to Out 1 R4 "
+            "(up to 7.5 W, depends on the current limit; P 1.6) up to 18 K, "
+            "R5 (up to 75 W, depends on the current limit; lab-tested P 0.5, I 4) above. "
+            "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+        ),
     },
     "CCR Dual-Heater, Sample Stage (Out 2 < 6 K -> Out 1)": {
         "zones": ZONES_CCR_DUAL_STAGE,
@@ -537,7 +577,11 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Untested starting point for weakly coupled sample stage: Out 2 R5 below 6 K, handover to Out 1 R4 / R5.",
+        "desc": (
+            "Untested starting point for weakly coupled sample stage: Out 2 R5 below 6 K, "
+            "handover to Out 1 R4 / R5. "
+            "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+        ),
     },
     "CCR Slow Heating (Dual-Heater + rate limits)": {
         "zones": ZONES_CCR_DUAL,
@@ -546,7 +590,11 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": True,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Slow R(T) warming (0.3 K/min < 20 K, 0.5 < 60 K, 1 < 100 K, 2 K/min above) with dual-heater handover.",
+        "desc": (
+            "Slow R(T) warming (0.3 K/min < 20 K, 0.5 < 60 K, 1 < 100 K, 2 K/min above) "
+            "with dual-heater handover. "
+            "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+        ),
     },
     "CCR 1, Out 1 only (v9.1 default, 1 W cold head)": {
         "zones": ZONES_CCR1,
@@ -568,7 +616,7 @@ CCR_ZONE_PRESETS = {
     },
 }
 
-DEFAULT_CCR_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+DEFAULT_CCR_PRESET = "CCR Out 1 only, compressor on (R5, P 30, I 10)"
 HARD_TEMP_DEFAULT_K = 355.0
 # A PT-100 (LS350 sensor type 2) is unusable as a control sensor below
 # about 30 K; the 14 Dec 2026 cooldown floored at ~47 K on one.
@@ -2864,6 +2912,26 @@ HEATERS_350 = {
 }
 HEATERS_340 = {"Loop 1 (the LS340 heater output)": 1}
 LS340_PRESET = "CCR 1, Out 1 only (v9.1 default, 1 W cold head)"
+FIXED_PID_PRESET_350 = "CCR compressor on (P=30, I=10, D=0) - Out1 R5"
+FIXED_PID_PRESET_340 = "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5"
+FIXED_MOUT_DEFAULT_350 = 10.0
+FIXED_MOUT_DEFAULT_340 = 0.0
+_NON_EDIT_KEYSYMS = frozenset({
+    'Tab', 'ISO_Left_Tab', 'Shift_L', 'Shift_R', 'Control_L', 'Control_R',
+    'Alt_L', 'Alt_R', 'Caps_Lock', 'Left', 'Right', 'Up', 'Down', 'Home', 'End',
+    'Return', 'KP_Enter', 'Escape', 'Prior', 'Next', 'Insert', 'Pause', 'Print',
+    'Num_Lock', 'Scroll_Lock', 'Win_L', 'Win_R', 'App', 'Menu',
+    *(f'F{i}' for i in range(1, 25)),
+})
+
+
+def _key_changes_text(event):
+    """False for keys that only move or select, and for Ctrl+A and Ctrl+C."""
+    key, state = getattr(event, 'keysym', ''), getattr(event, 'state', 0)
+    ctrl = isinstance(state, int) and state & 0x4
+    return key not in _NON_EDIT_KEYSYMS and not (ctrl and key in ('a', 'A', 'c', 'C'))
+
+
 LS340_MAX_CURRENT_A = {1: 0.25, 2: 0.5, 3: 1.0, 4: 2.0}      # CLIMIT codes; 5 = CLIMI
 LS340_COMPLIANCE_V = 50.0
 
@@ -3259,7 +3327,7 @@ class _ToolTip:
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.2"
+    PROGRAM_VERSION = "2.4.3"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -3318,6 +3386,7 @@ class CCRTempControlGUI:
         self.root.configure(bg=self.CLR_BG_DARK)
 
         self.is_running = False
+        self._fixed_out1_saved = None             # see _convert_fixed_out1
         self.logo_image = None
         self.ls350 = TripSafeLS350()
         self.ls340 = LS340Reader(async_recovery=True)
@@ -3604,7 +3673,7 @@ class CCRTempControlGUI:
                   style='Bold.TLabel').grid(row=0, column=1, padx=8, pady=(8, 0), sticky='w')
         self._mode_text(ttk.Label(
             frame,
-            text="CCR Heating: LS350 Out 2 (0.25 W) <-> Out 1 (75 W, 25 ohm) + LS340 A/B logged.",
+            text="CCR Heating: LS350 Out 1 (up to 75 W, depends on the current limit; 25 ohm) / Out 2 (0.25 W) + LS340 A/B logged.",
             style='Muted.TLabel', wraplength=440, justify='left',
         ), "CCR Heating: LS340 Loop 1 (25 ohm heater, Out 1 in section 3), LS340 A/B logged. LS350 not used.").grid(row=1, column=1, padx=8, sticky='w')
         self._mode_text(ttk.Label(
@@ -3708,7 +3777,7 @@ class CCRTempControlGUI:
         ttk.Label(r0, text="Ramp to").pack(side='left')
         self.entries['target'] = self._inline_entry(r0, "300", 7)
         ttk.Label(r0, text="K at").pack(side='left')
-        self.entries['rate'] = self._inline_entry(r0, "1.5", 6)
+        self.entries['rate'] = self._inline_entry(r0, "1", 6)
         ttk.Label(r0, text="K/min.  Safety max").pack(side='left')
         self.entries['max_temp'] = self._inline_entry(r0, f"{HARD_TEMP_DEFAULT_K:g}", 6)
         ttk.Label(r0, text="K").pack(side='left')
@@ -3804,7 +3873,7 @@ class CCRTempControlGUI:
         self.stop_button.grid(row=0, column=1, sticky='ew', padx=4)
 
     def _create_pid_panel(self, parent, grid_row):
-        frame = self._section(parent, grid_row, '3. Dual-Heater Zones & Low-T Handover')
+        frame = self._section(parent, grid_row, '3. Heater Zones (Out 1 default, Out 2 -> Out 1 handover optional)')
         self._mode_text(frame, '3. Heater Zones & PID')
 
         pf = ttk.Frame(frame, style='Card.TFrame')
@@ -3870,7 +3939,7 @@ class CCRTempControlGUI:
         gen = ttk.Frame(zf, style='Card.TFrame')
         gen.pack(fill='x', padx=6, pady=(3, 2))
         ttk.Label(gen, text="Make").pack(side='left')
-        self.zone_segments_var = tk.StringVar(value=str(len(ZONES_CCR_DUAL)))
+        self.zone_segments_var = tk.StringVar(value=str(len(CCR_ZONE_PRESETS[DEFAULT_CCR_PRESET]["zones"])))
         self.zone_seg_spin = ttk.Spinbox(gen, from_=1, to=10, width=3, font=self.FONT_BASE,
                                          textvariable=self.zone_segments_var)
         self.zone_seg_spin.pack(side='left', padx=3)
@@ -3925,7 +3994,7 @@ class CCRTempControlGUI:
         w['title'] = ttk.Label(top, text=f"Out {n}:", style='Bold.TLabel', width=6)
         w['title'].pack(side='left')
         default_preset = (
-            "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5"
+            FIXED_PID_PRESET_350
             if n == 1 else "CCR Sample Stage (P=10, I=2, D=0) - Out2 R5"
         )
         w['preset_var'] = tk.StringVar(value=default_preset)
@@ -3940,15 +4009,26 @@ class CCRTempControlGUI:
         bot.pack(fill='x', pady=(2, 1))
         ttk.Label(bot, text="", width=6).pack(side='left')
         default_p = PID_PRESETS[default_preset]
+        default_mout = FIXED_MOUT_DEFAULT_350 if n == 1 else 0.0
         for key, label, val, width in (
             ('p', 'P', default_p[0], 5), ('i', 'I', default_p[1], 5),
-            ('d', 'D', default_p[2], 4), ('mout', 'MOUT%', 0.0, 5),
+            ('d', 'D', default_p[2], 4), ('mout', 'MOUT%', default_mout, 5),
         ):
             ttk.Label(bot, text=label).pack(side='left', padx=(4, 1))
             e = ttk.Entry(bot, width=width, font=self.FONT_TABLE, justify='center')
             e.insert(0, f"{val:g}")
             e.pack(side='left')
             w[key] = e
+        w['mout_from_program'] = True
+        w['mout_program_text'] = f"{default_mout:g}"
+        w['pid_typed'] = False
+        w['mout'].bind('<KeyRelease>', lambda e, k=n: self._on_fixed_mout_edited(k, e))
+        w['mout'].bind('<<Paste>>', lambda e, k=n: self._on_fixed_mout_edited(k, e))
+        w['mout'].bind('<<Cut>>', lambda e, k=n: self._on_fixed_mout_edited(k, e))
+        for key in ('p', 'i', 'd'):
+            w[key].bind('<KeyRelease>', lambda e, k=n: self._on_fixed_pid_edited(k, e))
+            for seq in ('<<Paste>>', '<<Cut>>'):
+                w[key].bind(seq, lambda e, k=n: self.out_widgets[k].update(pid_typed=True))
         ttk.Label(bot, text="Rng").pack(side='left', padx=(6, 2))
         w['range_var'] = tk.StringVar(value="5")
         w['range'] = ttk.Combobox(bot, textvariable=w['range_var'], state='readonly',
@@ -4758,14 +4838,90 @@ class CCRTempControlGUI:
 
     # ------------------------------------------------------- fixed PID helpers
 
+    def _set_program_mout(self, n, val):
+        w = self.out_widgets[n]
+        text = f"{val:g}"
+        w['mout'].config(state='normal')
+        w['mout'].delete(0, 'end')
+        w['mout'].insert(0, text)
+        w['mout_from_program'] = True
+        w['mout_program_text'] = text
+
+    def _is_program_mout(self, n):
+        w = self.out_widgets[n]
+        return (                              # a run in progress keeps its MOUT
+            not self.is_running
+            and w.get('mout_from_program', False)
+            and w['mout'].get().strip() == w.get('mout_program_text')
+        )
+
+    def _on_fixed_mout_edited(self, n, event=None):
+        if not _key_changes_text(event):
+            return
+        self.out_widgets[n]['mout_from_program'] = False
+
+    def _on_fixed_pid_edited(self, n, event=None):
+        if not _key_changes_text(event):
+            return
+        w = self.out_widgets[n]
+        w['pid_typed'] = True
+        name = w['preset_var'].get()
+        if name in PID_PRESETS:
+            want = tuple(f"{v:g}" for v in PID_PRESETS[name])
+            got = tuple(w[k].get().strip() for k in ('p', 'i', 'd'))
+            if got != want:
+                w['preset_var'].set(PID_CUSTOM)
+                if self._is_program_mout(n) and w.get('mout_program_text') == f"{FIXED_MOUT_DEFAULT_350:g}":
+                    self._set_program_mout(n, 0.0)
+                self._refresh_states()
+        elif self._is_program_mout(n) and w.get('mout_program_text') == f"{FIXED_MOUT_DEFAULT_350:g}":
+            self._set_program_mout(n, 0.0)
+
+    def _put_fixed_pid(self, n, pid):
+        w = self.out_widgets[n]
+        for key, val in zip(('p', 'i', 'd'), pid):
+            w[key].config(state='normal')
+            w[key].delete(0, 'end')
+            w[key].insert(0, f"{val:g}")
+        w['pid_typed'] = False
+
+    def _convert_fixed_out1(self, dev):
+        """The new default P, I, D were made on the LS350: they go to the LS340 only
+        if the user typed them. A change to LS340 only loads the old PID instead and
+        remembers what was there; the way back restores exactly that, unless Out 1
+        was changed meanwhile. A typed MOUT and the range always stay."""
+        w = self.out_widgets[1]
+        saved, self._fixed_out1_saved = self._fixed_out1_saved, None
+        name = w['preset_var'].get()
+        if dev == "LS340":
+            try:
+                pid = tuple(float(w[k].get()) for k in ('p', 'i', 'd'))
+            except ValueError:
+                return
+            if pid != PID_PRESETS[FIXED_PID_PRESET_350] or not (
+                    name == FIXED_PID_PRESET_350 or (name == PID_CUSTOM and not w['pid_typed'])):
+                return
+            mout = float(w['mout'].get()) if self._is_program_mout(1) else None
+            self._fixed_out1_saved = (name, mout)
+            w['preset_var'].set(FIXED_PID_PRESET_340)
+            self._put_fixed_pid(1, PID_PRESETS[FIXED_PID_PRESET_340])
+            if mout is not None:
+                self._set_program_mout(1, FIXED_MOUT_DEFAULT_340)
+        elif saved and name == FIXED_PID_PRESET_340 and not w['pid_typed']:
+            w['preset_var'].set(saved[0])
+            self._put_fixed_pid(1, PID_PRESETS[FIXED_PID_PRESET_350])
+            if saved[1] is not None and self._is_program_mout(1):
+                self._set_program_mout(1, saved[1])
+
     def _on_fixed_pid_preset(self, n):
         w = self.out_widgets[n]
         name = w['preset_var'].get()
+        if n == 1:
+            self._fixed_out1_saved = None         # chosen now, so it is not changed back
         if name in PID_PRESETS:
-            for key, val in zip(('p', 'i', 'd'), PID_PRESETS[name]):
-                w[key].config(state='normal')
-                w[key].delete(0, 'end')
-                w[key].insert(0, f"{val:g}")
+            self._put_fixed_pid(n, PID_PRESETS[name])
+        if self._is_program_mout(n):
+            self._set_program_mout(n, FIXED_MOUT_DEFAULT_350 if name == FIXED_PID_PRESET_350 else 0.0)
         self._refresh_states()
 
     def _fixed_settings(self):
@@ -4800,6 +4956,7 @@ class CCRTempControlGUI:
                     w[key].config(state='normal')
                     w[key].delete(0, 'end')
                     w[key].insert(0, f"{val:g}")
+                w['mout_from_program'], w['pid_typed'] = False, True
                 if rng > 0:
                     w['range_var'].set(range_label(rng, self._out_full_power(n)))
                 self.log(f"{self.heat_dev} Out {n}: PID {p:g}/{i:g}/{d:g}, MOUT {mout:g}%, R{rng}")
@@ -5199,6 +5356,7 @@ class CCRTempControlGUI:
             self._on_heater_selected()
             self.preset_var.set(preset)
             self._on_preset_selected()
+            self._convert_fixed_out1(dev)
             self._refresh_range_labels()
             if is340:
                 self.log("LS340 heats on Loop 1. The heater cable must be on the LS340. Pick its "

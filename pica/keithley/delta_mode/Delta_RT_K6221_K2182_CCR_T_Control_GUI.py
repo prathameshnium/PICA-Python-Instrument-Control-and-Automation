@@ -2,12 +2,16 @@
 Module: Delta_RT_K6221_K2182_CCR_T_Control_GUI.py
 Purpose: Low-Resistance Delta Mode R-T (CCR Heating) combining:
          * Keithley 6221 + 2182A (Delta Mode, 10 nOhm - 100 MOhm)
-         * Lake Shore Model 350 (sample T + dual-heater bumpless handover
-           Output 2 -> Output 1)
+         * Lake Shore Model 350 (sample T + CCR heater zones: Out 1 only by
+           default for compressor-on heating; optional dual-heater bumpless
+           handover Output 2 -> Output 1)
          * Lake Shore Model 340 (optional read-only Sensor A & B logged to
            in the data file, flagged on dropout; diagnostics CSV + metadata JSON)
          GitHub Issue #53 Sections E & F.
-Version: 2.3.2 (30 Dec 2026): handover switches the old output off before
+Version: 2.3.3 (30 Dec 2026): default CCR preset is Out 1 only for
+         compressor-on heating (R5, P 30, I 10, MOUT 10 %); older dual-heater
+         presets remain available. Tested with a simulated controller only.
+         2.3.2 (30 Dec 2026): handover switches the old output off before
          any command to the new one, Start prepares the first heating output
          last, and both-outputs zones are checked against the LS350. Tested
          with a simulated controller only.
@@ -442,6 +446,9 @@ PID_CCR_OUT2_EQUAL = (round(cross_bumpless_p(6.3, 7.5, 0.25), 1), 2.0, 0.0)  # 3
 # rule used 1.5 on range 4).  Out 1 rows of the dual-heater zones use these.
 PID_CCR_LAB_R5 = (0.5, 4.0, 0.0)                                  # Out1 R5 (tested)
 PID_CCR_LAB_R4 = (round(bumpless_p(0.5, 5, 4), 1), 4.0, 0.0)      # Out1 R4: P 1.6
+# From the lab data of 29 Dec 2026 (compressor on, Out 1 at 1 A = 25 W on R5):
+# simulated, not yet run.
+PID_CCR_OUT1_COMPRESSOR = (30.0, 10.0, 0.0)                       # Out1 R5 (simulated)
 
 PID_ULTRA = (0.2, 1.0, 0.0)
 PID_SLOW = (0.5, 4.0, 0.0)
@@ -449,6 +456,7 @@ PID_MEDIUM = (20.0, 15.0, 0.0)
 PID_FAST = (50.0, 20.0, 0.0)
 
 PID_PRESETS = {
+    "CCR compressor on (P=30, I=10, D=0) - Out1 R5": PID_CCR_OUT1_COMPRESSOR,
     "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5": PID_CCR_LAB_R5,
     "CCR lab rule (P=1.6, I=4, D=0) - Out1 R4": PID_CCR_LAB_R4,
     "CCR 1, 8-350 K (P=2, I=2, D=0) - Out1 R5": PID_CCR1_HIGH,
@@ -505,7 +513,30 @@ ZONES_CCR_DUAL_STAGE = (
     (350.0, 1, PID_CCR_LAB_R5 + (MOUT_AUTO, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
 )
 
+# Compressor-on Out 1 default (from 29 Dec 2026 lab data, simulated, not yet run).
+# The Out 1 tuples are identical on purpose so PID and MOUT do not change at 6 K
+# and 18 K. MOUT is fixed at 10.0 % (not "auto").
+ZONES_CCR_OUT1_COMPRESSOR = (
+    (6.0, 1, PID_CCR_OUT1_COMPRESSOR + (10.0, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (18.0, 1, PID_CCR_OUT1_COMPRESSOR + (10.0, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+    (350.0, 1, PID_CCR_OUT1_COMPRESSOR + (10.0, 5), PID_CCR_OUT2_STAGE + (0.0, 5)),
+)
+
 CCR_ZONE_PRESETS = {
+    "CCR Out 1 only, compressor on (R5, P 30, I 10)": {
+        "zones": ZONES_CCR_OUT1_COMPRESSOR,
+        "t_min": 4.0,
+        "t_max": 350.0,
+        "max_temp": 355.0,
+        "rate_cap_on": False,
+        "rate_table": RATE_TABLE_CCR_SLOW,
+        "desc": (
+            "One setting at all temperatures (Out 1 R5, P 30, I 10, MOUT 10 %); "
+            "for Out 1 limited to 1 A (25 W). Simulated from lab data, not yet run. "
+            "With the compressor on, 25 W is expected to stop between about 70 and 90 K; "
+            "use MOUT 0 to hold below 3.5 K."
+        ),
+    },
     "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)": {
         "zones": ZONES_CCR_DUAL,
         "t_min": 4.0,
@@ -513,7 +544,12 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Out 2 R5 (0.25 W, P 10) below 6 K, bumpless handover to Out 1 R4 (7.5 W, P 1.6) up to 18 K, R5 (75 W, lab-tested P 0.5, I 4) above.",
+        "desc": (
+            "Out 2 R5 (0.25 W, P 10) below 6 K, bumpless handover to Out 1 R4 "
+            "(up to 7.5 W, depends on the current limit; P 1.6) up to 18 K, "
+            "R5 (up to 75 W, depends on the current limit; lab-tested P 0.5, I 4) above. "
+            "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+        ),
     },
     "CCR Dual-Heater, Sample Stage (Out 2 < 6 K -> Out 1)": {
         "zones": ZONES_CCR_DUAL_STAGE,
@@ -522,7 +558,11 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": False,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Untested starting point for weakly coupled sample stage: Out 2 R5 below 6 K, handover to Out 1 R4 / R5.",
+        "desc": (
+            "Untested starting point for weakly coupled sample stage: Out 2 R5 below 6 K, "
+            "handover to Out 1 R4 / R5. "
+            "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+        ),
     },
     "CCR Slow Heating (Dual-Heater + rate limits)": {
         "zones": ZONES_CCR_DUAL,
@@ -531,7 +571,11 @@ CCR_ZONE_PRESETS = {
         "max_temp": 355.0,
         "rate_cap_on": True,
         "rate_table": RATE_TABLE_CCR_SLOW,
-        "desc": "Slow R(T) warming (0.3 K/min < 20 K, 0.5 < 60 K, 1 < 100 K, 2 K/min above) with dual-heater handover.",
+        "desc": (
+            "Slow R(T) warming (0.3 K/min < 20 K, 0.5 < 60 K, 1 < 100 K, 2 K/min above) "
+            "with dual-heater handover. "
+            "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+        ),
     },
     "CCR 1, Out 1 only (v9.1 default, 1 W cold head)": {
         "zones": ZONES_CCR1,
@@ -553,7 +597,7 @@ CCR_ZONE_PRESETS = {
     },
 }
 
-DEFAULT_CCR_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+DEFAULT_CCR_PRESET = "CCR Out 1 only, compressor on (R5, P 30, I 10)"
 HARD_TEMP_DEFAULT_K = 355.0
 # A PT-100 (LS350 sensor type 2) is unusable as a control sensor below
 # about 30 K; the 14 Dec 2026 cooldown floored at ~47 K on one.
@@ -3652,7 +3696,7 @@ class _ToolTip:
 class DeltaCCRTControlGUI:
     """Low-Resistance Delta Mode R-T (CCR Heating, Dual-Heater LS350 + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.3.2"
+    PROGRAM_VERSION = "2.3.3"
     # Window close waits this long for the worker: longer than one 25 s Delta
     # read plus the LS350 queries around it and the shutdown writes.
     CLOSE_WAIT_S = 60.0
@@ -4140,7 +4184,7 @@ class DeltaCCRTControlGUI:
         self.stop_button.grid(row=0, column=1, sticky='ew', padx=4)
 
     def _create_zones_panel(self, parent, grid_row):
-        frame = ttk.LabelFrame(parent, text='3. CCR Dual-Heater Zones (Out 2 -> Out 1 Handover)')
+        frame = ttk.LabelFrame(parent, text='3. CCR Heater Zones (Out 1 default, Out 2 -> Out 1 handover optional)')
         frame.grid(row=grid_row, column=0, sticky='new', pady=4, padx=8)
         frame.grid_columnconfigure(0, weight=1)
 

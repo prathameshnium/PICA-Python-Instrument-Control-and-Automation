@@ -490,8 +490,14 @@ def test_htrst_fault_stays_latched(rel, gui, k2182):
 def test_cutoff_skips_the_handover_and_invalid_rows_are_tagged(rel, gui, k2182):
     # Starts in the Output 2 zone (3 K); every reading after the ramp start is
     # 356 K, which without the cutoff rule asks for a handover to Output 1.
-    _rig, _cfg, msgs, events = _faulty_run(rel, gui, k2182, lambda ls, polls: None,
-                                           points=40, t_k="3.0", t_after_ramp="356.0")
+    mod = S.load(rel)
+    dual = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+    _rig, _cfg, msgs, events = _faulty_run(
+        rel, gui, k2182, lambda ls, polls: None,
+        points=40, t_k="3.0", t_after_ramp="356.0",
+        zones=list(mod.CCR_ZONE_PRESETS[dual]["zones"]),
+        preset_name=dual,
+    )
     assert any("SAFETY CUTOFF AT 356" in str(p) for k, p in msgs if k == "status")
     assert not any("handover" in e or "zone_" in e for e in events), events
 

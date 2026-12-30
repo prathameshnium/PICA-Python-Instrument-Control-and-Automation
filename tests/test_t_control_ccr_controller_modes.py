@@ -356,6 +356,278 @@ def test_api_field_names_do_not_change_with_the_mode():
     assert (names ^ new) - rows == {"LS350 Input", "LS340 Input"}
 
 
+def test_ls340_fixed_mode_defaults_and_start_commands_match_before_stage2(tmp_path):
+    """Point A: LS340-only Fixed mode keeps the old pre-Stage-2 defaults (P=2, I=2, D=0,
+    MOUT=0, R5) and sends the same Start commands (except rate 1 vs 1.5); switching back
+    to LS350 restores LS350 defaults only if untouched; user-typed values stay."""
+    mod, g, root = _api_gui()
+    w1 = g.out_widgets[1]
+    assert w1["preset_var"].get() == mod.FIXED_PID_PRESET_350
+    assert g._fixed_settings() == {1: (30.0, 10.0, 0.0, 10.0, 5)}
+
+    # Switch to LS340 only -> old LS340 Fixed defaults loaded
+    g.ctrl_mode_var.set(mod.CTRL_340)
+    g._on_ctrl_mode_changed()
+    assert w1["preset_var"].get() == mod.FIXED_PID_PRESET_340
+    assert g._fixed_settings() == {1: (2.0, 2.0, 0.0, 0.0, 5)}
+
+    # Start on a simulated LS340 with real wire formatting
+    sim = Sim("340")
+    orig_q = sim.query
+
+    def lab_q(cmd):
+        if cmd.startswith("KRDG?"):
+            sim.sent.append(cmd)
+            return "+010.000E+0\r\n"
+        if cmd == "HTRST?":
+            sim.sent.append(cmd)
+            return "00\r\n"
+        return orig_q(cmd)
+
+    sim.query = lab_q
+    g.save_dir = str(tmp_path)
+    g.ls350.rm = g.ls340.rm = RM(s340=sim)
+    g.ls350._sleep = lambda s: None
+    g.logs = []
+    g.log = g.logs.append
+    g._set_status = lambda *a, **k: None
+    g._schedule_poll = lambda ms: None
+    g.pid_mode_var.set("fixed")
+    g.ls350.connect(ADDR["340"])
+    g.start_ramp()
+    assert g.is_running, g.logs
+    writes = [c for c in sim.sent if "?" not in c]
+    assert writes == [
+        "RANGE 0",
+        "MOUT 1,0.00",
+        "CSET 1,A,1,1",
+        "CMODE 1,1",
+        "RAMP 1,0,0",
+        "SETP 1,10.000",
+        "PID 1,2,2,0",
+        "MOUT 1,0.00",
+        "RANGE 5",
+        "RAMP 1,0,0",
+        "SETP 1,10.000",
+        "RAMP 1,1,1",
+        "SETP 1,300.000",
+    ], writes
+    g.stop_ramp()
+    g.ls350.close()
+
+    # Untouched LS340 defaults -> switch back to LS350 restores LS350 defaults
+    g.ctrl_mode_var.set(mod.CTRL_350)
+    g._on_ctrl_mode_changed()
+    assert w1["preset_var"].get() == mod.FIXED_PID_PRESET_350
+    assert g._fixed_settings() == {1: (30.0, 10.0, 0.0, 10.0, 5)}
+
+    # User-typed MOUT (even typed as 10) stays across LS350 <-> LS340 switches
+    w1["mout"].delete(0, "end")
+    w1["mout"].insert(0, "7.5")
+    mod.api_fire_binding(w1["mout"], "<KeyRelease>")
+    g.ctrl_mode_var.set(mod.CTRL_340)
+    g._on_ctrl_mode_changed()
+    assert g._fixed_settings() == {1: (2.0, 2.0, 0.0, 7.5, 5)}
+    g.ctrl_mode_var.set(mod.CTRL_350)
+    g._on_ctrl_mode_changed()
+    assert g._fixed_settings() == {1: (30.0, 10.0, 0.0, 7.5, 5)}
+
+    # Parameter API sets Controllers first; values set after it are kept
+    mod2, g2, root2 = _api_gui()
+    rep = mod2.api_apply(
+        g2, root2,
+        [("Controllers", mod2.CTRL_340), ("PID mode", "Fixed single setting"),
+         ("MOUT%", "4.5"), ("Out 1", mod2.PID_CUSTOM), ("P", "6"), ("I", "1.5")],
+        start=False, echo=False,
+    )
+    assert rep["errors"] == [], rep
+    assert g2._fixed_settings() == {1: (6.0, 1.5, 0.0, 4.5, 5)}
+
+
+def _switch(mod, g, mode):
+    g.ctrl_mode_var.set(mode)
+    g._on_ctrl_mode_changed()
+
+
+def test_ls350_default_pid_never_reaches_the_ls340_and_choices_come_back():
+    """Only the range changed, or the compressor preset picked after other work:
+    the LS340 still gets P 2, I 2. A preset the user picked is not converted back."""
+    mod, g, _root = _api_gui()
+    w1 = g.out_widgets[1]
+    w1["range_var"].set("4")                                 # only the range is changed
+    _switch(mod, g, mod.CTRL_340)
+    assert g._fixed_settings() == {1: (2.0, 2.0, 0.0, 0.0, 4)}
+    _switch(mod, g, mod.CTRL_350)
+    assert g._fixed_settings() == {1: (30.0, 10.0, 0.0, 10.0, 4)}
+
+    w1["preset_var"].set(mod.FIXED_PID_PRESET_340)           # picked by the user on the LS350
+    g._on_fixed_pid_preset(1)
+    for mode in (mod.CTRL_340, mod.CTRL_350):
+        _switch(mod, g, mode)
+        assert w1["preset_var"].get() == mod.FIXED_PID_PRESET_340
+        assert g._fixed_settings() == {1: (2.0, 2.0, 0.0, 0.0, 4)}, mode
+
+    w1["preset_var"].set(mod.FIXED_PID_PRESET_350)           # converted, then changed on the LS340
+    g._on_fixed_pid_preset(1)
+    _switch(mod, g, mod.CTRL_340)
+    lab = "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5"
+    w1["preset_var"].set(lab)
+    g._on_fixed_pid_preset(1)
+    _switch(mod, g, mod.CTRL_350)
+    assert w1["preset_var"].get() == lab
+    assert g._fixed_settings() == {1: (0.5, 4.0, 0.0, 0.0, 4)}
+
+
+def test_only_typed_numbers_reach_the_ls340_and_the_way_back_restores():
+    mod, g, _root = _api_gui()
+    w1 = g.out_widgets[1]
+    w1["preset_var"].set(mod.PID_CUSTOM)                     # Custom, but nothing typed
+    g._on_fixed_pid_preset(1)
+    before = g._fixed_settings()
+    assert before == {1: (30.0, 10.0, 0.0, 0.0, 5)}
+    _switch(mod, g, mod.CTRL_340)
+    assert g._fixed_settings() == {1: (2.0, 2.0, 0.0, 0.0, 5)}
+    _switch(mod, g, mod.CTRL_350)
+    assert g._fixed_settings() == before and w1["preset_var"].get() == mod.PID_CUSTOM
+
+    mod.api_fire_binding(w1["p"], "<KeyRelease>")            # the same 30 typed by the user
+    for mode in (mod.CTRL_340, mod.CTRL_350):
+        _switch(mod, g, mode)
+        assert g._fixed_settings() == before, mode
+
+    w1["preset_var"].set(mod.FIXED_PID_PRESET_350)           # P 2, I 2 chosen on the LS340 itself
+    g._on_fixed_pid_preset(1)
+    _switch(mod, g, mod.CTRL_340)
+    for name in ("LN2 Slow", mod.FIXED_PID_PRESET_340):
+        full = next(n for n in mod.PID_PRESETS if n.startswith(name))
+        w1["preset_var"].set(full)
+        g._on_fixed_pid_preset(1)
+    _switch(mod, g, mod.CTRL_350)
+    assert w1["preset_var"].get() == mod.FIXED_PID_PRESET_340
+    assert g._fixed_settings() == {1: (2.0, 2.0, 0.0, 0.0, 5)}
+
+
+def test_mout_box_stays_during_a_run_and_with_select_or_copy():
+    from types import SimpleNamespace as Ev
+    mod, g, _root = _api_gui()
+    w1 = g.out_widgets[1]
+    g._on_fixed_mout_edited(1, Ev(keysym="a", state=0x4))
+    g._on_fixed_mout_edited(1, Ev(keysym="c", state=0x4 | 0x2))
+    for key in ("Return", "Escape", "KP_Enter", "Prior", "Next", "F5", "Tab"):
+        g._on_fixed_mout_edited(1, Ev(keysym=key, state=0))
+        g._on_fixed_pid_edited(1, Ev(keysym=key, state=0))
+    assert w1["pid_typed"] is False
+    assert w1["mout_from_program"] is True
+    g.is_running = True
+    for name in (mod.PID_CUSTOM, "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5", mod.FIXED_PID_PRESET_350):
+        w1["preset_var"].set(name)
+        g._on_fixed_pid_preset(1)
+        assert w1["mout"].get() == "10", name
+    w1["p"].delete(0, "end")
+    w1["p"].insert(0, "25")
+    g._on_fixed_pid_edited(1, Ev(keysym="5", state=0))
+    assert w1["preset_var"].get() == mod.PID_CUSTOM and w1["mout"].get() == "10"
+    g.is_running = False
+    g._on_fixed_mout_edited(1, Ev(keysym="1", state=0))
+    assert w1["mout_from_program"] is False
+
+
+def test_fixed_pid_preset_mout_handling_and_api():
+    """Point B: compressor preset sets program MOUT to 10; every other preset
+    and Custom/edited P,I,D set program MOUT to 0; user/API-typed MOUT (even
+    typed as 10) is never changed."""
+    mod, g, root = _api_gui()
+    g.pid_mode_var.set("fixed")
+    g._on_mode_changed()
+    w1 = g.out_widgets[1]
+    assert float(w1["mout"].get()) == 10.0
+
+    # Every old preset by name -> MOUT becomes 0; compressor preset -> MOUT becomes 10
+    for name, pid in mod.PID_PRESETS.items():
+        if name == mod.FIXED_PID_PRESET_350:
+            continue
+        w1["preset_var"].set(mod.FIXED_PID_PRESET_350)
+        g._on_fixed_pid_preset(1)
+        assert float(w1["mout"].get()) == 10.0
+        w1["preset_var"].set(name)
+        g._on_fixed_pid_preset(1)
+        assert g._fixed_settings()[1][:4] == pid + (0.0,), (name, g._fixed_settings())
+
+    # Choosing Custom puts 0 when MOUT was program-filled as 10
+    w1["preset_var"].set(mod.FIXED_PID_PRESET_350)
+    g._on_fixed_pid_preset(1)
+    assert float(w1["mout"].get()) == 10.0
+    w1["preset_var"].set(mod.PID_CUSTOM)
+    g._on_fixed_pid_preset(1)
+    assert float(w1["mout"].get()) == 0.0
+
+    # Direct edit of P/I/D when on compressor preset switches to Custom and clears program MOUT 10 -> 0
+    w1["preset_var"].set(mod.FIXED_PID_PRESET_350)
+    g._on_fixed_pid_preset(1)
+    assert float(w1["mout"].get()) == 10.0
+    w1["p"].config(state="normal")
+    w1["p"].delete(0, "end")
+    w1["p"].insert(0, "12")
+    mod.api_fire_binding(w1["p"], "<KeyRelease>")
+    assert w1["preset_var"].get() == mod.PID_CUSTOM
+    assert float(w1["mout"].get()) == 0.0
+
+    # User-typed MOUT (even typed as 10) is NEVER changed by preset or Custom
+    w1["preset_var"].set(mod.FIXED_PID_PRESET_350)
+    g._on_fixed_pid_preset(1)
+    w1["mout"].delete(0, "end")
+    w1["mout"].insert(0, "10")
+    mod.api_fire_binding(w1["mout"], "<KeyRelease>")
+    w1["preset_var"].set("CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5")
+    g._on_fixed_pid_preset(1)
+    assert float(w1["mout"].get()) == 10.0
+    w1["preset_var"].set(mod.PID_CUSTOM)
+    g._on_fixed_pid_preset(1)
+    assert float(w1["mout"].get()) == 10.0
+
+    # Parameter API: P and I given without MOUT -> MOUT is 0 (as before Stage 2)
+    mod2, g2, root2 = _api_gui()
+    rep = mod2.api_apply(
+        g2, root2,
+        [("PID mode", "Fixed single setting"), ("Out 1", mod2.PID_CUSTOM),
+         ("P", "5"), ("I", "0.1")],
+        start=False, echo=False,
+    )
+    assert rep["errors"] == [], rep
+    assert g2._fixed_settings() == {1: (5.0, 0.1, 0.0, 0.0, 5)}
+
+    # Parameter API: MOUT typed as 10 then old preset chosen -> MOUT stays 10
+    mod3, g3, root3 = _api_gui()
+    rep3 = mod3.api_apply(
+        g3, root3,
+        [("PID mode", "Fixed single setting"), ("MOUT%", "10"),
+         ("Out 1", "CCR lab-tested (P=0.5, I=4, D=0) - Out1 R5")],
+        start=False, echo=False,
+    )
+    assert rep3["errors"] == [], rep3
+    assert g3._fixed_settings() == {1: (0.5, 4.0, 0.0, 10.0, 5)}
+
+
+def test_api_accepts_old_out1_heater_and_fixed_output_labels():
+    """Point C: Parameter API accepts the exact pre-Stage-2 Out 1 labels."""
+    mod, g, root = _api_gui()
+    rep = mod.api_apply(
+        g, root,
+        [("Heater", "Out 1 only (main heater, up to 75 W)")],
+        start=False, echo=False,
+    )
+    assert rep["errors"] == [] and g.heater_only == 1, rep
+
+    mod2, g2, root2 = _api_gui()
+    rep2 = mod2.api_apply(
+        g2, root2,
+        [("PID mode", "Fixed single setting"),
+         ("Output", "Output 1 only (main heater, up to 75 W)")],
+        start=False, echo=False,
+    )
+    assert rep2["errors"] == [] and g2._fixed_heater_code() == 1, rep2
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

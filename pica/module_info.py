@@ -390,10 +390,9 @@ _add("TPG361 Pressure Log",
 _CCR_PAIR = ("Lakeshore 350 (sample sensor, both heater outputs), Lakeshore "
              "340 (sensors A and B, logged only)")
 _CCR_PAIR_SHORT = "Lakeshore 350 (both heaters), Lakeshore 340 (A and B logged)"
-_CCR_HANDOVER = ("Below the crossover (6 K by default) the small Output 2 "
-                 "heater is used; above it the module hands over to Output 1 "
-                 "with matched power, so there is no heating spike or dip. "
-                 "The zone values are untested starting points. ")
+_CCR_HANDOVER = ("Uses heater zones (Out 1 only by default, Out 2 -> Out 1 "
+                 "handover optional via the dual-heater presets). "
+                 "The default preset is simulated from lab data and not yet run. ")
 _CCR_PASSIVE = ("Passive CCR cooldown: no heater is used and no setpoint is "
                 "sent (apart from the optional heater-off at start). ")
 

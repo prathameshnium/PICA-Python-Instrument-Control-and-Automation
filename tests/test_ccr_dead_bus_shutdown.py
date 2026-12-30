@@ -378,13 +378,19 @@ def test_passive_run_logs_temperature_while_the_meter_is_dead(rel, monkeypatch, 
 
 # ------------------------------- heating: handover while the ramp is paused
 
+DUAL_HEATER_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+
+
 @each([r for r in KEITHLEY if "T_Control" in r])
 @pytest.mark.parametrize("ticked", [True, False], ids=["lag_guard_on", "lag_guard_off"])
 def test_handover_never_jumps_to_the_target(rel, ticked, monkeypatch, tmp_path):
     """The lag guard pauses the ramp, then the zone table changes the heater
     output. The setpoint must stay held; it used to go straight to the target."""
     monkeypatch.setattr(sys.modules[__name__], "ls350_device", _lagging_ls350)
+    mod = S.load(rel)
     r = run_worker(rel, monkeypatch, tmp_path, (), after=80, lag_guard=ticked,
+                   zones=list(mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]),
+                   preset_name=DUAL_HEATER_PRESET,
                    temps=lambda n: 4.0 + 0.25 * n)
     sent = r.ls350.log
     assert any(w.startswith("RANGE 1,") and not w.endswith(",0") for w in sent), sent

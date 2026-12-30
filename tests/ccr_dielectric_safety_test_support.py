@@ -361,11 +361,14 @@ def check_zone_gain_after_upshift(mod, cls_name):
 
 # --------------------------------------------------------------- handover while held
 
+DUAL_HEATER_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+
+
 def check_step_handover_while_paused(mod):
     ls350 = st.FollowLS350(t0=6.5)
     ctl = mod.LS350Control(resource_manager=sup.FakeRM({sup.LS350_ADDR: ls350}), sleep_fn=lambda s: None)
     ctl.connect(sup.LS350_ADDR)
-    zones = list(mod.CCR_ZONE_PRESETS[mod.DEFAULT_CCR_PRESET]["zones"])
+    zones = list(mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"])
     g = object.__new__(mod.StepFreqScanCCRGUI)
     import queue
     g.data_queue = queue.Queue()
@@ -389,7 +392,11 @@ def check_heating_handover_while_lag_paused(mod):
         return "12.5000" if cmd == "SETP? 2" and heaters_on(ls) else None
 
     ls350 = ScriptedLS350(4.0, hook, step=0.0)
-    cfg = make_cfg(mod, HEATING, target=20.0, rate=0.1, lag_guard=True)
+    cfg = make_cfg(
+        mod, HEATING, target=20.0, rate=0.1, lag_guard=True,
+        zones=list(mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]),
+        preset_name=DUAL_HEATER_PRESET,
+    )
     timer = []
 
     def before(g):

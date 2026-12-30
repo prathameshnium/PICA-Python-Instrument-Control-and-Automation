@@ -215,7 +215,12 @@ def check_full_run(mod, sweep_suffixes):
     folder = tempfile.mkdtemp()
     ls350 = FollowLS350(t0=4.5, step=0.25)
     ls340 = sup.FakeLS340(ta=45.5, tb=47.25)
-    cfg = step_cfg(mod, (1000.0, 10000.0), [5.0, 8.0], folder)
+    dual = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+    cfg = step_cfg(
+        mod, (1000.0, 10000.0), [5.0, 8.0], folder,
+        zones=list(mod.CCR_ZONE_PRESETS[dual]["zones"]),
+        preset_name=dual,
+    )
     msgs, g, fake = run_step(mod, ls350, ls340, cfg)
     text = "\n".join(sup.logs(msgs))
     assert not [p for k, p in msgs if k == "error"], text

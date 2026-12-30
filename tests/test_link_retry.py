@@ -789,7 +789,11 @@ def _switch_run(rel, monkeypatch, tmp_path, fail_at, long_gap):
     def on_wait(bus, _n):
         if bus.clock.now >= state.get("back", math.inf):
             bus.dead.discard(D.LS350)
+    dual = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+    mod = D.S.load(rel)
     r = D.run_worker(rel, monkeypatch, tmp_path, (), after=70, on_wait=on_wait,
+                     zones=list(mod.CCR_ZONE_PRESETS[dual]["zones"]),
+                     preset_name=dual,
                      temps=lambda n: 4.0 + 0.1 * n)
     return r, state
 

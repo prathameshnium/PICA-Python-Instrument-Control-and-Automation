@@ -26,9 +26,12 @@ def test_every_copy_is_the_one_of_the_dielectric_modules():
     assert len({body(r) for r in copies}) == 1
 
 
+DUAL_HEATER_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+
+
 def _zones(mod, mout):
-    """The default table; a number instead of "auto" as MOUT of the R4 zone."""
-    zones = [list(z) for z in mod.CCR_ZONE_PRESETS[mod.DEFAULT_CCR_PRESET]["zones"]]
+    """The dual-heater table; a number instead of "auto" as MOUT of the R4 zone."""
+    zones = [list(z) for z in mod.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]]
     zones[1][2] = zones[1][2][:3] + (mout, zones[1][2][4])
     return [tuple(z) for z in zones]
 

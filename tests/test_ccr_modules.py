@@ -35,8 +35,9 @@ import re
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
+for _path in (os.path.dirname(os.path.abspath(__file__)), ROOT):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 CCR_FILES = (
     "pica/lakeshore/T_Control_L350_L340_CCR_GUI.py",
@@ -224,8 +225,11 @@ def test_bumpless_helpers():
     assert M.mout_seed(100.0, 0.25) == M.MOUT_SEED_MAX_PCT
 
 
+DUAL_HEATER_PRESET = "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+
+
 def test_default_preset_uses_cooldown_findings():
-    zones = M.CCR_ZONE_PRESETS[M.DEFAULT_CCR_PRESET]["zones"]
+    zones = M.CCR_ZONE_PRESETS[DUAL_HEATER_PRESET]["zones"]
     assert [z[0] for z in zones] == [6.0, 18.0, 350.0]
     assert [z[1] for z in zones] == [2, 1, 1]
     assert zones[0][3][:3] == (10.0, 2.0, 0.0)          # Out 2 P=10
@@ -2132,6 +2136,73 @@ def test_unconfirmed_heater_off_never_shows_heaters_off():
         g.ls350 = SimpleNamespace(is_connected=True, safe_off=lambda **_k: list(problems))
         g.stop_ramp()
         assert g.lbl_heater_pill.config.call_args.kwargs["text"] == want
+
+
+def test_stage2_new_default_preset_and_presets_contract():
+    assert M.PID_CCR_OUT1_COMPRESSOR == (30.0, 10.0, 0.0)
+    z = M.ZONES_CCR_OUT1_COMPRESSOR
+    assert [row[0] for row in z] == [6.0, 18.0, 350.0]
+    assert [row[1] for row in z] == [1, 1, 1]
+    for row in z:
+        assert row[2] == (30.0, 10.0, 0.0, 10.0, 5)
+        assert isinstance(row[2][3], float) and row[2][3] != M.MOUT_AUTO
+        assert row[3] == M.PID_CCR_OUT2_STAGE + (0.0, 5)
+
+    want_name = "CCR Out 1 only, compressor on (R5, P 30, I 10)"
+    assert M.DEFAULT_CCR_PRESET == want_name
+    assert list(M.CCR_ZONE_PRESETS)[0] == want_name
+    p = M.CCR_ZONE_PRESETS[want_name]
+    assert p["zones"] == M.ZONES_CCR_OUT1_COMPRESSOR
+    assert (p["t_min"], p["t_max"], p["max_temp"]) == (4.0, 350.0, 355.0)
+    assert p["rate_cap_on"] is False and p["rate_table"] == M.RATE_TABLE_CCR_SLOW
+    desc = p["desc"]
+    assert "1 A" in desc and "25 W" in desc and "70" in desc and "90 K" in desc
+    assert "MOUT 0" in desc and "3.5 K" in desc and "not yet run" in desc.lower()
+
+    first_pid_name, first_pid_val = next(iter(M.PID_PRESETS.items()))
+    assert first_pid_name == "CCR compressor on (P=30, I=10, D=0) - Out1 R5"
+    assert first_pid_val == (30.0, 10.0, 0.0)
+
+    # All old presets kept with their names and numbers; dual-heater descs note 3.5 K
+    dual_note = "Out 2 (0.25 W) reached only about 3.5 K with the compressor on (29 Dec 2026)."
+    for name in (
+        "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)",
+        "CCR Dual-Heater, Sample Stage (Out 2 < 6 K -> Out 1)",
+        "CCR Slow Heating (Dual-Heater + rate limits)",
+    ):
+        assert name in M.CCR_ZONE_PRESETS
+        assert dual_note in M.CCR_ZONE_PRESETS[name]["desc"]
+    assert "up to 75 W, depends on the current limit" in M.CCR_ZONE_PRESETS[
+        "CCR Dual-Heater (Out 2 < 6 K -> Out 1, starting point)"
+    ]["desc"]
+    assert "CCR 1, Out 1 only (v9.1 default, 1 W cold head)" in M.CCR_ZONE_PRESETS
+    assert "LN2 Probe (77-340 K, Out 1 only)" in M.CCR_ZONE_PRESETS
+    assert M.FIXED_HEATER_LABELS[1] == "Output 1 only (main heater, up to 75 W)"
+
+
+def test_stage2_all_10_heating_guis_open_with_new_defaults():
+    import parameter_api_test_support as sup
+    heating = [
+        (rel, cls) for rel, cls in sup.CCR_MODULES
+        if "Sensing" not in rel and "Passive" not in rel
+    ]
+    assert len(heating) == 10
+    for rel, cls in heating:
+        mod, g, _root = sup.build_gui(rel, cls)
+        assert g.preset_var.get() == mod.DEFAULT_CCR_PRESET, rel
+        assert g.lbl_preset_desc.cget("text") == mod.CCR_ZONE_PRESETS[mod.DEFAULT_CCR_PRESET]["desc"], rel
+        assert g._collect_zones() == list(mod.ZONES_CCR_OUT1_COMPRESSOR), rel
+        if rel.endswith("T_Control_L350_L340_CCR_GUI.py"):
+            assert g.entries["rate"].get() == "1"
+            w1 = g.out_widgets[1]
+            assert w1["preset_var"].get() == "CCR compressor on (P=30, I=10, D=0) - Out1 R5"
+            assert (w1["p"].get(), w1["i"].get(), w1["d"].get(), w1["mout"].get()) == ("30", "10", "0", "10")
+            assert mod.parse_range(w1["range_var"].get()) == 5
+            assert "Out 1 only (main heater, up to 75 W)" in mod.HEATERS_350
+        elif "Step_Frequency_Scan" in rel:
+            assert g.entries["Fixed rate (K/min)"].get() == "1.0", rel
+        else:
+            assert g.entries["Ramp Rate (K/min)"].get() == "1.0", rel
 
 
 if __name__ == "__main__":

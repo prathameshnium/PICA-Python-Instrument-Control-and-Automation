@@ -1965,10 +1965,9 @@ QUICK_CATALOG = [
                      'key': "Delta Mode R-T (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
+                             "uses heater zones (Out 1 only by default, "
+                             "Out 2 -> Out 1 handover optional); the "
+                             "Lakeshore 340 logs sensors A and B alongside."},
                     {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "Delta Mode R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "Resistance against temperature while the PPMS, "
@@ -2032,9 +2031,9 @@ QUICK_CATALOG = [
                      'key': "K6221_2182 R-T (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Slow warming ramp on the CCR with separate-GPIB "
-                             "Keithley 6221 and 2182. The Lakeshore 350 heats "
-                             "with Output 2 at low temperature and hands over "
-                             "to Output 1; the Lakeshore 340 logs A and B."},
+                             "Keithley 6221 and 2182. The Lakeshore 350 uses "
+                             "heater zones (Out 1 only by default, Out 2 -> "
+                             "Out 1 handover optional); Lakeshore 340 logs A/B."},
                     {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "K6221_2182 R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "Resistance against temperature while an "
@@ -2099,10 +2098,9 @@ QUICK_CATALOG = [
                      'key': "K2400_2182 R-T (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
+                             "uses heater zones (Out 1 only by default, "
+                             "Out 2 -> Out 1 handover optional); the "
+                             "Lakeshore 340 logs sensors A and B alongside."},
                     {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "K2400_2182 R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "Resistance against temperature while an "
@@ -2158,10 +2156,9 @@ QUICK_CATALOG = [
                      'key': "K2400 R-T (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Slow warming ramp on the CCR. The Lakeshore 350 "
-                             "heats with its small Output 2 heater at the "
-                             "lowest temperatures and hands over to Output 1 "
-                             "without a power jump; the Lakeshore 340 logs "
-                             "its sensors A and B alongside."},
+                             "uses heater zones (Out 1 only by default, "
+                             "Out 2 -> Out 1 handover optional); the "
+                             "Lakeshore 340 logs sensors A and B alongside."},
                     {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "K2400 R-T (T_Sensing)", 'family': 'sensing',
                      'desc': "Resistance against temperature while an "
@@ -2225,9 +2222,9 @@ QUICK_CATALOG = [
                      'key': "K6517B R-T (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Slow warming ramp on the CCR with a fixed "
-                             "bias voltage. The Lakeshore 350 heats with "
-                             "Output 2 at the lowest temperatures and hands "
-                             "over to Output 1; the Lakeshore 340 logs its "
+                             "bias voltage. The Lakeshore 350 uses heater "
+                             "zones (Out 1 only by default, Out 2 -> Out 1 "
+                             "handover optional); the Lakeshore 340 logs "
                              "sensors A and B alongside."},
                     {'label': "R vs. T (T Sensing, Lakeshore 350)",
                      'key': "K6517B R-T (T_Sensing)", 'family': 'sensing',
@@ -2439,10 +2436,9 @@ QUICK_CATALOG = [
                      'key': "Alpha-AN Temp. Scan (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Alpha frequency sweeps along a slow CCR warming "
-                             "ramp. The Lakeshore 350 heats with Output 2 at "
-                             "the lowest temperatures and hands over to "
-                             "Output 1; the Lakeshore 340 logs its sensors A "
-                             "and B alongside."},
+                             "ramp. The Lakeshore 350 uses heater zones "
+                             "(Out 1 only by default, Out 2 -> Out 1 handover "
+                             "optional); Lakeshore 340 logs sensors A and B."},
                     {'label': "Dielectric Temp. Scan (T Sensing, L350)",
                      'key': "Alpha-AN Temp. Scan (T_Sensing)",
                      'family': 'sensing',
@@ -2476,11 +2472,10 @@ QUICK_CATALOG = [
                      'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Each CCR setpoint is held while a full Alpha "
-                             "frequency sweep is run. The Lakeshore 350 "
-                             "heats with Output 2 at the lowest "
-                             "temperatures and hands over to Output 1; the "
-                             "Lakeshore 340 logs sensors A and B. "
-                             "Experimental, not yet run on the hardware."},
+                             "frequency sweep is run. The Lakeshore 350 uses "
+                             "heater zones (Out 1 only by default, Out 2 -> "
+                             "Out 1 handover optional); Lakeshore 340 logs "
+                             "sensors A and B. Experimental, not yet run."},
                     {'label': "Temp. Step Freq. Scan (T Control)",
                      'key': "Alpha-AN Temp. Step Freq. Scan (T_Control)",
                      'family': 'control',
@@ -2538,10 +2533,9 @@ QUICK_CATALOG = [
                      'key': "LCR Temp. Scan (CCR)", 'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "E4980A frequency sweeps along a slow CCR "
-                             "warming ramp. The Lakeshore 350 heats with "
-                             "Output 2 at the lowest temperatures and hands "
-                             "over to Output 1; the Lakeshore 340 logs its "
-                             "sensors A and B alongside."},
+                             "warming ramp. The Lakeshore 350 uses heater "
+                             "zones (Out 1 only by default, Out 2 -> Out 1 "
+                             "handover optional); Lakeshore 340 logs A and B."},
                     {'label': "Dielectric Temp. Scan (T Sensing, L350)",
                      'key': "LCR Temp. Scan (T_Sensing)", 'family': 'sensing',
                      'desc': "Permittivity against temperature while the "
@@ -2577,11 +2571,10 @@ QUICK_CATALOG = [
                      'family': 'control',
                      'systems': ('ccr',), 'controllers': ('ls350', 'ls340'),
                      'desc': "Each CCR setpoint is held while a full E4980A "
-                             "frequency sweep is run. The Lakeshore 350 "
-                             "heats with Output 2 at the lowest "
-                             "temperatures and hands over to Output 1; the "
-                             "Lakeshore 340 logs sensors A and B. "
-                             "Experimental, not yet run on the hardware."},
+                             "frequency sweep is run. The Lakeshore 350 uses "
+                             "heater zones (Out 1 only by default, Out 2 -> "
+                             "Out 1 handover optional); Lakeshore 340 logs "
+                             "sensors A and B. Experimental, not yet run."},
                     {'label': "Temp. Step Freq. Scan (T Control)",
                      'key': "LCR Temp. Step Freq. Scan (T_Control)",
                      'family': 'control',
