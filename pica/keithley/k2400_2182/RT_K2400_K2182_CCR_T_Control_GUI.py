@@ -6984,7 +6984,8 @@ class K2400K2182CCRTControlGUI:
         ctx['rate'] = new_rate
         sp_txt = ", ".join(f"Out{n} SP={cur_sps[n]:.3f} K" for n in outputs)
         self.data_queue.put(("log", f"Ramp rate changed: {old_rate:g} -> {new_rate:g} K/min ({sp_txt})."))
-        self._note_heater_change("ramp_rate", from_K_min=old_rate, to_K_min=new_rate)
+        if abs(new_rate - old_rate) > 1e-9:       # else only the same ramp switched on again
+            self._note_heater_change("ramp_rate", from_K_min=old_rate, to_K_min=new_rate)
         return True
 
     def _note_heater_change(self, what, **values):

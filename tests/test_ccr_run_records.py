@@ -1608,4 +1608,5 @@ def test_ramp_rate_change_is_recorded():
         if want:
             body = src[src.index("def _apply_ramp_rate_change"):]
             body = body[:body.index('self._note_heater_change("ramp_rate", ')]
-            assert body.rstrip().split("\n")[-1].count("Ramp rate changed") == 1, rel
+            lines = body.rstrip().split("\n")
+            assert "Ramp rate changed" in lines[-2] and "abs(new_rate - old_rate)" in lines[-1], rel

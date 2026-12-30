@@ -2725,6 +2725,17 @@ def test_stage3_h1_read_htrset_user_box_and_send_rated_w_check(monkeypatch):
     assert any("This limit stays in the LS350 after the run, also for other programs." in m for m in g.logs)
     assert g.lbl_out1_limit.cget("text").startswith("Out 1 limit: 1.414 A = 50 W on R5 (read from the LS350 at ")
 
+    # The LS350 answers with another limit than the one sent: said in the log and the banner
+    real_w1 = sim.write
+    sim.write = lambda cmd: None if cmd.startswith("HTRSET ") else real_w1(cmd)
+    g.htr_cur_var.set("0.707 A")
+    g.logs.clear()
+    g._send_heater_setup()
+    sim.write = real_w1
+    assert any("HTRSET 1 did not stick" in m for m in g.logs), g.logs
+    assert g.status[-1] == "HTRSET 1 did not stick: Out 1 limit is 1.414 A."
+    g.htr_cur_var.set("1.414 A")
+
     # Point 3: line resets to "not read yet" and known=False on disconnect, failed read, idle poll close, new connect
     # 3a. Failed _read_heater_setup
     real_q2 = sim.query

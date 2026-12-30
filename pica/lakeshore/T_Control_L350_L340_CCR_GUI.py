@@ -5,7 +5,8 @@ Purpose: CCR Temperature Ramp Control combining Lake Shore Model 350
          bumpless handover) and Lake Shore Model 340 (simultaneous passive
          logging of Sensor A and Sensor B in the data file).
          GitHub Issue #53 Sections E & F.
-Version: 2.4.10 (30 Dec 2026): heater settings and every heater change recorded in the metadata file; active PID in the diagnostics file
+Version: 2.4.11 (30 Dec 2026): Send HTRSET 1 says when the LS350 answers with another limit
+         2.4.10 (30 Dec 2026): heater settings and every heater change recorded in the metadata file; active PID in the diagnostics file
          2.4.9 (30 Dec 2026): warning when Out 1 is too weak for the target; option to change the ramp rate with temperature
          2.4.8 (30 Dec 2026): options to keep the heater power at a zone change and to match P and MOUT to the current limit
          2.4.7 (30 Dec 2026): current per heater range shown next to the power; heater facts from the manuals as comments
@@ -4925,7 +4926,7 @@ ZONES_TAKEN_TEXT = "Taken over, sent at the next good reading"
 class CCRTempControlGUI:
     """CCR Heating / Temperature Control GUI (LS350 Dual-Heater + LS340 A/B)."""
 
-    PROGRAM_VERSION = "2.4.10"
+    PROGRAM_VERSION = "2.4.11"
     LEFT_PANEL_WIDTH = 660
     IDLE_POLL_MS = 2000
     CONSOLE_MAX_LINES = 2000
@@ -6407,13 +6408,6 @@ class CCRTempControlGUI:
         )
         self.lbl_htr_preview.config(text=preview)
 
-    def _heater_form(self):
-        res = 1   # CCR heaters are fixed 25 ohm loads (HTRSET code 1)
-        cur = OUT1_CURRENT_LABEL_TO_CODE.get(self.htr_cur_var.get(), 2)
-        user = float(self.htr_user_entry.get()) if cur == 0 else 0.0
-        disp = 2 if self.htr_disp_var.get() == "Power" else 1
-        return res, cur, user, disp
-
     # ------------------------------------------------------- zone table
 
     def _zone_heater_code(self, row):
@@ -7133,6 +7127,14 @@ class CCRTempControlGUI:
             self.log(f"SENT: {cmd}. This limit stays in the LS350 after the run, also for other programs.")
             self.ls350._sleep(0.15)
             self._read_heater_setup()
+            back = self.heater_cfg
+            if back.get('known') and not (
+                    (back['resistance'], back['max_current'], back['display']) == (res, cur, disp)
+                    and (cur != 0 or abs(float(back['user_current']) - float(user)) <= 0.0015)):
+                msg = f"HTRSET 1 did not stick: Out 1 limit is {out1_limit_current(back['max_current'], back['user_current'], back['resistance']):g} A."
+                self.log(f"ERROR heater setup: {msg} Sent {cmd}. Check the LS350 before heating.")
+                self._beep()
+                self._set_status(msg, self.CLR_ACCENT_RED)
         except Exception as e:
             # The write may or may not have arrived: do not keep showing the old limit.
             self._clear_heater_known()
@@ -8865,7 +8867,8 @@ class CCRTempControlGUI:
         self.params['rate'] = new_rate
         sp_txt = ", ".join(f"Out{n} SP={cur_sps[n]:.3f} K" for n in outputs)
         self.log(f"Ramp rate changed: {old_rate:g} -> {new_rate:g} K/min ({sp_txt}).")
-        self._note_heater_change("ramp_rate", from_K_min=old_rate, to_K_min=new_rate)
+        if abs(new_rate - old_rate) > 1e-9:       # else only the same ramp switched on again
+            self._note_heater_change("ramp_rate", from_K_min=old_rate, to_K_min=new_rate)
         return True
 
     def _maybe_update_dynamic_rate(self, temp):

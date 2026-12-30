@@ -5,6 +5,7 @@ The window tests need Tk: python tests/test_t_control_ccr_controller_modes.py
 (hidden window), or PICA_REAL_WINDOWS=1 under pytest.
 """
 import csv
+import time
 import glob
 import importlib.util
 import json
@@ -167,7 +168,14 @@ def _gui(tmp, mode, **sims):
         def state(self, *a):
             return "withdrawn"
 
-    root = HiddenTk()
+    for last in (False, False, True):
+        try:
+            root = HiddenTk()
+            break
+        except tk.TclError:          # Tk now and then cannot load its own files on a busy PC
+            if last:
+                raise
+            time.sleep(1.0)
     root.withdraw()
     M.messagebox = type("MB", (), {
         "showerror": staticmethod(lambda t, m: g.errors.append(m)),
